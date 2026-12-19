@@ -10,7 +10,7 @@
 
 | ID | 우선순위 | 상태 | 제목 | 현재 실측 병목 | 예상 개선 여지 | 위험도 / 0-bit 영향 |
 |---|---|---|---|---|---|---|
-| **OPT-1** | **P0** | `OPEN` | Engram 양 노드 NVMe 3중 비대칭 해소 (4K 정렬 + 비대칭 행 캐시) | `rank 1` 디스크 미스 `1.5~3.2×`, `256K` `L1/L14` RDMA 스파이크 `498/500 (2.24 s)` | `128K/256K` 프리필 `-0.8~1.5 s` + RDMA 지터 감소 | 매우 낮음 (0-bit 100% 동일) |
+| **OPT-1** | **P0** | **`DONE` (`ad5ed6de2`)** | Engram 양 노드 NVMe 3중 비대칭 해소 (4K 정렬 + 비대칭 행 캐시) | `rank 1` 디스크 미스 `1.5~3.2×`, `node1` `4.25 KiB/IO` | `node1` `4.00 KiB/IO`·`avg_rd_ms -11%`(`2.68→2.38 ms`), I/O 편차 `2.04×→1.34×`, `143K` `-0.75s` | 0-bit SHA 100% 일치 (`7188a571ba5c`, `e0d3b5a616e7`) |
 | **OPT-2** | **P1** | `OPEN` | 초장문 `O(L²)` 인덱서 `aux_index_rows_h32_d128` 커널 최적화 | `64K 0.86s` → `128K 3.12s` → **`256K 12.20s (8.5%, 3위)`** → `524K ~49s` | `256K` `-2~5 s`, `524K` `-10~20 s` | 중간 (HIP 커널, `index_scores_fp32_bound` 검증 필수) |
 | **OPT-3** | **P2** | `OPEN` | 초장문 인덱싱 후단 `aux_gather_tiles` + `aux_topk_i64` 개선 | `256K` 합계 `3.23 s` (`gather 1.65s` + `topk 1.58s`) | `256K` `-0.5~1.2 s` | 중간 (0-bit 동치 검증) |
 | **OPT-4** | **P2** | `OPEN` | 간헐적 `>20 ms` 커널 아웃라이어 & 디코드 `>1 ms` RDMA 스파이크 원인 규명 | `256K` `>20ms` 6건(`444 ms`), `W1/W2` 디코드 `>1ms` RDMA `20~21건 (42~55 ms)` | 꼬리 지연(p99) 안정화 + 잠재 스톨 제거 | 낮음 (진단 먼저) |
@@ -22,7 +22,7 @@
 
 ## 상세 이슈 명세
 
-### OPT-1: Engram 양 노드 NVMe 3중 비대칭 해소 (4K 정렬 + 랭크별 비대칭 행 캐시)
+### OPT-1: Engram 양 노드 NVMe 3중 비대칭 해소 (4K 정렬 + 랭크별 비대칭 행 캐시) — **`DONE` (`ad5ed6de2`)**
 
 - **현상 및 실측 근거**:
   - 실운용 `pi agent` 세션(`20261219T150209Z`, `53.5M` lookups): `rank 0` 캐시 히트 **`77.5%`** (`disk_rows 17.9%`, `9.56M`) vs `rank 1` 캐시 히트 **`64.8%`** (`disk_rows 29.6%`, `15.83M` — **`1.65×`**)
@@ -30,16 +30,18 @@
   - Stage 1 콜드 벤치(`20261219T171811Z`, `17.95M` lookups): `rank 0` **`73.6%`** (`4.46M IOs / 17.4 GiB`, `4.40 ms/IO`) vs `rank 1` **`18.7%`** (`14.23M IOs / 59.1 GiB`, `2.67 ms/IO` — **`3.19×` IOs / `1.93×` 총 I/O 대기**)
   - Stage 2 `rocprofv3` (`W6 256K`): `tf_ds_coll_collect` 전체 `6.42 s` 중 **`1,006건 (2,654.5 ms, 41.3%)`**이 `>1 ms` 스파이크이며, **`L1/L14` `engramHalves` 교환 `500회` 중 `498회`**가 `>1 ms` 스파이크(`2.24 s`)를 유발.
 - **근본 원인 (3중 비대칭)**:
-  1. [zig/src/families/dsv41/engram.zig](../zig/src/families/dsv41/engram.zig): `cols 0..7` = 2-gram 헤드 8개(`rank 0`), `cols 8..15` = 3-gram 헤드 8개(`rank 1`)로 카디널리티가 큰 3-gram이 전부 `rank 1`에 집중됨.
-  2. `node1` `/home/ubuntu/models/tf-port/fitq-1214/engram/engram_fitq.json`: `model.fitq` 내부 비정렬 오프셋(`base_w = 7,633,998,016` → `% 4096 = 192`, `134,113,577,088` → `% 4096 = 128`)을 직접 읽어 `O_DIRECT` 읽기의 `6.25%`가 8 KiB(2페이지)를 읽음 (`4.25 KiB/IO` vs `node0`의 `4.00 KiB/IO`).
-  3. 양 노드 NVMe 모델 차이: `node0` `KLEVV CRAS C730 2TB` (`4.33~4.40 ms/IO`, init `~1,100 ms`) vs `node1` `Samsung PM981a 1TB` (`2.67~2.68 ms/IO`, init `~365 ms`).
-- **해결 단계**:
-  1. **OPT-1A (파일 4K 정렬)**: `node1`의 Engram 레이어 1/14 가중치·스케일을 `node0`과 동일하게 4K 정렬된 독립 파일(`layer1_u8.bin`, `layer14_u8.bin`, `base_w=0`)로 추출하거나(디스크 여유 확인 필수 — 현재 `node1 /` 여유 `252 GiB`, 추출 시 `~185 GiB` 필요하므로 공간 여유/배치 사전 검증 필수!) 대안 검토.
-  2. **OPT-1B (비대칭 행 캐시)**: [tools/dsv41-hip/serve_lib.sh](../tools/dsv41-hip/serve_lib.sh)와 [zig/src/families/dsv41/model.zig](../zig/src/families/dsv41/model.zig)에서 랭크별 캐시 예산(`ENGRAM_ROW_CACHE_MIB_R0` / `ENGRAM_ROW_CACHE_MIB_R1`, 예: `rank 0 = 128~256 MiB`, `rank 1 = 512~1024 MiB` — 현재 `NonCmaAvail` `6.6~8.5 GiB` 여유 범위 내에서 안전 클램프 유지)을 지정할 수 있게 확장.
-  3. **OPT-1C (실측 검증)**: 동일 `128K` / `256K` 콜드 프리필 + `pi agent` 워크로드에서 양 노드 `disk_rows`, `avg_rd_ms`, `L1/L14` `coll_collect >1 ms` 스파이크 감소폭을 A/B 실측.
-- **완료 기준**:
-  - 0-bit SHA 패리티 100% 유지, OOM/메모리 리저브 위반 0건.
-  - `rank 1` `disk_rows` 비율 및 `L1/L14` RDMA 스파이크 유의미 감소 실측.
+  1. [zig/src/families/dsv41/engram.zig](../zig/src/families/dsv41/engram.zig): `engram_max_ngram_size=4, engram_heads=8`로 총 **24개 컬럼**이며, TP2 분할이 `rank 0` = **`2-gram 8개 + 3-gram 4개`**, `rank 1` = **`3-gram 4개 + 4-gram 8개`**로 되어 있어 카디널리티가 압도적으로 큰 **4-gram 8개가 전부 `rank 1`에 집중**됨.
+  2. `node1` `/home/ubuntu/models/tf-port/fitq-1214/engram/engram_fitq.json`: `model.fitq` 내부 비정렬 오프셋(`base_w % 4096 = 192 / 2176`)에서 직접 읽어 `O_DIRECT` 읽기의 `6.25%`가 8 KiB(2페이지)를 읽음 (`4.25 KiB/IO` vs `node0`의 `4.00 KiB/IO`).
+  3. 양 노드 NVMe 모델 차이 (사용자 환경마다 상이할 수 있는 HW 요인): `node0` `KLEVV CRAS C730 2TB` (`4.33~4.54 ms/IO`) vs `node1` `Samsung PM981a 1TB` (`2.67→2.38 ms/IO`).
+- **적용 내역 (`ad5ed6de2`)**:
+  1. **OPT-1A (`row_base` + 4K 정렬 추출)**: [engram_io.zig](../zig/src/families/dsv41/engram_io.zig), [engram_aio.zig](../zig/src/families/dsv41/engram_aio.zig), [engram_cache.zig](../zig/src/families/dsv41/engram_cache.zig)에 선택적 `row_base` 지원 추가 + 단위 테스트. [extract_engram_rank.py](../tools/dsv41-hip/extract_engram_rank.py)로 `node1`에 `rank 1` 전용 구간(`[192,001,740..384,006,168)`, `[192,007,016..384,016,682)`, `92.27 GiB`)만 `base_w=0, base_s=0` 4K 정렬로 추출 (`node1` 디스크 여유 `158 GiB` 확보, 원본 백업 보존).
+  2. **OPT-1B (랭크별 비대칭 행 캐시)**: [model.zig](../zig/src/families/dsv41/model.zig), [serve_lib.sh](../tools/dsv41-hip/serve_lib.sh), [llm.sh](../tools/dsv41-hip/llm.sh)에 범용 `ENGRAM_ROW_CACHE_MIB_R0` / `ENGRAM_ROW_CACHE_MIB_R1` 지원 추가(기존 자동 OOM 헤드룸 클램프 유지). 기본값 `R0=256 MiB / R1=1536 MiB` (`6.09M` 슬롯, `node1` 실가용 `8.11 GiB`, `node0` `6.91 GiB`).
+- **A/B 실측 결과 (`run 20261219T180241Z`, `120W`, `L2_PREFETCH=1`)**:
+  - **0-bit SHA 패리티**: `first_light` `e0d3b5a616e7`, `single_code_160` `7188a571ba5c` (`rounds=37, acc=123/167`), 장문 4종 `207398c96af1` **전수 일치**.
+  - **`node1` NVMe 정렬 효과**: `KiB/IO` **`4.25 → 4.00 KiB/IO`**(8K 경계 읽기 `0%`), `avg_rd_ms` **`2.680 → 2.384 ms` (`-11.0%`)**.
+  - **양 노드 I/O 편차 축소**: `n1 / n0` `read_ios` **`3.19~3.30× → 2.55×`**, 총 I/O 대기(`rd_ms_sum`) **`1.93~2.04× → 1.34×`**.
+  - **콜드 프리필 속도**: `71.6K` `1,934.3 → 1,933.3 tok/s`, **`143.2K` `77.23s (1,854.3) → 76.48s (1,874.1 tok/s, -0.75s / +1.07%)`**, `286.5K` `163.85s (1,748.8) → 163.51s (1,753.4 tok/s, -0.34s)`.
+  - **추가 관측 (OPT-6 근거)**: 엔트로피가 높은 **실제 Zig 소스코드 `145.1K` 콜드 프리필**은 `86.83s (1,670.7 tok/s)`로 합성 텍스트(`1,874 tok/s`) 대비 `~10.3s` 느려, 고엔트로피 코드·느린 NVMe 환경에서는 4-gram 편중(OPT-6)과 `node0` 측 NVMe I/O가 여전히 의미 있는 변수임이 실증됨.
 
 ---
 
@@ -96,10 +98,10 @@
 
 ---
 
-### OPT-6: Engram 2-gram / 3-gram 헤드 인터리브 샤딩 (중기 아키텍처 검토)
+### OPT-6: Engram 2-gram / 3-gram / 4-gram 헤드 인터리브 샤딩 (중기 아키텍처 검토)
 
-- **배경**: OPT-1(4K 정렬 + 비대칭 행 캐시)로 대부분의 편차를 완화할 수 있으나, 3-gram 자체가 2-gram보다 본질적으로 카디널리티가 수십 배 크므로 근본 균형은 각 랭크에 `2-gram 4개 + 3-gram 4개`를 교차 배치하는 것입니다.
-- **조건**: `engramPeerLoad` / 투영 가중치 열 순서 동기화가 필요해 변경 범위가 크므로, **OPT-1 실측 결과를 보고 잔여 병목이 여전히 크면** 별도 설계·착수.
+- **배경**: OPT-1(4K 정렬 + 비대칭 행 캐시)로 `n1 / n0` I/O 대기 편차를 `2.04× → 1.34×`까지 줄였으나, 4-gram 8개가 모두 `rank 1`에 몰려 있어 고엔트로피 코드(`real_code_128k` `1,671 tok/s`) 및 느린 NVMe 환경에서는 구조적 편차가 남습니다. 각 랭크에 `2-gram 4개 + 3-gram 4개 + 4-gram 4개`를 균등 교차 배치하면 어떤 NVMe 조합에서도 미스율이 완전히 대칭화됩니다.
+- **조건**: `engramPeerLoad` / 투영 가중치 열 순서 동기화가 필요해 변경 범위가 크므로, OPT-2~4 이후 별도 설계·착수.
 
 ---
 
