@@ -238,6 +238,7 @@ serve_env() {
   [ -n "${QUEUE_MAX:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_QUEUE_MAX="$QUEUE_MAX")
   [ -n "${QUEUE_MIB:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_QUEUE_MIB="$QUEUE_MIB")
   [ -n "${QUEUE_RETRY_S:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_QUEUE_RETRY_S="$QUEUE_RETRY_S")
+  [ -n "${HTTP_BODY_LIMIT_MIB:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_HTTP_BODY_LIMIT_MIB="$HTTP_BODY_LIMIT_MIB")
   [ "$RANK" = 0 ] && [ "$FILL_CUT_IN" != 0 ] && SERVE_ENV+=(TF_FILL_CUT_IN="$FILL_CUT_IN")
   # the image keys, rank 0 only and only when on (rank 1's behaviour does not depend on them; --vision-image-memo: serve_cmd)
   [ "$RANK" = 0 ] && [ "$FILL_IMAGES" != 0 ] && SERVE_ENV+=(TF_DS_FILL_IMAGES="$FILL_IMAGES")

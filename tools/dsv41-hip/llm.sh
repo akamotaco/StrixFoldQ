@@ -2,9 +2,9 @@
 # llm.sh — 초보자용 StrixFold 2노드 DeepSeek-V4.1-Flash-1214 클러스터 원클릭 제어 스크립트
 #
 # 사용법:
-#   ~/llm.sh                                                                     (대화형 제어판 — searxng.sh 스타일)
-#   ~/llm.sh start [524k|1m|wide|16k] [--unbound] [--thermal=MODE] [--no-cut-in] (프로필 + 옵션; cut-in 기본 ON 8192t)
-#   ~/llm.sh start [stock|unbound] [524k|1m|wide|16k]                            (기존 순서도 호환)
+#   ~/llm.sh                                                                                    (대화형 제어판 — searxng.sh 스타일)
+#   ~/llm.sh start [524k|1m|wide|16k] [--unbound] [--thermal=MODE] [--no-cut-in] [--body-mib=N] (기본 cut-in ON 8192t · body 128MiB)
+#   ~/llm.sh start [stock|unbound] [524k|1m|wide|16k]                                           (기존 순서도 호환)
 #   ~/llm.sh stop                                                   (안전 종료)
 #   ~/llm.sh status                                                 (USB4 · 메모리 · GPU · HTTPS · 전력/팬 상태)
 #   ~/llm.sh test                                                   (HTTPS + API Key + 실시간 스트리밍 응답 테스트)
@@ -29,6 +29,7 @@ HTTPS_PORT="8443"
 DEFAULT_CUT_IN_TOKENS="8192"
 DEFAULT_CUT_IN_SLICE_MS="1000"
 DEFAULT_COLL_PROGRESS_MS="10000"
+DEFAULT_BODY_LIMIT_MIB="128"
 
 refresh_node0_urls() {
   if [ -s "$NODE0_IP_FILE" ]; then
@@ -233,8 +234,9 @@ upsert_conf_key() {
 }
 
 apply_cut_in_to_conf() {
-  local conf=$1 tokens=$2
+  local conf=$1 tokens=$2 body_mib=${3:-$DEFAULT_BODY_LIMIT_MIB}
   upsert_conf_key "$conf" "COLL_PROGRESS_MS" "$DEFAULT_COLL_PROGRESS_MS"
+  upsert_conf_key "$conf" "HTTP_BODY_LIMIT_MIB" "$body_mib"
   if [ "${tokens:-0}" -gt 0 ] 2>/dev/null; then
     upsert_conf_key "$conf" "FILL_SLICE_MS" "$DEFAULT_CUT_IN_SLICE_MS"
     upsert_conf_key "$conf" "FILL_CUT_IN" "$tokens"
@@ -311,12 +313,13 @@ cmd_status() {
           /^PROMPT_CACHE_GIB=/ {cache=$2}
           /^PARALLEL=/         {par=$2}
           /^THINKING=/         {think=$2}
-          /^FILL_SLICE_MS=/    {slice=$2}
-          /^FILL_CUT_IN=/      {cutin=$2}
+          /^FILL_SLICE_MS=/        {slice=$2}
+          /^FILL_CUT_IN=/          {cutin=$2}
+          /^HTTP_BODY_LIMIT_MIB=/  {bmib=$2}
           END {
-            ci = (cutin != "" && cutin != "0") ? ("ON(" cutin "t/" (slice?slice:"1500") "ms)") : "OFF"
-            printf "  프로필: CONTEXT=%s | POOL=%s | PARALLEL=%s | THINKING=%s | MAX_IMAGE_TOKENS=%s | PROMPT_CACHE=%s GiB | CUT_IN=%s\n",
-              (ctx?ctx:"?"), (pool?pool:"?"), (par?par:"?"), (think?think:"1"), (img?img:"4096"), (cache?cache:"0.5"), ci
+            ci = (cutin != "" && cutin != "0") ? ("ON(" cutin "t/" (slice?slice:"1000") "ms)") : "OFF"
+            printf "  프로필: CONTEXT=%s | POOL=%s | PARALLEL=%s | THINKING=%s | MAX_IMAGE_TOKENS=%s | PROMPT_CACHE=%s GiB | CUT_IN=%s | BODY=%sMiB\n",
+              (ctx?ctx:"?"), (pool?pool:"?"), (par?par:"?"), (think?think:"1"), (img?img:"4096"), (cache?cache:"0.5"), ci, (bmib?bmib:"32")
           }' "$active_conf"
       fi
     else
@@ -522,6 +525,7 @@ cmd_start() {
   local thermal_mode="off"
   local cut_in_opt="on"
   local cut_in_tokens="$DEFAULT_CUT_IN_TOKENS"
+  local body_limit_mib="$DEFAULT_BODY_LIMIT_MIB"
   local conf=""
   local base_conf=""
   local model_id=""
@@ -548,13 +552,22 @@ cmd_start() {
       --cut-in|--cut-in=on|--cut-in=default) cut_in_opt="on" ;;
       --no-cut-in|--cut-in=off|--cut-in=0|--cut-in-off) cut_in_opt="off" ;;
       --cut-in=*)                   cut_in_opt="${arg#--cut-in=}" ;;
+      --body-mib=*)                 body_limit_mib="${arg#--body-mib=}" ;;
+      --body-32m)                   body_limit_mib="32" ;;
+      --body-128m)                  body_limit_mib="128" ;;
       "") ;;
       *)
-        err "알 수 없는 옵션/프로필: $arg (사용 가능: [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] [--cut-in=on|off|토큰수 | --no-cut-in])"
+        err "알 수 없는 옵션/프로필: $arg (사용 가능: [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] [--cut-in=on|off|토큰수 | --no-cut-in] [--body-mib=32|128])"
         return 2
         ;;
     esac
   done
+
+  if ! [[ "$body_limit_mib" =~ ^[0-9]{1,4}$ ]] || [ "$((10#$body_limit_mib))" -lt 1 ] || [ "$((10#$body_limit_mib))" -gt 1024 ]; then
+    err "알 수 없는 --body-mib 값: '${body_limit_mib}' (사용 가능: 1~1024 MiB, 권장: 32 또는 128)"
+    return 2
+  fi
+  body_limit_mib="$((10#$body_limit_mib))"
 
   # FILL_CUT_IN 정규화 및 검증
   case "$cut_in_opt" in
@@ -632,6 +645,7 @@ cmd_start() {
   else
     info "짧은 요청 새치기: OFF (새치기 비활성화)"
   fi
+  info "HTTP 요청 본문 상한: ${body_limit_mib} MiB (--body-mib=32|128 변경 가능)"
   wait_node0 || return 1
 
   # 0. 동적 전력/팬 제어 ON 요청 시 Beelink GTR9 Pro 하드웨어 필터링 + 데몬 준비 사전 검증
@@ -650,7 +664,7 @@ cmd_start() {
     return 1
   fi
 
-  apply_cut_in_to_conf "$conf" "$cut_in_tokens"
+  apply_cut_in_to_conf "$conf" "$cut_in_tokens" "$body_limit_mib"
 
   # 1. USB4 링크 확인 (RDMA / TCP 자동 감지 및 설정 정합)
   local tr_mode
@@ -916,16 +930,31 @@ menu_start_profile() {
     *) warn "잘못된 선택입니다: $cchoice"; return 0 ;;
   esac
 
+  echo ""
+  echo "  HTTP 요청 본문 상한 (이미지/대용량 컨텍스트):"
+  echo "    1) 128 MiB — 장문 에이전트 · 고해상도 이미지 다수 권장 [기본]"
+  echo "    2)  32 MiB — 기본 상한 (가벼운 텍스트 위주)"
+  echo "    0) 취소 (메뉴로 돌아가기)"
+  local bchoice body_arg
+  read -r -p "  본문 상한 선택 [1-2, 기본 1(128MiB)]: " bchoice || return 0
+  bchoice="${bchoice:-1}"
+  case "$bchoice" in
+    1|128) body_arg="128" ;;
+    2|32)  body_arg="32" ;;
+    0|q|c) return 0 ;;
+    *) warn "잘못된 선택입니다: $bchoice"; return 0 ;;
+  esac
+
   if check_running; then
     local yn
-    read -r -p "  이미 실행 중입니다. 기존 서버를 중지하고 새 설정(${variant}/${prof}/thermal=${tmode}/cut-in=${cut_in_arg})으로 전환할까요? [y/N]: " yn || return 0
+    read -r -p "  이미 실행 중입니다. 기존 서버를 중지하고 새 설정(${variant}/${prof}/thermal=${tmode}/cut-in=${cut_in_arg}/body=${body_arg}MiB)으로 전환할까요? [y/N]: " yn || return 0
     case "$yn" in
       y|Y|yes|YES) cmd_stop || return 0 ;;
       *) info "전환을 취소했습니다."; return 0 ;;
     esac
   fi
 
-  cmd_start "$prof" "--${variant}" "--thermal=${tmode}" "--cut-in=${cut_in_arg}" || true
+  cmd_start "$prof" "--${variant}" "--thermal=${tmode}" "--cut-in=${cut_in_arg}" "--body-mib=${body_arg}" || true
 }
 
 interactive_menu() {
@@ -984,7 +1013,7 @@ case "${1:-menu}" in
   poweroff|off|shutdown) shift; exec "$CLUSTER_POWER_SCRIPT" off "$@" ;;
   reboot)  shift; exec "$CLUSTER_POWER_SCRIPT" reboot "$@" ;;
   *)
-    echo "사용법: $0 [start [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] [--cut-in=on|off|8192|--no-cut-in] | stop | status | test | info | ip | thermal [off|boost-140w|summer-120w|summer-140w|status] | dashboard [start|stop|restart|status] | poweroff | reboot]"
+    echo "사용법: $0 [start [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] [--cut-in=on|off|8192|--no-cut-in] [--body-mib=32|128] | stop | status | test | info | ip | thermal [off|boost-140w|summer-120w|summer-140w|status] | dashboard [start|stop|restart|status] | poweroff | reboot]"
     exit 2
     ;;
 esac

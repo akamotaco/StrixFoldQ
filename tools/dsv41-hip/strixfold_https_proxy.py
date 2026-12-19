@@ -112,13 +112,19 @@ async def relay_chunked_body(reader: asyncio.StreamReader, up_writer: asyncio.St
 
 async def relay_fixed_body(reader: asyncio.StreamReader, up_writer: asyncio.StreamWriter, length: int) -> None:
     rem = length
+    pending = 0
     while rem > 0:
         data = await reader.read(min(CHUNK_SIZE, rem))
         if not data:
             raise EOFError("Truncated request body")
         up_writer.write(data)
         rem -= len(data)
-    await up_writer.drain()
+        pending += len(data)
+        if pending >= 256 * 1024:
+            await up_writer.drain()
+            pending = 0
+    if pending > 0:
+        await up_writer.drain()
 
 
 class ProxyServer:
@@ -207,13 +213,18 @@ class ProxyServer:
             up_writer.write(("\r\n".join(out_lines) + "\r\n\r\n").encode("iso-8859-1"))
             await up_writer.drain()
 
-            # Stream request body (if any)
+            # Stream request body (if any). If upstream rejects early (e.g. 400 body limit / 429) and
+            # closes its read side before we finish writing, catch BrokenPipe/ConnectionReset and fall
+            # through so the upstream's actual HTTP error response is still forwarded to the client.
             te = hdr_map.get("transfer-encoding", "").lower()
             cl = hdr_map.get("content-length")
-            if "chunked" in te:
-                await relay_chunked_body(reader, up_writer)
-            elif cl is not None and int(cl) > 0:
-                await relay_fixed_body(reader, up_writer, int(cl))
+            try:
+                if "chunked" in te:
+                    await relay_chunked_body(reader, up_writer)
+                elif cl is not None and int(cl) > 0:
+                    await relay_fixed_body(reader, up_writer, int(cl))
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
             # Forward response headers with Connection: close so pooled clients (Node undici/fetch) never hit stale-socket races
             up_head = await asyncio.wait_for(read_http_head(up_reader), timeout=UPSTREAM_TIMEOUT)

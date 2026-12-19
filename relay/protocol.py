@@ -37,7 +37,7 @@ MSG_CANCEL = 8       # empty (client disconnected -> abort upstream)
 TUNNEL_HDR = struct.Struct(">BI")
 
 MAX_HEADER_BYTES = 128 * 1024
-DEFAULT_MAX_BODY_BYTES = 36 * 1024 * 1024  # 36 MiB (comfortably covers 32 MiB multimodal JSON)
+DEFAULT_MAX_BODY_BYTES = 136 * 1024 * 1024  # 136 MiB (comfortably covers 128 MiB multimodal/agent JSON)
 STREAM_CHUNK_SIZE = 32768
 
 HOP_BY_HOP_HEADERS = frozenset({

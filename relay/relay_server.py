@@ -582,15 +582,18 @@ class RelayServer:
             await up_w.drain()
 
             if has_fixed_req or use_chunked_req:
-                async for chunk in iter_http_body(reader, hdr_map, max_bytes=self.cfg.max_body_bytes):
+                try:
+                    async for chunk in iter_http_body(reader, hdr_map, max_bytes=self.cfg.max_body_bytes):
+                        if use_chunked_req:
+                            up_w.write(encode_http_chunk(chunk))
+                        else:
+                            up_w.write(chunk)
+                        await up_w.drain()
                     if use_chunked_req:
-                        up_w.write(encode_http_chunk(chunk))
-                    else:
-                        up_w.write(chunk)
-                    await up_w.drain()
-                if use_chunked_req:
-                    up_w.write(b"0\r\n\r\n")
-                    await up_w.drain()
+                        up_w.write(b"0\r\n\r\n")
+                        await up_w.drain()
+                except (ConnectionResetError, BrokenPipeError):
+                    pass  # upstream may have sent an early 400/429 before draining request body
 
             head = await asyncio.wait_for(read_http_head(up_r), timeout=UPSTREAM_TIMEOUT_S)
             if head is None:
@@ -628,7 +631,8 @@ class RelayServer:
             writer.write(b"0\r\n\r\n")
             await writer.drain()
         except BodyTooLargeError:
-            await self._send_json(writer, 413, {"error": {"message": "요청 크기가 최대 한도(36 MiB)를 초과했습니다."}}, cors=cors)
+            lim_mib = max(1, self.cfg.max_body_bytes // (1024 * 1024))
+            await self._send_json(writer, 413, {"error": {"message": f"요청 크기가 최대 한도({lim_mib} MiB)를 초과했습니다."}}, cors=cors)
         except (ConnectionResetError, BrokenPipeError):
             pass
         except Exception as exc:

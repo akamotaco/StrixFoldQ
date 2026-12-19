@@ -6,7 +6,22 @@ const Conn = @import("http_conn.zig").Conn;
 const Allocator = std.mem.Allocator;
 
 pub const limit = 32 * 1024 * 1024;
+pub const max_configurable_mib: usize = 1024;
 const metadata_limit = 65536;
+
+/// Effective request body limit: TF_HTTP_BODY_LIMIT_MIB (1..1024 MiB), else the default 32 MiB.
+pub fn configuredLimit() usize {
+    return parseLimitMib(if (std.c.getenv("TF_HTTP_BODY_LIMIT_MIB")) |p| std.mem.span(p) else null);
+}
+
+fn parseLimitMib(raw: ?[]const u8) usize {
+    const s = raw orelse return limit;
+    const text = std.mem.trim(u8, s, " \t\r\n");
+    if (text.len == 0) return limit;
+    const mib = std.fmt.parseInt(usize, text, 10) catch return limit;
+    if (mib < 1 or mib > max_configurable_mib) return limit;
+    return mib * 1024 * 1024;
+}
 
 /// A body, or the refusal a RequestError carries (the connection then closes).
 pub const Body = union(enum) { ok: []const u8, refused: []const u8 };
@@ -138,7 +153,7 @@ fn trailerName(line: []const u8) bool {
 
 /// The body as JSON (an empty body reads as ``{}``): a framing refusal, or the decoder's message as another exception.
 pub fn readJson(conn: *Conn, cx: *errors.Cx) errors.Refused!json.Value {
-    const raw = switch (try read(conn, cx.a, limit)) {
+    const raw = switch (try read(conn, cx.a, configuredLimit())) {
         .ok => |b| b,
         .refused => |message| return cx.refuse(message),
     };
@@ -146,4 +161,15 @@ pub fn readJson(conn: *Conn, cx: *errors.Cx) errors.Refused!json.Value {
         .ok => |v| v,
         .err => |message| cx.other(message),
     };
+}
+
+test "parseLimitMib defaults to 32 MiB and honors valid MiB overrides" {
+    try std.testing.expectEqual(@as(usize, 32 * 1024 * 1024), parseLimitMib(null));
+    try std.testing.expectEqual(@as(usize, 32 * 1024 * 1024), parseLimitMib(""));
+    try std.testing.expectEqual(@as(usize, 32 * 1024 * 1024), parseLimitMib("0"));
+    try std.testing.expectEqual(@as(usize, 32 * 1024 * 1024), parseLimitMib("bad"));
+    try std.testing.expectEqual(@as(usize, 32 * 1024 * 1024), parseLimitMib("2048"));
+    try std.testing.expectEqual(@as(usize, 32 * 1024 * 1024), parseLimitMib("32"));
+    try std.testing.expectEqual(@as(usize, 128 * 1024 * 1024), parseLimitMib("128"));
+    try std.testing.expectEqual(@as(usize, 256 * 1024 * 1024), parseLimitMib(" 256 "));
 }
