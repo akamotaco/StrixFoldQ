@@ -30,6 +30,9 @@ DEFAULT_CUT_IN_TOKENS="8192"
 DEFAULT_CUT_IN_SLICE_MS="1000"
 DEFAULT_COLL_PROGRESS_MS="10000"
 DEFAULT_BODY_LIMIT_MIB="128"
+# OPT-1: rank 0(2-gram+3-gram, ViT 상주) 256 MiB / rank 1(3-gram+4-gram, ViT 없음) 1536 MiB 비대칭 Engram 행 캐시
+DEFAULT_ENGRAM_CACHE_R0="256"
+DEFAULT_ENGRAM_CACHE_R1="1536"
 
 refresh_node0_urls() {
   if [ -s "$NODE0_IP_FILE" ]; then
@@ -237,6 +240,8 @@ apply_cut_in_to_conf() {
   local conf=$1 tokens=$2 body_mib=${3:-$DEFAULT_BODY_LIMIT_MIB}
   upsert_conf_key "$conf" "COLL_PROGRESS_MS" "$DEFAULT_COLL_PROGRESS_MS"
   upsert_conf_key "$conf" "HTTP_BODY_LIMIT_MIB" "$body_mib"
+  upsert_conf_key "$conf" "ENGRAM_ROW_CACHE_MIB_R0" "$DEFAULT_ENGRAM_CACHE_R0"
+  upsert_conf_key "$conf" "ENGRAM_ROW_CACHE_MIB_R1" "$DEFAULT_ENGRAM_CACHE_R1"
   if [ "${tokens:-0}" -gt 0 ] 2>/dev/null; then
     upsert_conf_key "$conf" "FILL_SLICE_MS" "$DEFAULT_CUT_IN_SLICE_MS"
     upsert_conf_key "$conf" "FILL_CUT_IN" "$tokens"
@@ -316,10 +321,16 @@ cmd_status() {
           /^FILL_SLICE_MS=/        {slice=$2}
           /^FILL_CUT_IN=/          {cutin=$2}
           /^HTTP_BODY_LIMIT_MIB=/  {bmib=$2}
+          /^ENGRAM_ROW_CACHE_MIB=/    {ec=$2}
+          /^ENGRAM_ROW_CACHE_MIB_R0=/ {ecr0=$2}
+          /^ENGRAM_ROW_CACHE_MIB_R1=/ {ecr1=$2}
           END {
             ci = (cutin != "" && cutin != "0") ? ("ON(" cutin "t/" (slice?slice:"1000") "ms)") : "OFF"
-            printf "  프로필: CONTEXT=%s | POOL=%s | PARALLEL=%s | THINKING=%s | MAX_IMAGE_TOKENS=%s | PROMPT_CACHE=%s GiB | CUT_IN=%s | BODY=%sMiB\n",
-              (ctx?ctx:"?"), (pool?pool:"?"), (par?par:"?"), (think?think:"1"), (img?img:"4096"), (cache?cache:"0.5"), ci, (bmib?bmib:"32")
+            r0 = (ecr0 != "" ? ecr0 : (ec != "" ? ec : "0"))
+            r1 = (ecr1 != "" ? ecr1 : (ec != "" ? ec : "0"))
+            ec_s = (r0 == r1) ? (r0 "MiB") : (r0 "/" r1 "MiB")
+            printf "  프로필: CONTEXT=%s | POOL=%s | PARALLEL=%s | THINKING=%s | MAX_IMAGE_TOKENS=%s | PROMPT_CACHE=%s GiB | CUT_IN=%s | BODY=%sMiB | ENGRAM=%s\n",
+              (ctx?ctx:"?"), (pool?pool:"?"), (par?par:"?"), (think?think:"1"), (img?img:"4096"), (cache?cache:"0.5"), ci, (bmib?bmib:"32"), ec_s
           }' "$active_conf"
       fi
     else

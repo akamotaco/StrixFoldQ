@@ -663,9 +663,19 @@ pub const Model = struct {
             const apst_keep = if (std.c.getenv("TF_DS_ENGRAM_APST_KEEP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
             eh.apst_keep = apst_keep;
             var req_cache_mib: usize = 0;
-            if (std.c.getenv("TF_DS_ENGRAM_ROW_CACHE_MIB")) |v| {
-                const sv = std.mem.span(v);
-                if (sv.len > 0) req_cache_mib = std.fmt.parseInt(usize, sv, 10) catch return error.BadSetting;
+            var rank_env_buf: [48]u8 = undefined;
+            const rank_env_val: ?[]const u8 = if (std.fmt.bufPrint(&rank_env_buf, "TF_DS_ENGRAM_ROW_CACHE_MIB_R{d}\x00", .{o.rank})) |rn|
+                (if (std.c.getenv(@ptrCast(rn.ptr))) |p| blk: {
+                    const s = std.mem.span(p);
+                    break :blk if (s.len > 0) s else null;
+                } else null)
+            else |_| null;
+            const base_env_val: ?[]const u8 = if (std.c.getenv("TF_DS_ENGRAM_ROW_CACHE_MIB")) |p| blk: {
+                const s = std.mem.span(p);
+                break :blk if (s.len > 0) s else null;
+            } else null;
+            if (rank_env_val orelse base_env_val) |sv| {
+                req_cache_mib = std.fmt.parseInt(usize, sv, 10) catch return error.BadSetting;
             }
             var pin_scales = if (std.c.getenv("TF_DS_ENGRAM_PIN_SCALES")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else false;
             var cache_bytes: usize = req_cache_mib << 20;

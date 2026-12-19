@@ -9,8 +9,8 @@ const dio = @import("core").direct_io;
 /// Storage format of an Engram embedding table on disk.
 pub const Format = enum { fp8_e4m3, int8row };
 
-/// One layer's table: [rows, row_w] weights and [rows, row_s] scales, by file and offset; fd_wd / fd_sd the same
-/// files through O_DIRECT (-1 where the file system refuses it: the buffered ones serve).
+/// One layer's table: [row_base, rows) weights ([rows, row_w]) and scales ([rows, row_s]), by file and offset;
+/// fd_wd / fd_sd the same files through O_DIRECT (-1 where the file system refuses it: the buffered ones serve).
 pub const Table = struct {
     fd_w: std.c.fd_t,
     base_w: u64,
@@ -19,9 +19,22 @@ pub const Table = struct {
     base_s: u64,
     row_s: usize,
     rows: u64,
+    row_base: u64 = 0,
     fd_wd: std.c.fd_t = -1,
     fd_sd: std.c.fd_t = -1,
     format: Format = .fp8_e4m3,
+
+    pub inline fn hasRow(t: Table, row: u64) bool {
+        return row >= t.row_base and row < t.rows;
+    }
+
+    pub inline fn weightOffset(t: Table, row: u64) u64 {
+        return t.base_w + (row - t.row_base) * t.row_w;
+    }
+
+    pub inline fn scaleOffset(t: Table, row: u64) u64 {
+        return t.base_s + (row - t.row_base) * t.row_s;
+    }
 };
 
 pub const Tables = struct {
@@ -61,8 +74,14 @@ pub const Tables = struct {
                 const bs = obj.get("base_s") orelse return error.BadEngramTable;
                 const rs = obj.get("row_s") orelse return error.BadEngramTable;
                 const nr = obj.get("rows") orelse return error.BadEngramTable;
+                const rb_opt = obj.get("row_base");
                 if (pw != .string or ps != .string or bw != .integer or rw != .integer or bs != .integer or rs != .integer or nr != .integer) return error.BadEngramTable;
                 if (bw.integer < 0 or rw.integer <= 0 or bs.integer < 0 or rs.integer <= 0 or nr.integer <= 0) return error.BadEngramTable;
+                var row_base: u64 = 0;
+                if (rb_opt) |rb| {
+                    if (rb != .integer or rb.integer < 0 or rb.integer >= nr.integer) return error.BadEngramTable;
+                    row_base = @intCast(rb.integer);
+                }
                 var opened: [2]Opened = undefined;
                 for ([_][]const u8{ pw.string, ps.string }, 0..) |p_str, idx| {
                     if (by_path.get(p_str)) |o| {
@@ -93,6 +112,7 @@ pub const Tables = struct {
                     .base_s = @intCast(bs.integer),
                     .row_s = @intCast(rs.integer),
                     .rows = @intCast(nr.integer),
+                    .row_base = row_base,
                     .fd_wd = opened[0].dfd,
                     .fd_sd = opened[1].dfd,
                     .format = .int8row,
@@ -298,16 +318,16 @@ pub const Pool = struct {
             const i = j.next.fetchAdd(1, .monotonic);
             if (i >= j.ids.len) return;
             const id: u64 = @intCast(j.ids[i]);
-            const ok = id < j.t.rows;
+            const ok = j.t.hasRow(id);
             if (ok) {
                 const w = j.out_w[i * j.t.row_w ..][0..j.t.row_w];
                 const s = j.out_s[i * j.t.row_s ..][0..j.t.row_s];
                 if (j.direct and j.t.fd_wd >= 0) {
-                    readDirect(j.t.fd_wd, &bounce, w, j.t.base_w + id * j.t.row_w) catch j.failed.store(true, .monotonic);
-                } else preadAll(j.t.fd_w, w, j.t.base_w + id * j.t.row_w) catch j.failed.store(true, .monotonic);
+                    readDirect(j.t.fd_wd, &bounce, w, j.t.weightOffset(id)) catch j.failed.store(true, .monotonic);
+                } else preadAll(j.t.fd_w, w, j.t.weightOffset(id)) catch j.failed.store(true, .monotonic);
                 if (j.direct and j.t.fd_sd >= 0) {
-                    readDirect(j.t.fd_sd, &bounce, s, j.t.base_s + id * j.t.row_s) catch j.failed.store(true, .monotonic);
-                } else preadAll(j.t.fd_s, s, j.t.base_s + id * j.t.row_s) catch j.failed.store(true, .monotonic);
+                    readDirect(j.t.fd_sd, &bounce, s, j.t.scaleOffset(id)) catch j.failed.store(true, .monotonic);
+                } else preadAll(j.t.fd_s, s, j.t.scaleOffset(id)) catch j.failed.store(true, .monotonic);
             } else j.failed.store(true, .monotonic);
             if (j.finished.fetchAdd(1, .acq_rel) + 1 == j.ids.len) {
                 p.mutex.lockUncancelable(p.io);

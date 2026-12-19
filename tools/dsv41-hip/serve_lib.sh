@@ -69,7 +69,7 @@ serve_load() {
   SPAWN_UNIT=${SPAWN_UNIT:-0}
   case $SPAWN_UNIT in 0|1) ;; *) die "SPAWN_UNIT must be 0 or 1, not $SPAWN_UNIT";; esac
   REPLAY_FLOOR=${REPLAY_FLOOR:-0} HC_SIDE=${HC_SIDE:-0} HC_INLINE=${HC_INLINE:-0} ENGRAM_AIO=${ENGRAM_AIO:-0} TOP_K_MAX=${TOP_K_MAX:-0} SEED_RANDOM=${SEED_RANDOM:-0}
-  ENGRAM_ROW_CACHE_MIB=${ENGRAM_ROW_CACHE_MIB:-0} ENGRAM_PIN_SCALES=${ENGRAM_PIN_SCALES:-0} ENGRAM_APST_KEEP=${ENGRAM_APST_KEEP:-1}
+  ENGRAM_ROW_CACHE_MIB=${ENGRAM_ROW_CACHE_MIB:-0} ENGRAM_ROW_CACHE_MIB_R0=${ENGRAM_ROW_CACHE_MIB_R0:-} ENGRAM_ROW_CACHE_MIB_R1=${ENGRAM_ROW_CACHE_MIB_R1:-} ENGRAM_PIN_SCALES=${ENGRAM_PIN_SCALES:-0} ENGRAM_APST_KEEP=${ENGRAM_APST_KEEP:-1}
   L2_PREFETCH=${L2_PREFETCH:-0} LOOP_GUARD=${LOOP_GUARD:-1} DRAFT_TEMPERATURE=${DRAFT_TEMPERATURE:-0}
   [[ $DRAFT_TEMPERATURE =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v t="$DRAFT_TEMPERATURE" 'BEGIN { exit !(t <= 100) }' \
     || die "DRAFT_TEMPERATURE must be a number from 0 (off) to 100, not $DRAFT_TEMPERATURE"
@@ -98,6 +98,8 @@ serve_load() {
   if [ "$DRAFTS" != 1 ] || [ "$WORLD" != 2 ] || [ "$DRAFT_BYPASS_AT" -gt "$STREAMS" ]; then DRAFT_BYPASS_AT=0; fi
   for v in REPLAY_FLOOR HC_SIDE HC_INLINE ENGRAM_AIO ENGRAM_PIN_SCALES ENGRAM_APST_KEEP SEED_RANDOM L2_PREFETCH LOOP_GUARD; do case ${!v} in 0|1) ;; *) die "$v must be 0 or 1, not ${!v}";; esac; done
   [[ $ENGRAM_ROW_CACHE_MIB =~ ^[0-9]{1,5}$ ]] || die "ENGRAM_ROW_CACHE_MIB must be a whole number of MiB (0: off), not $ENGRAM_ROW_CACHE_MIB"
+  [ -z "$ENGRAM_ROW_CACHE_MIB_R0" ] || [[ $ENGRAM_ROW_CACHE_MIB_R0 =~ ^[0-9]{1,5}$ ]] || die "ENGRAM_ROW_CACHE_MIB_R0 must be a whole number of MiB, not $ENGRAM_ROW_CACHE_MIB_R0"
+  [ -z "$ENGRAM_ROW_CACHE_MIB_R1" ] || [[ $ENGRAM_ROW_CACHE_MIB_R1 =~ ^[0-9]{1,5}$ ]] || die "ENGRAM_ROW_CACHE_MIB_R1 must be a whole number of MiB, not $ENGRAM_ROW_CACHE_MIB_R1"
   # the inline mixes leave no side work for HC_SIDE's stream (the engine refuses the pair too: Round.useSide)
   [ "$HC_INLINE" = 0 ] || [ "$HC_SIDE" = 0 ] || die "HC_INLINE=1 leaves the mixes no side work: HC_SIDE must be 0"
   [[ $TOP_K_MAX =~ ^[0-9]+$ ]] || die "TOP_K_MAX must be a whole number (0: off), not $TOP_K_MAX"
@@ -279,6 +281,8 @@ serve_env() {
   [ -n "$EDIT" ] && SERVE_ENV+=(TF_DS_EDIT="$EDIT")
   [ -n "$WEIGHT_OVERRIDE" ] && SERVE_ENV+=(TF_DS_WEIGHT_OVERRIDE="$WEIGHT_OVERRIDE")
   [ "${ENGRAM_ROW_CACHE_MIB:-0}" != 0 ] && SERVE_ENV+=(TF_DS_ENGRAM_ROW_CACHE_MIB="$ENGRAM_ROW_CACHE_MIB")
+  [ "$RANK" = 0 ] && [ -n "${ENGRAM_ROW_CACHE_MIB_R0:-}" ] && SERVE_ENV+=(TF_DS_ENGRAM_ROW_CACHE_MIB_R0="$ENGRAM_ROW_CACHE_MIB_R0")
+  [ "$RANK" = 1 ] && [ -n "${ENGRAM_ROW_CACHE_MIB_R1:-}" ] && SERVE_ENV+=(TF_DS_ENGRAM_ROW_CACHE_MIB_R1="$ENGRAM_ROW_CACHE_MIB_R1")
   [ "${ENGRAM_PIN_SCALES:-0}" != 0 ] && SERVE_ENV+=(TF_DS_ENGRAM_PIN_SCALES="$ENGRAM_PIN_SCALES")
   [ "${ENGRAM_APST_KEEP:-1}" != 1 ] && SERVE_ENV+=(TF_DS_ENGRAM_APST_KEEP="$ENGRAM_APST_KEEP")
   # the launch's identity in the peers' handshake (U46): the deployed commit, the bundle's and serve.conf's hashes

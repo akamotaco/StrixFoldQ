@@ -142,7 +142,7 @@ pub const Aio = struct {
         const reads = if (read_scales) 2 * ids.len else ids.len;
         if (reads > a.slots or reads >= 1 << 20) return error.TooManyRows;
         if (t.row_w + block > slot or (read_scales and t.row_s + block > slot)) return error.RowTooWide;
-        for (ids) |x| if (x < 0 or @as(u64, @intCast(x)) >= t.rows) return error.RowOutOfRange; // before the batch allocates
+        for (ids) |x| if (x < 0 or !t.hasRow(@intCast(x))) return error.RowOutOfRange; // before the batch allocates
         const fd_w = if (t.fd_wd >= 0) t.fd_wd else t.fd_w;
         const fd_s = if (t.fd_sd >= 0) t.fd_sd else t.fd_s;
         // the ring's slots [head, head + reads) must be free: reap until no live batch of the last lap holds them
@@ -180,7 +180,7 @@ pub const Aio = struct {
             const sc = read_scales and (j & 1 == 1);
             const rb = if (sc) t.row_s else t.row_w;
             const row: u64 = @intCast(ids[i]); // checked above
-            const off = (if (sc) t.base_s else t.base_w) + row * rb;
+            const off = if (sc) t.scaleOffset(row) else t.weightOffset(row);
             const lo = std.mem.alignBackward(u64, off, block);
             b.skew[j] = @intCast(off - lo);
             b.bytes[j] = rb;

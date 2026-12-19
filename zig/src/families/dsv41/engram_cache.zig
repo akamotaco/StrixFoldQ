@@ -68,12 +68,12 @@ pub const ScalePin = struct {
     data: []u8 = &.{},
 
     pub fn load(gpa: std.mem.Allocator, t: engram_io.Table, row_lo: u64, row_hi: u64) !ScalePin {
-        if (row_hi <= row_lo or row_hi > t.rows or t.row_s == 0) return .{};
+        if (row_hi <= row_lo or row_lo < t.row_base or row_hi > t.rows or t.row_s == 0) return .{};
         const count: usize = @intCast(row_hi - row_lo);
         const total = count * t.row_s;
         const data = try gpa.alloc(u8, total);
         errdefer gpa.free(data);
-        try readSpanDirect(gpa, t.fd_sd, t.fd_s, data, t.base_s + row_lo * t.row_s);
+        try readSpanDirect(gpa, t.fd_sd, t.fd_s, data, t.scaleOffset(row_lo));
         return .{ .row_lo = row_lo, .row_hi = row_hi, .row_s = t.row_s, .data = data };
     }
 
@@ -617,4 +617,84 @@ test "ScalePin O_DIRECT + RowCache + dedup are bit-identical to pool.gather (una
         try std.testing.expect(st.dedup_hits > 0);
         try std.testing.expect(st.disk_rows < st.lookups);
     }
+}
+
+test "rank-sliced 4K-aligned engram table (row_base > 0) is bit-identical to full table across ScalePin, Pool, and AIO" {
+    const engram_aio = @import("engram_aio.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const n_rows: usize = 3000;
+    const row_base: usize = 1500;
+    const r1_rows: usize = n_rows - row_base;
+    const row_w: usize = 256;
+    const row_s: usize = 2;
+
+    const full_w = try a.alloc(u8, n_rows * row_w);
+    defer a.free(full_w);
+    const full_s = try a.alloc(u8, n_rows * row_s);
+    defer a.free(full_s);
+    for (full_w, 0..) |*b, i| b.* = @intCast((i * 73 + 19) & 0xff);
+    for (full_s, 0..) |*b, i| b.* = @intCast((i * 41 + 7) & 0xff);
+
+    // Write only rank 1's [1500, 3000) slice starting at file offset 0 (4K-aligned).
+    try tmp.dir.writeFile(io, .{ .sub_path = "layer1_r1_u8.bin", .data = full_w[row_base * row_w ..] });
+    try tmp.dir.writeFile(io, .{ .sub_path = "layer1_r1_scale.bin", .data = full_s[row_base * row_s ..] });
+
+    const dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer a.free(dir);
+    const pw = try std.fs.path.join(a, &.{ dir, "layer1_r1_u8.bin" });
+    defer a.free(pw);
+    const ps = try std.fs.path.join(a, &.{ dir, "layer1_r1_scale.bin" });
+    defer a.free(ps);
+
+    var json_buf: [768]u8 = undefined;
+    const json = try std.fmt.bufPrint(&json_buf, "{{\"format\":\"int8row\",\"layers\":{{\"1\":{{\"path_w\":\"{s}\",\"base_w\":0,\"row_w\":{d},\"path_s\":\"{s}\",\"base_s\":0,\"row_s\":{d},\"rows\":{d},\"row_base\":{d}}}}}}}", .{ pw, row_w, ps, row_s, n_rows, row_base });
+    try tmp.dir.writeFile(io, .{ .sub_path = "engram_fitq.json", .data = json });
+
+    var tables = try engram_io.Tables.open(a, io, dir);
+    defer tables.close();
+    const tab = tables.layers.get(1).?;
+    try std.testing.expectEqual(@as(u64, row_base), tab.row_base);
+    try std.testing.expect(!tab.hasRow(row_base - 1));
+    try std.testing.expect(tab.hasRow(row_base));
+    try std.testing.expect(tab.hasRow(n_rows - 1));
+    try std.testing.expect(!tab.hasRow(n_rows));
+
+    const pool = try engram_io.Pool.init(a, io, 2);
+    defer pool.deinit(a);
+    const ids = [_]i64{ 1500, 1515, 1516, 2048, 2999 };
+    var got_w: [ids.len * row_w]u8 = @splat(0);
+    var got_s: [ids.len * row_s]u8 = @splat(0);
+    try pool.gatherDirect(tab, &ids, &got_w, &got_s);
+    for (ids, 0..) |id, k| {
+        const u: usize = @intCast(id);
+        try std.testing.expectEqualSlices(u8, full_w[u * row_w ..][0..row_w], got_w[k * row_w ..][0..row_w]);
+        try std.testing.expectEqualSlices(u8, full_s[u * row_s ..][0..row_s], got_s[k * row_s ..][0..row_s]);
+    }
+    // Out-of-range (< row_base) must be refused cleanly.
+    try std.testing.expectError(error.ReadFailed, pool.gatherDirect(tab, &.{1499}, got_w[0..row_w], got_s[0..row_s]));
+
+    // ScalePin on [1500, 3000) matches exact slice bytes.
+    var pin = try ScalePin.load(a, tab, row_base, n_rows);
+    defer pin.deinit(a);
+    try std.testing.expectEqual(r1_rows * row_s, pin.data.len);
+    try std.testing.expectEqualSlices(u8, full_s[row_base * row_s ..], pin.data);
+
+    // AIO path (skip cleanly if kernel AIO unavailable in container/test env).
+    if (engram_aio.Aio.init(a, io, 64)) |aio| {
+        defer aio.deinit();
+        @memset(&got_w, 0);
+        @memset(&got_s, 0);
+        const bid = try aio.start(tab, &ids, &got_w, &got_s);
+        try aio.wait(bid);
+        for (ids, 0..) |id, k| {
+            const u: usize = @intCast(id);
+            try std.testing.expectEqualSlices(u8, full_w[u * row_w ..][0..row_w], got_w[k * row_w ..][0..row_w]);
+            try std.testing.expectEqualSlices(u8, full_s[u * row_s ..][0..row_s], got_s[k * row_s ..][0..row_s]);
+        }
+        try std.testing.expectError(error.RowOutOfRange, aio.start(tab, &.{1499}, got_w[0..row_w], got_s[0..row_s]));
+    } else |_| {}
 }
