@@ -2,9 +2,9 @@
 # llm.sh — 초보자용 StrixFold 2노드 DeepSeek-V4.1-Flash-1214 클러스터 원클릭 제어 스크립트
 #
 # 사용법:
-#   ~/llm.sh                                                        (대화형 제어판 — searxng.sh 스타일)
-#   ~/llm.sh start [524k|1m|wide|16k] [--unbound] [--thermal=MODE]  (프로필 + 선택적 --unbound / --thermal)
-#   ~/llm.sh start [stock|unbound] [524k|1m|wide|16k]               (기존 순서도 호환)
+#   ~/llm.sh                                                                     (대화형 제어판 — searxng.sh 스타일)
+#   ~/llm.sh start [524k|1m|wide|16k] [--unbound] [--thermal=MODE] [--no-cut-in] (프로필 + 옵션; cut-in 기본 ON 8192t)
+#   ~/llm.sh start [stock|unbound] [524k|1m|wide|16k]                            (기존 순서도 호환)
 #   ~/llm.sh stop                                                   (안전 종료)
 #   ~/llm.sh status                                                 (USB4 · 메모리 · GPU · HTTPS · 전력/팬 상태)
 #   ~/llm.sh test                                                   (HTTPS + API Key + 실시간 스트리밍 응답 테스트)
@@ -25,6 +25,10 @@ THERMAL_CTL_SCRIPT="${SCRIPT_REAL_DIR}/../thermal/thermal_ctl.sh"
 DASHBOARD_CTL_SCRIPT="${SCRIPT_REAL_DIR}/../monitor/dashboard_ctl.sh"
 HTTP_PORT="8080"
 HTTPS_PORT="8443"
+# 파레토 최적 기본값: 8192 신규토큰(~3초 이하) 새치기 허용 · 1500ms 슬라이스 · 10초 RDMA 타임아웃
+DEFAULT_CUT_IN_TOKENS="8192"
+DEFAULT_CUT_IN_SLICE_MS="1500"
+DEFAULT_COLL_PROGRESS_MS="10000"
 
 refresh_node0_urls() {
   if [ -s "$NODE0_IP_FILE" ]; then
@@ -219,6 +223,27 @@ apply_transport_to_conf() {
   fi
 }
 
+upsert_conf_key() {
+  local conf=$1 key=$2 val=$3
+  if grep -qE "^${key}=" "$conf" 2>/dev/null; then
+    sed -i "s|^${key}=.*|${key}=${val}|" "$conf"
+  else
+    printf '\n%s=%s\n' "$key" "$val" >> "$conf"
+  fi
+}
+
+apply_cut_in_to_conf() {
+  local conf=$1 tokens=$2
+  upsert_conf_key "$conf" "COLL_PROGRESS_MS" "$DEFAULT_COLL_PROGRESS_MS"
+  if [ "${tokens:-0}" -gt 0 ] 2>/dev/null; then
+    upsert_conf_key "$conf" "FILL_SLICE_MS" "$DEFAULT_CUT_IN_SLICE_MS"
+    upsert_conf_key "$conf" "FILL_CUT_IN" "$tokens"
+  else
+    upsert_conf_key "$conf" "FILL_SLICE_MS" "1000"
+    upsert_conf_key "$conf" "FILL_CUT_IN" ""
+  fi
+}
+
 cmd_status() {
   echo "============================================================"
   echo " StrixFold 2노드 클러스터 상태"
@@ -286,9 +311,12 @@ cmd_status() {
           /^PROMPT_CACHE_GIB=/ {cache=$2}
           /^PARALLEL=/         {par=$2}
           /^THINKING=/         {think=$2}
+          /^FILL_SLICE_MS=/    {slice=$2}
+          /^FILL_CUT_IN=/      {cutin=$2}
           END {
-            printf "  프로필: CONTEXT=%s | POOL=%s | PARALLEL=%s | THINKING=%s | MAX_IMAGE_TOKENS=%s | PROMPT_CACHE=%s GiB\n",
-              (ctx?ctx:"?"), (pool?pool:"?"), (par?par:"?"), (think?think:"1"), (img?img:"4096"), (cache?cache:"0.5")
+            ci = (cutin != "" && cutin != "0") ? ("ON(" cutin "t/" (slice?slice:"1500") "ms)") : "OFF"
+            printf "  프로필: CONTEXT=%s | POOL=%s | PARALLEL=%s | THINKING=%s | MAX_IMAGE_TOKENS=%s | PROMPT_CACHE=%s GiB | CUT_IN=%s\n",
+              (ctx?ctx:"?"), (pool?pool:"?"), (par?par:"?"), (think?think:"1"), (img?img:"4096"), (cache?cache:"0.5"), ci
           }' "$active_conf"
       fi
     else
@@ -492,6 +520,8 @@ cmd_start() {
   local variant="stock"
   local profile="524k"
   local thermal_mode="off"
+  local cut_in_opt="on"
+  local cut_in_tokens="$DEFAULT_CUT_IN_TOKENS"
   local conf=""
   local base_conf=""
   local model_id=""
@@ -499,7 +529,7 @@ cmd_start() {
   local pi_ctx=524288
   local arg
 
-  # 유연한 인자 파싱: 프로필(524k|1m|wide|16k), 가중치(--unbound|--stock), 열제어(--thermal=...) 순서 무관
+  # 유연한 인자 파싱: 프로필(524k|1m|wide|16k), 가중치(--unbound|--stock), 열제어(--thermal=...), 새치기(--cut-in|--no-cut-in) 순서 무관
   for arg in "$@"; do
     case "$arg" in
       --unbound|unbound|u)          variant="unbound" ;;
@@ -515,13 +545,30 @@ cmd_start() {
       --thermal-off|--quiet)        thermal_mode="off" ;;
       --summer|--summer-120w)       thermal_mode="summer-120w" ;;
       --summer-140w|--summer-boost) thermal_mode="summer-140w" ;;
+      --cut-in|--cut-in=on|--cut-in=default) cut_in_opt="on" ;;
+      --no-cut-in|--cut-in=off|--cut-in=0|--cut-in-off) cut_in_opt="off" ;;
+      --cut-in=*)                   cut_in_opt="${arg#--cut-in=}" ;;
       "") ;;
       *)
-        err "알 수 없는 옵션/프로필: $arg (사용 가능: [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w])"
+        err "알 수 없는 옵션/프로필: $arg (사용 가능: [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] [--cut-in=on|off|토큰수 | --no-cut-in])"
         return 2
         ;;
     esac
   done
+
+  # FILL_CUT_IN 정규화 및 검증
+  case "$cut_in_opt" in
+    on|default|true|yes) cut_in_tokens="$DEFAULT_CUT_IN_TOKENS" ;;
+    off|false|no|0)      cut_in_tokens="0" ;;
+    *)
+      if [[ "$cut_in_opt" =~ ^[0-9]{1,7}$ ]] && [ "$cut_in_opt" -gt 0 ]; then
+        cut_in_tokens="$((10#$cut_in_opt))"
+      else
+        err "알 수 없는 --cut-in 값: '${cut_in_opt}' (사용 가능: on | off | 양의 정수 토큰수, 예: 8192)"
+        return 2
+      fi
+      ;;
+  esac
 
   # 열 제어 모드 정규화 및 사전 검증 (ON 시 Beelink GTR9 Pro 전용 필터링 강제)
   case "$thermal_mode" in
@@ -580,6 +627,11 @@ cmd_start() {
 
   info "시작 모드: ${desc}"
   info "전력/팬 제어: $([ "$thermal_mode" = "off" ] && echo "OFF (기본 정숙 120W)" || echo "ON (${thermal_mode} — GTR9 Pro 전용)")"
+  if [ "$cut_in_tokens" -gt 0 ]; then
+    info "짧은 요청 새치기: ON (파레토 최적: <=${cut_in_tokens} 신규토큰 · 슬라이스 ${DEFAULT_CUT_IN_SLICE_MS}ms)"
+  else
+    info "짧은 요청 새치기: OFF (단독 장문 Prefill 최대 속도)"
+  fi
   wait_node0 || return 1
 
   # 0. 동적 전력/팬 제어 ON 요청 시 Beelink GTR9 Pro 하드웨어 필터링 + 데몬 준비 사전 검증
@@ -597,6 +649,8 @@ cmd_start() {
     echo "모드를 바꾸려면 먼저 '~/llm.sh stop' 을 실행하세요."
     return 1
   fi
+
+  apply_cut_in_to_conf "$conf" "$cut_in_tokens"
 
   # 1. USB4 링크 확인 (RDMA / TCP 자동 감지 및 설정 정합)
   local tr_mode
@@ -847,16 +901,31 @@ menu_start_profile() {
     fi
   fi
 
+  echo ""
+  echo "  짧은 요청 새치기 (FILL_CUT_IN — 장문 Prefill 중 짧은 질문 우선 응답):"
+  echo "    1) ON  — 파레토 최적 (<=${DEFAULT_CUT_IN_TOKENS} 신규토큰 · 슬라이스 ${DEFAULT_CUT_IN_SLICE_MS}ms) [기본]"
+  echo "    2) OFF — 단독 장문 Prefill 최대 속도 (새치기 안 함)"
+  echo "    0) 취소 (메뉴로 돌아가기)"
+  local cchoice cut_in_arg
+  read -r -p "  새치기 선택 [1-2, 기본 1(ON)]: " cchoice || return 0
+  cchoice="${cchoice:-1}"
+  case "$cchoice" in
+    1|on|y|Y)  cut_in_arg="on" ;;
+    2|off|n|N) cut_in_arg="off" ;;
+    0|q|c)     return 0 ;;
+    *) warn "잘못된 선택입니다: $cchoice"; return 0 ;;
+  esac
+
   if check_running; then
     local yn
-    read -r -p "  이미 실행 중입니다. 기존 서버를 중지하고 새 설정(${variant}/${prof}/thermal=${tmode})으로 전환할까요? [y/N]: " yn || return 0
+    read -r -p "  이미 실행 중입니다. 기존 서버를 중지하고 새 설정(${variant}/${prof}/thermal=${tmode}/cut-in=${cut_in_arg})으로 전환할까요? [y/N]: " yn || return 0
     case "$yn" in
       y|Y|yes|YES) cmd_stop || return 0 ;;
       *) info "전환을 취소했습니다."; return 0 ;;
     esac
   fi
 
-  cmd_start "$prof" "--${variant}" "--thermal=${tmode}" || true
+  cmd_start "$prof" "--${variant}" "--thermal=${tmode}" "--cut-in=${cut_in_arg}" || true
 }
 
 interactive_menu() {
@@ -915,7 +984,7 @@ case "${1:-menu}" in
   poweroff|off|shutdown) shift; exec "$CLUSTER_POWER_SCRIPT" off "$@" ;;
   reboot)  shift; exec "$CLUSTER_POWER_SCRIPT" reboot "$@" ;;
   *)
-    echo "사용법: $0 [start [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] | stop | status | test | info | ip | thermal [off|boost-140w|summer-120w|summer-140w|status] | dashboard [start|stop|restart|status] | poweroff | reboot]"
+    echo "사용법: $0 [start [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] [--cut-in=on|off|8192|--no-cut-in] | stop | status | test | info | ip | thermal [off|boost-140w|summer-120w|summer-140w|status] | dashboard [start|stop|restart|status] | poweroff | reboot]"
     exit 2
     ;;
 esac
