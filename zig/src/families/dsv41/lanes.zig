@@ -1184,9 +1184,7 @@ pub const Lanes = struct {
             f.head = try m.fillChunk(seq.items[0 .. f.start + n], f.start, n, f.replay, cf.pre_read);
             f.start += n;
             f.compute_ns +|= m.now() -| chunk_t0;
-            const computed = f.start -| f.cached;
-            const rate = if (f.compute_ns > 0) @as(f64, @floatFromInt(computed)) / (@as(f64, @floatFromInt(f.compute_ns)) / 1e9) else 0;
-            setPrefillProgress(f.start, len, f.cached, rate);
+            publishPrefillProgress(f.*);
             const blocks = !f.cut and f.start <= f.last_end and f.start % model.chunk_rows == 0;
             if (self.disk) |d| if (d.streaming and blocks) try self.diskStream(d, f.slot, f.base, f.start, f.last_end);
             if (f.keyed) if (s.reuse.hook) |k| if (f.start < len and f.start <= f.replay and (f.start == f.last_end or markEnds(s.reuse.marks, f.start))) k.at(k.ptr, s, @intCast(f.start));
@@ -1261,10 +1259,7 @@ pub const Lanes = struct {
             self.dropFill();
             return;
         }
-        const f = self.fill.?;
-        const computed = f.start -| f.cached;
-        const rate = if (f.compute_ns > 0) @as(f64, @floatFromInt(computed)) / (@as(f64, @floatFromInt(f.compute_ns)) / 1e9) else 0;
-        setPrefillProgress(f.start, f.len, f.cached, rate);
+        publishPrefillProgress(self.fill.?);
     }
 
     /// After a cut-in, both ranks' views back on the paused pass's slot and extent, its ids the fill's again.
@@ -2431,6 +2426,12 @@ var prefill_done_atom: std.atomic.Value(u32) = .init(0);
 var prefill_total_atom: std.atomic.Value(u32) = .init(0);
 var prefill_cached_atom: std.atomic.Value(u32) = .init(0);
 var prefill_rate_x10_atom: std.atomic.Value(u32) = .init(0);
+
+fn publishPrefillProgress(f: Fill) void {
+    const computed = f.start -| f.cached;
+    const rate = if (f.compute_ns > 0) @as(f64, @floatFromInt(computed)) / (@as(f64, @floatFromInt(f.compute_ns)) / 1e9) else 0;
+    setPrefillProgress(f.start, f.len, f.cached, rate);
+}
 
 fn setPrefillProgress(done: usize, total: usize, cached: usize, rate_tps: f64) void {
     const r10: u32 = if (rate_tps > 0 and rate_tps < 1e8) @intFromFloat(@round(rate_tps * 10.0)) else 0;

@@ -583,6 +583,21 @@ test "a lone prompt pass with fill_cut_in set and an empty queue runs whole with
     try std.testing.expectEqual(@as(usize, 0), target.prefill_pauses);
 }
 
+fn waitAllReasons(mu: *std.Io.Mutex, done: []const ?Reason, n: usize) !void {
+    for (0..n) |id| {
+        while (true) {
+            mu.lockUncancelable(std.testing.io);
+            const r = done[id];
+            mu.unlock(std.testing.io);
+            if (r) |got| {
+                try std.testing.expectEqual(Reason.length, got);
+                break;
+            }
+            std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
+        }
+    }
+}
+
 test "a burst of 9 oversized queued requests causes zero false pauses on a lone long pass" {
     const gpa = std.testing.allocator;
     const BurstCtx = struct {
@@ -613,20 +628,6 @@ test "a burst of 9 oversized queued requests causes zero false pauses on a lone 
                 c.pauses_after_first = c.target.prefill_pauses;
             }
         }
-        fn waitAll(c: *@This(), n: usize) !void {
-            for (0..n) |id| {
-                while (true) {
-                    c.mu.lockUncancelable(std.testing.io);
-                    const r = c.done[id];
-                    c.mu.unlock(std.testing.io);
-                    if (r) |got| {
-                        try std.testing.expectEqual(Reason.length, got);
-                        break;
-                    }
-                    std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
-                }
-            }
-        }
     };
     var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
     defer cfg.deinit(gpa);
@@ -643,7 +644,7 @@ test "a burst of 9 oversized queued requests causes zero false pauses on a lone 
     defer host.stop();
     ctx.e = host.engine();
     try ctx.e.submit(0, &ctx.long_req, .{ .ctx = &ctx, .event = BurstCtx.event });
-    try ctx.waitAll(10);
+    try waitAllReasons(&ctx.mu, &ctx.done, 10);
     // The 9 queued requests were all > 8 tokens: zero false pauses on the first lone long pass!
     try std.testing.expectEqual(@as(usize, 0), ctx.pauses_after_first);
 }
@@ -689,20 +690,6 @@ test "a burst of 9 short requests interrupts a lone long pass immediately withou
                 c.mu.unlock(std.testing.io);
             }
         }
-        fn waitAll(c: *@This(), n: usize) !void {
-            for (0..n) |id| {
-                while (true) {
-                    c.mu.lockUncancelable(std.testing.io);
-                    const r = c.done[id];
-                    c.mu.unlock(std.testing.io);
-                    if (r) |got| {
-                        try std.testing.expectEqual(Reason.length, got);
-                        break;
-                    }
-                    std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
-                }
-            }
-        }
     };
     var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
     defer cfg.deinit(gpa);
@@ -719,10 +706,11 @@ test "a burst of 9 short requests interrupts a lone long pass immediately withou
     defer host.stop();
     ctx.e = host.engine();
     try ctx.e.submit(0, &ctx.long_req, .{ .ctx = &ctx, .event = BurstCtx.event });
-    try ctx.waitAll(10);
+    try waitAllReasons(&ctx.mu, &ctx.done, 10);
     // Interrupted immediately after chunk 1 (at 2 chunks done), short requests finished during long pass, all 10 completed cleanly!
     try std.testing.expectEqual(@as(usize, 2), ctx.long_at_first_short);
     try std.testing.expect(ctx.short_done_before_long_prefilled >= 1);
     try std.testing.expectEqual(@as(usize, 0), target.lanes.count());
     try std.testing.expect(host.filling == null);
+    try std.testing.expect(!host.cut_in_signal.load(.acquire));
 }

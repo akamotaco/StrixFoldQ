@@ -333,24 +333,28 @@ pub const LaneHost = struct {
         return job.host.closing or std.mem.indexOfScalar(Id, job.host.cancels.items, job.id) != null;
     }
 
+    /// First queued text request eligible to cut in behind `pass_id` (caller holds `h.mutex`).
+    /// Short-circuits prompts already `<= fill_cut_in` without acquiring `cache_lock`.
+    fn firstCutInIndex(h: *LaneHost, pass_id: u64) ?usize {
+        const most = h.info_.fill_cut_in;
+        if (most == 0 or h.admitted.items.len >= h.info_.lanes or h.waitsForRoom()) return null;
+        for (h.queued.items, 0..) |job, i| {
+            if (job.waits_pass == pass_id or job.request.images.len > 0) continue;
+            if (job.request.prompt.len <= most or h.cutInSize(job.request) <= most) return i;
+        }
+        return null;
+    }
+
     /// Interrupt-driven cut-in check asked between chunks of a lone prompt pass (budget_ns == maxInt).
     /// Lock-free atomic fast path when no text request arrived; verifies an eligible candidate under the lock
     /// so oversized/image queues cause zero false pauses.
     fn shouldPauseCutIn(ctx: *anyopaque) bool {
         const h = self(ctx);
-        const most = h.info_.fill_cut_in;
-        if (most == 0 or !h.cut_in_signal.load(.acquire)) return false;
+        if (!h.cut_in_signal.load(.acquire)) return false;
         h.lock();
         defer h.unlock();
-        if (h.admitted.items.len >= h.info_.lanes or h.waitsForRoom()) {
-            h.cut_in_signal.store(false, .release);
-            return false;
-        }
         const pass_id = if (h.filling != null) h.passes else h.passes + 1;
-        for (h.queued.items) |job| {
-            if (job.waits_pass == pass_id) continue;
-            if (job.request.images.len == 0 and h.cutInSize(job.request) <= most) return true;
-        }
+        if (h.firstCutInIndex(pass_id) != null) return true;
         h.cut_in_signal.store(false, .release);
         return false;
     }
@@ -491,11 +495,10 @@ pub const LaneHost = struct {
         if (most == 0) return;
         while (true) {
             h.lock();
-            const at = for (h.queued.items, 0..) |job, i| {
-                if (job.waits_pass == h.passes) continue;
-                if (job.request.images.len == 0 and h.cutInSize(job.request) <= most) break i;
-            } else h.queued.items.len;
-            if (at == h.queued.items.len or h.admitted.items.len >= h.info_.lanes or h.waitsForRoom()) return h.unlock();
+            const at = h.firstCutInIndex(h.passes) orelse {
+                h.cut_in_signal.store(false, .release);
+                return h.unlock();
+            };
             const job = h.queued.items[at];
             h.unlock();
             h.filling.?.reported(); // the paused pass restored at its start: this lookup or its keeps may evict that entry
@@ -512,6 +515,7 @@ pub const LaneHost = struct {
                 continue;
             }
             _ = h.queued.orderedRemove(i);
+            if (h.queued.items.len == 0) h.cut_in_signal.store(false, .release);
             h.admitted.append(h.gpa, job) catch {
                 h.unlock();
                 return h.finish(job, .failed, "out of memory");
@@ -759,6 +763,8 @@ pub const LaneHost = struct {
             h.finish(job, .failed, "out of memory");
             return true;
         };
+        if (h.info_.fill_cut_in > 0 and job.request.images.len == 0 and job.waits_pass != h.passes)
+            h.cut_in_signal.store(true, .release);
         h.unlock();
         return false;
     }
