@@ -44,6 +44,7 @@ pub const LaneHost = struct {
     memory: ?api.MemorySource = null, // the backend's memory counts; null: Engine.memory reports none
     explain: ?api.Explain = null, // the backend's words for a request it refuses; null: the error's name
     failed: ?*const fn () bool = null, // whether the family failed for good (its process leaving); null: never
+    prefill_progress: ?*const fn () api.PrefillProgress = null, // lock-free live chunked prefill progress; null: none
     // the request at the queue's front waits for room in the backend's pool (its prompt pass refused ContextFull while
     // other streams ran): admitted again once fewer than this many streams are active, or at full_retry (a backend
     // may refuse for a while to keep its kept states, waiting for one stream, and then place it)
@@ -293,11 +294,19 @@ pub const LaneHost = struct {
         }
         const n = @min(stream_tokens.len, h.live_tokens.items.len);
         @memcpy(stream_tokens[0..n], h.live_tokens.items[0..n]);
+        const pp: api.PrefillProgress = if (h.prefill_progress) |pf| pf() else .{};
+        const live_pre = if (pp.total > 0 and pp.tokens_per_second > 0)
+            pp.tokens_per_second
+        else if (now - h.prefill_at <= window_ns)
+            h.prefill_rate
+        else
+            0;
         out.* = .{
             .running = @intCast(h.admitted.items.len),
             .waiting = @intCast(h.queued.items.len),
             .decode_tokens_per_second = @as(f64, @floatFromInt(tokens)) / 2.0,
-            .prefill_tokens_per_second = if (now - h.prefill_at <= window_ns) h.prefill_rate else 0,
+            .prefill_tokens_per_second = live_pre,
+            .prefill_progress = pp,
             .preemptions = 0,
             .streams = n,
             .generation_tokens = h.live_generated,

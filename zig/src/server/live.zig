@@ -21,6 +21,13 @@ pub fn snapshot(a: Allocator, engine: api.Engine) Allocator.Error!json.Value {
     try o.put(a, "waiting", try json.intValue(a, status.waiting));
     try o.put(a, "decode_tokens_per_second", .{ .float = round1(status.decode_tokens_per_second) });
     try o.put(a, "prefill_tokens_per_second", .{ .float = round1(status.prefill_tokens_per_second) });
+    if (status.prefill_progress.total > 0) {
+        const pp = try json.newObject(a);
+        try pp.put(a, "done", try json.intValue(a, status.prefill_progress.done));
+        try pp.put(a, "total", try json.intValue(a, status.prefill_progress.total));
+        try pp.put(a, "cached", try json.intValue(a, status.prefill_progress.cached));
+        try o.put(a, "prefill_progress", .{ .object = pp });
+    }
     return .{ .object = o };
 }
 
@@ -103,4 +110,42 @@ pub fn wanted(io: std.Io, no_live: bool) bool {
 test "status line" {
     var buf: [256]u8 = undefined;
     try std.testing.expectEqualStrings("[tensorfold] 3 connections (1 waiting) \u{b7} decode 142 tok/s \u{b7} prefill 1,210 tok/s", line(&buf, .{ .running = 2, .waiting = 1, .decode_tokens_per_second = 142.2, .prefill_tokens_per_second = 1210.4 }));
+}
+
+test "live snapshot omits prefill_progress when idle and includes it when active" {
+    const Fake = struct {
+        st: api.Status,
+        fn infoFn(_: *anyopaque) api.Info {
+            return .{};
+        }
+        fn submitFn(_: *anyopaque, _: api.Id, _: *const api.Request, _: api.Sink) api.SubmitError!void {}
+        fn cancelFn(_: *anyopaque, _: api.Id) void {}
+        fn statusFn(ctx: *anyopaque, out: *api.Status, _: []u32) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            out.* = self.st;
+        }
+        fn memoryFn(_: *anyopaque, _: bool) ?api.Memory {
+            return null;
+        }
+        fn eng(self: *@This()) api.Engine {
+            return .{ .ctx = self, .vtable = &.{ .info = infoFn, .submit = submitFn, .cancel = cancelFn, .status = statusFn, .memory = memoryFn } };
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var idle: Fake = .{ .st = .{ .running = 0 } };
+    const v_idle = try snapshot(arena.allocator(), idle.eng());
+    try std.testing.expect(!v_idle.object.contains("prefill_progress"));
+
+    var active: Fake = .{ .st = .{
+        .running = 1,
+        .prefill_tokens_per_second = 1642.34,
+        .prefill_progress = .{ .done = 65536, .total = 327680, .cached = 8192, .tokens_per_second = 1642.34 },
+    } };
+    const v_act = try snapshot(arena.allocator(), active.eng());
+    try std.testing.expectEqual(@as(f64, 1642.3), v_act.object.get("prefill_tokens_per_second").?.float);
+    const pp = v_act.object.get("prefill_progress").?.object;
+    try std.testing.expectEqual(@as(i64, 65536), pp.get("done").?.integer);
+    try std.testing.expectEqual(@as(i64, 327680), pp.get("total").?.integer);
+    try std.testing.expectEqual(@as(i64, 8192), pp.get("cached").?.integer);
 }

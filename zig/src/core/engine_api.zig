@@ -193,12 +193,26 @@ pub const MemorySource = struct {
     read: *const fn (ctx: ?*anyopaque, reset_peak: bool) ?Memory,
 };
 
+/// Live chunked prefill progress reported by a family backend (lock-free, read from HTTP /health).
+pub const PrefillProgress = struct {
+    /// Tokens processed so far in the active prompt pass (including cached prefix).
+    done: u32 = 0,
+    /// Total prompt tokens of the active prompt pass (0 when no prompt pass is running).
+    total: u32 = 0,
+    /// Cached prefix tokens skipped at the start of the active prompt pass.
+    cached: u32 = 0,
+    /// Live chunk throughput (tokens/s) over completed chunks so far (0 until first chunk ends).
+    tokens_per_second: f64 = 0,
+};
+
 pub const Status = struct {
     /// Requests in prefill or decode, and those waiting for a lane.
     running: u32 = 0,
     waiting: u32 = 0,
     decode_tokens_per_second: f64 = 0,
     prefill_tokens_per_second: f64 = 0,
+    /// Active prompt pass progress (total == 0 when idle or decoding).
+    prefill_progress: PrefillProgress = .{},
     /// Requests that gave a lane up to a later one; null when the engine does not count them.
     preemptions: ?u64 = null,
     warming: bool = false,

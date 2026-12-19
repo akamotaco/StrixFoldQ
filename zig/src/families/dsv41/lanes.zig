@@ -729,6 +729,8 @@ const Fill = struct {
     replay: usize,
     last_end: usize,
     start: usize,
+    cached: usize = 0, // cached prefix tokens skipped at pass start (for live prefill rate)
+    compute_ns: u64 = 0, // accumulated chunk compute time across slices (ns)
     keyed: bool, // its states are kept: a text prompt, or one with images and the host's key for them
     head: bool = false,
     paused: bool = false,
@@ -798,6 +800,7 @@ pub const Lanes = struct {
 
     /// Tells rank 1 to stop, then frees the host state (the model is the caller's).
     pub fn deinit(self: *Lanes) void {
+        clearPrefillProgress();
         for (self.snaps.items) |sn| {
             sn.buf.free();
             self.gpa.destroy(sn);
@@ -1124,7 +1127,8 @@ pub const Lanes = struct {
         if (self.passDisk()) |d| d.streaming = d.passing and !d.off and s.reuse.hook != null and last_end >= d.settings.min_tokens;
         m.fill_seq = seq.items;
         const own: []Span = if (spans.items.len > 0) try gpa.dupe(Span, spans.items) else &.{};
-        self.fill = .{ .s = s, .slot = slot, .base = base, .len = len, .replay = replay, .last_end = last_end, .start = start, .keyed = keyed, .cut = cut, .spans = own };
+        self.fill = .{ .s = s, .slot = slot, .base = base, .len = len, .replay = replay, .last_end = last_end, .start = start, .cached = start, .compute_ns = 0, .keyed = keyed, .cut = cut, .spans = own };
+        setPrefillProgress(start, len, start, 0);
     }
 
     /// A pass's fill_begin to rank 1; from then on a paused pass set aside is away (its next chunk resumes it).
@@ -1173,10 +1177,15 @@ pub const Lanes = struct {
         const t0 = m.now();
         while (f.start < len) {
             if (f.start > 0 and s.isCancelled()) return error.Cancelled;
+            const chunk_t0 = m.now();
             const cf = try self.chunkBegin();
             const n = cf.n;
             f.head = try m.fillChunk(seq.items[0 .. f.start + n], f.start, n, f.replay, cf.pre_read);
             f.start += n;
+            f.compute_ns +|= m.now() -| chunk_t0;
+            const computed = f.start -| f.cached;
+            const rate = if (f.compute_ns > 0) @as(f64, @floatFromInt(computed)) / (@as(f64, @floatFromInt(f.compute_ns)) / 1e9) else 0;
+            setPrefillProgress(f.start, len, f.cached, rate);
             const blocks = !f.cut and f.start <= f.last_end and f.start % model.chunk_rows == 0;
             if (self.disk) |d| if (d.streaming and blocks) try self.diskStream(d, f.slot, f.base, f.start, f.last_end);
             if (f.keyed) if (s.reuse.hook) |k| if (f.start < len and f.start <= f.replay and (f.start == f.last_end or markEnds(s.reuse.marks, f.start))) k.at(k.ptr, s, @intCast(f.start));
@@ -1241,9 +1250,19 @@ pub const Lanes = struct {
 
     /// A cut-in ended (or never began): the pass it set aside is the one in progress again, unless released meanwhile.
     fn unhold(self: *Lanes) void {
-        self.fill = self.held orelse return;
+        self.fill = self.held orelse {
+            clearPrefillProgress();
+            return;
+        };
         self.held = null;
-        if (self.fill.?.gone) self.dropFill();
+        if (self.fill.?.gone) {
+            self.dropFill();
+            return;
+        }
+        const f = self.fill.?;
+        const computed = f.start -| f.cached;
+        const rate = if (f.compute_ns > 0) @as(f64, @floatFromInt(computed)) / (@as(f64, @floatFromInt(f.compute_ns)) / 1e9) else 0;
+        setPrefillProgress(f.start, f.len, f.cached, rate);
     }
 
     /// After a cut-in, both ranks' views back on the paused pass's slot and extent, its ids the fill's again.
@@ -2396,6 +2415,48 @@ var exiting: std.atomic.Value(bool) = .init(false);
 /// Whether ended() saw the pair fail: rank 0 exits within half a second.
 pub fn pairFailed() bool {
     return exiting.load(.acquire);
+}
+
+/// Live chunked prefill progress snapshot (lock-free, read by HTTP /health on rank 0).
+pub const PrefillProgress = struct {
+    done: u32 = 0,
+    total: u32 = 0,
+    cached: u32 = 0,
+    tokens_per_second: f64 = 0,
+};
+
+var prefill_done_atom: std.atomic.Value(u32) = .init(0);
+var prefill_total_atom: std.atomic.Value(u32) = .init(0);
+var prefill_cached_atom: std.atomic.Value(u32) = .init(0);
+var prefill_rate_x10_atom: std.atomic.Value(u32) = .init(0);
+
+fn setPrefillProgress(done: usize, total: usize, cached: usize, rate_tps: f64) void {
+    const r10: u32 = if (rate_tps > 0 and rate_tps < 1e8) @intFromFloat(@round(rate_tps * 10.0)) else 0;
+    prefill_done_atom.store(@intCast(@min(done, std.math.maxInt(u32))), .monotonic);
+    prefill_cached_atom.store(@intCast(@min(cached, std.math.maxInt(u32))), .monotonic);
+    prefill_rate_x10_atom.store(r10, .monotonic);
+    prefill_total_atom.store(@intCast(@min(total, std.math.maxInt(u32))), .release);
+}
+
+fn clearPrefillProgress() void {
+    prefill_total_atom.store(0, .release);
+    prefill_done_atom.store(0, .monotonic);
+    prefill_cached_atom.store(0, .monotonic);
+    prefill_rate_x10_atom.store(0, .monotonic);
+}
+
+pub fn prefillProgress() PrefillProgress {
+    const total = prefill_total_atom.load(.acquire);
+    if (total == 0) return .{};
+    const done = @min(prefill_done_atom.load(.monotonic), total);
+    const cached = @min(prefill_cached_atom.load(.monotonic), total);
+    const r10 = prefill_rate_x10_atom.load(.monotonic);
+    return .{
+        .done = done,
+        .total = total,
+        .cached = cached,
+        .tokens_per_second = @as(f64, @floatFromInt(r10)) / 10.0,
+    };
 }
 
 fn exitSoon() void {

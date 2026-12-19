@@ -317,6 +317,11 @@ pub fn failed() bool {
     return lanes_mod.pairFailed();
 }
 
+/// Live chunked prefill progress for /health (lock-free, updated once per 2048-token chunk).
+pub fn prefillProgress() lanes_mod.PrefillProgress {
+    return lanes_mod.prefillProgress();
+}
+
 /// A request or a start this engine refuses, in words; null: none of its own.
 pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
     return switch (err) {

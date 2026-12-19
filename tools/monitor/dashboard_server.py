@@ -1118,11 +1118,40 @@ class ClusterCollector:
         running_cnt = int(llm_metrics.get("requests_running", 0) or live_conns)
         gpu_max = max(int(n0_th.get("gpu_busy", 0) or 0), int(n1_th.get("gpu_busy", 0) or 0))
 
-        if live_pre > 0.0:
+        raw_pp = ((llm_health or {}).get("live") or {}).get("prefill_progress") if llm_online else None
+        prefill_progress: dict[str, Any] | None = None
+        if isinstance(raw_pp, dict) and int(raw_pp.get("total", 0) or 0) > 0:
+            pp_total = int(raw_pp["total"])
+            pp_done = min(int(raw_pp.get("done", 0) or 0), pp_total)
+            pp_cached = min(int(raw_pp.get("cached", 0) or 0), pp_total)
+            if self._prefill_started_at is None:
+                self._prefill_started_at = now
+            if live_pre > 0.0:
+                self._last_prefill_tok_s = round(live_pre, 1)
+                self._last_prefill_at = now
+            elapsed = round(now - self._prefill_started_at, 1)
+            pp_rem = max(0, pp_total - pp_done)
+            eta_s = round(pp_rem / live_pre, 1) if live_pre > 1.0 else None
+            prefill_active = ((pp_total - pp_cached) >= 4096) or (elapsed >= 1.5)
+            prefill_elapsed_s = elapsed if prefill_active else 0.0
+            if prefill_active:
+                prefill_progress = {
+                    "active": True,
+                    "exact": True,
+                    "done": pp_done,
+                    "total": pp_total,
+                    "cached": pp_cached,
+                    "pct": round(100.0 * pp_done / pp_total, 1),
+                    "rate_tok_s": round(live_pre, 1),
+                    "eta_s": eta_s,
+                    "elapsed_s": elapsed,
+                }
+        elif live_pre > 0.0:
             self._last_prefill_tok_s = round(live_pre, 1)
             self._last_prefill_at = now
             self._prefill_started_at = None
             prefill_active = False
+            prefill_elapsed_s = 0.0
         elif (
             llm_online
             and not llm_warming
@@ -1132,12 +1161,13 @@ class ClusterCollector:
         ):
             if self._prefill_started_at is None:
                 self._prefill_started_at = now
-            # Only surface elapsed timer once prefill spans >= 1.5s (avoids 00:00 flicker on short prefills)
+            # Fallback heuristic when server has no prefill_progress field: surface only >= 1.5s
             prefill_active = (now - self._prefill_started_at) >= 1.5
+            prefill_elapsed_s = round(now - self._prefill_started_at, 1) if prefill_active else 0.0
         else:
             self._prefill_started_at = None
             prefill_active = False
-        prefill_elapsed_s = round(now - self._prefill_started_at, 1) if (prefill_active and self._prefill_started_at) else 0.0
+            prefill_elapsed_s = 0.0
 
         llm_summary: dict[str, Any] = {
             "online": llm_online,
@@ -1150,6 +1180,7 @@ class ClusterCollector:
             "live_prefill_tok_s": round(live_pre, 1),
             "prefill_active": prefill_active,
             "prefill_elapsed_s": prefill_elapsed_s,
+            "prefill_progress": prefill_progress,
             "last_prefill_tok_s": self._last_prefill_tok_s,
             "last_prefill_at": round(self._last_prefill_at, 1) if self._last_prefill_at else None,
             "live_connections": live_conns,
