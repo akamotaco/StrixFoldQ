@@ -921,7 +921,8 @@ pub const Lanes = struct {
             return err;
         };
         errdefer self.dropFill();
-        const done = try self.fillChunks(if (self.readsWhole(s)) std.math.maxInt(u64) else budget_ns);
+        const whole = self.readsWhole(s);
+        const done = try self.fillChunks(if (whole) std.math.maxInt(u64) else budget_ns, !whole);
         if (done) if (self.prof) |*p| {
             p.prefills += 1;
         };
@@ -1167,8 +1168,8 @@ pub const Lanes = struct {
         }
     }
 
-    /// The pass's next chunks for up to budget_ns, then its first token; stopping short, rank 1 hears fill_pause.
-    fn fillChunks(self: *Lanes, budget_ns: u64) !bool {
+    /// The pass's next chunks for up to budget_ns (or until `s.shouldPause()` when running alone), then its first token.
+    fn fillChunks(self: *Lanes, budget_ns: u64, can_yield: bool) !bool {
         const m = self.m;
         const f = &self.fill.?;
         const s = f.s;
@@ -1189,7 +1190,8 @@ pub const Lanes = struct {
             const blocks = !f.cut and f.start <= f.last_end and f.start % model.chunk_rows == 0;
             if (self.disk) |d| if (d.streaming and blocks) try self.diskStream(d, f.slot, f.base, f.start, f.last_end);
             if (f.keyed) if (s.reuse.hook) |k| if (f.start < len and f.start <= f.replay and (f.start == f.last_end or markEnds(s.reuse.marks, f.start))) k.at(k.ptr, s, @intCast(f.start));
-            if (f.start < len and m.now() - t0 >= budget_ns) {
+            const should_pause = can_yield and (if (budget_ns == std.math.maxInt(u64)) s.shouldPause() else (m.now() -| t0 >= budget_ns));
+            if (f.start < len and should_pause) {
                 m.joinAhead(); // as rank 1 does at fill_pause: the next chunk reads its Engram rows (pre_read false)
                 try m.stream.synchronize(); // the slice's chunks done, so the round's measured time is the round's own
                 try self.send(.fill_pause);

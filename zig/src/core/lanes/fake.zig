@@ -43,6 +43,7 @@ pub const Fake = struct {
     answer_cycles: bool = false,
     prefill_chunks: usize = 0,
     prefill_count: usize = 0,
+    prefill_pauses: usize = 0, // times prefill_slice paused short of completing the pass
     prefill_hook: ?*const fn (ctx: *anyopaque, s: *Stream, chunk: usize) void = null,
     prefill_hook_ctx: ?*anyopaque = null,
     refuse_sampled: bool = false, // prefill refuses a sampled stream with error.SamplingRefused
@@ -148,8 +149,15 @@ pub const Fake = struct {
             x.prefill_count += 1;
             if (x.prefill_hook) |hook| hook(x.prefill_hook_ctx.?, s, chunk);
             if (s.isCancelled()) return error.Cancelled;
+            if (budget_ns == std.math.maxInt(u64) and x.slice_chunks > 0 and l.filled.? < chunks and s.shouldPause()) {
+                x.prefill_pauses += 1;
+                return false;
+            }
         }
-        if (l.filled.? < chunks) return false;
+        if (l.filled.? < chunks) {
+            x.prefill_pauses += 1;
+            return false;
+        }
         l.filled = null;
         const h = &l.history; // (the kept state's tokens stand in for the prompt's first `at`)
         for (s.prompt()[h.items.len..], h.items.len + 1..) |t, at| {

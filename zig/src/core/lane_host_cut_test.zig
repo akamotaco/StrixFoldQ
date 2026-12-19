@@ -559,3 +559,170 @@ test "a turn whose kept state went stale, or is lost at its placement, waits for
     try warmTurnCutsIn(.stale);
     try warmTurnCutsIn(.lost);
 }
+
+test "a lone prompt pass with fill_cut_in set and an empty queue runs whole with zero pauses" {
+    const gpa = std.testing.allocator;
+    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
+    defer cfg.deinit(gpa);
+    var target: lanes.fake.Fake = .{ .gpa = gpa, .prefill_chunks = 20, .slice_chunks = 1 };
+    defer target.deinit();
+    var clock: lanes.fake.FixedClock = .{};
+    var core = lanes.Engine.init(gpa, &cfg, target.backend(), clock.clock());
+    defer core.deinit();
+    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 4, .fill_slice_ns = std.time.ns_per_s, .fill_cut_in = 8 });
+    try host.start();
+    defer host.stop();
+
+    var q: Seen = .{ .target = &target };
+    defer for (&q.tokens) |*t| t.deinit(gpa);
+    q.e = host.engine();
+    try q.e.submit(1, &.{ .prompt = &long, .max_tokens = 4 }, .{ .ctx = &q, .event = Seen.event });
+    try std.testing.expectEqual(@as(?Reason, Reason.length), q.waitDone(1));
+    try std.testing.expectEqualSlices(u32, &fakeReply(&long, 4), q.tokens[1].items);
+    // Interrupt-driven cut-in: zero pauses when queue stayed empty!
+    try std.testing.expectEqual(@as(usize, 0), target.prefill_pauses);
+}
+
+test "a burst of 9 oversized queued requests causes zero false pauses on a lone long pass" {
+    const gpa = std.testing.allocator;
+    const BurstCtx = struct {
+        e: api.Engine = undefined,
+        target: *lanes.fake.Fake,
+        mu: std.Io.Mutex = .init,
+        done: [12]?Reason = @splat(null),
+        pauses_after_first: usize = 999,
+        long_req: Request = .{ .prompt = &long, .max_tokens = 2 },
+
+        fn event(ctx: *anyopaque, id: api.Id, ev: *const api.Event) void {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            switch (ev.*) {
+                .finished => |f| {
+                    c.mu.lockUncancelable(std.testing.io);
+                    c.done[id] = f.reason;
+                    c.mu.unlock(std.testing.io);
+                },
+                else => {},
+            }
+        }
+        fn hook(ptr: *anyopaque, _: *lanes.stream.Stream, chunk: usize) void {
+            const c: *@This() = @ptrCast(@alignCast(ptr));
+            if (c.target.prefill_count == 2) {
+                for (1..10) |id| c.e.submit(id, &c.long_req, .{ .ctx = c, .event = event }) catch unreachable;
+            }
+            if (c.target.prefill_count == 12 and chunk == 11) {
+                c.pauses_after_first = c.target.prefill_pauses;
+            }
+        }
+        fn waitAll(c: *@This(), n: usize) !void {
+            for (0..n) |id| {
+                while (true) {
+                    c.mu.lockUncancelable(std.testing.io);
+                    const r = c.done[id];
+                    c.mu.unlock(std.testing.io);
+                    if (r) |got| {
+                        try std.testing.expectEqual(Reason.length, got);
+                        break;
+                    }
+                    std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
+                }
+            }
+        }
+    };
+    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
+    defer cfg.deinit(gpa);
+    var target: lanes.fake.Fake = .{ .gpa = gpa, .prefill_chunks = 12, .slice_chunks = 1 };
+    defer target.deinit();
+    var ctx: BurstCtx = .{ .target = &target };
+    target.prefill_hook = BurstCtx.hook;
+    target.prefill_hook_ctx = &ctx;
+    var clock: lanes.fake.FixedClock = .{};
+    var core = lanes.Engine.init(gpa, &cfg, target.backend(), clock.clock());
+    defer core.deinit();
+    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 4, .fill_slice_ns = std.time.ns_per_s, .fill_cut_in = 8 });
+    try host.start();
+    defer host.stop();
+    ctx.e = host.engine();
+    try ctx.e.submit(0, &ctx.long_req, .{ .ctx = &ctx, .event = BurstCtx.event });
+    try ctx.waitAll(10);
+    // The 9 queued requests were all > 8 tokens: zero false pauses on the first lone long pass!
+    try std.testing.expectEqual(@as(usize, 0), ctx.pauses_after_first);
+}
+
+test "a burst of 9 short requests interrupts a lone long pass immediately without starving it" {
+    const gpa = std.testing.allocator;
+    const BurstCtx = struct {
+        e: api.Engine = undefined,
+        target: *lanes.fake.Fake,
+        mu: std.Io.Mutex = .init,
+        done: [12]?Reason = @splat(null),
+        long_chunks: usize = 0,
+        long_at_first_short: usize = 0,
+        short_done_before_long_prefilled: usize = 0,
+        long_req: Request = .{ .prompt = &long, .max_tokens = 4 },
+        short_req: Request = .{ .prompt = &short, .max_tokens = 3 },
+
+        fn event(ctx: *anyopaque, id: api.Id, ev: *const api.Event) void {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            switch (ev.*) {
+                .finished => |f| {
+                    c.mu.lockUncancelable(std.testing.io);
+                    c.done[id] = f.reason;
+                    if (id > 0 and c.long_chunks < 12) c.short_done_before_long_prefilled += 1;
+                    c.mu.unlock(std.testing.io);
+                },
+                else => {},
+            }
+        }
+        fn hook(ptr: *anyopaque, s: *lanes.stream.Stream, chunk: usize) void {
+            const c: *@This() = @ptrCast(@alignCast(ptr));
+            if (s.prompt_len == long.len) {
+                c.mu.lockUncancelable(std.testing.io);
+                c.long_chunks += 1;
+                const seen = c.long_chunks;
+                c.mu.unlock(std.testing.io);
+                if (chunk == 1 and seen == 2) {
+                    for (1..10) |id| c.e.submit(id, &c.short_req, .{ .ctx = c, .event = event }) catch unreachable;
+                }
+            } else if (s.prompt_len == short.len and chunk == 0) {
+                c.mu.lockUncancelable(std.testing.io);
+                if (c.long_at_first_short == 0) c.long_at_first_short = c.long_chunks;
+                c.mu.unlock(std.testing.io);
+            }
+        }
+        fn waitAll(c: *@This(), n: usize) !void {
+            for (0..n) |id| {
+                while (true) {
+                    c.mu.lockUncancelable(std.testing.io);
+                    const r = c.done[id];
+                    c.mu.unlock(std.testing.io);
+                    if (r) |got| {
+                        try std.testing.expectEqual(Reason.length, got);
+                        break;
+                    }
+                    std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
+                }
+            }
+        }
+    };
+    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
+    defer cfg.deinit(gpa);
+    var target: lanes.fake.Fake = .{ .gpa = gpa, .prefill_chunks = 12, .slice_chunks = 1 };
+    defer target.deinit();
+    var ctx: BurstCtx = .{ .target = &target };
+    target.prefill_hook = BurstCtx.hook;
+    target.prefill_hook_ctx = &ctx;
+    var clock: lanes.fake.FixedClock = .{};
+    var core = lanes.Engine.init(gpa, &cfg, target.backend(), clock.clock());
+    defer core.deinit();
+    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 4, .fill_slice_ns = std.time.ns_per_s, .fill_cut_in = 8 });
+    try host.start();
+    defer host.stop();
+    ctx.e = host.engine();
+    try ctx.e.submit(0, &ctx.long_req, .{ .ctx = &ctx, .event = BurstCtx.event });
+    try ctx.waitAll(10);
+    // Interrupted immediately after chunk 1 (at 2 chunks done), short requests finished during long pass, all 10 completed cleanly!
+    try std.testing.expectEqual(@as(usize, 2), ctx.long_at_first_short);
+    try std.testing.expect(ctx.short_done_before_long_prefilled >= 1);
+    try std.testing.expectEqual(@as(usize, 0), target.lanes.count());
+    try std.testing.expect(host.filling == null);
+}

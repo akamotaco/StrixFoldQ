@@ -58,6 +58,7 @@ pub const LaneHost = struct {
     filling: ?*Job = null, // the one request whose prompt pass paused for the other streams' rounds (and a cut-in)
     passes: u64 = 0, // prompt passes that paused so far: a cut-in refused behind one waits until another (filling) began
     arrivals: u64 = 0, // requests submitted so far (the lock held): a job's place among its queue class
+    cut_in_signal: std.atomic.Value(bool) = .init(false), // set on text submit when fill_cut_in > 0 (lock-free fast path)
 
     const Mark = struct { at: i96, tokens: u64 };
     const full_retry_ns: i96 = std.time.ns_per_s;
@@ -208,6 +209,7 @@ pub const LaneHost = struct {
             h.gpa.destroy(job);
             return error.Busy;
         };
+        if (h.info_.fill_cut_in > 0 and request.images.len == 0) h.cut_in_signal.store(true, .release);
         h.wake.signal(h.io);
     }
 
@@ -329,6 +331,28 @@ pub const LaneHost = struct {
         job.host.lock();
         defer job.host.unlock();
         return job.host.closing or std.mem.indexOfScalar(Id, job.host.cancels.items, job.id) != null;
+    }
+
+    /// Interrupt-driven cut-in check asked between chunks of a lone prompt pass (budget_ns == maxInt).
+    /// Lock-free atomic fast path when no text request arrived; verifies an eligible candidate under the lock
+    /// so oversized/image queues cause zero false pauses.
+    fn shouldPauseCutIn(ctx: *anyopaque) bool {
+        const h = self(ctx);
+        const most = h.info_.fill_cut_in;
+        if (most == 0 or !h.cut_in_signal.load(.acquire)) return false;
+        h.lock();
+        defer h.unlock();
+        if (h.admitted.items.len >= h.info_.lanes or h.waitsForRoom()) {
+            h.cut_in_signal.store(false, .release);
+            return false;
+        }
+        const pass_id = if (h.filling != null) h.passes else h.passes + 1;
+        for (h.queued.items) |job| {
+            if (job.waits_pass == pass_id) continue;
+            if (job.request.images.len == 0 and h.cutInSize(job.request) <= most) return true;
+        }
+        h.cut_in_signal.store(false, .release);
+        return false;
     }
 
     /// Hands a stream the tokens its rounds committed since the last delivery.
@@ -533,6 +557,7 @@ pub const LaneHost = struct {
             reuse = .{ .saved = if (l.entry) |e| e.saved else null, .at = if (l.entry) |e| e.at else 0, .marks = l.marks, .hook = .{ .ptr = job, .at = Job.kept } };
         } else |_| {};
         job.proposer = lanes.SuffixLookup.init(h.gpa, .{ .min_match = h.min_match }) catch return h.drop(job, "the drafter could not start");
+        const cut = h.filling != null;
         job.stream = lanes.Stream.init(h.gpa, .{
             .id = "request",
             .prompt = r.prompt,
@@ -543,6 +568,7 @@ pub const LaneHost = struct {
             .proposer = job.proposer.proposer(),
             .stop_check = if (r.stop) |s| .{ .ptr = s.ctx, .check = s.check } else null,
             .cancel_check = .{ .ptr = job, .check = cancelled },
+            .pause_check = if (!cut and h.info_.fill_slice_ns > 0 and h.info_.fill_cut_in > 0) .{ .ptr = h, .check = shouldPauseCutIn } else null,
             .think_budget = r.think_budget,
             .think_close = r.think_close,
             .think_end = if (r.think_end) |t| t else -1,
@@ -560,7 +586,6 @@ pub const LaneHost = struct {
         job.started = true;
         const began = std.Io.Clock.awake.now(h.io).toNanoseconds();
         job.began = began;
-        const cut = h.filling != null;
         if (!cut and h.loneFits(job)) return h.runLone(job, began);
         const done = h.core.fillStream(&job.stream, budget_ns, true) catch |e| return h.failedPass(job, e);
         if (!done) {
@@ -573,10 +598,12 @@ pub const LaneHost = struct {
         return h.entered(job, !cut); // in at its first call: no round ran during it
     }
 
-    /// How long a prompt pass reads before the next round: a whole pass when no stream decodes and none may cut in.
+    /// How long a prompt pass reads before the next round:
+    /// - When other streams decode (activeCount > 0): slice by fill_slice_ns so decode keeps streaming.
+    /// - When alone (activeCount == 0): read whole (maxInt) with zero timer pauses; when fill_cut_in > 0,
+    ///   the backend checks `s.shouldPause()` between chunks and yields only when an eligible cut-in arrives.
     fn sliceNs(h: *LaneHost) u64 {
-        const alone = h.core.activeCount() == 0 and h.info_.fill_cut_in == 0;
-        if (h.info_.fill_slice_ns == 0 or alone) return std.math.maxInt(u64);
+        if (h.info_.fill_slice_ns == 0 or h.core.activeCount() == 0) return std.math.maxInt(u64);
         return h.info_.fill_slice_ns;
     }
 
@@ -777,7 +804,8 @@ pub const LaneHost = struct {
         while (true) {
             if (h.core.activeCount() == 0) h.releaseTower(); // before admission and any idle wait (after failAll too)
             h.takeCancels();
-            if (h.filling == null) {
+            const started_fill = (h.filling == null);
+            if (started_fill) {
                 while (h.admitOne()) {}
             } else h.cutIn(); // one a pause: the paused pass reads its next slice after this round
             h.noteLive();
@@ -809,12 +837,16 @@ pub const LaneHost = struct {
                     if (job != h.filling and h.deliver(job)) {
                         h.lock();
                         _ = h.admitted.orderedRemove(i);
+                        if (h.info_.fill_cut_in > 0 and h.queued.items.len > 0) h.cut_in_signal.store(true, .release);
                         h.unlock();
                     } else i += 1;
                 }
                 h.sliceTower();
             }
-            if (h.filling) |job| h.fillMore(job); // a round, then the paused pass's next slice
+            if (h.filling) |job| {
+                // If a lone pass just yielded in admitOne() for an arriving cut-in, loop straight to cutIn() first.
+                if (!(started_fill and h.core.activeCount() == 0)) h.fillMore(job);
+            }
         }
     }
 

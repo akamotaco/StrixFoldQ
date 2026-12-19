@@ -25,9 +25,9 @@ THERMAL_CTL_SCRIPT="${SCRIPT_REAL_DIR}/../thermal/thermal_ctl.sh"
 DASHBOARD_CTL_SCRIPT="${SCRIPT_REAL_DIR}/../monitor/dashboard_ctl.sh"
 HTTP_PORT="8080"
 HTTPS_PORT="8443"
-# 파레토 최적 기본값: 8192 신규토큰(~3초 이하) 새치기 허용 · 1500ms 슬라이스 · 10초 RDMA 타임아웃
+# 파레토 최적 기본값: 인터럽트 방식(단독 시 오버헤드 0%) · 8192 신규토큰(~3초 이하) 새치기 · 1000ms 교대 슬라이스 · 10초 RDMA 타임아웃
 DEFAULT_CUT_IN_TOKENS="8192"
-DEFAULT_CUT_IN_SLICE_MS="1500"
+DEFAULT_CUT_IN_SLICE_MS="1000"
 DEFAULT_COLL_PROGRESS_MS="10000"
 
 refresh_node0_urls() {
@@ -628,9 +628,9 @@ cmd_start() {
   info "시작 모드: ${desc}"
   info "전력/팬 제어: $([ "$thermal_mode" = "off" ] && echo "OFF (기본 정숙 120W)" || echo "ON (${thermal_mode} — GTR9 Pro 전용)")"
   if [ "$cut_in_tokens" -gt 0 ]; then
-    info "짧은 요청 새치기: ON (파레토 최적: <=${cut_in_tokens} 신규토큰 · 슬라이스 ${DEFAULT_CUT_IN_SLICE_MS}ms)"
+    info "짧은 요청 새치기: ON (인터럽트 방식 · 단독 시 오버헤드 0% · <=${cut_in_tokens} 신규토큰 · 교대 ${DEFAULT_CUT_IN_SLICE_MS}ms)"
   else
-    info "짧은 요청 새치기: OFF (단독 장문 Prefill 최대 속도)"
+    info "짧은 요청 새치기: OFF (새치기 비활성화)"
   fi
   wait_node0 || return 1
 
@@ -902,9 +902,9 @@ menu_start_profile() {
   fi
 
   echo ""
-  echo "  짧은 요청 새치기 (FILL_CUT_IN — 장문 Prefill 중 짧은 질문 우선 응답):"
-  echo "    1) ON  — 파레토 최적 (<=${DEFAULT_CUT_IN_TOKENS} 신규토큰 · 슬라이스 ${DEFAULT_CUT_IN_SLICE_MS}ms) [기본]"
-  echo "    2) OFF — 단독 장문 Prefill 최대 속도 (새치기 안 함)"
+  echo "  짧은 요청 새치기 (FILL_CUT_IN — 인터럽트 방식, 단독 시 오버헤드 0%):"
+  echo "    1) ON  — 인터럽트 새치기 (<=${DEFAULT_CUT_IN_TOKENS} 신규토큰 · 교대 ${DEFAULT_CUT_IN_SLICE_MS}ms) [기본]"
+  echo "    2) OFF — 새치기 비활성화"
   echo "    0) 취소 (메뉴로 돌아가기)"
   local cchoice cut_in_arg
   read -r -p "  새치기 선택 [1-2, 기본 1(ON)]: " cchoice || return 0

@@ -77,6 +77,12 @@ pub const CancelCheck = struct {
     check: *const fn (ptr: *anyopaque) bool,
 };
 
+/// The host's answer to whether a lone prompt pass should pause after its current chunk for a waiting cut-in.
+pub const PauseCheck = struct {
+    ptr: *anyopaque,
+    check: *const fn (ptr: *anyopaque) bool,
+};
+
 /// A kept prompt state the backend restores before its prompt pass (core/prompt_cache.zig), and where it keeps new ones.
 pub const Reuse = struct {
     saved: ?*anyopaque = null, // the backend's copy of the state after `at` prompt tokens (null: start at 0)
@@ -162,6 +168,7 @@ pub const Spec = struct {
     proposer: ?Proposer = null,
     stop_check: ?StopCheck = null,
     cancel_check: ?CancelCheck = null,
+    pause_check: ?PauseCheck = null,
     think_budget: u32 = 0,
     think_close: []const u32 = &.{},
     think_end: i64 = -1,
@@ -185,6 +192,7 @@ pub const Stream = struct {
     proposer: ?Proposer,
     stop_check: ?StopCheck,
     cancel_check: ?CancelCheck,
+    pause_check: ?PauseCheck,
     think_budget: u32,
     think_close: []const u32,
     think_end: i64,
@@ -245,6 +253,7 @@ pub const Stream = struct {
             .proposer = if (spec.drafts) spec.proposer else null,
             .stop_check = spec.stop_check,
             .cancel_check = spec.cancel_check,
+            .pause_check = spec.pause_check,
             .think_budget = spec.think_budget,
             .think_close = spec.think_close,
             .think_end = spec.think_end,
@@ -305,6 +314,12 @@ pub const Stream = struct {
     pub fn isCancelled(s: *const Stream) bool {
         const c = s.cancel_check orelse return false;
         return c.check(c.ptr);
+    }
+
+    /// Whether a lone prompt pass should yield after the current chunk for a queued cut-in (false with no hook).
+    pub fn shouldPause(s: *const Stream) bool {
+        const p = s.pause_check orelse return false;
+        return p.check(p.ptr);
     }
 
     fn budgetActive(s: *const Stream) bool {
