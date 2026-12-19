@@ -322,6 +322,72 @@ class TunnelSession:
             await self.close("ping failed")
 
 
+class _GracefulResetProtocol(asyncio.StreamReaderProtocol):
+    """Preserve already-received (or still kernel-buffered) upstream HTTP error bytes
+    when an early upstream rejection + write-side TCP RST tears down the transport."""
+
+    def __init__(self, stream_reader: asyncio.StreamReader, loop: asyncio.AbstractEventLoop):
+        super().__init__(stream_reader, loop=loop)
+        self._got_data = False
+
+    def data_received(self, data: bytes) -> None:
+        if data:
+            self._got_data = True
+        super().data_received(data)
+
+    def connection_lost(self, exc: BaseException | None) -> None:
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError)):
+            transport = self._transport
+            sock = transport.get_extra_info("socket") if transport is not None else None
+            raw_sock = getattr(sock, "_sock", sock)
+            if raw_sock is not None and hasattr(raw_sock, "recv") and transport.get_extra_info("sslcontext") is None:
+                try:
+                    while True:
+                        chunk = raw_sock.recv(65536)
+                        if not chunk:
+                            break
+                        self._got_data = True
+                        if self._stream_reader is not None:
+                            self._stream_reader.feed_data(chunk)
+                except Exception:
+                    pass
+            if self._got_data:
+                super().connection_lost(None)
+                return
+        super().connection_lost(exc)
+
+
+async def _open_upstream_connection(
+    host: str, port: int, *, ssl_ctx: ssl.SSLContext | None = None
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    loop = asyncio.get_running_loop()
+    reader = asyncio.StreamReader(limit=1024 * 1024, loop=loop)
+    protocol = _GracefulResetProtocol(reader, loop=loop)
+    transport, _ = await loop.create_connection(lambda: protocol, host, port, ssl=ssl_ctx)
+    writer = asyncio.StreamWriter(transport, protocol, reader, loop)
+    return reader, writer
+
+
+async def _graceful_early_close(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    """RFC 9112 §9.6 half-close + brief drain so early error responses are not wiped by TCP RST."""
+    try:
+        if writer.can_write_eof():
+            writer.write_eof()
+    except Exception:
+        pass
+    deadline = asyncio.get_running_loop().time() + 1.0
+    while True:
+        rem = deadline - asyncio.get_running_loop().time()
+        if rem <= 0:
+            break
+        try:
+            chunk = await asyncio.wait_for(reader.read(65536), timeout=min(0.25, rem))
+            if not chunk:
+                break
+        except Exception:
+            break
+
+
 class RelayServer:
     """Standalone HTTPS Relay + Family Web Chat + OpenAI/Anthropic API Gateway."""
 
@@ -559,7 +625,7 @@ class RelayServer:
 
         try:
             up_r, up_w = await asyncio.wait_for(
-                asyncio.open_connection(self._up_host, self._up_port, ssl=self._direct_ssl_ctx()),
+                _open_upstream_connection(self._up_host, self._up_port, ssl_ctx=self._direct_ssl_ctx()),
                 timeout=15.0,
             )
         except Exception as exc:
@@ -570,8 +636,13 @@ class RelayServer:
                 {"error": {"message": "현재 집 AI 서버가 꺼져 있거나 응답하지 않습니다. 잠시 후 다시 시도해 주세요.", "type": "upstream_unavailable"}},
                 cors=cors,
             )
+            if has_fixed_req or use_chunked_req:
+                await _graceful_early_close(reader, writer)
             return
 
+        body_complete = not (has_fixed_req or use_chunked_req)
+        resp_head_task: asyncio.Task | None = None
+        body_task: asyncio.Task | None = None
         try:
             full_path = f"{self._up_prefix}{target_path}"
             req_lines = [f"{method} {full_path} HTTP/1.1\r\n", f"Host: {self._up_host}:{self._up_port}\r\n"]
@@ -581,23 +652,57 @@ class RelayServer:
             up_w.write("".join(req_lines).encode("iso-8859-1"))
             await up_w.drain()
 
+            resp_head_task = asyncio.create_task(read_http_head(up_r))
+
             if has_fixed_req or use_chunked_req:
-                try:
+                async def _stream_req_body() -> None:
                     async for chunk in iter_http_body(reader, hdr_map, max_bytes=self.cfg.max_body_bytes):
+                        if up_w.is_closing():
+                            raise BrokenPipeError("Upstream closed during body")
                         if use_chunked_req:
                             up_w.write(encode_http_chunk(chunk))
                         else:
                             up_w.write(chunk)
                         await up_w.drain()
                     if use_chunked_req:
+                        if up_w.is_closing():
+                            raise BrokenPipeError("Upstream closed before final chunk")
                         up_w.write(b"0\r\n\r\n")
                         await up_w.drain()
-                except (ConnectionResetError, BrokenPipeError):
-                    pass  # upstream may have sent an early 400/429 before draining request body
 
-            head = await asyncio.wait_for(read_http_head(up_r), timeout=UPSTREAM_TIMEOUT_S)
+                body_task = asyncio.create_task(_stream_req_body())
+                done, _ = await asyncio.wait({body_task, resp_head_task}, return_when=asyncio.FIRST_COMPLETED)
+                if resp_head_task in done:
+                    if not body_task.done():
+                        body_task.cancel()
+                        try:
+                            await body_task
+                        except (asyncio.CancelledError, ConnectionResetError, BrokenPipeError, EOFError):
+                            pass
+                    elif not body_task.cancelled() and body_task.exception() is None:
+                        body_complete = True
+                    head = resp_head_task.result()
+                else:
+                    b_exc = body_task.exception()
+                    if b_exc is None:
+                        body_complete = True
+                        head = await asyncio.wait_for(resp_head_task, timeout=UPSTREAM_TIMEOUT_S)
+                    elif isinstance(b_exc, (ConnectionResetError, BrokenPipeError)):
+                        head = await asyncio.wait_for(resp_head_task, timeout=10.0)
+                    else:
+                        resp_head_task.cancel()
+                        try:
+                            await resp_head_task
+                        except BaseException:
+                            pass
+                        raise b_exc
+            else:
+                head = await asyncio.wait_for(resp_head_task, timeout=UPSTREAM_TIMEOUT_S)
+
             if head is None:
                 await self._send_json(writer, 502, {"error": {"message": "Empty upstream response"}}, cors=cors)
+                if not body_complete:
+                    await _graceful_early_close(reader, writer)
                 return
             status_line, resp_headers, resp_map = head
             sp = status_line.split(" ", 2)
@@ -630,14 +735,24 @@ class RelayServer:
                     await asyncio.sleep(0)
             writer.write(b"0\r\n\r\n")
             await writer.drain()
+            if not body_complete:
+                await _graceful_early_close(reader, writer)
         except BodyTooLargeError:
             lim_mib = max(1, self.cfg.max_body_bytes // (1024 * 1024))
             await self._send_json(writer, 413, {"error": {"message": f"요청 크기가 최대 한도({lim_mib} MiB)를 초과했습니다."}}, cors=cors)
+            await _graceful_early_close(reader, writer)
         except (ConnectionResetError, BrokenPipeError):
             pass
         except Exception as exc:
             log.warning("Direct forward error (%s %s): %s", method, target_path, exc)
         finally:
+            for t in (body_task, resp_head_task):
+                if t is not None and not t.done():
+                    t.cancel()
+                    try:
+                        await t
+                    except BaseException:
+                        pass
             try:
                 up_w.close()
                 await up_w.wait_closed()
@@ -735,7 +850,9 @@ class RelayServer:
         except BodyTooLargeError:
             client_aborted = True
             if not sent_headers:
-                await self._send_json(writer, 413, {"error": {"message": "요청 크기가 최대 한도(36 MiB)를 초과했습니다."}}, cors=cors)
+                lim_mib = max(1, self.cfg.max_body_bytes // (1024 * 1024))
+                await self._send_json(writer, 413, {"error": {"message": f"요청 크기가 최대 한도({lim_mib} MiB)를 초과했습니다."}}, cors=cors)
+                await _graceful_early_close(reader, writer)
         except (ConnectionResetError, BrokenPipeError):
             client_aborted = True
         except asyncio.TimeoutError:

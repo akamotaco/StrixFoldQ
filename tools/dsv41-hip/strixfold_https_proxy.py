@@ -84,17 +84,87 @@ async def read_http_head(reader: asyncio.StreamReader) -> tuple[str, list[tuple[
     return req_line, raw_headers, hdr_map
 
 
+async def graceful_early_close(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    """RFC 9112 §9.6: send TCP FIN on our write half and briefly drain unread client request
+    bytes so closing the socket does not emit a TCP RST that wipes our early error response
+    from the client's receive buffer (e.g. Node undici / fetch UND_ERR_SOCKET)."""
+    try:
+        if writer.can_write_eof():
+            writer.write_eof()
+    except Exception:
+        pass
+    deadline = asyncio.get_running_loop().time() + 1.0
+    while True:
+        rem = deadline - asyncio.get_running_loop().time()
+        if rem <= 0:
+            break
+        try:
+            chunk = await asyncio.wait_for(reader.read(65536), timeout=min(0.25, rem))
+            if not chunk:
+                break
+        except Exception:
+            break
+
+
+class _GracefulResetProtocol(asyncio.StreamReaderProtocol):
+    """Preserve already-received (or still kernel-buffered) upstream HTTP error bytes
+    when an early upstream rejection + write-side TCP RST tears down the transport."""
+
+    def __init__(self, stream_reader: asyncio.StreamReader, loop: asyncio.AbstractEventLoop):
+        super().__init__(stream_reader, loop=loop)
+        self._got_data = False
+
+    def data_received(self, data: bytes) -> None:
+        if data:
+            self._got_data = True
+        super().data_received(data)
+
+    def connection_lost(self, exc: BaseException | None) -> None:
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError)):
+            transport = self._transport
+            sock = transport.get_extra_info("socket") if transport is not None else None
+            raw_sock = getattr(sock, "_sock", sock)
+            if raw_sock is not None and hasattr(raw_sock, "recv") and transport.get_extra_info("sslcontext") is None:
+                try:
+                    while True:
+                        chunk = raw_sock.recv(65536)
+                        if not chunk:
+                            break
+                        self._got_data = True
+                        if self._stream_reader is not None:
+                            self._stream_reader.feed_data(chunk)
+                except Exception:
+                    pass
+            if self._got_data:
+                super().connection_lost(None)
+                return
+        super().connection_lost(exc)
+
+
+async def open_upstream(host: str, port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    loop = asyncio.get_running_loop()
+    reader = asyncio.StreamReader(limit=1024 * 1024, loop=loop)
+    protocol = _GracefulResetProtocol(reader, loop=loop)
+    transport, _ = await loop.create_connection(lambda: protocol, host, port)
+    writer = asyncio.StreamWriter(transport, protocol, reader, loop)
+    return reader, writer
+
+
 async def relay_chunked_body(reader: asyncio.StreamReader, up_writer: asyncio.StreamWriter) -> None:
     while True:
         size_line = await reader.readline()
         if not size_line:
             break
+        if up_writer.is_closing():
+            raise BrokenPipeError("Upstream closed during chunked body")
         up_writer.write(size_line)
         chunk_hex = size_line.split(b";", 1)[0].strip()
         chunk_len = int(chunk_hex, 16)
         if chunk_len == 0:
             while True:
                 trailer = await reader.readline()
+                if up_writer.is_closing():
+                    raise BrokenPipeError("Upstream closed during chunked trailer")
                 up_writer.write(trailer)
                 if trailer in (b"\r\n", b"\n", b""):
                     break
@@ -105,6 +175,8 @@ async def relay_chunked_body(reader: asyncio.StreamReader, up_writer: asyncio.St
             data = await reader.read(min(CHUNK_SIZE, rem))
             if not data:
                 raise EOFError("Truncated chunked request body")
+            if up_writer.is_closing():
+                raise BrokenPipeError("Upstream closed during chunked body")
             up_writer.write(data)
             rem -= len(data)
         await up_writer.drain()
@@ -117,6 +189,8 @@ async def relay_fixed_body(reader: asyncio.StreamReader, up_writer: asyncio.Stre
         data = await reader.read(min(CHUNK_SIZE, rem))
         if not data:
             raise EOFError("Truncated request body")
+        if up_writer.is_closing():
+            raise BrokenPipeError("Upstream closed during fixed body")
         up_writer.write(data)
         rem -= len(data)
         pending += len(data)
@@ -135,6 +209,8 @@ class ProxyServer:
 
     async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         up_writer: asyncio.StreamWriter | None = None
+        body_task: asyncio.Task | None = None
+        resp_head_task: asyncio.Task | None = None
         try:
             head = await asyncio.wait_for(read_http_head(reader), timeout=30.0)
             if head is None:
@@ -146,6 +222,16 @@ class ProxyServer:
                 return
             method, target, version = parts
             path_only = target.split("?", 1)[0]
+
+            te = hdr_map.get("transfer-encoding", "").lower()
+            cl_raw = hdr_map.get("content-length")
+            cl_int = 0
+            if cl_raw is not None:
+                try:
+                    cl_int = max(0, int(cl_raw.strip()))
+                except ValueError:
+                    cl_int = 0
+            has_req_body = ("chunked" in te) or (cl_int > 0)
 
             # CORS preflight
             if method == "OPTIONS":
@@ -186,12 +272,14 @@ class ProxyServer:
                     "Unauthorized",
                     {"error": {"message": "Invalid or missing API key", "type": "authentication_error"}},
                 )
+                if has_req_body:
+                    await graceful_early_close(reader, writer)
                 return
 
-            # Connect to local StrixFold server
+            # Connect to local StrixFold server with reset-safe reader protocol
             try:
                 up_reader, up_writer = await asyncio.wait_for(
-                    asyncio.open_connection(self.upstream_host, self.upstream_port), timeout=10.0
+                    open_upstream(self.upstream_host, self.upstream_port), timeout=10.0
                 )
             except Exception as e:
                 await send_json(
@@ -200,6 +288,8 @@ class ProxyServer:
                     "Bad Gateway",
                     {"error": {"message": f"StrixFold backend offline on {self.upstream_host}:{self.upstream_port} ({e})", "type": "server_error"}},
                 )
+                if has_req_body:
+                    await graceful_early_close(reader, writer)
                 return
 
             # Forward request head (strip hop-by-hop connection & auth headers so backend sees clean local request)
@@ -213,25 +303,54 @@ class ProxyServer:
             up_writer.write(("\r\n".join(out_lines) + "\r\n\r\n").encode("iso-8859-1"))
             await up_writer.drain()
 
-            # Stream request body (if any). If upstream rejects early (e.g. 400 body limit / 429) and
-            # closes its read side before we finish writing, catch BrokenPipe/ConnectionReset and fall
-            # through so the upstream's actual HTTP error response is still forwarded to the client.
-            te = hdr_map.get("transfer-encoding", "").lower()
-            cl = hdr_map.get("content-length")
-            try:
-                if "chunked" in te:
-                    await relay_chunked_body(reader, up_writer)
-                elif cl is not None and int(cl) > 0:
-                    await relay_fixed_body(reader, up_writer, int(cl))
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            # Read upstream response head concurrently with body upload so early rejections
+            # (e.g. 400 body limit / 429 queue full) stop body writes immediately and deliver
+            # the backend's exact HTTP JSON error to the client without TCP RST data loss.
+            resp_head_task = asyncio.create_task(read_http_head(up_reader))
+            body_complete = not has_req_body
+
+            if has_req_body:
+                body_coro = (
+                    relay_chunked_body(reader, up_writer)
+                    if "chunked" in te
+                    else relay_fixed_body(reader, up_writer, cl_int)
+                )
+                body_task = asyncio.create_task(body_coro)
+                done, _ = await asyncio.wait({body_task, resp_head_task}, return_when=asyncio.FIRST_COMPLETED)
+                if resp_head_task in done:
+                    if not body_task.done():
+                        body_task.cancel()
+                        try:
+                            await body_task
+                        except (asyncio.CancelledError, BrokenPipeError, ConnectionResetError, EOFError):
+                            pass
+                    elif not body_task.cancelled() and body_task.exception() is None:
+                        body_complete = True
+                    up_head = resp_head_task.result()
+                else:
+                    body_exc = body_task.exception()
+                    if body_exc is None:
+                        body_complete = True
+                        up_head = await asyncio.wait_for(resp_head_task, timeout=UPSTREAM_TIMEOUT)
+                    elif isinstance(body_exc, (BrokenPipeError, ConnectionResetError)):
+                        up_head = await asyncio.wait_for(resp_head_task, timeout=10.0)
+                    else:
+                        resp_head_task.cancel()
+                        try:
+                            await resp_head_task
+                        except BaseException:
+                            pass
+                        raise body_exc
+            else:
+                up_head = await asyncio.wait_for(resp_head_task, timeout=UPSTREAM_TIMEOUT)
 
             # Forward response headers with Connection: close so pooled clients (Node undici/fetch) never hit stale-socket races
-            up_head = await asyncio.wait_for(read_http_head(up_reader), timeout=UPSTREAM_TIMEOUT)
             if up_head is None:
                 await send_json(writer, 502, "Bad Gateway", {"error": {"message": "Empty response from backend"}})
+                if not body_complete:
+                    await graceful_early_close(reader, writer)
                 return
-            resp_line, resp_headers, _ = up_head
+            resp_line, resp_headers, resp_hdr_map = up_head
             out_resp = [resp_line]
             has_cors = False
             for k, v in resp_headers:
@@ -247,13 +366,35 @@ class ProxyServer:
             writer.write(("\r\n".join(out_resp) + "\r\n\r\n").encode("iso-8859-1"))
             await writer.drain()
 
-            # Stream upstream response body back to TLS client immediately (zero buffering for SSE)
-            while True:
-                data = await asyncio.wait_for(up_reader.read(CHUNK_SIZE), timeout=UPSTREAM_TIMEOUT)
-                if not data:
-                    break
-                writer.write(data)
-                await writer.drain()
+            # Stream upstream response body back to client immediately (zero buffering for SSE).
+            resp_te = resp_hdr_map.get("transfer-encoding", "").lower()
+            resp_cl_raw = resp_hdr_map.get("content-length")
+            resp_cl: int | None = None
+            if "chunked" not in resp_te and resp_cl_raw is not None:
+                try:
+                    resp_cl = max(0, int(resp_cl_raw.strip()))
+                except ValueError:
+                    resp_cl = None
+
+            if resp_cl is not None:
+                rem = resp_cl
+                while rem > 0:
+                    data = await asyncio.wait_for(up_reader.read(min(CHUNK_SIZE, rem)), timeout=UPSTREAM_TIMEOUT)
+                    if not data:
+                        break
+                    writer.write(data)
+                    await writer.drain()
+                    rem -= len(data)
+            else:
+                while True:
+                    data = await asyncio.wait_for(up_reader.read(CHUNK_SIZE), timeout=UPSTREAM_TIMEOUT)
+                    if not data:
+                        break
+                    writer.write(data)
+                    await writer.drain()
+
+            if not body_complete:
+                await graceful_early_close(reader, writer)
         except (ConnectionResetError, BrokenPipeError, asyncio.IncompleteReadError, EOFError):
             pass
         except asyncio.TimeoutError:
@@ -264,6 +405,13 @@ class ProxyServer:
         except Exception as e:
             print(f"[https-proxy] error: {e}", file=sys.stderr, flush=True)
         finally:
+            for t in (body_task, resp_head_task):
+                if t is not None and not t.done():
+                    t.cancel()
+                    try:
+                        await t
+                    except BaseException:
+                        pass
             if up_writer is not None:
                 try:
                     up_writer.close()
