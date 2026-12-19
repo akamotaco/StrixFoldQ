@@ -778,6 +778,8 @@ class ClusterCollector:
         self._last_tick_ts = 0.0
         self._seeded_requests = False
         self._prefill_started_at: float | None = None
+        self._prefill_key: tuple[int, int] | None = None
+        self._prefill_samples: deque[tuple[float, int]] = deque(maxlen=16)
         self._last_prefill_tok_s: float = 0.0
         self._last_prefill_at: float | None = None
         self._prev_cpu: dict[str, list[int]] = {}
@@ -1120,18 +1122,45 @@ class ClusterCollector:
 
         raw_pp = ((llm_health or {}).get("live") or {}).get("prefill_progress") if llm_online else None
         prefill_progress: dict[str, Any] | None = None
+        display_pre = live_pre
         if isinstance(raw_pp, dict) and int(raw_pp.get("total", 0) or 0) > 0:
             pp_total = int(raw_pp["total"])
             pp_done = min(int(raw_pp.get("done", 0) or 0), pp_total)
             pp_cached = min(int(raw_pp.get("cached", 0) or 0), pp_total)
-            if self._prefill_started_at is None:
+            cur_key = (pp_total, pp_cached)
+            if (
+                self._prefill_key != cur_key
+                or self._prefill_started_at is None
+                or (self._prefill_samples and pp_done < self._prefill_samples[-1][1])
+            ):
+                self._prefill_key = cur_key
                 self._prefill_started_at = now
-            if live_pre > 0.0:
-                self._last_prefill_tok_s = round(live_pre, 1)
-                self._last_prefill_at = now
+                self._prefill_samples.clear()
+            if not self._prefill_samples or pp_done > self._prefill_samples[-1][1]:
+                self._prefill_samples.append((now, pp_done))
             elapsed = round(now - self._prefill_started_at, 1)
+
+            # Wait >= 1.8s warmup before showing rate & ETA (suppresses noisy short-window 4k+ spikes),
+            # then use a ~10s rolling window over chunk advances so deep contexts reflect current speed.
+            stable_rate = 0.0
+            if elapsed >= 1.8:
+                hi_t, hi_d = self._prefill_samples[-1]
+                lo_t, lo_d = self._prefill_samples[0]
+                for st, sd in self._prefill_samples:
+                    if hi_t - st <= 10.5:
+                        lo_t, lo_d = st, sd
+                        break
+                if (hi_t - lo_t) >= 1.8 and hi_d > lo_d:
+                    stable_rate = round((hi_d - lo_d) / (hi_t - lo_t), 1)
+                elif live_pre > 0.0:
+                    stable_rate = round(live_pre, 1)
+
+            display_pre = stable_rate
+            if stable_rate > 0.0:
+                self._last_prefill_tok_s = stable_rate
+                self._last_prefill_at = now
             pp_rem = max(0, pp_total - pp_done)
-            eta_s = round(pp_rem / live_pre, 1) if live_pre > 1.0 else None
+            eta_s = round(pp_rem / stable_rate, 1) if stable_rate > 1.0 else None
             prefill_active = ((pp_total - pp_cached) >= 4096) or (elapsed >= 1.5)
             prefill_elapsed_s = elapsed if prefill_active else 0.0
             if prefill_active:
@@ -1142,11 +1171,13 @@ class ClusterCollector:
                     "total": pp_total,
                     "cached": pp_cached,
                     "pct": round(100.0 * pp_done / pp_total, 1),
-                    "rate_tok_s": round(live_pre, 1),
+                    "rate_tok_s": stable_rate,
                     "eta_s": eta_s,
                     "elapsed_s": elapsed,
                 }
         elif live_pre > 0.0:
+            self._prefill_key = None
+            self._prefill_samples.clear()
             self._last_prefill_tok_s = round(live_pre, 1)
             self._last_prefill_at = now
             self._prefill_started_at = None
@@ -1159,12 +1190,16 @@ class ClusterCollector:
             and live_dec <= 0.0
             and (gpu_max >= 30 or self._prefill_started_at is not None)
         ):
+            self._prefill_key = None
+            self._prefill_samples.clear()
             if self._prefill_started_at is None:
                 self._prefill_started_at = now
             # Fallback heuristic when server has no prefill_progress field: surface only >= 1.5s
             prefill_active = (now - self._prefill_started_at) >= 1.5
             prefill_elapsed_s = round(now - self._prefill_started_at, 1) if prefill_active else 0.0
         else:
+            self._prefill_key = None
+            self._prefill_samples.clear()
             self._prefill_started_at = None
             prefill_active = False
             prefill_elapsed_s = 0.0
@@ -1177,7 +1212,7 @@ class ClusterCollector:
             "context_length": (llm_health or {}).get("context_length", 0),
             "warming": llm_warming,
             "live_decode_tok_s": round(live_dec, 1),
-            "live_prefill_tok_s": round(live_pre, 1),
+            "live_prefill_tok_s": round(display_pre, 1),
             "prefill_active": prefill_active,
             "prefill_elapsed_s": prefill_elapsed_s,
             "prefill_progress": prefill_progress,

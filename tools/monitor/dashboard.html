@@ -1210,7 +1210,7 @@ function renderSnapshot(snap) {
     const barWrap = $(`${pfx}-pre-bar-wrap`), bar = $(`${pfx}-pre-bar`);
     if (pp && pp.active) {
       $(`${pfx}-pre`).textContent = `${Number(pp.pct || 0).toFixed(1)}%`;
-      $(`${pfx}-pre-unit`).textContent = pp.rate_tok_s > 0 ? `(${fmtInt(Math.round(pp.rate_tok_s))} tok/s)` : '연산 중';
+      $(`${pfx}-pre-unit`).textContent = pp.rate_tok_s > 0 ? `(${fmtInt(Math.round(pp.rate_tok_s))} tok/s)` : '속도 측정 중…';
       barWrap.style.display = 'block';
       bar.style.width = `${Math.min(100, Math.max(0, Number(pp.pct || 0)))}%`;
       const cacheTxt = pp.cached > 0 ? ` · 캐시 ${fmtCompact(pp.cached)}` : '';
