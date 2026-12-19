@@ -1,0 +1,109 @@
+# Post-Phase 9D 최적화 이슈 트래커 (`5ecbb9c08c0a` 기준)
+
+> **기준 실측**: 2026-12-19, `2 × Beelink GTR9 Pro (gfx1151)`, `120W` 정숙 (`thermal=off`), `wide --unbound` (`524K / 2M pool / 4 streams`), `40G+40G` USB4-over-RDMA (`amd_iommu=off`), `deploy 5ecbb9c08c0a` / `kit 615eadfdd3ce`.
+> - Stage 1 라이브 실측 (`L2_PREFETCH=1, GRAPHS=1`): `run 20261219T171811Z`
+> - Stage 2 `rocprofv3 --kernel-trace` (`L2_PREFETCH=0, GRAPHS=1`, rank 1, `590,290` dispatches): `run prof5ecbb9c08_20261219T173903Z`
+
+---
+
+## 이슈 요약 보드
+
+| ID | 우선순위 | 상태 | 제목 | 현재 실측 병목 | 예상 개선 여지 | 위험도 / 0-bit 영향 |
+|---|---|---|---|---|---|---|
+| **OPT-1** | **P0** | `OPEN` | Engram 양 노드 NVMe 3중 비대칭 해소 (4K 정렬 + 비대칭 행 캐시) | `rank 1` 디스크 미스 `1.5~3.2×`, `256K` `L1/L14` RDMA 스파이크 `498/500 (2.24 s)` | `128K/256K` 프리필 `-0.8~1.5 s` + RDMA 지터 감소 | 매우 낮음 (0-bit 100% 동일) |
+| **OPT-2** | **P1** | `OPEN` | 초장문 `O(L²)` 인덱서 `aux_index_rows_h32_d128` 커널 최적화 | `64K 0.86s` → `128K 3.12s` → **`256K 12.20s (8.5%, 3위)`** → `524K ~49s` | `256K` `-2~5 s`, `524K` `-10~20 s` | 중간 (HIP 커널, `index_scores_fp32_bound` 검증 필수) |
+| **OPT-3** | **P2** | `OPEN` | 초장문 인덱싱 후단 `aux_gather_tiles` + `aux_topk_i64` 개선 | `256K` 합계 `3.23 s` (`gather 1.65s` + `topk 1.58s`) | `256K` `-0.5~1.2 s` | 중간 (0-bit 동치 검증) |
+| **OPT-4** | **P2** | `OPEN` | 간헐적 `>20 ms` 커널 아웃라이어 & 디코드 `>1 ms` RDMA 스파이크 원인 규명 | `256K` `>20ms` 6건(`444 ms`), `W1/W2` 디코드 `>1ms` RDMA `20~21건 (42~55 ms)` | 꼬리 지연(p99) 안정화 + 잠재 스톨 제거 | 낮음 (진단 먼저) |
+| **OPT-5** | **P3** | `OPEN` | 잔존 Triton 소형 커널 네이티브 HIP 전환 (`_hc_partial`, `_engram_gate`, `_hc_post`, `_hc_finish_s`, `_bias`) | 전체 `1.4~1.9%` (`256K` 합계 `2.05 s`, 디코드 `~0.6 ms/rnd`) | 프리필 `-0.3~0.6 s @ 256K`, 디코드 `-0.2~0.3 ms/rnd` | 낮음~중간 (0-bit 동치) |
+| **OPT-6** | **P3** | `OPEN` | Engram 2-gram / 3-gram 헤드 인터리브 샤딩 (근본 균형화) | `rank 0` 2-gram 8개 vs `rank 1` 3-gram 8개 구조적 편중 | OPT-1 후에도 편차 잔존 시 근본 해소 | 높음 (가중치/피어 로더 구조 변경) |
+| **OPT-7** | **P3** | `OPEN` | 유지보수 정리: 프록시/릴레이 RST 보호 코드 중복 & `prefill_rate` 완료 메트릭 정밀화 | `strixfold_https_proxy.py` ↔ `relay_server.py` ~70줄 중복 | 코드 일관성·대시보드 정확도 개선 | 매우 낮음 |
+
+---
+
+## 상세 이슈 명세
+
+### OPT-1: Engram 양 노드 NVMe 3중 비대칭 해소 (4K 정렬 + 랭크별 비대칭 행 캐시)
+
+- **현상 및 실측 근거**:
+  - 실운용 `pi agent` 세션(`20261219T150209Z`, `53.5M` lookups): `rank 0` 캐시 히트 **`77.5%`** (`disk_rows 17.9%`, `9.56M`) vs `rank 1` 캐시 히트 **`64.8%`** (`disk_rows 29.6%`, `15.83M` — **`1.65×`**)
+  - 실운용 `pi agent` 세션(`20261219T163808Z`, `7.54M` lookups): `rank 0` **`64.6%`** (`disk_rows 27.5%`) vs `rank 1` **`49.9%`** (`disk_rows 41.8%` — **`1.52×`**)
+  - Stage 1 콜드 벤치(`20261219T171811Z`, `17.95M` lookups): `rank 0` **`73.6%`** (`4.46M IOs / 17.4 GiB`, `4.40 ms/IO`) vs `rank 1` **`18.7%`** (`14.23M IOs / 59.1 GiB`, `2.67 ms/IO` — **`3.19×` IOs / `1.93×` 총 I/O 대기**)
+  - Stage 2 `rocprofv3` (`W6 256K`): `tf_ds_coll_collect` 전체 `6.42 s` 중 **`1,006건 (2,654.5 ms, 41.3%)`**이 `>1 ms` 스파이크이며, **`L1/L14` `engramHalves` 교환 `500회` 중 `498회`**가 `>1 ms` 스파이크(`2.24 s`)를 유발.
+- **근본 원인 (3중 비대칭)**:
+  1. [zig/src/families/dsv41/engram.zig](../zig/src/families/dsv41/engram.zig): `cols 0..7` = 2-gram 헤드 8개(`rank 0`), `cols 8..15` = 3-gram 헤드 8개(`rank 1`)로 카디널리티가 큰 3-gram이 전부 `rank 1`에 집중됨.
+  2. `node1` `/home/ubuntu/models/tf-port/fitq-1214/engram/engram_fitq.json`: `model.fitq` 내부 비정렬 오프셋(`base_w = 7,633,998,016` → `% 4096 = 192`, `134,113,577,088` → `% 4096 = 128`)을 직접 읽어 `O_DIRECT` 읽기의 `6.25%`가 8 KiB(2페이지)를 읽음 (`4.25 KiB/IO` vs `node0`의 `4.00 KiB/IO`).
+  3. 양 노드 NVMe 모델 차이: `node0` `KLEVV CRAS C730 2TB` (`4.33~4.40 ms/IO`, init `~1,100 ms`) vs `node1` `Samsung PM981a 1TB` (`2.67~2.68 ms/IO`, init `~365 ms`).
+- **해결 단계**:
+  1. **OPT-1A (파일 4K 정렬)**: `node1`의 Engram 레이어 1/14 가중치·스케일을 `node0`과 동일하게 4K 정렬된 독립 파일(`layer1_u8.bin`, `layer14_u8.bin`, `base_w=0`)로 추출하거나(디스크 여유 확인 필수 — 현재 `node1 /` 여유 `252 GiB`, 추출 시 `~185 GiB` 필요하므로 공간 여유/배치 사전 검증 필수!) 대안 검토.
+  2. **OPT-1B (비대칭 행 캐시)**: [tools/dsv41-hip/serve_lib.sh](../tools/dsv41-hip/serve_lib.sh)와 [zig/src/families/dsv41/model.zig](../zig/src/families/dsv41/model.zig)에서 랭크별 캐시 예산(`ENGRAM_ROW_CACHE_MIB_R0` / `ENGRAM_ROW_CACHE_MIB_R1`, 예: `rank 0 = 128~256 MiB`, `rank 1 = 512~1024 MiB` — 현재 `NonCmaAvail` `6.6~8.5 GiB` 여유 범위 내에서 안전 클램프 유지)을 지정할 수 있게 확장.
+  3. **OPT-1C (실측 검증)**: 동일 `128K` / `256K` 콜드 프리필 + `pi agent` 워크로드에서 양 노드 `disk_rows`, `avg_rd_ms`, `L1/L14` `coll_collect >1 ms` 스파이크 감소폭을 A/B 실측.
+- **완료 기준**:
+  - 0-bit SHA 패리티 100% 유지, OOM/메모리 리저브 위반 0건.
+  - `rank 1` `disk_rows` 비율 및 `L1/L14` RDMA 스파이크 유의미 감소 실측.
+
+---
+
+### OPT-2: 초장문 `O(L²)` 인덱서 `aux_index_rows_h32_d128` 커널 최적화
+
+- **현상 및 실측 근거**:
+  - `64K` (`64,109t`): `283 calls`, `0.856 s` (`2.6%`)
+  - `128K` (`128,186t`): `931 calls`, `3.124 s` (`4.6%`, `3.65×`)
+  - **`256K` (`256,298t`)**: `3,338 calls`, **`12.196 s` (`8.5%`, 전체 3위 커널 — `sparse_attn 9.85s` 및 `fp8_gemm 9.93s` 추월!)** (`3.90×`, 순수 `O(L²)`)
+  - `524K` 외삽: **`~49 s` (`~15%`)**
+- **대상 파일**:
+  - [zig/kernels/hip/dsv41/aux_index.hip](../zig/kernels/hip/dsv41/aux_index.hip#L403) (`tf_ds_aux_index_rows_h32_d128`)
+  - [zig/src/families/dsv41/tri_index.zig](../zig/src/families/dsv41/tri_index.zig)
+- **조사 및 최적화 방향**:
+  1. `llvm-readelf --notes` 및 `llvm-objdump`로 `tf_ds_aux_index_rows_h32_d128`의 VGPR/SGPR/LDS/Occupancy/Scratch/`vmcnt` 정적 감사.
+  2. 현재 `RT=8` (8 rows/WG) 대비 `RT=16` 확장 또는 `NT=64` 타일링 재설계로 **FP4 key 디코드(`stage_quarter`)의 행당 재사용률 2배 향상** 가능성 검토 (LDS 32 KiB / VGPR 점유율 트레이드오프 측정).
+  3. 인과 마스킹(causal tail) 영역 및 `score_key` / `tmax` 출력 경로의 불필요한 스칼라 연산·글로벌 메모리 대역폭(NT store, vectorized store) 점검.
+- **완료 기준**:
+  - `run_gpu_tests.sh` 통과, `index_scores_fp32_bound` + 0-bit SHA 100% 일치.
+  - `128K` / `256K` `aux_index_rows_h32_d128` 커널 단독 및 E2E 프리필 시간 단축 실측.
+
+---
+
+### OPT-3: 초장문 인덱싱 후단 `aux_gather_tiles` + `aux_topk_i64` 개선
+
+- **현상 및 실측 근거**:
+  - `128K`: `aux_gather_tiles` `0.553 s` (`633회`) + `aux_topk_i64` `0.601 s` (`1,568회`) = `1.154 s`
+  - `256K`: `aux_gather_tiles` **`1.652 s`** (`2,997회`, `p50 505 µs`) + `aux_topk_i64` **`1.579 s`** (`6,368회`, `p50 150 µs`) = **`3.231 s` (`2.25%`)**
+- **조사 방향**:
+  - `256K`에서 `aux_topk_i64`가 `6,368회`나 작은 그리드로 반복 런치되는 이유(청크·타일 분할 구조)와 `gather_tiles`의 타일 크기/병합 최적화 여지 점검.
+- **완료 기준**: 0-bit 동치 유지, `256K` `gather_tiles + topk_i64` 합계 시간 단축.
+
+---
+
+### OPT-4: 간헐적 `>20 ms` 커널 아웃라이어 & 디코드 `>1 ms` RDMA 스파이크 원인 규명
+
+- **현상 및 실측 근거**:
+  - `W6 (256K)`: 평소 `1~6 ms`인 커널이 간헐적으로 `30~156 ms`로 급증한 건이 **6건 (합계 `443.9 ms`)**:
+    - `t=67.06s` `aux_sparse_attn` `79.6 ms`, `t=67.63s` `fitq_down_pre` `71.8 ms`, `t=102.06s` `aux_index_rows` `30.2 ms`, `t=109.00s` `fitq_gateup_pre` `156.0 ms`, `t=109.68s` `aux_hc_mix_pf` `85.4 ms`, `t=144.22s` `coll_collect` `20.9 ms`
+  - `W1/W2` 디코드: `coll_collect` 중앙값은 `40~55 µs`이나 `>1 ms` 스파이크가 `20~21건 (42~55 ms)` 발생 (`max 3.5~4.3 ms`).
+- **검증할 가설**:
+  1. `rocprofv3` 내부 트레이스 버퍼 플러시/디스크 기록 시점과 겹친 측정 아티팩트인지 (`rocprofv3` 없는 상태에서 호스트 라운드/청크 타이밍으로 재현 여부 대조).
+  2. `120W` STAPM 전력 제한 / GPU 클럭 드롭 / KFD 선점 또는 USB4 RDMA `RTO`(8 ms) 재전송과 일치하는지 (`dmesg`, RDMA `counters`, `strixfold-thermald` 로그 대조).
+- **완료 기준**: 실제 런타임 병목인지 프로파일러 아티팩트인지 명확히 판별하고, 런타임 원인일 경우 완화 패치 적용.
+
+---
+
+### OPT-5: 잔존 Triton 소형 커널 네이티브 HIP 전환 (`1.4~1.9%`)
+
+- **현상 및 실측 근거** (`W6 256K` 프리필 / `W1·W2` 디코드):
+  - 프리필 (`2.05 s`, `1.43%`): `_hc_partial` (`906.5 ms`, `0.63%`), `_engram_gate` (`542.9 ms`, `0.38%`), `_hc_post` (`358.5 ms`, `0.25%`), `_kv_norm_rope` (`80.5 ms`), `_topk_finish` (`68.1 ms`), `_embed_init` (`47.9 ms`).
+  - 디코드 (`1.61~1.89%`): `_hc_finish_s` (`0.43~0.61%`), `_bias` (`0.52~0.55%`), `_topk_sel` (`0.20~0.29%`), `_kv_norm_rope` (`0.13~0.19%`).
+- **방향**: OPT-1~OPT-4 완료 후 잔여 여유 최적화로 `_hc_partial` + `_hc_post` + `_engram_gate` 순으로 0-bit 네이티브 HIP 전환 검토.
+
+---
+
+### OPT-6: Engram 2-gram / 3-gram 헤드 인터리브 샤딩 (중기 아키텍처 검토)
+
+- **배경**: OPT-1(4K 정렬 + 비대칭 행 캐시)로 대부분의 편차를 완화할 수 있으나, 3-gram 자체가 2-gram보다 본질적으로 카디널리티가 수십 배 크므로 근본 균형은 각 랭크에 `2-gram 4개 + 3-gram 4개`를 교차 배치하는 것입니다.
+- **조건**: `engramPeerLoad` / 투영 가중치 열 순서 동기화가 필요해 변경 범위가 크므로, **OPT-1 실측 결과를 보고 잔여 병목이 여전히 크면** 별도 설계·착수.
+
+---
+
+### OPT-7: 유지보수·관측성 정리
+
+1. [tools/dsv41-hip/strixfold_https_proxy.py](../tools/dsv41-hip/strixfold_https_proxy.py#L87-L155) ↔ [relay/relay_server.py](../relay/relay_server.py#L322-L390)의 `_GracefulResetProtocol` / `graceful_early_close` (~70줄 중복) 관리 전략 정리.
+2. [zig/src/core/lane_host.zig](../zig/src/core/lane_host.zig#L642-L646): 새치기로 잠시 멈춘 긴 프롬프트 완료 시 `h.prefill_rate`가 대기 시간까지 포함해 순간 낮게 표시되는 부분을 순수 연산 시간 기준으로 보정할지 검토.

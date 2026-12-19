@@ -1693,4 +1693,21 @@ Tier 1(Phase 9A)·Tier 2(Phase 9B) 완료 이후, `docs/analysis/audit_compariso
 
 - **140W 연속 291K 토큰 프리필 온도/팬 안정성**: `node0` `Tmax 67.0°C / 2,824 RPM`, `node1` `Tmax 83.0°C / 3,461 RPM`, 쓰로틀링 `0`회; 테스트 종료 직후 `120W 정숙 (BIOS_AUTO)` 자동 원복 확인.
 
+---
+
+## 42. Post-Phase 9D (`5ecbb9c08c0a`) 256K 초장문 · 인터럽트 `FILL_CUT_IN` · `rocprofv3` 재계측 및 신규 이슈 등록
+
+> **측정 조건**: `120W` 정숙 (`thermal=off`), `wide --unbound`, `CUT_IN=ON(8192t/1000ms)`, `BODY=128MiB`, `40G+40G` RDMA.
+> Stage 1 라이브 벤치(`run 20261219T171811Z`, `L2_PREFETCH=1`) 및 Stage 2 `rocprofv3 --kernel-trace` (`run prof5ecbb9c08_20261219T173903Z`, `L2_PREFETCH=0`, `590,290` dispatches)를 통해 Phase 9D 효과를 재확인하고 신규 병목 7건을 [POST-9D-OPTIMIZATION-ISSUES.md](POST-9D-OPTIMIZATION-ISSUES.md)에 이슈로 등록했습니다.
+
+- **라이브 실측 요약 (`120W`, `L2_PREFETCH=1`)**:
+  - 디코드: `single_code` `74.13 tok/s`, `single_prose` `58.37 tok/s`, `par4` **`93.44 agg` / `114.47 sum tok/s`**
+  - 초장문 콜드 프리필: `71.6K` `1,934.3 tok/s` (`37.0s`) → `143.2K` `1,854.3 tok/s` (`77.2s`, `-4.1%`) → `286.5K` `1,748.8 tok/s` (`163.9s`, `-9.6%`)
+  - 인터럽트 `FILL_CUT_IN` (`53.7K` 콜드 기준): 단독 `28.05s` (`0` pause) vs 짧은 요청 1개 새치기(짧은 요청 `1.39s` 응답, 긴 요청 `28.35s` = `+1.1%`), 3개 버스트(`1.51/2.74/3.97s` 응답, 긴 요청 `28.87s` = `+2.9%`), `17.9K` 초과 요청(오작동 멈춤 `0`건, `28.12s`), `rocprofv3` GPU Busy `98.8%`
+- **신규 발굴 핵심 병목 → [POST-9D-OPTIMIZATION-ISSUES.md](POST-9D-OPTIMIZATION-ISSUES.md) 추적**:
+  1. **OPT-1 (P0)**: Engram 양 노드 NVMe 3중 비대칭 (`rank 0` 2-gram 8개 vs `rank 1` 3-gram 8개 → `rank 1` 디스크 미스 `1.5~3.2×`, `node1` `model.fitq` 4K 비정렬 `4.25 KiB/IO`, `256K` `L1/L14` RDMA 스파이크 `498/500`, `2.24 s`)
+  2. **OPT-2 (P1)**: 초장문 `O(L²)` 인덱서 `aux_index_rows_h32_d128` (`64K 0.86s` → `128K 3.12s` → **`256K 12.20s`, `8.5%`, 전체 3위 커널** → `524K ~49s`)
+  3. **OPT-3~7 (P2/P3)**: `aux_gather_tiles` + `aux_topk_i64` (`3.23s @ 256K`), `>20 ms` 커널 아웃라이어 및 디코드 `>1 ms` RDMA 스파이크 규명, 잔존 Triton (`1.4~1.9%`), Engram 헤드 인터리브 샤딩 검토, 프록시/릴레이 중복 정리.
+
+
 
