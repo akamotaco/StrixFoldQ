@@ -897,8 +897,8 @@ cmd_start() {
   fi
   ok "메모리 여유 충분 (OOM 안전)"
 
-  # 4. 설정 파일 node0 동기화 및 HTTPS 프록시 기동 보장 (프록시 이미지 가드 max_pixels / max_tokens 동시 반영)
-  ssh "$NODE0_SSH" "mkdir -p ~/tfp/run/conf ~/.config/strixfold && printf '%s\n' '${max_image_pixels}' > ~/.config/strixfold/image_max_pixels && printf '%s\n' '${max_image_tokens}' > ~/.config/strixfold/image_max_tokens"
+  # 4. 설정 파일 node0 동기화 및 HTTPS 프록시 기동 보장
+  ssh "$NODE0_SSH" "mkdir -p ~/tfp/run/conf"
   scp -q "$conf" "${NODE0_SSH}:~/tfp/run/conf/$(basename "$conf")"
   ensure_https_proxy
   ok "node0 HTTPS 프록시 대기 완료 (${HTTPS_BASE})"

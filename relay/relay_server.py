@@ -68,13 +68,6 @@ from protocol import (
     ws_read_message,
     ws_send,
 )
-from image_guard import (
-    DEFAULT_MAX_IMAGES,
-    DEFAULT_MAX_IMAGE_DIM,
-    DEFAULT_MAX_IMAGE_PIXELS,
-    DEFAULT_MAX_IMAGE_TOKENS,
-    ImageGuard,
-)
 
 HERE = Path(__file__).resolve().parent
 CHAT_HTML_PATH = HERE / "chat.html"
@@ -124,10 +117,6 @@ class RelayConfig:
     trust_proxy: bool = False
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES
     enable_chat_ui: bool = True
-    image_max_count: int = DEFAULT_MAX_IMAGES
-    image_max_pixels: int = DEFAULT_MAX_IMAGE_PIXELS
-    image_max_tokens: int = DEFAULT_MAX_IMAGE_TOKENS
-    image_max_dim: int = DEFAULT_MAX_IMAGE_DIM
 
     @property
     def mode(self) -> str:
@@ -163,10 +152,6 @@ class RelayConfig:
             trust_proxy=os.environ.get("TRUST_PROXY", "0").strip() in ("1", "true", "yes"),
             max_body_bytes=int(max_body_mb * 1024 * 1024),
             enable_chat_ui=os.environ.get("ENABLE_CHAT_UI", "1").strip() not in ("0", "false", "no"),
-            image_max_count=int(os.environ.get("IMAGE_MAX_COUNT", str(DEFAULT_MAX_IMAGES))),
-            image_max_pixels=int(os.environ.get("IMAGE_MAX_PIXELS", str(DEFAULT_MAX_IMAGE_PIXELS))),
-            image_max_tokens=int(os.environ.get("IMAGE_MAX_TOKENS", str(DEFAULT_MAX_IMAGE_TOKENS))),
-            image_max_dim=int(os.environ.get("IMAGE_MAX_DIM", str(DEFAULT_MAX_IMAGE_DIM))),
         )
 
 
@@ -349,12 +334,6 @@ class RelayServer:
         self.tls_mgr: TlsContextManager | None = None
         self._direct_health_cache: tuple[float, bool] = (0.0, False)
         self._chat_html: bytes = self._load_chat_html()
-        self.image_guard = ImageGuard(
-            max_images=cfg.image_max_count,
-            max_pixels=cfg.image_max_pixels,
-            max_tokens=cfg.image_max_tokens,
-            max_dim=cfg.image_max_dim,
-        )
 
         if self.cfg.mode == "direct":
             parts = urlsplit(self.cfg.upstream_url)
@@ -558,35 +537,6 @@ class RelayServer:
                 out.append(("x-api-key", self.cfg.upstream_api_key))
         return out
 
-    async def _maybe_guard_request_body(
-        self,
-        method: str,
-        target_path: str,
-        hdr_map: dict[str, str],
-        reader: asyncio.StreamReader,
-    ) -> bytes | None:
-        """Buffer and apply OpenAI/Anthropic ImageGuard on JSON chat/messages endpoints when enabled."""
-        path_only = target_path.split("?", 1)[0]
-        if not self.image_guard.should_inspect(method, path_only, hdr_map.get("content-type", "")):
-            return None
-        te = hdr_map.get("transfer-encoding", "").lower()
-        has_body = ("chunked" in te) or ("content-length" in hdr_map)
-        if not has_body:
-            return None
-        buf = bytearray()
-        async for chunk in iter_http_body(reader, hdr_map, max_bytes=self.cfg.max_body_bytes):
-            buf.extend(chunk)
-        raw_body = bytes(buf)
-        gres = await asyncio.to_thread(self.image_guard.process_json_body, raw_body)
-        if gres.modified:
-            log.info(
-                "image-guard (%s %s): resized=%d pruned=%d kept=%d/%d pixels=%d/%d tokens=%d/%d",
-                method, path_only, gres.resized_images, gres.pruned_images,
-                gres.kept_images, gres.total_images, gres.kept_pixels, self.image_guard.max_pixels,
-                gres.kept_tokens, self.image_guard.max_tokens,
-            )
-        return gres.body
-
     async def _forward_direct(
         self,
         method: str,
@@ -603,20 +553,7 @@ class RelayServer:
         te = hdr_map.get("transfer-encoding", "").lower()
         use_chunked_req = "chunked" in te
         has_fixed_req = (not use_chunked_req) and (cl is not None)
-
-        guarded_body: bytes | None = None
-        try:
-            guarded_body = await self._maybe_guard_request_body(method, target_path, hdr_map, reader)
-        except BodyTooLargeError:
-            lim_mib = max(1, self.cfg.max_body_bytes // (1024 * 1024))
-            await self._send_json(writer, 413, {"error": {"message": f"요청 크기가 최대 한도({lim_mib} MiB)를 초과했습니다."}}, cors=cors)
-            await _graceful_early_close(reader, writer)
-            return
-
-        if guarded_body is not None:
-            fwd_headers = [(k, v) for k, v in fwd_headers if k.lower() not in ("content-length", "transfer-encoding")]
-            fwd_headers.append(("Content-Length", str(len(guarded_body))))
-        elif has_fixed_req:
+        if has_fixed_req:
             fwd_headers.append(("Content-Length", cl))
         elif use_chunked_req:
             fwd_headers.append(("Transfer-Encoding", "chunked"))
@@ -634,11 +571,11 @@ class RelayServer:
                 {"error": {"message": "현재 집 AI 서버가 꺼져 있거나 응답하지 않습니다. 잠시 후 다시 시도해 주세요.", "type": "upstream_unavailable"}},
                 cors=cors,
             )
-            if (has_fixed_req or use_chunked_req) and guarded_body is None:
+            if has_fixed_req or use_chunked_req:
                 await _graceful_early_close(reader, writer)
             return
 
-        body_complete = (not (has_fixed_req or use_chunked_req)) or (guarded_body is not None)
+        body_complete = not (has_fixed_req or use_chunked_req)
         resp_head_task: asyncio.Task | None = None
         body_task: asyncio.Task | None = None
         try:
@@ -652,39 +589,7 @@ class RelayServer:
 
             resp_head_task = asyncio.create_task(read_http_head(up_r))
 
-            if guarded_body is not None:
-                async def _send_guarded_req_body() -> None:
-                    view = memoryview(guarded_body)
-                    for off in range(0, len(view), 256 * 1024):
-                        if up_w.is_closing():
-                            raise BrokenPipeError("Upstream closed during body")
-                        up_w.write(view[off : off + 256 * 1024])
-                        await up_w.drain()
-
-                body_task = asyncio.create_task(_send_guarded_req_body())
-                done, _ = await asyncio.wait({body_task, resp_head_task}, return_when=asyncio.FIRST_COMPLETED)
-                if resp_head_task in done:
-                    if not body_task.done():
-                        body_task.cancel()
-                        try:
-                            await body_task
-                        except (asyncio.CancelledError, ConnectionResetError, BrokenPipeError, EOFError):
-                            pass
-                    head = resp_head_task.result()
-                else:
-                    b_exc = body_task.exception()
-                    if b_exc is None:
-                        head = await asyncio.wait_for(resp_head_task, timeout=UPSTREAM_TIMEOUT_S)
-                    elif isinstance(b_exc, (ConnectionResetError, BrokenPipeError)):
-                        head = await asyncio.wait_for(resp_head_task, timeout=10.0)
-                    else:
-                        resp_head_task.cancel()
-                        try:
-                            await resp_head_task
-                        except BaseException:
-                            pass
-                        raise b_exc
-            elif has_fixed_req or use_chunked_req:
+            if has_fixed_req or use_chunked_req:
                 async def _stream_req_body() -> None:
                     async for chunk in iter_http_body(reader, hdr_map, max_bytes=self.cfg.max_body_bytes):
                         if up_w.is_closing():
@@ -811,19 +716,6 @@ class RelayServer:
             return
 
         fwd_headers = self._prepare_forward_headers(raw_headers, target_path=target_path)
-        guarded_body: bytes | None = None
-        try:
-            guarded_body = await self._maybe_guard_request_body(method, target_path, hdr_map, reader)
-        except BodyTooLargeError:
-            lim_mib = max(1, self.cfg.max_body_bytes // (1024 * 1024))
-            await self._send_json(writer, 413, {"error": {"message": f"요청 크기가 최대 한도({lim_mib} MiB)를 초과했습니다."}}, cors=cors)
-            await _graceful_early_close(reader, writer)
-            return
-
-        if guarded_body is not None:
-            fwd_headers = [(k, v) for k, v in fwd_headers if k.lower() not in ("content-length", "transfer-encoding")]
-            fwd_headers.append(("Content-Length", str(len(guarded_body))))
-
         sid, queue = session.alloc_stream()
         sent_headers = False
         client_aborted = False
@@ -832,14 +724,10 @@ class RelayServer:
             meta = json.dumps({"method": method, "path": target_path, "headers": fwd_headers}).encode("utf-8")
             await session.send_msg(MSG_REQ_START, sid, meta)
 
-            if guarded_body is not None:
-                for off in range(0, len(guarded_body), STREAM_CHUNK_SIZE):
-                    await session.send_msg(MSG_REQ_BODY, sid, guarded_body[off : off + STREAM_CHUNK_SIZE])
-            else:
-                has_body = ("chunked" in hdr_map.get("transfer-encoding", "").lower()) or ("content-length" in hdr_map)
-                if has_body:
-                    async for chunk in iter_http_body(reader, hdr_map, max_bytes=self.cfg.max_body_bytes):
-                        await session.send_msg(MSG_REQ_BODY, sid, chunk)
+            has_body = ("chunked" in hdr_map.get("transfer-encoding", "").lower()) or ("content-length" in hdr_map)
+            if has_body:
+                async for chunk in iter_http_body(reader, hdr_map, max_bytes=self.cfg.max_body_bytes):
+                    await session.send_msg(MSG_REQ_BODY, sid, chunk)
             await session.send_msg(MSG_REQ_END, sid)
 
             while True:
