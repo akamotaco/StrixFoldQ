@@ -11,7 +11,7 @@
 | ID | 우선순위 | 상태 | 제목 | 현재 실측 병목 | 예상 개선 여지 | 위험도 / 0-bit 영향 |
 |---|---|---|---|---|---|---|
 | **OPT-1** | **P0** | **`DONE` (`ad5ed6de2`)** | Engram 양 노드 NVMe 3중 비대칭 해소 (4K 정렬 + 비대칭 행 캐시) | `rank 1` 디스크 미스 `1.5~3.2×`, `node1` `4.25 KiB/IO` | `node1` `4.00 KiB/IO`·`avg_rd_ms -11%`(`2.68→2.38 ms`), I/O 편차 `2.04×→1.34×`, `143K` `-0.75s` | 0-bit SHA 100% 일치 (`7188a571ba5c`, `e0d3b5a616e7`) |
-| **OPT-2** | **P1** | `OPEN` | 초장문 `O(L²)` 인덱서 `aux_index_rows_h32_d128` 커널 최적화 | `64K 0.86s` → `128K 3.12s` → **`256K 12.20s (8.5%, 3위)`** → `524K ~49s` | `256K` `-2~5 s`, `524K` `-10~20 s` | 중간 (HIP 커널, `index_scores_fp32_bound` 검증 필수) |
+| **OPT-2** | **P1** | **`DONE` (`0d8988002`)** | 초장문 `O(L²)` 인덱서 `aux_index_rows_h32_d128` 커널 최적화 | `256K 12.20s (8.5%, 3위)`, `VGPR=247 (5w/SIMD)`, RFO+MALL 스래시, 대형 행 테일 웨이브 | 단독 `1.09~1.30×` (`42.8~45.0 TFLOP/s`, 실리콘 피크 `52.65 TFLOP/s`의 `81~85%`), E2E `280K 1,780.3 tok/s` (`286.7K` 환산 `-1.98s`, `524K` 외삽 `-6~6.5s`) | 0-bit SHA 100% 일치 (`e0d3b5a616e7`, `7188a571ba5c`, `207398c96af1`), 19/19 구/신 0-bit 동치 |
 | **OPT-3** | **P2** | `OPEN` | 초장문 인덱싱 후단 `aux_gather_tiles` + `aux_topk_i64` 개선 | `256K` 합계 `3.23 s` (`gather 1.65s` + `topk 1.58s`) | `256K` `-0.5~1.2 s` | 중간 (0-bit 동치 검증) |
 | **OPT-4** | **P2** | `OPEN` | 간헐적 `>20 ms` 커널 아웃라이어 & 디코드 `>1 ms` RDMA 스파이크 원인 규명 | `256K` `>20ms` 6건(`444 ms`), `W1/W2` 디코드 `>1ms` RDMA `20~21건 (42~55 ms)` | 꼬리 지연(p99) 안정화 + 잠재 스톨 제거 | 낮음 (진단 먼저) |
 | **OPT-5** | **P3** | `OPEN` | 잔존 Triton 소형 커널 네이티브 HIP 전환 (`_hc_partial`, `_engram_gate`, `_hc_post`, `_hc_finish_s`, `_bias`) | 전체 `1.4~1.9%` (`256K` 합계 `2.05 s`, 디코드 `~0.6 ms/rnd`) | 프리필 `-0.3~0.6 s @ 256K`, 디코드 `-0.2~0.3 ms/rnd` | 낮음~중간 (0-bit 동치) |
@@ -45,23 +45,24 @@
 
 ---
 
-### OPT-2: 초장문 `O(L²)` 인덱서 `aux_index_rows_h32_d128` 커널 최적화
+### OPT-2: 초장문 `O(L²)` 인덱서 `aux_index_rows_h32_d128` 커널 최적화 — **`DONE` (`0d8988002`)**
 
 - **현상 및 실측 근거**:
   - `64K` (`64,109t`): `283 calls`, `0.856 s` (`2.6%`)
   - `128K` (`128,186t`): `931 calls`, `3.124 s` (`4.6%`, `3.65×`)
   - **`256K` (`256,298t`)**: `3,338 calls`, **`12.196 s` (`8.5%`, 전체 3위 커널 — `sparse_attn 9.85s` 및 `fp8_gemm 9.93s` 추월!)** (`3.90×`, 순수 `O(L²)`)
-  - `524K` 외삽: **`~49 s` (`~15%`)**
-- **대상 파일**:
-  - [zig/kernels/hip/dsv41/aux_index.hip](../zig/kernels/hip/dsv41/aux_index.hip#L403) (`tf_ds_aux_index_rows_h32_d128`)
-  - [zig/src/families/dsv41/tri_index.zig](../zig/src/families/dsv41/tri_index.zig)
-- **조사 및 최적화 방향**:
-  1. `llvm-readelf --notes` 및 `llvm-objdump`로 `tf_ds_aux_index_rows_h32_d128`의 VGPR/SGPR/LDS/Occupancy/Scratch/`vmcnt` 정적 감사.
-  2. 현재 `RT=8` (8 rows/WG) 대비 `RT=16` 확장 또는 `NT=64` 타일링 재설계로 **FP4 key 디코드(`stage_quarter`)의 행당 재사용률 2배 향상** 가능성 검토 (LDS 32 KiB / VGPR 점유율 트레이드오프 측정).
-  3. 인과 마스킹(causal tail) 영역 및 `score_key` / `tmax` 출력 경로의 불필요한 스칼라 연산·글로벌 메모리 대역폭(NT store, vectorized store) 점검.
-- **완료 기준**:
-  - `run_gpu_tests.sh` 통과, `index_scores_fp32_bound` + 0-bit SHA 100% 일치.
-  - `128K` / `256K` `aux_index_rows_h32_d128` 커널 단독 및 E2E 프리필 시간 단축 실측.
+  - `524K` 외삽: **`~49~51 s` (`~15%`)**
+- **실리콘 루프라인 및 ISA 진단 (`gfx1151`, `120W` PPT)**:
+  - 순수 BF16→FP32 WMMA 실리콘 하한 실측: **`52.65 TFLOP/s`** (`139×120,000` = `136.64 GFLOPs` 기준 **`2,595.2 µs`**; `40 CU × 512 FLOPs/clk × 2.57 GHz`). 기존 `aux_index_rows_h32_d128`은 `VGPR=247` (`5 waves/SIMD = 2 WGs/WGP`), `3,127 insns`, 캐시드 `a.out` RFO(`~133 MiB` `ch.keys`가 32 MiB MALL 스래시), `fmaxf` 이중 `v_max_f32`, `ds_bpermute` 리덕션, 대형 행(`1024×16384` `grid=(128,1)` `eff60=71.1%`) 테일 웨이브로 인해 `~35~38 TFLOP/s` (`~70%` 효율)에 머물러 있었음.
+  - `RT=16 (block=512)`·프리-디퀀트 BF16 K·`J2` 4-누산기·`sched_barrier` 더블버퍼링 등 8차 어블레이션을 거쳐, **`RT=8` 6-wave 점유율 + 경량 LUT 디코드 + NT store + 와이드 그리드**가 전 입력 형태에서 무회귀 최적임이 실증됨.
+- **적용 내역 (`0d8988002`)**:
+  1. [aux_index.hip](../zig/kernels/hip/dsv41/aux_index.hip): `fp4x4_e8`(14 insns)을 스케일당 1회 생성하는 8-엔트리 바이트 LUT **`fp4x4_lut`(7 insns, 2× 감소, 4,016 조합 전수 0-bit 증명)** + 4-VGPR 스트리밍 LDS 저장 + `#pragma nounroll` 극단 스케일 폴백으로 교체 (`VGPR 247 → 217~220`, `5 → 6 waves/SIMD = 2 → 3 WGs/WGP`, `0 scratch`, `0 flat`, 명령어 수 `3,127 → 1,727 insns (-44.8%)`).
+  2. `a.out` 쓰기에 `__builtin_nontemporal_store` 적용(`ch.keys` RFO 및 MALL 축출 제거, `~2 MiB` `tmax`는 캐시 유지), `__shfl_xor(16)` → 1사이클 무-LDS `__builtin_amdgcn_permlanex16`, `fmaxf(x,0)` → 단일 `v_max_f32 %0, 0, %1` 적용 (`index_rows`, `index_rows_pooled`, `index_dec` 일괄 반영).
+  3. [registry.json](../zig/kernels/hip/dsv41/registry.json), [tri_aux.zig](../zig/src/families/dsv41/tri_aux.zig), [tri_index.zig](../zig/src/families/dsv41/tri_index.zig), [hip_load.zig](../zig/src/families/dsv41/hip_load.zig): 핫 프리필 경로(`flags == 3`, keys+tmax) 전용 **`aux.index_rows_kt`**(`217 VGPR`) 추가(구 킷 폴백 유지) 및 `indexGrid` 와이드 웨이브 분할(`240 → 최대 512 WGs`, 단 `nt/splits ≥ 32` 유지) 적용.
+- **검증 및 A/B 실측 결과 (`run 20261220T034202Z`, `120W`, `L2_PREFETCH=1`)**:
+  - **정합성**: 호스트 단위 테스트·`lint`/`isa-lint`·`run_gpu_tests.sh` 3/3 통과, 구/신 `.hsaco` 4개 커널 19건(극단 스케일 `0,1,2,252,253,254` 포함) **0-bit 완전 일치**, 라이브 SHA **`e0d3b5a616e7`**(`first_light`)·**`7188a571ba5c`**(`single_code_160`, `74.42 tok/s`)·**`207398c96af1`**(장문 3종) 전수 일치.
+  - **커널 단독 벤치마크**: `1024×16384` `3,972 → 3,058 µs` (**`1.30×`**, `45.0 TFLOP/s`, 실리콘 피크의 `85.5%`), `2048×8192` `3,235 → 2,826 µs` (**`1.14×`**), `512×32768` `3,722 → 3,280 µs` (**`1.14×`**), `256×65536` `3,729 → 3,257 µs` (**`1.14×`**), `139×120000` `3,574 → 3,194 µs` (**`1.12×`**, `42.8 TFLOP/s`, 실리콘 피크의 `81.2%`), `37×4099` `47.9 → 46.2 µs` (**`1.04×`**, 소형 무회귀).
+  - **라이브 E2E 콜드 프리필**: `69.9K` `36.071s` (`1,939.2 tok/s`, vs OPT-1 `1,933.3`), `139.9K` `74.599s` (`1,875.5 tok/s`, vs OPT-1 `1,874.1`), **`279.9K` `157.211s` (`1,780.3 tok/s`, vs OPT-1 `286.7K 1,753.4 tok/s`, `+26.9 tok/s` / `+1.53%`, 동일 `286.7K` 환산 `-1.98 s`로 `O(L²)` 예측치 `-1.98 s`와 일치; `524K` 외삽 `-6.0~6.5 s`)**.
 
 ---
 
