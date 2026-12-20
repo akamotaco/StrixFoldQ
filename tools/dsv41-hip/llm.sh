@@ -31,9 +31,10 @@ DEFAULT_CUT_IN_TOKENS="8192"
 DEFAULT_CUT_IN_SLICE_MS="1000"
 DEFAULT_COLL_PROGRESS_MS="10000"
 DEFAULT_BODY_LIMIT_MIB="128"
-# 비전 메모리 안전 기본값: 반복 턴 이미지 재디코딩 방지(IMAGE_MEMO=4096 ≈ 400 KiB) + 인코더 RAM 예산(1 GiB) + 요청당 이미지 토큰(96K)/픽셀(256M) 상한
+# 비전 메모리·동시성 안전 기본값: 반복 턴 이미지 재디코딩 방지(IMAGE_MEMO=4096 ≈ 400 KiB) + 인코더 RAM 예산(1 GiB) + 이미지 프리필 슬라이스/새치기(FILL_IMAGES=1) + 요청당 이미지 토큰(96K)/픽셀(256M) 상한
 DEFAULT_IMAGE_MEMO="4096"
 DEFAULT_IMAGE_ROWS_BUDGET_MIB="1024"
+DEFAULT_FILL_IMAGES="1"
 DEFAULT_MAX_IMAGE_TOKENS="98304"
 DEFAULT_MAX_IMAGE_PIXELS="268435456"
 # OPT-1: rank 0(2-gram+3-gram, ViT 상주) 256 MiB / rank 1(3-gram+4-gram, ViT 없음) 1536 MiB 비대칭 Engram 행 캐시
@@ -252,6 +253,7 @@ apply_cut_in_to_conf() {
   upsert_conf_key "$conf" "IMAGE_ROWS_BUDGET_MIB" "$DEFAULT_IMAGE_ROWS_BUDGET_MIB"
   if grep -q '^MODALITIES=text_image' "$conf" 2>/dev/null; then
     upsert_conf_key "$conf" "MAX_IMAGE_TOKENS" "$max_image_tokens"
+    upsert_conf_key "$conf" "FILL_IMAGES" "$DEFAULT_FILL_IMAGES"
   fi
   if [ "${max_pixels:-0}" -gt 0 ] 2>/dev/null; then
     upsert_conf_key "$conf" "MAX_IMAGE_PIXELS" "$max_pixels"
@@ -390,12 +392,14 @@ cmd_status() {
           /^THINKING=/         {think=$2}
           /^FILL_SLICE_MS=/        {slice=$2}
           /^FILL_CUT_IN=/          {cutin=$2}
+          /^FILL_IMAGES=/          {fimg=$2}
           /^HTTP_BODY_LIMIT_MIB=/  {bmib=$2}
           /^ENGRAM_ROW_CACHE_MIB=/    {ec=$2}
           /^ENGRAM_ROW_CACHE_MIB_R0=/ {ecr0=$2}
           /^ENGRAM_ROW_CACHE_MIB_R1=/ {ecr1=$2}
           END {
-            ci = (cutin != "" && cutin != "0") ? ("ON(" cutin "t/" (slice?slice:"1000") "ms)") : "OFF"
+            fimg_s = (fimg == "1") ? "+img" : ""
+            ci = (cutin != "" && cutin != "0") ? ("ON(" cutin "t/" (slice?slice:"1000") "ms" fimg_s ")") : ("OFF" fimg_s)
             r0 = (ecr0 != "" ? ecr0 : (ec != "" ? ec : "0"))
             r1 = (ecr1 != "" ? ecr1 : (ec != "" ? ec : "0"))
             ec_s = (r0 == r1) ? (r0 "MiB") : (r0 "/" r1 "MiB")
