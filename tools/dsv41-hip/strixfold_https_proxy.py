@@ -17,8 +17,21 @@ import ssl
 import sys
 from pathlib import Path
 
+_HERE = Path(__file__).resolve().parent
+for _cand in (_HERE, _HERE.parent.parent / "relay"):
+    if (_cand / "protocol.py").is_file() and str(_cand) not in sys.path:
+        sys.path.insert(0, str(_cand))
+        break
+
+from protocol import (  # noqa: E402
+    MAX_HEADER_BYTES,
+    ProtocolError,
+    graceful_early_close,
+    open_upstream_connection as open_upstream,
+    read_http_head,
+)
+
 CHUNK_SIZE = 16384
-MAX_HEADER_BYTES = 128 * 1024
 UPSTREAM_TIMEOUT = 1800.0  # allow long 524K prefill waits
 
 
@@ -55,99 +68,6 @@ async def send_json(writer: asyncio.StreamWriter, status: int, reason: str, payl
     ).encode("ascii") + body
     writer.write(resp)
     await writer.drain()
-
-
-async def read_http_head(reader: asyncio.StreamReader) -> tuple[str, list[tuple[str, str]], dict[str, str]] | None:
-    raw = bytearray()
-    while True:
-        line = await reader.readline()
-        if not line:
-            return None
-        raw.extend(line)
-        if len(raw) > MAX_HEADER_BYTES:
-            raise ValueError("HTTP header too large")
-        if line in (b"\r\n", b"\n"):
-            break
-    lines = raw.decode("iso-8859-1").splitlines()
-    if not lines:
-        return None
-    req_line = lines[0]
-    raw_headers: list[tuple[str, str]] = []
-    hdr_map: dict[str, str] = {}
-    for ln in lines[1:]:
-        if not ln or ":" not in ln:
-            continue
-        k, v = ln.split(":", 1)
-        k_s, v_s = k.strip(), v.strip()
-        raw_headers.append((k_s, v_s))
-        hdr_map[k_s.lower()] = v_s
-    return req_line, raw_headers, hdr_map
-
-
-async def graceful_early_close(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-    """RFC 9112 §9.6: send TCP FIN on our write half and briefly drain unread client request
-    bytes so closing the socket does not emit a TCP RST that wipes our early error response
-    from the client's receive buffer (e.g. Node undici / fetch UND_ERR_SOCKET)."""
-    try:
-        if writer.can_write_eof():
-            writer.write_eof()
-    except Exception:
-        pass
-    deadline = asyncio.get_running_loop().time() + 1.0
-    while True:
-        rem = deadline - asyncio.get_running_loop().time()
-        if rem <= 0:
-            break
-        try:
-            chunk = await asyncio.wait_for(reader.read(65536), timeout=min(0.25, rem))
-            if not chunk:
-                break
-        except Exception:
-            break
-
-
-class _GracefulResetProtocol(asyncio.StreamReaderProtocol):
-    """Preserve already-received (or still kernel-buffered) upstream HTTP error bytes
-    when an early upstream rejection + write-side TCP RST tears down the transport."""
-
-    def __init__(self, stream_reader: asyncio.StreamReader, loop: asyncio.AbstractEventLoop):
-        super().__init__(stream_reader, loop=loop)
-        self._got_data = False
-
-    def data_received(self, data: bytes) -> None:
-        if data:
-            self._got_data = True
-        super().data_received(data)
-
-    def connection_lost(self, exc: BaseException | None) -> None:
-        if isinstance(exc, (ConnectionResetError, BrokenPipeError)):
-            transport = self._transport
-            sock = transport.get_extra_info("socket") if transport is not None else None
-            raw_sock = getattr(sock, "_sock", sock)
-            if raw_sock is not None and hasattr(raw_sock, "recv") and transport.get_extra_info("sslcontext") is None:
-                try:
-                    while True:
-                        chunk = raw_sock.recv(65536)
-                        if not chunk:
-                            break
-                        self._got_data = True
-                        if self._stream_reader is not None:
-                            self._stream_reader.feed_data(chunk)
-                except Exception:
-                    pass
-            if self._got_data:
-                super().connection_lost(None)
-                return
-        super().connection_lost(exc)
-
-
-async def open_upstream(host: str, port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-    loop = asyncio.get_running_loop()
-    reader = asyncio.StreamReader(limit=1024 * 1024, loop=loop)
-    protocol = _GracefulResetProtocol(reader, loop=loop)
-    transport, _ = await loop.create_connection(lambda: protocol, host, port)
-    writer = asyncio.StreamWriter(transport, protocol, reader, loop)
-    return reader, writer
 
 
 async def relay_chunked_body(reader: asyncio.StreamReader, up_writer: asyncio.StreamWriter) -> None:
@@ -395,7 +315,7 @@ class ProxyServer:
 
             if not body_complete:
                 await graceful_early_close(reader, writer)
-        except (ConnectionResetError, BrokenPipeError, asyncio.IncompleteReadError, EOFError):
+        except (ConnectionResetError, BrokenPipeError, asyncio.IncompleteReadError, EOFError, ProtocolError):
             pass
         except asyncio.TimeoutError:
             try:

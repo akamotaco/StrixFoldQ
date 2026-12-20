@@ -9,8 +9,6 @@ const Tri = tri.Tri;
 const u = tri.u;
 const p = aot.ptr;
 
-/// kernels.DECODE_ROWS (TF_DS_DECODE_ROWS unset in the served lane): windows up to this many rows take the row kernels.
-pub const decode_rows = 16;
 /// kernels.ROWMM2_ROWS: rowmm2's own kernel up to this many rows.
 pub const rowmm2_rows = 2;
 /// kernels.ROWMM_RB (TF_DS_ROWMM_RB unset in the served lane): _rowmm2r's rows a program at most.

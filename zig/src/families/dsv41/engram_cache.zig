@@ -436,7 +436,7 @@ pub const EngramCache = struct {
         if (j >= ec.n_layers) return error.NotAnEngramLayer;
         if (ids.len > plan.cap) return error.TooManyRows;
         if (out_w.len < ids.len * t.row_w or out_s.len < ids.len * t.row_s) return error.BadSize;
-        for (ids) |x| if (x < 0 or @as(u64, @intCast(x)) >= t.rows) return error.RowOutOfRange;
+        for (ids) |x| if (x < 0 or !t.hasRow(@intCast(x))) return error.RowOutOfRange;
 
         plan.reset();
         plan.row_w = t.row_w;
@@ -674,8 +674,24 @@ test "rank-sliced 4K-aligned engram table (row_base > 0) is bit-identical to ful
         try std.testing.expectEqualSlices(u8, full_w[u * row_w ..][0..row_w], got_w[k * row_w ..][0..row_w]);
         try std.testing.expectEqualSlices(u8, full_s[u * row_s ..][0..row_s], got_s[k * row_s ..][0..row_s]);
     }
-    // Out-of-range (< row_base) must be refused cleanly.
+    // Out-of-range (< row_base) must be refused cleanly by Pool and EngramCache.prepare.
     try std.testing.expectError(error.ReadFailed, pool.gatherDirect(tab, &.{1499}, got_w[0..row_w], got_s[0..row_s]));
+    var h_slice: engram.Hasher = .{
+        .layers = 1,
+        .ngram = 2,
+        .heads = 2,
+        .mult = @splat(@splat(1)),
+        .map = &.{0},
+        .pad = 0,
+    };
+    h_slice.primes[0][0] = 1500;
+    h_slice.primes[0][1] = 1500;
+    h_slice.offsets[0][0] = 0;
+    h_slice.offsets[0][1] = 1500;
+    const ec = try EngramCache.init(a, io, &.{1}, &tables, &h_slice, 1, 2, 16, 16, .{ .row_cache_bytes = 0, .pin_scales = true });
+    defer ec.deinit();
+    try std.testing.expectError(error.RowOutOfRange, ec.prepare(0, tab, &.{1499}, got_w[0..row_w], got_s[0..row_s], &ec.decode_plans[0]));
+    try std.testing.expectError(error.RowOutOfRange, ec.prepare(0, tab, &.{n_rows}, got_w[0..row_w], got_s[0..row_s], &ec.decode_plans[0]));
 
     // ScalePin on [1500, 3000) matches exact slice bytes.
     var pin = try ScalePin.load(a, tab, row_base, n_rows);

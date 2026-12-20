@@ -31,7 +31,6 @@ pub const Ops = struct {
     block_max: gpu.Function,
     pool_pick: gpu.Function,
     apply_pool: gpu.Function,
-    to_bf16: ?gpu.Function, // loaded on CUDA, never launched by the family
     strided: gpu.Function,
     gather: gpu.Function,
     copy16: gpu.Function,
@@ -69,7 +68,6 @@ pub const Ops = struct {
             .block_max = try fm.function("tf_ds_block_max_kernel"),
             .pool_pick = try fm.function("tf_ds_pool_pick_kernel"),
             .apply_pool = try fm.function("tf_ds_apply_pool_kernel"),
-            .to_bf16 = try pw.function("tf_f32_to_bf16_kernel"),
             .strided = try mv.function("tf_strided_copy_kernel"),
             .gather = try mv.function("tf_gather_rows_kernel"),
             .copy16 = try fm.function("tf_ds_copy_rows16_kernel"),
@@ -255,16 +253,6 @@ pub const Ops = struct {
         a.add(mask);
         a.add(@as(c_longlong, @intCast(ms)));
         try gpu.launch.launch(o.apply_pool, .{ .grid = .{ .x = blocks(width, 256), .y = @intCast(rows) }, .block = .{ .x = 256 } }, s, &a);
-    }
-
-    /// `.to(torch.bfloat16)` of `count` fp32 values (round to nearest even).
-    pub fn toBf16(o: *const Ops, s: gpu.Stream, in: u64, out: u64, count: usize) !void {
-        if (count == 0) return;
-        var a: gpu.Args = .{};
-        a.add(in);
-        a.add(out);
-        a.add(@as(u64, count));
-        try go(o.to_bf16 orelse return error.NoKernel, s, blocks(count, 256), 256, &a);
     }
 
     /// `rows` rows of `bytes` bytes from src (rows `src_ld` bytes apart) to dst (rows `dst_ld` bytes apart).

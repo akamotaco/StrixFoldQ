@@ -9,8 +9,6 @@ const Tri = tri.Tri;
 const u = tri.u;
 const p = aot.ptr;
 
-/// kernels.DECODE_ROWS (TF_DS_DECODE_ROWS unset): calls of at most this many rows take the row-invariant kernels.
-pub const decode_rows = 16;
 /// The score kernels' key tile: index_score's bn and TOPK_PRUNE_BN (the tile maxima's).
 pub const tile = 64;
 /// kernels.TOPK_FUSED_MAX (TF_DS_TOPK_FUSED_MAX unset): keys a row the fused selection takes at most.

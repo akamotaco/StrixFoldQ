@@ -35,7 +35,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-from relay_server import detect_lan_ip, find_openssl, generate_self_signed, run_init_wizard  # noqa: E402
+from relay_server import _prompt, detect_lan_ip, find_openssl, generate_self_signed, run_init_wizard  # noqa: E402
 
 DEFAULT_ENV = HERE / ".env"
 PID_FILE = HERE / "relay.pid"
@@ -200,15 +200,6 @@ def _run_elevated_windows(exe: str, args_list: list[str]) -> tuple[bool, str]:
     if res.returncode == 0:
         return True, "관리자 권한(UAC)으로 적용 완료"
     return False, (res.stderr or res.stdout or f"exit {res.returncode}").strip()
-
-
-def _prompt(label: str, default: str = "") -> str:
-    suffix = f" [{default}]" if default else ""
-    try:
-        val = input(f"{label}{suffix}: ").strip()
-    except EOFError:
-        return default
-    return val if val else default
 
 
 def _inspect_cert(cert_path: Path) -> str:

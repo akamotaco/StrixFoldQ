@@ -327,13 +327,6 @@ pub const TcpProxy = struct {
         return .{ .ptr = t, .vtable = &vtable, .rank = t.rank, .world = 2, .capturable = true };
     }
 
-    fn txSlot(t: *TcpProxy, slot: usize) []u8 {
-        return t.slab.bytes[t.tx_off + slot * t.slot_bytes ..][0..t.slot_bytes];
-    }
-    fn rxSlot(t: *TcpProxy, slot: usize) []u8 {
-        return t.slab.bytes[t.rx_off + slot * t.slot_bytes ..][0..t.slot_bytes];
-    }
-
     fn status(t: *TcpProxy) ?coll.Error {
         const f = t.failed.load(.acquire);
         if (f != 0) return switch (f) {

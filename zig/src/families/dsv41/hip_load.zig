@@ -242,7 +242,6 @@ pub fn ops(kit: *const gpu.Kit, wall_clock_hz: u64) !ops_mod.Ops {
         .block_max = try bind(kit, "aux.block_max", p.BlockMax),
         .pool_pick = try bind(kit, "aux.pool_pick", p.PoolPick),
         .apply_pool = try bind(kit, "aux.apply_pool", p.ApplyPool),
-        .to_bf16 = null, // loaded by the CUDA set, never launched by the family
         .strided = try bind(kit, "glue.strided_copy", p.StridedCopy),
         .gather = try bind(kit, "glue.gather_rows", p.GatherRows),
         .copy16 = try bind(kit, "glue.copy_rows16", p.CopyRows16),
@@ -421,7 +420,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
         .pointwise = undefined, .movement = undefined, .family = undefined, .kit_owned = true,
         .to_f32 = fake(&n), .f16_to_f32 = fake(&n), .add2_bf16 = fake(&n), .topk_i64 = fake(&n), .topk_indices = fake(&n),
         .scatter = fake(&n), .cand_fast = fake(&n), .iota_vis = fake(&n), .l2_prefetch = fake(&n), .block_max = fake(&n),
-        .pool_pick = fake(&n), .apply_pool = fake(&n), .to_bf16 = null, .strided = fake(&n), .gather = fake(&n),
+        .pool_pick = fake(&n), .apply_pool = fake(&n), .strided = fake(&n), .gather = fake(&n),
         .copy16 = fake(&n), .argmax_rows = fake(&n), .head_argmax_local = fake(&n), .head_topk64_local = fake(&n), .gpu_clock = fake(&n), .clock_ns_q32 = 1,
     };
     const x: exact_mod.Exact = .{

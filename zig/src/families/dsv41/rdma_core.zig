@@ -162,7 +162,7 @@ pub const Core = struct {
 
     /// Drain the local TX completion of gather q after `done = q` has already been published to the GPU.
     fn waitSend(k: *Core, q: u64, site: u32, bytes: u64, t0: u64, wc: *[1]vabi.Wc) u32 {
-        var last = wire.monotonicNs();
+        var last: u64 = 0;
         var spins: u32 = 0;
         while (true) {
             const n = k.nic.poll(k.nic.cq_send, wc);
@@ -184,7 +184,9 @@ pub const Core = struct {
             spins +%= 1;
             if (spins % 256 == 0) {
                 const now = wire.monotonicNs();
-                if (now -| last > k.progress_ns) {
+                if (last == 0) {
+                    last = now;
+                } else if (now -| last > k.progress_ns) {
                     k.logExchange(q, site, bytes, t0, "no send completion within the progress deadline (Timeout)");
                     return k.fail(2);
                 }

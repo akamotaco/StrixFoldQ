@@ -282,9 +282,6 @@ pub const Round = struct {
         rd.h_alt = try a.take(R * hc * d * 2);
         rd.x = try a.take(R * d * 2);
         rd.part = try a.take(R * tri_basic.hc_blocks * 32 * 4);
-        const hc_cnt = try a.take(64 * 4); // _hc_fused's arrival counters (tri_hc.Sink.cnt), zero; launches leave them zero
-        try prompt.fill(e, hc_cnt, 0, 64 * 4);
-        if (std.c.getenv("TF_HC_FUSE")) |v| tri_hc.fuse = std.mem.eql(u8, std.mem.span(v), "1"); // every rank alike (default off)
         rd.pre = try a.take(R * hc * 4);
         rd.pre_a = try a.take(R * hc * 4);
         rd.pre_f = try a.take(R * hc * 4);
@@ -375,7 +372,7 @@ pub const Round = struct {
         errdefer ev.deinit();
         // the Sinkhorn half's side stream is this stream (useSide gives it one of its own): its launches keep their
         // order and plain (no-PDL) launches
-        rd.sink = .{ .s = e.s, .fork = ev, .cnt = hc_cnt };
+        rd.sink = .{ .s = e.s, .fork = ev };
         rd.side = null;
         rd.join = null;
         rd.side_out = false;
@@ -1074,10 +1071,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         rd.cur_ratio = lay.ratio;
         if (try Probe.reanchor(probe, l, h, pre)) pending = null;
         if (lay.engram_wkv) |ew| {
-            if (pending) |gp| {
-                try tri_basic.hcPost(t, gp, h, rd.post, rd.comb, h, e.world, R, d);
-                pending = null;
-            }
+            std.debug.assert(pending == null);
             const ek = e.sendOf(rd.ek, rd.ekg, R * ew.n * 4);
             try prompt.grouped(e, ch, R, &.{ew}, &.{rd.e_in}, &.{ew.k}, &.{ek}, &.{ew.n}, &.{.f32});
             try Probe.check(probe, .engram_proj, l, ek);
@@ -1234,24 +1228,23 @@ fn submitEngramLayer(e: *const Engine, eh: *prompt.EngramHost, ah: *Ahead, j: us
 fn engramAhead(e: *const Engine, eh: *prompt.EngramHost, seq: []const i32, rows: Rows, ah: *Ahead) !void {
     const c = e.c;
     const R = rows.ids.len;
-    const cols = eh.hasher.cols();
     const k = eh.hi - eh.lo;
     const one = [_]Window{.{ .row = 0, .n = R, .seq = seq }};
     const windows = rows.windows orelse &one;
     if (c.engram_layers.slice().len > 2 or eh.flat.len < 2 * max_rows * k) return error.EngramShape;
     const t0 = stamp(eh);
+    const per = eh.hasher.layers * k;
     for (windows) |w| {
         const start: usize = @intCast(rows.pos[w.row]);
         if (w.row + w.n > R or w.seq.len < start + w.n) return error.ShortSequence;
-        const per = eh.hasher.layers * cols;
-        eh.hasher.hashes(w.seq, start, w.n, eh.hashes[w.row * per .. (w.row + w.n) * per]);
+        eh.hasher.hashesRange(w.seq, start, w.n, eh.lo, eh.hi, eh.hashes[w.row * per .. (w.row + w.n) * per]);
     }
     ah.* = .{ .aio = eh.aio != null, .R = R };
     const n_el = c.engram_layers.slice().len;
     for (0..n_el) |j| {
         const f0 = aheadRow(j) * k;
         for (0..R) |r| {
-            for (0..k) |q| eh.flat[f0 + r * k + q] = eh.hashes[(r * eh.hasher.layers + j) * cols + eh.lo + q];
+            @memcpy(eh.flat[f0 + r * k ..][0..k], eh.hashes[(r * eh.hasher.layers + j) * k ..][0..k]);
         }
     }
     if (eh.aio != null and n_el > 0) {
@@ -1326,8 +1319,8 @@ fn notPorted(src: std.builtin.SourceLocation) error{NotPortedYet} {
 }
 
 test "TF_DS_HC_INLINE: a round's mixes hand hcPre2 no sink, and the side stream is refused" {
-    const sk: tri_hc.Sink = .{ .s = undefined, .fork = undefined, .cnt = 0x40 };
-    try std.testing.expectEqual(@as(u64, 0x40), mixSink(sk).?.cnt); // off: the round's sink, as before
+    const sk: tri_hc.Sink = .{ .s = undefined, .fork = undefined };
+    try std.testing.expect(mixSink(sk) != null); // off: the round's sink, as before
     tri_hc.inline_mix = true;
     defer tri_hc.inline_mix = false;
     try std.testing.expect(mixSink(sk) == null);

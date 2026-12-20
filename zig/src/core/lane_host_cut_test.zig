@@ -714,3 +714,53 @@ test "a burst of 9 short requests interrupts a lone long pass immediately withou
     try std.testing.expect(host.filling == null);
     try std.testing.expect(!host.cut_in_signal.load(.acquire));
 }
+
+test "OPT-7: paused prefill_rate uses active fillStream time rather than cut-in wall-clock time" {
+    const gpa = std.testing.allocator;
+    const PauseCtx = struct {
+        e: api.Engine = undefined,
+        target: *lanes.fake.Fake,
+        mu: std.Io.Mutex = .init,
+        done: [3]?Reason = @splat(null),
+        short_req: Request = .{ .prompt = &short, .max_tokens = 2 },
+
+        fn event(ctx: *anyopaque, id: api.Id, ev: *const api.Event) void {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            if (ev.* == .finished) {
+                c.mu.lockUncancelable(std.testing.io);
+                c.done[id] = ev.finished.reason;
+                c.mu.unlock(std.testing.io);
+            }
+        }
+        fn hook(ptr: *anyopaque, s: *lanes.stream.Stream, chunk: usize) void {
+            const c: *@This() = @ptrCast(@alignCast(ptr));
+            if (s.prompt_len == long.len and chunk == 0) {
+                c.e.submit(1, &c.short_req, .{ .ctx = c, .event = event }) catch unreachable;
+            } else if (s.prompt_len == short.len and chunk == 0) {
+                // Simulate a 40 ms cut-in pause while the long pass is paused.
+                std.Io.sleep(std.testing.io, .fromMilliseconds(40), .awake) catch {};
+            }
+        }
+    };
+    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
+    defer cfg.deinit(gpa);
+    var target: lanes.fake.Fake = .{ .gpa = gpa, .prefill_chunks = 4, .slice_chunks = 1 };
+    defer target.deinit();
+    var ctx: PauseCtx = .{ .target = &target };
+    target.prefill_hook = PauseCtx.hook;
+    target.prefill_hook_ctx = &ctx;
+    var clock: lanes.fake.FixedClock = .{};
+    var core = lanes.Engine.init(gpa, &cfg, target.backend(), clock.clock());
+    defer core.deinit();
+    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 3, .fill_slice_ns = std.time.ns_per_s, .fill_cut_in = 8 });
+    try host.start();
+    defer host.stop();
+    ctx.e = host.engine();
+    try ctx.e.submit(0, &.{ .prompt = &long, .max_tokens = 2 }, .{ .ctx = &ctx, .event = PauseCtx.event });
+    try waitAllReasons(&ctx.mu, &ctx.done, 2);
+    // Wall-clock time was >= 40 ms (<= 300 tok/s for 12 tokens), but active fillStream time was < 5 ms (> 1000 tok/s).
+    var st: api.Status = undefined;
+    var toks: [4]u32 = undefined;
+    ctx.e.status(&st, &toks);
+    try std.testing.expect(st.prefill_tokens_per_second > 1000.0);
+}

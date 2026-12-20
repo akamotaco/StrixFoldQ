@@ -79,6 +79,7 @@ pub const LaneHost = struct {
         started: bool = false,
         prefill_sent: bool = false, // a lone driver's prefilled event went out
         began: i96 = 0,
+        fill_ns: i96 = 0, // active fillStream time (excludes cut-in/interleave pauses for prefill_rate)
         prefilled: ?i96 = null,
         entry: ?*pc.Entry = null, // the kept state the backend restores, until its prompt pass reports
         marks: []const u32 = &.{}, // where the pass keeps states (gpa-owned)
@@ -590,8 +591,10 @@ pub const LaneHost = struct {
         job.started = true;
         const began = std.Io.Clock.awake.now(h.io).toNanoseconds();
         job.began = began;
+        job.fill_ns = 0;
         if (!cut and h.loneFits(job)) return h.runLone(job, began);
         const done = h.core.fillStream(&job.stream, budget_ns, true) catch |e| return h.failedPass(job, e);
+        job.fill_ns += std.Io.Clock.awake.now(h.io).toNanoseconds() - began;
         if (!done) {
             if (cut) return h.drop(job, "a cut-in's prompt pass paused");
             h.filling = job;
@@ -613,11 +616,13 @@ pub const LaneHost = struct {
 
     /// The paused pass's next slice (the rest at once when no other stream decodes now).
     fn fillMore(h: *LaneHost, job: *Job) void {
+        const t0 = std.Io.Clock.awake.now(h.io).toNanoseconds();
         const done = h.core.fillStream(&job.stream, h.sliceNs(), false) catch |e| {
             h.filling = null;
             _ = h.failedPass(job, e);
             return;
         };
+        job.fill_ns += std.Io.Clock.awake.now(h.io).toNanoseconds() - t0;
         if (!done) return;
         h.filling = null;
         _ = h.entered(job, false);
@@ -655,8 +660,9 @@ pub const LaneHost = struct {
 
     fn prefilled(h: *LaneHost, job: *Job, began: i96) void {
         const done = std.Io.Clock.awake.now(h.io).toNanoseconds();
+        const active_ns = if (job.fill_ns > 0) job.fill_ns else done - began;
         h.lock();
-        if (done > began) h.prefill_rate = @as(f64, @floatFromInt(job.request.prompt.len - job.stream.cached)) / (@as(f64, @floatFromInt(done - began)) / 1e9);
+        if (active_ns > 0) h.prefill_rate = @as(f64, @floatFromInt(job.request.prompt.len - job.stream.cached)) / (@as(f64, @floatFromInt(active_ns)) / 1e9);
         h.prefill_at = done;
         job.prefilled = done;
         h.unlock();
@@ -754,6 +760,7 @@ pub const LaneHost = struct {
         job.proposer.deinit();
         job.started = false;
         job.began = 0;
+        job.fill_ns = 0;
         job.prefilled = null;
         job.delivered = 0;
         job.prefill_sent = false;
@@ -798,6 +805,10 @@ pub const LaneHost = struct {
     fn noteLive(h: *LaneHost) void {
         h.lock();
         defer h.unlock();
+        h.noteLiveLocked();
+    }
+
+    fn noteLiveLocked(h: *LaneHost) void {
         h.live_tokens.clearRetainingCapacity();
         h.live_generated = 0;
         for (h.admitted.items) |job| if (job.started) {
@@ -814,9 +825,9 @@ pub const LaneHost = struct {
             if (started_fill) {
                 while (h.admitOne()) {}
             } else h.cutIn(); // one a pause: the paused pass reads its next slice after this round
-            h.noteLive();
             if (h.core.activeCount() == 0) h.releaseTower(); // cancels may have ended the last stream: idle free
             h.lock();
+            h.noteLiveLocked();
             if (h.closing) {
                 const left = h.queued.items.len + h.admitted.items.len;
                 h.unlock();

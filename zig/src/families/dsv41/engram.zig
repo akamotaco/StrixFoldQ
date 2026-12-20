@@ -94,9 +94,9 @@ pub const Hasher = struct {
     }
 
     /// `ids`: the whole sequence so far (negative at image positions, which no n-gram reaches across); `out`:
-    /// [n][layers][cols] row ids, each offset into its layer's table.
-    pub fn hashes(h: Hasher, ids: []const i32, start: usize, n: usize, out: []i64) void {
-        const nc = h.cols();
+    /// [n][layers][hi - lo] row ids for columns [lo, hi) only, skipping @mod for other ranks' columns.
+    pub fn hashesRange(h: Hasher, ids: []const i32, start: usize, n: usize, lo: usize, hi: usize, out: []i64) void {
+        const k = hi - lo;
         for (0..n) |r| {
             const pos = start + r;
             var toks: [max_ngram]i64 = undefined;
@@ -111,13 +111,23 @@ pub const Hasher = struct {
                 var rolling: i64 = toks[0] *% h.mult[l][0];
                 for (1..h.ngram) |i| {
                     rolling ^= toks[i] *% h.mult[l][i];
-                    for (0..h.heads) |k| {
-                        const c = (i - 1) * h.heads + k;
-                        out[(r * h.layers + l) * nc + c] = @mod(rolling, h.primes[l][c]) + h.offsets[l][c];
+                    const c0 = (i - 1) * h.heads;
+                    const c1 = c0 + h.heads;
+                    if (c1 <= lo or c0 >= hi) continue;
+                    const j0 = @max(c0, lo);
+                    const j1 = @min(c1, hi);
+                    for (j0..j1) |c| {
+                        out[(r * h.layers + l) * k + (c - lo)] = @mod(rolling, h.primes[l][c]) + h.offsets[l][c];
                     }
                 }
             }
         }
+    }
+
+    /// `ids`: the whole sequence so far (negative at image positions, which no n-gram reaches across); `out`:
+    /// [n][layers][cols] row ids, each offset into its layer's table.
+    pub fn hashes(h: Hasher, ids: []const i32, start: usize, n: usize, out: []i64) void {
+        h.hashesRange(ids, start, n, 0, h.cols(), out);
     }
 
     fn comp(h: Hasher, id: i32) i64 {
@@ -276,6 +286,33 @@ test "a hash row by hand: bigram to 4-gram over a two-layer toy table" {
     var dead: [2 * 3]i64 = undefined;
     h.hashes(&.{ 1, -1, 3 }, 2, 1, &dead);
     try std.testing.expectEqual(@as(i64, @mod(3 * 3 ^ 7 * 5, 11)), dead[0]);
+}
+
+test "hashesRange matches hashes bit-for-bit across TP=2 rank slices (including blocked image tokens)" {
+    var why: @import("config.zig").Why = .{};
+    var c = try @import("config.zig").parse(std.testing.allocator, @import("config.zig").test_config, &why);
+    c.engram_vocab = 100;
+    c.engram_heads = 8;
+    c.engram_pad = 0;
+    const map = [_]i32{ 7, 11, 22, 33, 44, 55, 66 };
+    const h = Hasher.init(c, &map, .{ .{ 3, 5, 7, 9 }, .{ 11, 13, 15, 17 } });
+    const seq = [_]i32{ 1, 2, 3, -1, 4, 5, 6, 2 };
+    const cols = h.cols();
+    const k = cols / 2;
+    var full: [6 * 2 * 24]i64 = undefined;
+    var r0: [6 * 2 * 12]i64 = undefined;
+    var r1: [6 * 2 * 12]i64 = undefined;
+    h.hashes(&seq, 2, 6, &full);
+    h.hashesRange(&seq, 2, 6, 0, k, &r0);
+    h.hashesRange(&seq, 2, 6, k, cols, &r1);
+    for (0..6) |row| {
+        for (0..2) |l| {
+            const fbase = (row * 2 + l) * cols;
+            const sbase = (row * 2 + l) * k;
+            try std.testing.expectEqualSlices(i64, full[fbase .. fbase + k], r0[sbase .. sbase + k]);
+            try std.testing.expectEqualSlices(i64, full[fbase + k .. fbase + cols], r1[sbase .. sbase + k]);
+        }
+    }
 }
 
 test "FP8 rows decode as the GPU does: exact values, power-of-two scales, bf16 rounding" {

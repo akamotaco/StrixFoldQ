@@ -10,6 +10,7 @@ import asyncio
 import base64
 import hashlib
 import os
+import ssl
 import struct
 from pathlib import Path
 from typing import AsyncIterator
@@ -332,3 +333,69 @@ def strip_hop_headers(headers: list[tuple[str, str]]) -> list[tuple[str, str]]:
 
 def encode_http_chunk(data: bytes) -> bytes:
     return f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n"
+
+
+class GracefulResetProtocol(asyncio.StreamReaderProtocol):
+    """Preserve already-received (or still kernel-buffered) upstream HTTP error bytes
+    when an early upstream rejection + write-side TCP RST tears down the transport."""
+
+    def __init__(self, stream_reader: asyncio.StreamReader, loop: asyncio.AbstractEventLoop):
+        super().__init__(stream_reader, loop=loop)
+        self._got_data = False
+
+    def data_received(self, data: bytes) -> None:
+        if data:
+            self._got_data = True
+        super().data_received(data)
+
+    def connection_lost(self, exc: BaseException | None) -> None:
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError)):
+            transport = self._transport
+            sock = transport.get_extra_info("socket") if transport is not None else None
+            raw_sock = getattr(sock, "_sock", sock)
+            if raw_sock is not None and hasattr(raw_sock, "recv") and transport.get_extra_info("sslcontext") is None:
+                try:
+                    while True:
+                        chunk = raw_sock.recv(65536)
+                        if not chunk:
+                            break
+                        self._got_data = True
+                        if self._stream_reader is not None:
+                            self._stream_reader.feed_data(chunk)
+                except Exception:
+                    pass
+            if self._got_data:
+                super().connection_lost(None)
+                return
+        super().connection_lost(exc)
+
+
+async def open_upstream_connection(
+    host: str, port: int, *, ssl_ctx: ssl.SSLContext | None = None
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    loop = asyncio.get_running_loop()
+    reader = asyncio.StreamReader(limit=1024 * 1024, loop=loop)
+    protocol = GracefulResetProtocol(reader, loop=loop)
+    transport, _ = await loop.create_connection(lambda: protocol, host, port, ssl=ssl_ctx)
+    writer = asyncio.StreamWriter(transport, protocol, reader, loop)
+    return reader, writer
+
+
+async def graceful_early_close(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    """RFC 9112 §9.6 half-close + brief drain so early error responses are not wiped by TCP RST."""
+    try:
+        if writer.can_write_eof():
+            writer.write_eof()
+    except Exception:
+        pass
+    deadline = asyncio.get_running_loop().time() + 1.0
+    while True:
+        rem = deadline - asyncio.get_running_loop().time()
+        if rem <= 0:
+            break
+        try:
+            chunk = await asyncio.wait_for(reader.read(65536), timeout=min(0.25, rem))
+            if not chunk:
+                break
+        except Exception:
+            break

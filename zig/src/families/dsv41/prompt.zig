@@ -1214,7 +1214,7 @@ pub const EngramHost = struct {
             .pool = pool,
             .lo = lo,
             .hi = hi,
-            .hashes = try gpa.alloc(i64, cap * hasher.layers * cols),
+            .hashes = try gpa.alloc(i64, cap * hasher.layers * k),
             .flat = try gpa.alloc(i64, cap * k),
             .w = try gpa.alloc(u8, cap * k * t.row_w),
             .s = try gpa.alloc(u8, cap * k * t.row_s),
@@ -1245,11 +1245,10 @@ pub fn engramReadAheadAll(eh: *EngramHost, c: *const Config, seq: []const i32, s
 fn engramAhead1(eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: usize, j: usize) !void {
     const li = c.engram_layers.slice()[j];
     const t = eh.tables.layers.get(@intCast(li)) orelse return error.MissingEngramTable;
-    const cols = eh.hasher.cols();
     const k = eh.hi - eh.lo;
-    if (j == 0) eh.hasher.hashes(seq, start, n, eh.hashes[0 .. n * eh.hasher.layers * cols]);
+    if (j == 0) eh.hasher.hashesRange(seq, start, n, eh.lo, eh.hi, eh.hashes[0 .. n * eh.hasher.layers * k]);
     for (0..n) |r| {
-        for (0..k) |q| eh.ahead_flat[j][r * k + q] = eh.hashes[(r * eh.hasher.layers + j) * cols + eh.lo + q];
+        @memcpy(eh.ahead_flat[j][r * k ..][0..k], eh.hashes[(r * eh.hasher.layers + j) * k ..][0..k]);
     }
     const m = n * k;
     // by AIO on the prompt's ring when it is open (the main thread reads by it only after joining this one)
@@ -1316,7 +1315,6 @@ pub fn engramRows(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq:
     const li32: u16 = @intCast(li);
     const l = std.mem.indexOfScalar(u16, c.engram_layers.slice(), li32) orelse return error.NotAnEngramLayer;
     const t = eh.tables.layers.get(@intCast(li)) orelse return error.MissingEngramTable;
-    const cols = eh.hasher.cols();
     const k = eh.hi - eh.lo;
     const m = n * k;
     const prof = eh.io != null;
@@ -1327,9 +1325,9 @@ pub fn engramRows(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq:
         rows = eh.ahead_rows[l][(ch.start - eh.ahead_start) * k * t.row_w ..];
         if (ch.start + n == eh.ahead_start + eh.ahead_n) eh.ahead_ready[l] = false;
     } else {
-        eh.hasher.hashes(seq, ch.start, n, eh.hashes[0 .. n * eh.hasher.layers * cols]);
+        eh.hasher.hashesRange(seq, ch.start, n, eh.lo, eh.hi, eh.hashes[0 .. n * eh.hasher.layers * k]);
         for (0..n) |r| {
-            for (0..k) |j| eh.flat[r * k + j] = eh.hashes[(r * eh.hasher.layers + l) * cols + eh.lo + j];
+            @memcpy(eh.flat[r * k ..][0..k], eh.hashes[(r * eh.hasher.layers + l) * k ..][0..k]);
         }
         try readEngramBatch(eh, l, t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]);
         engram.decodeRowsFmt(t.format, eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s], eh.rows[0 .. m * t.row_w], m, t.row_w, t.row_s, 8); // the rows on 8 threads
