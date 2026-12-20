@@ -18,6 +18,10 @@
 
 typedef __hip_bfloat16 tf_ds_bf16;
 #define __float2bfloat16_rn(x) __float2bfloat16(x)
+typedef uint32_t tf_u32x4 __attribute__((ext_vector_type(4)));
+#ifndef TF_GLOBAL
+#define TF_GLOBAL __attribute__((address_space(1)))
+#endif
 
 // topk_indices' key of score x at column j as an unsigned integer in the keys' signed order: x's bits (-0 as +0, as
 // score + 0.0 makes it), ordered as signed integers, above the inverted column.
@@ -41,6 +45,8 @@ __device__ __forceinline__ uint64_t tf_ds_score_key(float x, int32_t j) {
 // (w-tri, 2026-10-19: the CUDA port's thread-0 bin scan and fixed eight digits took 7.5 ms for 2048 rows of 1K keys.)
 namespace {
 constexpr int TOPK_REG = 32;                                   // keys a thread holds (n <= 32 x 1024)
+constexpr uint64_t TOPK_SIGN_BIT = 0x8000000000000000ull;
+constexpr int64_t TOPK_PAD_KEY = (-9223372036854775807LL - 1LL);
 
 // the suffix bin of hist [256] holding the want-th largest: wave 0 only; returns (bin, keys above it)
 __device__ inline void topk_bin(const unsigned int* hist, int want, int& bin, int& above) {
@@ -76,91 +82,831 @@ __device__ inline void topk_bin(const unsigned int* hist, int want, int& bin, in
     bin = __shfl(b, src, 32);
     above = (int)__shfl(c, src, 32);
 }
-}  // namespace
 
-extern "C" __global__ void __launch_bounds__(1024) tf_ds_aux_topk_i64(const int64_t* keys, int64_t ks, int32_t n, int32_t k,
-                                                                           int64_t* top) {
-    __shared__ unsigned int hist[256];
-    __shared__ uint64_t prefix_s, mask_s;
-    __shared__ int want_s, done_s, count_s;
-    const int64_t* row = keys + (int64_t)blockIdx.x * ks;
-    int64_t* out = top + (int64_t)blockIdx.x * k;
+// 1024-thread wave-parallel descending suffix scan over a wide Pass-0 histogram (BINS = 2048 or 4096).
+// Returns (bin, keys strictly above bin, count in bin) identically across all threads after __syncthreads().
+template <int BINS>
+__device__ inline void topk_bin_wide(const unsigned int* hist, unsigned int wave_sums[32], int want,
+                                     int& out_bin, int& out_above, int& out_cnt) {
+    constexpr int PER_W = BINS / 32;
+    constexpr int PER_L = PER_W / 32;
     const int tid = threadIdx.x;
-    const bool regs = n <= TOPK_REG * 1024;
-    uint64_t kr[TOPK_REG];
-    if (regs) {
+    const int w = tid >> 5;
+    const int lane = tid & 31;
+    const int base = BINS - 1 - w * PER_W - lane * PER_L;
+    unsigned int v[PER_L], s = 0;
 #pragma unroll
-        for (int j = 0; j < TOPK_REG; ++j) {
-            const int i = tid + j * 1024;
-            kr[j] = i < n ? ((uint64_t)row[i] ^ 0x8000000000000000ull) : 0;
+    for (int j = 0; j < PER_L; ++j) {
+        v[j] = hist[base - j];
+        s += v[j];
+    }
+    unsigned int incl = s;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const unsigned int t = __shfl_up(incl, o, 32);
+        if (lane >= o) incl += t;
+    }
+    if (lane == 31) wave_sums[w] = incl;
+    __syncthreads();
+    __shared__ int win_w_s, res_b_s, res_a_s, res_c_s;
+    __shared__ unsigned int win_base_s;
+    if (w == 0) {
+        const unsigned int ws = wave_sums[lane];
+        unsigned int wi = ws;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const unsigned int t = __shfl_up(wi, o, 32);
+            if (lane >= o) wi += t;
+        }
+        const unsigned int wexcl = wi - ws;
+        const uint64_t whit = __ballot(wi >= (unsigned int)want && wexcl < (unsigned int)want);
+        const int ww = __ffsll((unsigned long long)whit) - 1;
+        if (lane == ww) {
+            win_w_s = ww;
+            win_base_s = wexcl;
         }
     }
-    if (tid == 0) {
-        prefix_s = 0;
-        mask_s = 0;
-        want_s = k;
-        done_s = 0;
-        count_s = 0;
+    __syncthreads();
+    if (w == win_w_s) {
+        const unsigned int tot_incl = win_base_s + incl;
+        const unsigned int tot_excl = tot_incl - s;
+        const uint64_t hit = __ballot(tot_incl >= (unsigned int)want && tot_excl < (unsigned int)want);
+        const int src = __ffsll((unsigned long long)hit) - 1;
+        if (lane == src) {
+            unsigned int c = tot_excl;
+            int b = base - (PER_L - 1);
+            unsigned int cnt = v[PER_L - 1];
+#pragma unroll
+            for (int j = 0; j < PER_L; ++j) {
+                if (c + v[j] >= (unsigned int)want) {
+                    b = base - j;
+                    cnt = v[j];
+                    break;
+                }
+                c += v[j];
+            }
+            res_b_s = b;
+            res_a_s = (int)c;
+            res_c_s = (int)cnt;
+        }
     }
-    for (int d = 7; d >= 0; --d) {
-        if (tid < 256) hist[tid] = 0;
+    __syncthreads();
+    out_bin = res_b_s;
+    out_above = res_a_s;
+    out_cnt = res_c_s;
+}
+
+// Warp-shuffle bitonic sort ascending for arr[0..k), 1 <= k <= 512 (arr must have 512 entries).
+// Uses p = max(32, next_pow2(k)) so every participating wave32 is full (zero inactive-lane __shfl_xor hazards).
+__device__ inline void bitonic_sort_u32_fast(uint32_t* arr, int k) {
+    int p = 32;
+    while (p < k) p <<= 1;
+    const int tid = threadIdx.x;
+    uint32_t val = (tid < k) ? arr[tid] : 0xFFFFFFFFu;
+    if (tid < p) {
+        const int lane = tid & 31;
+        const bool wave_asc = (p == 32) ? true : ((tid & 32) == 0);
+#pragma unroll
+        for (int size = 2; size <= 32; size <<= 1) {
+            const bool dir = (size < 32) ? ((lane & size) == 0) : wave_asc;
+#pragma unroll
+            for (int stride = size >> 1; stride > 0; stride >>= 1) {
+                const uint32_t other = __shfl_xor(val, stride, 32);
+                const bool take_min = (((lane & stride) == 0) == dir);
+                val = take_min ? (val < other ? val : other) : (val > other ? val : other);
+            }
+        }
+        arr[tid] = val;
+    }
+    __syncthreads();
+    for (int size = 64; size <= p; size <<= 1) {
+        for (int stride = size >> 1; stride >= 32; stride >>= 1) {
+            if (tid < (p >> 1)) {
+                const int blk = tid / stride;
+                const int off = tid % stride;
+                const int i = blk * (stride << 1) + off;
+                const int j = i + stride;
+                const bool up = (i & size) == 0;
+                const uint32_t a = arr[i], b = arr[j];
+                if ((a > b) == up) {
+                    arr[i] = b;
+                    arr[j] = a;
+                }
+            }
+            __syncthreads();
+        }
+        if (tid < p) {
+            uint32_t v = arr[tid];
+            const bool dir = ((tid & size) == 0);
+            const int lane = tid & 31;
+#pragma unroll
+            for (int stride = 16; stride > 0; stride >>= 1) {
+                const uint32_t other = __shfl_xor(v, stride, 32);
+                const bool take_min = (((lane & stride) == 0) == dir);
+                v = take_min ? (v < other ? v : other) : (v > other ? v : other);
+            }
+            arr[tid] = v;
+        }
+        __syncthreads();
+    }
+}
+
+// Complete radix select over LDS-compacted Pass-0 boundary survivors surv[0..sn) and append the remaining rest0
+// winners to out_ptr[count_s .. k). When WRITE_RAW64 is true writes original signed int64 keys; otherwise writes
+// inverted low-32-bit positions ~(uint32_t)u.
+template <int SHIFT0, bool WRITE_RAW64, class OutPtr>
+__device__ inline void finish_surv_lds(const uint64_t* surv, int sn, uint32_t ubin0, int rest0, int k,
+                                       OutPtr out_ptr, int& count_s, unsigned int hist256[256]) {
+    __shared__ uint64_t prefix_s, mask_s;
+    __shared__ int want_s, done_s;
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        prefix_s = (uint64_t)ubin0 << SHIFT0;
+        mask_s = (~0ull) << SHIFT0;
+        want_s = rest0;
+        done_s = 0;
+    }
+    __syncthreads();
+    for (int sh = SHIFT0 - 8; sh >= 0; sh -= 8) {
+        if (tid < 256) hist256[tid] = 0;
+        __syncthreads();
+        if (done_s) break;
+        const uint64_t prefix = prefix_s, mask = mask_s;
+        for (int i = tid; i < sn; i += 1024) {
+            const uint64_t u = surv[i];
+            if ((u & mask) == prefix) atomicAdd(&hist256[(u >> sh) & 0xff], 1u);
+        }
+        __syncthreads();
+        if (tid < 32) {
+            const int want = want_s;
+            int b, above;
+            topk_bin(hist256, want, b, above);
+            if (tid == 0) {
+                const int rest = want - above;
+                want_s = rest;
+                prefix_s = prefix | ((uint64_t)b << sh);
+                mask_s = mask | (0xffull << sh);
+                done_s = (int)hist256[b] == rest;
+            }
+        }
+        __syncthreads();
+    }
+    if constexpr ((SHIFT0 % 8) != 0) {
+        if (!done_s) {
+            constexpr int REM = SHIFT0 % 8;
+            constexpr uint64_t RMASK = (1ull << REM) - 1ull;
+            if (tid < 256) hist256[tid] = 0;
+            __syncthreads();
+            const uint64_t prefix = prefix_s, mask = mask_s;
+            for (int i = tid; i < sn; i += 1024) {
+                const uint64_t u = surv[i];
+                if ((u & mask) == prefix) atomicAdd(&hist256[u & RMASK], 1u);
+            }
+            __syncthreads();
+            if (tid < 32) {
+                const int want = want_s;
+                int b, above;
+                topk_bin(hist256, want, b, above);
+                if (tid == 0) {
+                    want_s = want - above;
+                    prefix_s = prefix | (uint64_t)b;
+                    mask_s = ~0ull;
+                }
+            }
+            __syncthreads();
+        }
+    }
+    const uint64_t prefix = prefix_s, mask = mask_s;
+    for (int i = tid; i < sn; i += 1024) {
+        const uint64_t u = surv[i];
+        if ((u & mask) > prefix) {
+            const int at = atomicAdd(&count_s, 1);
+            if constexpr (WRITE_RAW64) out_ptr[at] = (int64_t)(u ^ TOPK_SIGN_BIT);
+            else out_ptr[at] = ~(uint32_t)u;
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < sn; i += 1024) {
+        const uint64_t u = surv[i];
+        if ((u & mask) == prefix) {
+            const int at = atomicAdd(&count_s, 1);
+            if (at < k) {
+                if constexpr (WRITE_RAW64) out_ptr[at] = (int64_t)(u ^ TOPK_SIGN_BIT);
+                else out_ptr[at] = ~(uint32_t)u;
+            }
+        }
+    }
+    __syncthreads();
+}
+
+// Stage 1 of fused pruned top-k: stream tmax[0..nt) (arbitrary nt >= k, zero kr[] VGPR overhead) and write the k
+// largest tile maxima's inverted positions ~(uint32_t)key into tpos_s[0..k).
+template <int WIDE_BITS>
+__device__ inline void stage1_tmax_stream(const TF_GLOBAL int64_t* trow, int32_t nt, int32_t k,
+                                          uint32_t* tpos_s, void* scratch_lds,
+                                          unsigned int hist256[256], unsigned int wave_sums[32]) {
+    constexpr int BINS = 1 << WIDE_BITS;
+    constexpr int SHIFT0 = 64 - WIDE_BITS;
+    constexpr int SURV_CAP = (WIDE_BITS == 12) ? 4096 : 2048;
+    __shared__ int count_s, surv_n_s;
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        count_s = 0;
+        surv_n_s = 0;
+    }
+    unsigned int* histW = reinterpret_cast<unsigned int*>(scratch_lds);
+    for (int i = tid; i < BINS; i += 1024) histW[i] = 0;
+    __syncthreads();
+    for (int i = tid; i < nt; i += 1024)
+        atomicAdd(&histW[(uint32_t)(((uint64_t)trow[i] ^ TOPK_SIGN_BIT) >> SHIFT0)], 1u);
+    __syncthreads();
+    int bin0, above0, cnt0;
+    topk_bin_wide<BINS>(histW, wave_sums, k, bin0, above0, cnt0);
+    const int rest0 = k - above0;
+    const uint32_t ubin0 = (uint32_t)bin0;
+    if (cnt0 == rest0) {
+        for (int i = tid; i < nt; i += 1024) {
+            const uint64_t u = (uint64_t)trow[i] ^ TOPK_SIGN_BIT;
+            if ((uint32_t)(u >> SHIFT0) >= ubin0) {
+                const int at = atomicAdd(&count_s, 1);
+                if (at < k) tpos_s[at] = ~(uint32_t)u;
+            }
+        }
+        __syncthreads();
+        return;
+    }
+    if (cnt0 <= SURV_CAP) {
+        uint64_t* surv = reinterpret_cast<uint64_t*>(scratch_lds);
+        for (int i = tid; i < nt; i += 1024) {
+            const uint64_t u = (uint64_t)trow[i] ^ TOPK_SIGN_BIT;
+            const uint32_t b = (uint32_t)(u >> SHIFT0);
+            if (b > ubin0) tpos_s[atomicAdd(&count_s, 1)] = ~(uint32_t)u;
+            else if (b == ubin0) surv[atomicAdd(&surv_n_s, 1)] = u;
+        }
+        __syncthreads();
+        finish_surv_lds<SHIFT0, false>(surv, surv_n_s, ubin0, rest0, k, tpos_s, count_s, hist256);
+        return;
+    }
+    __shared__ uint64_t prefix_s, mask_s;
+    __shared__ int want_s, done_s;
+    if (tid == 0) {
+        prefix_s = (uint64_t)ubin0 << SHIFT0;
+        mask_s = (~0ull) << SHIFT0;
+        want_s = rest0;
+        done_s = 0;
+    }
+    __syncthreads();
+    for (int sh = SHIFT0 - 8; sh >= 0; sh -= 8) {
+        if (tid < 256) hist256[tid] = 0;
+        __syncthreads();
+        if (done_s) break;
+        const uint64_t prefix = prefix_s, mask = mask_s;
+        for (int i = tid; i < nt; i += 1024) {
+            const uint64_t u = (uint64_t)trow[i] ^ TOPK_SIGN_BIT;
+            if ((u & mask) == prefix) atomicAdd(&hist256[(u >> sh) & 0xff], 1u);
+        }
+        __syncthreads();
+        if (tid < 32) {
+            const int want = want_s;
+            int b, above;
+            topk_bin(hist256, want, b, above);
+            if (tid == 0) {
+                const int rest = want - above;
+                want_s = rest;
+                prefix_s = prefix | ((uint64_t)b << sh);
+                mask_s = mask | (0xffull << sh);
+                done_s = (int)hist256[b] == rest;
+            }
+        }
+        __syncthreads();
+    }
+    if constexpr ((SHIFT0 % 8) != 0) {
+        if (!done_s) {
+            constexpr int REM = SHIFT0 % 8;
+            constexpr uint64_t RMASK = (1ull << REM) - 1ull;
+            if (tid < 256) hist256[tid] = 0;
+            __syncthreads();
+            const uint64_t prefix = prefix_s, mask = mask_s;
+            for (int i = tid; i < nt; i += 1024) {
+                const uint64_t u = (uint64_t)trow[i] ^ TOPK_SIGN_BIT;
+                if ((u & mask) == prefix) atomicAdd(&hist256[u & RMASK], 1u);
+            }
+            __syncthreads();
+            if (tid < 32) {
+                const int want = want_s;
+                int b, above;
+                topk_bin(hist256, want, b, above);
+                if (tid == 0) {
+                    want_s = want - above;
+                    prefix_s = prefix | (uint64_t)b;
+                    mask_s = ~0ull;
+                }
+            }
+            __syncthreads();
+        }
+    }
+    const uint64_t prefix = prefix_s, mask = mask_s;
+    for (int i = tid; i < nt; i += 1024) {
+        const uint64_t u = (uint64_t)trow[i] ^ TOPK_SIGN_BIT;
+        if ((u & mask) > prefix) tpos_s[atomicAdd(&count_s, 1)] = ~(uint32_t)u;
+    }
+    __syncthreads();
+    for (int i = tid; i < nt; i += 1024) {
+        const uint64_t u = (uint64_t)trow[i] ^ TOPK_SIGN_BIT;
+        if ((u & mask) == prefix) {
+            const int at = atomicAdd(&count_s, 1);
+            if (at < k) tpos_s[at] = ~(uint32_t)u;
+        }
+    }
+    __syncthreads();
+}
+}  // namespace
+
+// OPT-3: 12-bit Pass-0 wide radix select (4096 bins) + LDS survivor compaction (up to 4096 keys) + coalesced b128 loads
+// for n <= 32768. Reduces Pass-0 LDS atomic collisions on clustered positive ReLU score exponents and finishes remaining
+// digits purely in LDS; falls back to general 8-bit/4-bit passes on degenerate duplicate boundaries (e.g. INT64_MIN pad).
+extern "C" __global__ void __launch_bounds__(1024) tf_ds_aux_topk_i64(const int64_t* keys, int64_t ks, int32_t n, int32_t k,
+                                                                           int64_t* top) {
+    if (k <= 0 || n <= 0) return;
+    constexpr int WIDE_BITS = 12;
+    constexpr int BINS = 1 << WIDE_BITS;
+    constexpr int SHIFT0 = 64 - WIDE_BITS;
+    constexpr int SURV_CAP = 4096;
+    __shared__ alignas(16) uint8_t scratch_lds[SURV_CAP * 8];
+    __shared__ unsigned int hist256[256];
+    __shared__ unsigned int wave_sums[32];
+    __shared__ int count_s, surv_n_s;
+
+    const TF_GLOBAL int64_t* row = reinterpret_cast<const TF_GLOBAL int64_t*>((uintptr_t)keys) + (int64_t)blockIdx.x * ks;
+    TF_GLOBAL int64_t* out = reinterpret_cast<TF_GLOBAL int64_t*>((uintptr_t)top) + (int64_t)blockIdx.x * k;
+    const int tid = threadIdx.x;
+    const bool regs = n <= TOPK_REG * 1024;
+    const bool aligned16 = ((((uint64_t)(uintptr_t)row) & 15ull) == 0ull);
+
+    unsigned int* histW = reinterpret_cast<unsigned int*>(scratch_lds);
+    for (int i = tid; i < BINS; i += 1024) histW[i] = 0;
+    if (tid == 0) {
+        count_s = 0;
+        surv_n_s = 0;
+    }
+    __syncthreads();
+
+    uint64_t kr[TOPK_REG];
+    if (regs) {
+        if (aligned16) {
+#pragma unroll
+            for (int p = 0; p < TOPK_REG / 2; ++p) {
+                const int i = (tid + p * 1024) * 2;
+                if (i + 1 < n) {
+                    const tf_u32x4 v = *reinterpret_cast<const TF_GLOBAL tf_u32x4*>(row + i);
+                    uint64_t pair[2];
+                    __builtin_memcpy(pair, &v, 16);
+                    const uint64_t u0 = pair[0] ^ TOPK_SIGN_BIT;
+                    const uint64_t u1 = pair[1] ^ TOPK_SIGN_BIT;
+                    kr[2 * p] = u0;
+                    kr[2 * p + 1] = u1;
+                    atomicAdd(&histW[(uint32_t)(u0 >> SHIFT0)], 1u);
+                    atomicAdd(&histW[(uint32_t)(u1 >> SHIFT0)], 1u);
+                } else if (i < n) {
+                    const uint64_t u0 = (uint64_t)row[i] ^ TOPK_SIGN_BIT;
+                    kr[2 * p] = u0;
+                    kr[2 * p + 1] = 0ull;
+                    atomicAdd(&histW[(uint32_t)(u0 >> SHIFT0)], 1u);
+                } else {
+                    kr[2 * p] = 0ull;
+                    kr[2 * p + 1] = 0ull;
+                }
+            }
+        } else {
+#pragma unroll
+            for (int p = 0; p < TOPK_REG / 2; ++p) {
+                const int i = (tid + p * 1024) * 2;
+                if (i < n) {
+                    const uint64_t u0 = (uint64_t)row[i] ^ TOPK_SIGN_BIT;
+                    kr[2 * p] = u0;
+                    atomicAdd(&histW[(uint32_t)(u0 >> SHIFT0)], 1u);
+                } else {
+                    kr[2 * p] = 0ull;
+                }
+                if (i + 1 < n) {
+                    const uint64_t u1 = (uint64_t)row[i + 1] ^ TOPK_SIGN_BIT;
+                    kr[2 * p + 1] = u1;
+                    atomicAdd(&histW[(uint32_t)(u1 >> SHIFT0)], 1u);
+                } else {
+                    kr[2 * p + 1] = 0ull;
+                }
+            }
+        }
+    } else {
+        for (int i = tid; i < n; i += 1024)
+            atomicAdd(&histW[(uint32_t)(((uint64_t)row[i] ^ TOPK_SIGN_BIT) >> SHIFT0)], 1u);
+    }
+    __syncthreads();
+
+    int bin0, above0, cnt0;
+    topk_bin_wide<BINS>(histW, wave_sums, k, bin0, above0, cnt0);
+    const int rest0 = k - above0;
+    const uint32_t ubin0 = (uint32_t)bin0;
+
+    if (cnt0 == rest0) {
+        if (regs) {
+#pragma unroll
+            for (int p = 0; p < TOPK_REG / 2; ++p) {
+                const int i = (tid + p * 1024) * 2;
+                if (i < n && (uint32_t)(kr[2 * p] >> SHIFT0) >= ubin0) {
+                    const int at = atomicAdd(&count_s, 1);
+                    if (at < k) out[at] = (int64_t)(kr[2 * p] ^ TOPK_SIGN_BIT);
+                }
+                if (i + 1 < n && (uint32_t)(kr[2 * p + 1] >> SHIFT0) >= ubin0) {
+                    const int at = atomicAdd(&count_s, 1);
+                    if (at < k) out[at] = (int64_t)(kr[2 * p + 1] ^ TOPK_SIGN_BIT);
+                }
+            }
+        } else {
+            for (int i = tid; i < n; i += 1024) {
+                if ((uint32_t)(((uint64_t)row[i] ^ TOPK_SIGN_BIT) >> SHIFT0) >= ubin0) {
+                    const int at = atomicAdd(&count_s, 1);
+                    if (at < k) out[at] = row[i];
+                }
+            }
+        }
+        return;
+    }
+
+    if (cnt0 <= SURV_CAP) {
+        uint64_t* surv = reinterpret_cast<uint64_t*>(scratch_lds);
+        if (regs) {
+#pragma unroll
+            for (int p = 0; p < TOPK_REG / 2; ++p) {
+                const int i = (tid + p * 1024) * 2;
+                if (i < n) {
+                    const uint64_t u0 = kr[2 * p];
+                    const uint32_t b0 = (uint32_t)(u0 >> SHIFT0);
+                    if (b0 > ubin0) out[atomicAdd(&count_s, 1)] = (int64_t)(u0 ^ TOPK_SIGN_BIT);
+                    else if (b0 == ubin0) surv[atomicAdd(&surv_n_s, 1)] = u0;
+                }
+                if (i + 1 < n) {
+                    const uint64_t u1 = kr[2 * p + 1];
+                    const uint32_t b1 = (uint32_t)(u1 >> SHIFT0);
+                    if (b1 > ubin0) out[atomicAdd(&count_s, 1)] = (int64_t)(u1 ^ TOPK_SIGN_BIT);
+                    else if (b1 == ubin0) surv[atomicAdd(&surv_n_s, 1)] = u1;
+                }
+            }
+        } else {
+            for (int i = tid; i < n; i += 1024) {
+                const uint64_t u = (uint64_t)row[i] ^ TOPK_SIGN_BIT;
+                const uint32_t b = (uint32_t)(u >> SHIFT0);
+                if (b > ubin0) out[atomicAdd(&count_s, 1)] = row[i];
+                else if (b == ubin0) surv[atomicAdd(&surv_n_s, 1)] = u;
+            }
+        }
+        __syncthreads();
+        finish_surv_lds<SHIFT0, true>(surv, surv_n_s, ubin0, rest0, k, out, count_s, hist256);
+        return;
+    }
+
+    __shared__ uint64_t prefix_s, mask_s;
+    __shared__ int want_s, done_s;
+    if (tid == 0) {
+        prefix_s = (uint64_t)ubin0 << SHIFT0;
+        mask_s = (~0ull) << SHIFT0;
+        want_s = rest0;
+        done_s = 0;
+    }
+    __syncthreads();
+    for (int sh = SHIFT0 - 8; sh >= 0; sh -= 8) {
+        if (tid < 256) hist256[tid] = 0;
         __syncthreads();
         if (done_s) break;
         const uint64_t prefix = prefix_s, mask = mask_s;
         if (regs) {
 #pragma unroll
-            for (int j = 0; j < TOPK_REG; ++j)
-                if (tid + j * 1024 < n && (kr[j] & mask) == prefix) atomicAdd(&hist[(kr[j] >> (8 * d)) & 0xff], 1u);
+            for (int p = 0; p < TOPK_REG / 2; ++p) {
+                const int i = (tid + p * 1024) * 2;
+                if (i < n && (kr[2 * p] & mask) == prefix) atomicAdd(&hist256[(kr[2 * p] >> sh) & 0xff], 1u);
+                if (i + 1 < n && (kr[2 * p + 1] & mask) == prefix) atomicAdd(&hist256[(kr[2 * p + 1] >> sh) & 0xff], 1u);
+            }
         } else {
             for (int i = tid; i < n; i += 1024) {
-                const uint64_t u = (uint64_t)row[i] ^ 0x8000000000000000ull;
-                if ((u & mask) == prefix) atomicAdd(&hist[(u >> (8 * d)) & 0xff], 1u);
+                const uint64_t u = (uint64_t)row[i] ^ TOPK_SIGN_BIT;
+                if ((u & mask) == prefix) atomicAdd(&hist256[(u >> sh) & 0xff], 1u);
             }
         }
         __syncthreads();
         if (tid < 32) {
             const int want = want_s;
             int b, above;
-            topk_bin(hist, want, b, above);
+            topk_bin(hist256, want, b, above);
             if (tid == 0) {
-                const int rest = want - above;                   // keys wanted from bin b
+                const int rest = want - above;
                 want_s = rest;
-                prefix_s = prefix | ((uint64_t)b << (8 * d));
-                mask_s = mask | (0xffull << (8 * d));
-                done_s = (int)hist[b] == rest;                   // bin b holds exactly the keys still wanted
+                prefix_s = prefix | ((uint64_t)b << sh);
+                mask_s = mask | (0xffull << sh);
+                done_s = (int)hist256[b] == rest;
             }
         }
         __syncthreads();
     }
-    // every key above the prefix (fewer than k), then the keys on it (exactly the rest, or copies of the k-th)
+    if constexpr ((SHIFT0 % 8) != 0) {
+        if (!done_s) {
+            constexpr int REM = SHIFT0 % 8;
+            constexpr uint64_t RMASK = (1ull << REM) - 1ull;
+            if (tid < 256) hist256[tid] = 0;
+            __syncthreads();
+            const uint64_t prefix = prefix_s, mask = mask_s;
+            if (regs) {
+#pragma unroll
+                for (int p = 0; p < TOPK_REG / 2; ++p) {
+                    const int i = (tid + p * 1024) * 2;
+                    if (i < n && (kr[2 * p] & mask) == prefix) atomicAdd(&hist256[kr[2 * p] & RMASK], 1u);
+                    if (i + 1 < n && (kr[2 * p + 1] & mask) == prefix) atomicAdd(&hist256[kr[2 * p + 1] & RMASK], 1u);
+                }
+            } else {
+                for (int i = tid; i < n; i += 1024) {
+                    const uint64_t u = (uint64_t)row[i] ^ TOPK_SIGN_BIT;
+                    if ((u & mask) == prefix) atomicAdd(&hist256[u & RMASK], 1u);
+                }
+            }
+            __syncthreads();
+            if (tid < 32) {
+                const int want = want_s;
+                int b, above;
+                topk_bin(hist256, want, b, above);
+                if (tid == 0) {
+                    want_s = want - above;
+                    prefix_s = prefix | (uint64_t)b;
+                    mask_s = ~0ull;
+                }
+            }
+            __syncthreads();
+        }
+    }
     const uint64_t prefix = prefix_s, mask = mask_s;
     if (regs) {
 #pragma unroll
-        for (int j = 0; j < TOPK_REG; ++j)
-            if (tid + j * 1024 < n && (kr[j] & mask) > prefix)
-                out[atomicAdd(&count_s, 1)] = (int64_t)(kr[j] ^ 0x8000000000000000ull);
+        for (int p = 0; p < TOPK_REG / 2; ++p) {
+            const int i = (tid + p * 1024) * 2;
+            if (i < n && (kr[2 * p] & mask) > prefix)
+                out[atomicAdd(&count_s, 1)] = (int64_t)(kr[2 * p] ^ TOPK_SIGN_BIT);
+            if (i + 1 < n && (kr[2 * p + 1] & mask) > prefix)
+                out[atomicAdd(&count_s, 1)] = (int64_t)(kr[2 * p + 1] ^ TOPK_SIGN_BIT);
+        }
     } else {
         for (int i = tid; i < n; i += 1024) {
-            const uint64_t u = (uint64_t)row[i] ^ 0x8000000000000000ull;
+            const uint64_t u = (uint64_t)row[i] ^ TOPK_SIGN_BIT;
             if ((u & mask) > prefix) out[atomicAdd(&count_s, 1)] = row[i];
         }
     }
     __syncthreads();
     if (regs) {
 #pragma unroll
-        for (int j = 0; j < TOPK_REG; ++j)
-            if (tid + j * 1024 < n && (kr[j] & mask) == prefix) {
+        for (int p = 0; p < TOPK_REG / 2; ++p) {
+            const int i = (tid + p * 1024) * 2;
+            if (i < n && (kr[2 * p] & mask) == prefix) {
                 const int at = atomicAdd(&count_s, 1);
-                if (at < k) out[at] = (int64_t)(kr[j] ^ 0x8000000000000000ull);
+                if (at < k) out[at] = (int64_t)(kr[2 * p] ^ TOPK_SIGN_BIT);
             }
+            if (i + 1 < n && (kr[2 * p + 1] & mask) == prefix) {
+                const int at = atomicAdd(&count_s, 1);
+                if (at < k) out[at] = (int64_t)(kr[2 * p + 1] ^ TOPK_SIGN_BIT);
+            }
+        }
     } else {
         for (int i = tid; i < n; i += 1024) {
-            const uint64_t u = (uint64_t)row[i] ^ 0x8000000000000000ull;
+            const uint64_t u = (uint64_t)row[i] ^ TOPK_SIGN_BIT;
             if ((u & mask) == prefix) {
                 const int at = atomicAdd(&count_s, 1);
                 if (at < k) out[at] = row[i];
             }
         }
+    }
+}
+
+// OPT-3: Single-kernel fused pruned top-k selection (BN = 64, 1 <= k <= 512, arbitrary nt >= k), replacing the
+// 5-kernel pipeline (topk_i64(tmax) -> _topk_finish(tpos) -> gather_tiles(cand) -> topk_i64(cand) -> _topk_finish(out))
+// bit-for-bit (0-bit exact). Eliminates intermediate cand DRAM write + read completely (~3x less DRAM traffic).
+// Grid (rows, 1, 1), block 1024.
+extern "C" __global__ void __launch_bounds__(1024) tf_ds_aux_topk_pruned(tf_ds_aux_topk_pruned_args a) {
+    const int r = blockIdx.x;
+    const int32_t n = a.n;
+    const int32_t nt = a.nt;
+    const int32_t k = a.k;
+    if (r >= a.rows || k <= 0 || k > 512 || n <= 0 || nt < k) return;
+
+    constexpr int WIDE_BITS = 11;
+    constexpr int BINS = 1 << WIDE_BITS;
+    constexpr int SHIFT0 = 64 - WIDE_BITS;
+    constexpr int SURV_CAP = 2048;
+    __shared__ alignas(16) uint8_t scratch_lds[SURV_CAP * 8];
+    __shared__ unsigned int hist256[256];
+    __shared__ unsigned int wave_sums[32];
+    __shared__ uint32_t tpos_s[512];
+    __shared__ uint32_t cols_s[512];
+    __shared__ int count_s, surv_n_s;
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    const TF_GLOBAL int64_t* tmax_row = reinterpret_cast<const TF_GLOBAL int64_t*>((uintptr_t)a.tmax) + (int64_t)r * nt;
+    stage1_tmax_stream<WIDE_BITS>(tmax_row, nt, k, tpos_s, scratch_lds, hist256, wave_sums);
+    bitonic_sort_u32_fast(tpos_s, k);
+
+    unsigned int* histW = reinterpret_cast<unsigned int*>(scratch_lds);
+    for (int i = tid; i < BINS; i += 1024) histW[i] = 0;
+    if (tid == 0) {
+        count_s = 0;
+        surv_n_s = 0;
+    }
+    __syncthreads();
+
+    const TF_GLOBAL int64_t* krow = reinterpret_cast<const TF_GLOBAL int64_t*>((uintptr_t)a.keys) + (int64_t)r * a.ks;
+    const bool aligned16 = ((((uint64_t)(uintptr_t)krow) & 15ull) == 0ull);
+    const bool fast_k512 = aligned16 && (k == 512) && (((int64_t)(tpos_s[511] & ~63u) + 64) <= (int64_t)n);
+    uint64_t kr[TOPK_REG];
+
+    if (fast_k512) {
+        tf_u32x4 vbuf[16];
+#pragma unroll
+        for (int it = 0; it < 16; ++it) {
+            const int64_t bt0 = (int64_t)(tpos_s[wave + it * 32] & ~63u);
+            vbuf[it] = *reinterpret_cast<const TF_GLOBAL tf_u32x4*>(krow + bt0 + lane * 2);
+        }
+#pragma unroll
+        for (int it = 0; it < 16; ++it) {
+            uint64_t pair[2];
+            __builtin_memcpy(pair, &vbuf[it], 16);
+            const uint64_t u0 = pair[0] ^ TOPK_SIGN_BIT;
+            const uint64_t u1 = pair[1] ^ TOPK_SIGN_BIT;
+            kr[2 * it] = u0;
+            kr[2 * it + 1] = u1;
+            atomicAdd(&histW[(uint32_t)(u0 >> SHIFT0)], 1u);
+            atomicAdd(&histW[(uint32_t)(u1 >> SHIFT0)], 1u);
+        }
+    } else {
+#pragma unroll
+        for (int it = 0; it < 16; ++it) {
+            if (wave + it * 32 < k) {
+                const uint32_t pos = tpos_s[wave + it * 32];
+                const int64_t bt0 = (int64_t)(pos & ~63u);
+                uint64_t u0, u1;
+                if (bt0 + 64 <= (int64_t)n && aligned16) {
+                    const tf_u32x4 v = *reinterpret_cast<const TF_GLOBAL tf_u32x4*>(krow + bt0 + lane * 2);
+                    uint64_t pair[2];
+                    __builtin_memcpy(pair, &v, 16);
+                    u0 = pair[0] ^ TOPK_SIGN_BIT;
+                    u1 = pair[1] ^ TOPK_SIGN_BIT;
+                } else {
+                    const int64_t bt = bt0 + lane * 2;
+                    u0 = (uint64_t)((bt < (int64_t)n) ? krow[bt] : TOPK_PAD_KEY) ^ TOPK_SIGN_BIT;
+                    u1 = (uint64_t)((bt + 1 < (int64_t)n) ? krow[bt + 1] : TOPK_PAD_KEY) ^ TOPK_SIGN_BIT;
+                }
+                kr[2 * it] = u0;
+                kr[2 * it + 1] = u1;
+                atomicAdd(&histW[(uint32_t)(u0 >> SHIFT0)], 1u);
+                atomicAdd(&histW[(uint32_t)(u1 >> SHIFT0)], 1u);
+            } else {
+                kr[2 * it] = 0ull;
+                kr[2 * it + 1] = 0ull;
+            }
+        }
+    }
+    __syncthreads();
+
+    int bin0, above0, cnt0;
+    topk_bin_wide<BINS>(histW, wave_sums, k, bin0, above0, cnt0);
+    const int rest0 = k - above0;
+    const uint32_t ubin0 = (uint32_t)bin0;
+
+    if (cnt0 == rest0) {
+#pragma unroll
+        for (int it = 0; it < 16; ++it) {
+            if (wave + it * 32 < k) {
+                if ((uint32_t)(kr[2 * it] >> SHIFT0) >= ubin0) {
+                    const int at = atomicAdd(&count_s, 1);
+                    if (at < k) cols_s[at] = ~(uint32_t)kr[2 * it];
+                }
+                if ((uint32_t)(kr[2 * it + 1] >> SHIFT0) >= ubin0) {
+                    const int at = atomicAdd(&count_s, 1);
+                    if (at < k) cols_s[at] = ~(uint32_t)kr[2 * it + 1];
+                }
+            }
+        }
+        __syncthreads();
+    } else if (cnt0 <= SURV_CAP) {
+        uint64_t* surv = reinterpret_cast<uint64_t*>(scratch_lds);
+#pragma unroll
+        for (int it = 0; it < 16; ++it) {
+            if (wave + it * 32 < k) {
+                const uint64_t u0 = kr[2 * it];
+                const uint64_t u1 = kr[2 * it + 1];
+                const uint32_t b0 = (uint32_t)(u0 >> SHIFT0);
+                const uint32_t b1 = (uint32_t)(u1 >> SHIFT0);
+                if (b0 > ubin0) cols_s[atomicAdd(&count_s, 1)] = ~(uint32_t)u0;
+                else if (b0 == ubin0) surv[atomicAdd(&surv_n_s, 1)] = u0;
+                if (b1 > ubin0) cols_s[atomicAdd(&count_s, 1)] = ~(uint32_t)u1;
+                else if (b1 == ubin0) surv[atomicAdd(&surv_n_s, 1)] = u1;
+            }
+        }
+        __syncthreads();
+        finish_surv_lds<SHIFT0, false>(surv, surv_n_s, ubin0, rest0, k, cols_s, count_s, hist256);
+    } else {
+        __shared__ uint64_t prefix_s, mask_s;
+        __shared__ int want_s, done_s;
+        if (tid == 0) {
+            prefix_s = (uint64_t)ubin0 << SHIFT0;
+            mask_s = (~0ull) << SHIFT0;
+            want_s = rest0;
+            done_s = 0;
+        }
+        __syncthreads();
+        for (int sh = SHIFT0 - 8; sh >= 0; sh -= 8) {
+            if (tid < 256) hist256[tid] = 0;
+            __syncthreads();
+            if (done_s) break;
+            const uint64_t prefix = prefix_s, mask = mask_s;
+#pragma unroll
+            for (int it = 0; it < 16; ++it) {
+                if (wave + it * 32 < k) {
+                    if ((kr[2 * it] & mask) == prefix) atomicAdd(&hist256[(kr[2 * it] >> sh) & 0xff], 1u);
+                    if ((kr[2 * it + 1] & mask) == prefix) atomicAdd(&hist256[(kr[2 * it + 1] >> sh) & 0xff], 1u);
+                }
+            }
+            __syncthreads();
+            if (tid < 32) {
+                const int want = want_s;
+                int b, above;
+                topk_bin(hist256, want, b, above);
+                if (tid == 0) {
+                    const int rest = want - above;
+                    want_s = rest;
+                    prefix_s = prefix | ((uint64_t)b << sh);
+                    mask_s = mask | (0xffull << sh);
+                    done_s = (int)hist256[b] == rest;
+                }
+            }
+            __syncthreads();
+        }
+        if constexpr ((SHIFT0 % 8) != 0) {
+            if (!done_s) {
+                constexpr int REM = SHIFT0 % 8;
+                constexpr uint64_t RMASK = (1ull << REM) - 1ull;
+                if (tid < 256) hist256[tid] = 0;
+                __syncthreads();
+                const uint64_t prefix = prefix_s, mask = mask_s;
+#pragma unroll
+                for (int it = 0; it < 16; ++it) {
+                    if (wave + it * 32 < k) {
+                        if ((kr[2 * it] & mask) == prefix) atomicAdd(&hist256[kr[2 * it] & RMASK], 1u);
+                        if ((kr[2 * it + 1] & mask) == prefix) atomicAdd(&hist256[kr[2 * it + 1] & RMASK], 1u);
+                    }
+                }
+                __syncthreads();
+                if (tid < 32) {
+                    const int want = want_s;
+                    int b, above;
+                    topk_bin(hist256, want, b, above);
+                    if (tid == 0) {
+                        want_s = want - above;
+                        prefix_s = prefix | (uint64_t)b;
+                        mask_s = ~0ull;
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        const uint64_t prefix = prefix_s, mask = mask_s;
+#pragma unroll
+        for (int it = 0; it < 16; ++it) {
+            if (wave + it * 32 < k) {
+                if ((kr[2 * it] & mask) > prefix) cols_s[atomicAdd(&count_s, 1)] = ~(uint32_t)kr[2 * it];
+                if ((kr[2 * it + 1] & mask) > prefix) cols_s[atomicAdd(&count_s, 1)] = ~(uint32_t)kr[2 * it + 1];
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int it = 0; it < 16; ++it) {
+            if (wave + it * 32 < k) {
+                if ((kr[2 * it] & mask) == prefix) {
+                    const int at = atomicAdd(&count_s, 1);
+                    if (at < k) cols_s[at] = ~(uint32_t)kr[2 * it];
+                }
+                if ((kr[2 * it + 1] & mask) == prefix) {
+                    const int at = atomicAdd(&count_s, 1);
+                    if (at < k) cols_s[at] = ~(uint32_t)kr[2 * it + 1];
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    bitonic_sort_u32_fast(cols_s, k);
+    const TF_GLOBAL int64_t* vis = reinterpret_cast<const TF_GLOBAL int64_t*>((uintptr_t)a.vis);
+    TF_GLOBAL int64_t* orow = reinterpret_cast<TF_GLOBAL int64_t*>((uintptr_t)a.out) + (int64_t)r * k;
+    const int64_t v = vis[r];
+    if (tid < k) {
+        const int64_t idx = (int64_t)cols_s[tid];
+        orow[tid] = idx < v ? idx : -1LL;
     }
 }
 

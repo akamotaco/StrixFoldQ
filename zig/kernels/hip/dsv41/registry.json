@@ -71,6 +71,7 @@
    "kit": "dsv41",
    "kernels": [
     {"id": "aux.topk_i64", "symbol": "tf_ds_aux_topk_i64", "block": [1024, 1, 1], "numerics": "exact"},
+    {"id": "aux.topk_pruned", "symbol": "tf_ds_aux_topk_pruned", "spec": {"bn": 64}, "block": [1024, 1, 1], "numerics": "exact"},
     {"id": "aux.topk_indices", "symbol": "tf_ds_aux_topk_indices", "block": [1024, 1, 1], "numerics": "exact"},
     {"id": "aux.iota_vis", "symbol": "tf_ds_aux_iota_vis", "block": [256, 1, 1], "numerics": "exact"},
     {"id": "aux.cand_fast", "symbol": "tf_ds_aux_cand_fast", "block": [256, 1, 1], "numerics": "exact"},

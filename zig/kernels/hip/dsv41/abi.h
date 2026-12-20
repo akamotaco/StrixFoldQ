@@ -165,6 +165,25 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_gather_tiles_args, n) == 36, "n");
 TF_DS_ASSERT(offsetof(tf_ds_aux_gather_tiles_args, kk) == 40, "kk");
 TF_DS_ASSERT(offsetof(tf_ds_aux_gather_tiles_args, pad0) == 44, "pad0");
 
+/* OPT-3: Single-kernel fused pruned top-k selection (aux.hip, tf_ds_aux_topk_pruned), replacing the 5-kernel pipeline
+ * (topk_i64(tmax) -> _topk_finish(tpos) -> gather_tiles(cand) -> topk_i64(cand) -> _topk_finish(out)) with zero
+ * intermediate DRAM traffic (0-bit exact, BN = 64, 1 <= k <= 512, arbitrary nt >= k). Grid (rows, 1, 1), block 1024. */
+typedef struct {
+    uint64_t keys, tmax, vis, out;
+    int64_t ks;
+    int32_t rows, n, nt, k;
+} tf_ds_aux_topk_pruned_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_topk_pruned_args) == 56, "tf_ds_aux_topk_pruned_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_topk_pruned_args, keys) == 0, "keys");
+TF_DS_ASSERT(offsetof(tf_ds_aux_topk_pruned_args, tmax) == 8, "tmax");
+TF_DS_ASSERT(offsetof(tf_ds_aux_topk_pruned_args, vis) == 16, "vis");
+TF_DS_ASSERT(offsetof(tf_ds_aux_topk_pruned_args, out) == 24, "out");
+TF_DS_ASSERT(offsetof(tf_ds_aux_topk_pruned_args, ks) == 32, "ks");
+TF_DS_ASSERT(offsetof(tf_ds_aux_topk_pruned_args, rows) == 40, "rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_topk_pruned_args, n) == 44, "n");
+TF_DS_ASSERT(offsetof(tf_ds_aux_topk_pruned_args, nt) == 48, "nt");
+TF_DS_ASSERT(offsetof(tf_ds_aux_topk_pruned_args, k) == 52, "k");
+
 /* Phase 8B: Fused FITQ attention split-merge + inverse RoPE + rot_in=1024 A8 quant (fitq_linear.hip).
  * Eliminates _sparse_attn_merge + aux_rope_heads(inv) + rot_q_1024 and two rd.o VRAM round-trips per layer.
  * Grid (rows, groups, 1), block 512. */

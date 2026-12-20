@@ -95,6 +95,19 @@ pub const GatherTilesArgs = extern struct {
     pad0: i32 = 0,
 };
 
+/// tf_ds_aux_topk_pruned_args: single-kernel fused pruned top-k selection (BN=64, 1 <= k <= 512, arbitrary nt >= k).
+pub const TopkPrunedArgs = extern struct {
+    keys: u64,
+    tmax: u64,
+    vis: u64,
+    out: u64,
+    ks: i64,
+    rows: i32,
+    n: i32,
+    nt: i32,
+    k: i32,
+};
+
 /// tf_ds_aux_hc_mix_args. flags: 1 posted (xo written from x, the gathered g, post and comb).
 pub const HcMixArgs = extern struct { x: u64, xo: u64, g: u64, post: u64, comb: u64, @"fn": u64, part: u64, rs: i64, rows: i32, world: i32, flags: i32, pad0: i32 = 0 };
 
@@ -180,6 +193,10 @@ pub const index_wide_min_tiles = 32;
 pub const gather_tiles_bn = 64;
 pub const gather_tiles_per_wg = 8;
 pub const gather_tiles_block = 256;
+/// aux.topk_pruned: fused Stage-1 tmax top-k + Stage-2 coalesced BN=64 gather/select + bitonic sort + vis mask.
+pub const topk_pruned_bn = 64;
+pub const topk_pruned_max_k = 512;
+pub const topk_pruned_block = 1024;
 pub const hc_d = 5120;
 pub const hc_nb = 40;
 /// aux.hc_mix_pf: rows a workgroup, and the column blocks of a row group.
@@ -271,6 +288,7 @@ pub const Aux = struct {
     index_pooled: ?gpu.Function = null,
     index_dec: ?gpu.Function = null,
     gather_tiles: ?gpu.Function = null,
+    topk_pruned: ?gpu.Function = null,
     hc_mix: ?gpu.Function = null,
     hc_mix_dec: ?gpu.Function = null,
     hc_finish: ?gpu.Function = null,
@@ -301,6 +319,11 @@ pub fn indexDecGrid(rows: usize, nt: usize) [3]u32 {
 /// aux.gather_tiles' grid: 8 tiles per WG along x (row-coherent MALL locality), rows along y.
 pub fn gatherTilesGrid(rows: usize, kk: usize) [3]u32 {
     return .{ @intCast((kk + gather_tiles_per_wg - 1) / gather_tiles_per_wg), @intCast(rows), 1 };
+}
+
+/// aux.topk_pruned's grid: 1 row per 1024-thread workgroup.
+pub fn topkPrunedGrid(rows: usize) [3]u32 {
+    return .{ @intCast(rows), 1, 1 };
 }
 
 /// aux.rowmm_parts' grid: K-chunks along x (sequential DRAM row hits across W[e, :]), expert groups of 32 along y.

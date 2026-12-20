@@ -44,6 +44,7 @@ pub const params = struct {
     pub const AuxIndex = extern struct { a: tri_aux.IndexArgs };
     pub const AuxIndexDec = extern struct { a: tri_aux.IndexDecArgs };
     pub const AuxGatherTiles = extern struct { a: tri_aux.GatherTilesArgs };
+    pub const AuxTopkPruned = extern struct { a: tri_aux.TopkPrunedArgs };
     pub const AuxHcMix = extern struct { a: tri_aux.HcMixArgs };
     pub const AuxHcFinish = extern struct { a: tri_aux.HcFinishArgs };
     pub const AuxGate = extern struct { a: tri_aux.GateArgs };
@@ -97,6 +98,7 @@ comptime {
     sameLayout(tri_aux.IndexArgs, C.tf_ds_aux_index_args);
     sameLayout(tri_aux.IndexDecArgs, C.tf_ds_aux_index_dec_args);
     sameLayout(tri_aux.GatherTilesArgs, C.tf_ds_aux_gather_tiles_args);
+    sameLayout(tri_aux.TopkPrunedArgs, C.tf_ds_aux_topk_pruned_args);
     sameLayout(fitq_linear.AttnRot1024Args, C.tf_ds_fitq_attn_rot1024_args);
     sameLayout(tri_aux.HcMixArgs, C.tf_ds_aux_hc_mix_args);
     sameLayout(tri_aux.HcFinishArgs, C.tf_ds_aux_hc_finish_args);
@@ -274,6 +276,7 @@ pub fn aux(kit: *const gpu.Kit, which: tri_aux.Which) !tri_aux.Aux {
         .index_pooled = if (which.index) try optionalSpec(kit, "aux.index_rows_pooled", p.AuxIndex, &aux_specs.index) else null,
         .index_dec = if (which.index) try optionalSpec(kit, "aux.index_dec", p.AuxIndexDec, &aux_specs.index) else null,
         .gather_tiles = if (which.index) try optionalSpec(kit, "aux.gather_tiles", p.AuxGatherTiles, &aux_specs.gather_tiles) else null,
+        .topk_pruned = if (which.index) try optionalSpec(kit, "aux.topk_pruned", p.AuxTopkPruned, &aux_specs.gather_tiles) else null,
         .hc_mix = if (which.hc) (try gpu.Kernel("aux.hc_mix_pf", p.AuxHcMix).bind(kit, &aux_specs.hc)).f else null,
         .hc_mix_dec = if (which.hc) try optionalSpec(kit, "aux.hc_mix_dec", p.AuxHcMix, &aux_specs.hc) else null,
         .hc_finish = if (which.hc) try optionalSpec(kit, "aux.hc_finish", p.AuxHcFinish, &aux_specs.hc) else null,
@@ -310,6 +313,7 @@ test "the aux kernels' specs are registry.json's" {
         .{ "aux.sparse_attn", &aux_specs.attn, 256 },  .{ "aux.index_rows", &aux_specs.index, 256 },
         .{ "aux.index_rows_kt", &aux_specs.index, 256 }, .{ "aux.index_rows_pooled", &aux_specs.index, 256 }, .{ "aux.index_dec", &aux_specs.index, 256 },
         .{ "aux.gather_tiles", &aux_specs.gather_tiles, tri_aux.gather_tiles_block },
+        .{ "aux.topk_pruned", &aux_specs.gather_tiles, tri_aux.topk_pruned_block },
         .{ "aux.hc_mix_pf", &aux_specs.hc, 256 },
         .{ "aux.hc_mix_dec", &aux_specs.hc, tri_aux.hc_dec_block }, .{ "aux.hc_finish", &aux_specs.hc, tri_aux.hc_finish_block },
         .{ "aux.gate_logits", &aux_specs.gate, 256 }, .{ "aux.gate_logits", &aux_specs.gate32, tri_aux.gate32_block },
@@ -451,7 +455,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(x.hcMean4(s, 16, 32, 5120, 4, 5120), .{.{ x.k_hc_mean4, p.HcMean4 }});
 
     // w-tri's kernels for Triton launches, through the Triton wrappers that hand them over (prompt-chunk shapes)
-    const ax: tri_aux.Aux = .{ .attn = fake(&n), .index = fake(&n), .index_kt = fake(&n), .index_pooled = fake(&n), .index_dec = fake(&n), .gather_tiles = fake(&n), .hc_mix = fake(&n), .hc_mix_dec = fake(&n), .hc_finish = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .route = fake(&n), .rowmm_parts = fake(&n), .rowmm_parts_small = fake(&n), .rope = fake(&n), .markov_race = fake(&n) };
+    const ax: tri_aux.Aux = .{ .attn = fake(&n), .index = fake(&n), .index_kt = fake(&n), .index_pooled = fake(&n), .index_dec = fake(&n), .gather_tiles = fake(&n), .topk_pruned = fake(&n), .hc_mix = fake(&n), .hc_mix_dec = fake(&n), .hc_finish = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .route = fake(&n), .rowmm_parts = fake(&n), .rowmm_parts_small = fake(&n), .rope = fake(&n), .markov_race = fake(&n) };
     const t: @import("tri.zig").Tri = .{ .stream = s, .aux = &ax };
     const attn = @import("tri_attn.zig");
     try expectPacked(attn.sparseAttn(t, .{ .q = 16, .out = 32, .rows = 2048, .h = 32, .hd = 512, .sink = 48, .wsrc = 64, .wsrc_rows = 2048, .wlo = 80, .ring = false, .comp = .{ .fp4 = .{ .codes = 96, .scales = 112 } }, .idx = 128, .n_idx = 512, .pos = 144, .scale = 0.044194173, .window = 128 }), .{.{ ax.attn.?, p.AuxAttn }});
@@ -470,6 +474,10 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(dropValue(norm.rowmmGate(t, 16, 5120, 32, 48, 6, 5120, 384)), .{.{ ax.rowmm_parts.?, p.AuxRowmmParts }});
     try expectPacked(dropValue(norm.rowmmGate(t, 16, 5120, 32, 48, 5, 5120, 128)), .{.{ ax.rowmm_parts_small.?, p.AuxRowmmParts }});
     try expectPacked(@import("tri_index.zig").gatherTiles(t, 16, 65536, 32, 48, 64, 65536, 512), .{.{ ax.gather_tiles.?, p.AuxGatherTiles }});
+    const no_top: @import("tri_index.zig").TopK = .{ .top = 128, .run = struct {
+        fn run(_: ?*anyopaque, _: @import("tri.zig").Tri, _: u64, _: usize, _: usize, _: usize, _: usize, _: u64) anyerror!void {}
+    }.run };
+    try expectPacked(@import("tri_index.zig").topkSelectPruned(t, 16, 65536, 32, 512, 48, 64, .{ .tpos = 80, .cand = 96, .every = 112 }, no_top, 64, 65536), .{.{ ax.topk_pruned.?, p.AuxTopkPruned }});
     try expectPacked(norm.ropeHeads(t, 16, 32, 48, 64, 64, false, 2048, 32, 512), .{.{ ax.rope.?, p.AuxRopeHeads }});
     const mk = @import("tri_markov.zig");
     try expectPacked(mk.race(t, ax.markov_race.?, .{ .lg = 16, .tok = 32, .slot = 48, .cache = 64, .stage = 80, .keys = 96, .send = 112, .l_row = 5 * 64640, .t_stride = 6, .c_row = 64640, .s_row = 64640, .n_rows = 4, .n_cols = 64640, .id0 = 64640, .step = 2 }), .{.{ ax.markov_race.?, p.AuxMarkovRace }});
