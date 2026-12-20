@@ -12,7 +12,7 @@
 |---|---|---|---|---|---|---|
 | **OPT-1** | **P0** | **`DONE` (`ad5ed6de2`)** | Engram 양 노드 NVMe 3중 비대칭 해소 (4K 정렬 + 비대칭 행 캐시) | `rank 1` 디스크 미스 `1.5~3.2×`, `node1` `4.25 KiB/IO` | `node1` `4.00 KiB/IO`·`avg_rd_ms -11%`(`2.68→2.38 ms`), I/O 편차 `2.04×→1.34×`, `143K` `-0.75s` | 0-bit SHA 100% 일치 (`7188a571ba5c`, `e0d3b5a616e7`) |
 | **OPT-2** | **P1** | **`DONE` (`0d8988002`)** | 초장문 `O(L²)` 인덱서 `aux_index_rows_h32_d128` 커널 최적화 | `256K 12.20s (8.5%, 3위)`, `VGPR=247 (5w/SIMD)`, RFO+MALL 스래시, 대형 행 테일 웨이브 | 단독 `1.09~1.30×` (`42.8~45.0 TFLOP/s`, 실리콘 피크 `52.65 TFLOP/s`의 `81~85%`), E2E `280K 1,780.3 tok/s` (`286.7K` 환산 `-1.98s`, `524K` 외삽 `-6~6.5s`) | 0-bit SHA 100% 일치 (`e0d3b5a616e7`, `7188a571ba5c`, `207398c96af1`), 19/19 구/신 0-bit 동치 |
-| **OPT-3** | **P2** | `OPEN` | 초장문 인덱싱 후단 `aux_gather_tiles` + `aux_topk_i64` 개선 | `256K` 합계 `3.23 s` (`gather 1.65s` + `topk 1.58s`) | `256K` `-0.5~1.2 s` | 중간 (0-bit 동치 검증) |
+| **OPT-3** | **P2** | **`DONE` (`05768a458`)** | 초장문 인덱싱 후단 `aux_gather_tiles` + `aux_topk_i64` 개선 | `256K` 합계 `3.30 s` (`gather 1.65s` + `topk 1.58s` + `_topk_finish 0.07s`), 5-커널 파이프라인 + `cand` `35~109 MiB` DRAM 왕복 | 단일 융합 `aux.topk_pruned` 단독 `2.47~3.03×+`(디코드 `1.94×+`), 직접 `topk_i64` `1.18~1.23×`; E2E `140K` **`1,899.8 tok/s (-0.94s)`**·`280K` **`1,791.7 tok/s (-0.99s)`** (`OPT-2+3` 합계 `-3.4s / +38.3 tok/s`)·`280K` 디코드 `67.43 tok/s` | 0-bit SHA 100% 일치 (`e0d3b5a616e7`, `7188a571ba5c`, `207398c96af1`), 22/22 구/신 `.hsaco` 0-bit 동치 |
 | **OPT-4** | **P2** | `OPEN` | 간헐적 `>20 ms` 커널 아웃라이어 & 디코드 `>1 ms` RDMA 스파이크 원인 규명 | `256K` `>20ms` 6건(`444 ms`), `W1/W2` 디코드 `>1ms` RDMA `20~21건 (42~55 ms)` | 꼬리 지연(p99) 안정화 + 잠재 스톨 제거 | 낮음 (진단 먼저) |
 | **OPT-5** | **P3** | `OPEN` | 잔존 Triton 소형 커널 네이티브 HIP 전환 (`_hc_partial`, `_engram_gate`, `_hc_post`, `_hc_finish_s`, `_bias`) | 전체 `1.4~1.9%` (`256K` 합계 `2.05 s`, 디코드 `~0.6 ms/rnd`) | 프리필 `-0.3~0.6 s @ 256K`, 디코드 `-0.2~0.3 ms/rnd` | 낮음~중간 (0-bit 동치) |
 | **OPT-6** | **P3** | `OPEN` | Engram 2-gram / 3-gram 헤드 인터리브 샤딩 (근본 균형화) | `rank 0` 2-gram 8개 vs `rank 1` 3-gram 8개 구조적 편중 | OPT-1 후에도 편차 잔존 시 근본 해소 | 높음 (가중치/피어 로더 구조 변경) |
@@ -66,14 +66,29 @@
 
 ---
 
-### OPT-3: 초장문 인덱싱 후단 `aux_gather_tiles` + `aux_topk_i64` 개선
+### OPT-3: 초장문 인덱싱 후단 `aux_gather_tiles` + `aux_topk_i64` 개선 — **`DONE` (`05768a458`)**
 
-- **현상 및 실측 근거**:
-  - `128K`: `aux_gather_tiles` `0.553 s` (`633회`) + `aux_topk_i64` `0.601 s` (`1,568회`) = `1.154 s`
-  - `256K`: `aux_gather_tiles` **`1.652 s`** (`2,997회`, `p50 505 µs`) + `aux_topk_i64` **`1.579 s`** (`6,368회`, `p50 150 µs`) = **`3.231 s` (`2.25%`)**
-- **조사 방향**:
-  - `256K`에서 `aux_topk_i64`가 `6,368회`나 작은 그리드로 반복 런치되는 이유(청크·타일 분할 구조)와 `gather_tiles`의 타일 크기/병합 최적화 여지 점검.
-- **완료 기준**: 0-bit 동치 유지, `256K` `gather_tiles + topk_i64` 합계 시간 단축.
+- **현상 및 실측 근거 (`prof_5ecbb9c08` 분해)**:
+  - `128K`: `aux_gather_tiles` `0.553 s` (`646회`) + `aux_topk_i64` `0.601 s` (`1,568회`) + `_topk_finish` `0.026 s` = `1.180 s`
+  - `256K`: `aux_gather_tiles` **`1.652 s`** (`3,052회`) + `aux_topk_i64` **`1.579 s`** (`6,368회`) + `_topk_finish` `0.068 s` = **`3.299 s` (`2.28%`)**
+  - 전체 W1..W8 합계 `4.851 s`의 세부 원인:
+    1. `topkSelectPruned`가 5개 커널(`topk_i64(tmax) → _topk_finish(tpos) → gather_tiles(cand) → topk_i64(cand) → _topk_finish(out)`)을 순차 실행하며 행 블록당 `35~109 MiB`의 `bufs.cand`를 DRAM에 NT-쓰기 후 즉시 다시 읽는 **3× 중복 DRAM 왕복** 발생.
+    2. `tf_ds_aux_topk_i64`가 8-bit(`256`-bin) LDS 히스토그램으로 4~8 패스를 돌며 ReLU 양수 점수의 좁은 지수 대역에 아토믹 충돌 집중(`164 GB/s` 정체).
+- **적용 내역 (`05768a458`)**:
+  1. [aux.hip](../zig/kernels/hip/dsv41/aux.hip) (`tf_ds_aux_topk_i64`, ABI 무변경): Pass 0을 **12-bit (`4,096`-bin) 광폭 히스토그램 + LDS 생존자 압축(`surv[4096]`) + `n ≤ 32,768` 정렬 16B `global_load_b128`** + `address_space(1)` 전역 포인터로 업그레이드 (`VGPR=100, SGPR=70, LDS=34,000B, Scratch=0, flat=0`). 중복 경계(`INT64_MIN` 패드 등) 폴백 유지.
+  2. [aux.hip](../zig/kernels/hip/dsv41/aux.hip), [abi.h](../zig/kernels/hip/dsv41/abi.h), [registry.json](../zig/kernels/hip/dsv41/registry.json), [tri_aux.zig](../zig/src/families/dsv41/tri_aux.zig), [hip_load.zig](../zig/src/families/dsv41/hip_load.zig), [tri_index.zig](../zig/src/families/dsv41/tri_index.zig) (**`aux.topk_pruned`** / `tf_ds_aux_topk_pruned`, `BN=64`, `1 ≤ k ≤ 512`, 임의 `nt ≥ k`, `block=1024`):
+     - 5-커널 파이프라인 전체를 **단일 1024-스레드 커널로 완전 융합** (`VGPR=126, SGPR=55, LDS=21,744B, Scratch=0, flat=0, st64=1`).
+     - Stage 1 `tmax` 스트리밍(`kr[]` 레지스터 0) → 10-배리어 워프 셔플 `bitonic_sort_u32_fast(tpos_s)`(단조 증가 DRAM 읽기 + 단일 `fast_k512` 경계 검사) → Stage 2 16-타일/워프 `vbuf[16]` `global_load_b128` 레지스터 직독(`bufs.cand` DRAM 왕복 완전 제거) + 11-bit Pass-0 중첩 + `surv[2048]` LDS 압축 → Stage 3 `bitonic_sort_u32_fast(cols_s)` + `vis` 마스킹.
+     - 프리필·디코드(`rows=1..16` 장문 포함) 모두 적용되며, 구 킷 또는 `k > 512`·`TF_DS_AUX=triton` 시 기존 5-커널 경로로 폴백 (`aux.gather_tiles` 호환 유지).
+- **검증 및 A/B 실측 결과 (`run 20261220T041337Z`, `deploy 05768a4581e3`, `kit 195c48e64f48`, `120W`, `L2_PREFETCH=1`)**:
+  - **정합성**: `test` + `test-dsv41-hip-host` 전수 통과(256/256), `lint` & `isa-lint`(101 functions, 0 issues), `run_gpu_tests.sh` 3/3 `exit 0`, 컴파일된 구/신 `.hsaco` **22/22 0-bit 동치**(직접 12건: `pads=39700`·`dup=40`·`n=k=1000`·`k=2048`·홀수 `n`; 융합 10건: `k=1,7,16,32,64,512`·`dead_pad`·`vis=0/5`·`Decode_4`·`256K`), 라이브 SHA **`e0d3b5a616e7`**(`first_light`)·**`7188a571ba5c`**(`single_code_160`, `73.85 tok/s`)·**`207398c96af1`**(장문 4회 전수) 일치.
+  - **컴파일 `.hsaco` 단독 A/B** (구 3커널 기준, 2× `_topk_finish` 제외 하한): `direct topk_i64` `1024×16384` `753.2 → 610.4 µs` (**`1.23×`**) / `512×32768` `730.1 → 616.8 µs` (**`1.18×`**); `pruned` `140×120K` `672.2 → 222.2 µs` (**`3.03×+`**) / `280×65K` `1,231.4 → 464.7 µs` (**`2.65×+`**) / `65×256K` `277.5 → 112.4 µs` (**`2.47×+`**) / `Decode 4×120K` `53.7 → 27.7 µs` (**`1.94×+`**).
+  - **라이브 E2E 콜드 프리필 & 초장문 디코드**:
+    - `69.9K`: `36.071s (1,939.2) →` **`35.974s (1,945.8 tok/s, -0.10s)`**
+    - `139.9K`: `74.599s (1,875.5) →` **`73.655s (1,899.8 tok/s, -0.944s / +1.30%)`**
+    - `279.9K`: `157.211s (1,780.3) →` **`156.226s (1,791.7 tok/s)`** / 재측정 **`156.261s (1,791.5 tok/s)`** (`-0.985s`, `±0.02s` 재현성; 기준 `5ecbb9c08` 대비 `+42.9 tok/s / +2.45%`, `OPT-2+3` 합계 `-3.4s`)
+    - `280K` 웜 디코드 (`279,961t`, `160t` 생성, `39` 라운드): **`67.43 tok/s`** 안정 완료.
+  - **메모 (OPT-4 추적 연계)**: `140K`에서는 이론치(`-0.8~0.9s`)의 100%(`-0.94s`)가 실현된 반면 `280K` 후반부(`140K..280K`)는 이론치(`~-2.2s`) 대비 실측 `-0.99s`로 일부 격차가 관측됨. OPT-4 트레이스 시 실모델 점수 분포에서 `aux.topk_pruned`의 `cnt0 > 2048` 폴백 빈도와 `120W` STAPM 전력 분배 영향을 함께 확인 예정.
 
 ---
 
