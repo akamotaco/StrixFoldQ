@@ -18,9 +18,9 @@
 #include "abi.h"
 #include "fitq_common.cuh"
 
-__device__ __constant__ uint32_t kFqlK0[4] = {
+static constexpr uint32_t kFqlK0[4] = {
     0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};
-__device__ __constant__ uint32_t kFqlK1[4] = {
+static constexpr uint32_t kFqlK1[4] = {
     0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};
 
 /* Branchless t4 (Code=4) 16x16 tile decoder (32 u32 words/tile, 16 lanes = 1 half-wave).
@@ -39,11 +39,14 @@ static __device__ __forceinline__ void FqlDecodeTileT4(
         (wm1 << 16) | (w0 >> 16),
         (wm1 << 24) | (w0 >> 8),
         w0};
+    const uint32_t fv4[4] = {
+        (w1 << 2) & 0x0C0C0C0Cu,
+        w1 & 0x0C0C0C0Cu,
+        (w1 >> 2) & 0x0C0C0C0Cu,
+        (w1 >> 4) & 0x0C0C0C0Cu};
 #pragma unroll
     for (int s = 0; s < 4; ++s) {
-        const uint32_t cv = FqlCoarseQ3(xs[s], s);
-        const uint32_t fv = (w1 >> (2 * s)) & 0x03030303u;
-        q_out[s] = cv + (fv << 2);
+        q_out[s] = FqlCoarseQ3(xs[s], s) + fv4[s];
     }
 }
 
@@ -1290,9 +1293,17 @@ static __device__ __forceinline__ void tf_ds_fitq_lin_pre_t4_128_body(
     const uint32_t dec_ti_loc = hw & 7u;                 // 0..7
     const uint32_t dec_dt0 = hw >> 3;                    // 0..3
     const uint32_t dec_dt1 = dec_dt0 + 4u;               // 4..7
-    const uint32_t* __restrict__ row_tiles =
-        streams + static_cast<uint64_t>(static_cast<uint32_t>(tile_n) * 8u + dec_ti_loc) * nt_k * 32ULL;
-    const tf_ds_i32x4_t* __restrict__ act_v4 = reinterpret_cast<const tf_ds_i32x4_t*>(act_i8);
+    tf_ds_cgptr_t<uint32_t> row_tiles =
+        tf_ds_gconst<uint32_t>(reinterpret_cast<uintptr_t>(streams)) +
+        static_cast<uint64_t>(static_cast<uint32_t>(tile_n) * 8u + dec_ti_loc) * nt_k * 32ULL;
+    tf_ds_cgptr_t<tf_ds_i32x4_t> act_v4 =
+        tf_ds_gconst<tf_ds_i32x4_t>(reinterpret_cast<uintptr_t>(act_i8));
+
+    const uint32_t rm0 = static_cast<uint32_t>(tid) >> 3;
+    const uint32_t dt_b = static_cast<uint32_t>(tid) & 7u;
+    const uint32_t rm1 = rm0 + 64u;
+    const bool v_rm0 = (static_cast<int>(rm0) < m_rows_blk);
+    const bool v_rm1 = (static_cast<int>(rm1) < m_rows_blk);
 
     tf_ds_i32x8_t acc[2][2];
 #pragma unroll
@@ -1303,26 +1314,28 @@ static __device__ __forceinline__ void tf_ds_fitq_lin_pre_t4_128_body(
     const uint32_t n_chunks = nt_k >> 3;
     const uint32_t chunk_start = (static_cast<uint32_t>(bid) * 5u) % n_chunks;
 
-    for (uint32_t cs = 0; cs < n_chunks; ++cs) {
-        uint32_t ci = chunk_start + cs;
-        if (ci >= n_chunks) ci -= n_chunks;
+    uint32_t w0a, w1a, w0b, w1b;
+    tf_ds_i32x4_t rx0, rx1;
+    auto prefetch = [&](uint32_t ci) {
         const uint32_t tj0 = ci * 8u;
-
-        const uint32_t* wp0 = row_tiles + static_cast<uint64_t>(tj0 + dec_dt0) * 32ULL;
-        const uint32_t* wp1 = row_tiles + static_cast<uint64_t>(tj0 + dec_dt1) * 32ULL;
-        const uint32_t w0a = wp0[sub_lane], w1a = wp0[16 + sub_lane];
-        const uint32_t w0b = wp1[sub_lane], w1b = wp1[16 + sub_lane];
-
-#pragma unroll
-        for (uint32_t pass = 0; pass < 2u; ++pass) {
-            const uint32_t idx = pass * 512u + static_cast<uint32_t>(tid);
-            const uint32_t rm = idx >> 3;
-            const uint32_t dt = idx & 7u;
-            sh.k.b[dt][rm >> 4][(rm & 15u) ^ dt] =
-                (static_cast<int>(rm) < m_rows_blk)
-                    ? act_v4[static_cast<uint64_t>(row0_blk + static_cast<int>(rm)) * nt_k + tj0 + dt]
+        tf_ds_cgptr_t<uint32_t> wp0 = row_tiles + static_cast<uint64_t>(tj0 + dec_dt0) * 32ULL;
+        tf_ds_cgptr_t<uint32_t> wp1 = row_tiles + static_cast<uint64_t>(tj0 + dec_dt1) * 32ULL;
+        w0a = wp0[sub_lane];
+        w1a = wp0[16 + sub_lane];
+        w0b = wp1[sub_lane];
+        w1b = wp1[16 + sub_lane];
+        rx0 = v_rm0 ? act_v4[static_cast<uint64_t>(row0_blk + static_cast<int>(rm0)) * nt_k + tj0 + dt_b]
                     : tf_ds_i32x4_t{0, 0, 0, 0};
-        }
+        rx1 = v_rm1 ? act_v4[static_cast<uint64_t>(row0_blk + static_cast<int>(rm1)) * nt_k + tj0 + dt_b]
+                    : tf_ds_i32x4_t{0, 0, 0, 0};
+    };
+
+    uint32_t ci = chunk_start;
+    prefetch(ci);
+
+    for (uint32_t cs = 0; cs < n_chunks; ++cs) {
+        sh.k.b[dt_b][rm0 >> 4][(rm0 & 15u) ^ dt_b] = rx0;
+        sh.k.b[dt_b][rm1 >> 4][(rm1 & 15u) ^ dt_b] = rx1;
 
         uint32_t qa[4], qb[4];
         FqlDecodeTileT4(w0a, w1a, sub_lane, half_base, qa);
@@ -1332,6 +1345,12 @@ static __device__ __forceinline__ void tf_ds_fitq_lin_pre_t4_128_body(
         sh.k.a[dec_dt1][dec_ti_loc][sub_lane] = {
             static_cast<int>(qb[0]), static_cast<int>(qb[1]), static_cast<int>(qb[2]), static_cast<int>(qb[3])};
         __syncthreads();
+
+        if (cs + 1u < n_chunks) {
+            ci += 1u;
+            if (ci >= n_chunks) ci -= n_chunks;
+            prefetch(ci);
+        }
 
 #pragma unroll
         for (uint32_t d = 0; d < 8u; ++d) {
@@ -1427,6 +1446,209 @@ tf_ds_fitq_woa_pre_t4_128_bf16(
     const uint32_t* os = (g == 0) ? os0 : (g == 1) ? os1 : (g == 2) ? os2 : os3;
     const uint32_t slot_off = g * static_cast<uint32_t>(rows);
     tf_ds_fitq_lin_pre_t4_128_body<true>(
+        st, sr, os,
+        act_i8 + static_cast<uint64_t>(slot_off) * k,
+        act_scale + slot_off,
+        act_sum + slot_off,
+        y, rows, n_group, k, ldy, unit, c_shift, 0, g * static_cast<uint32_t>(n_group));
+}
+
+/* ============================================================================
+ * 7C. OPT-9 Large-Prefill t4 INT8-WMMA GEMM: BM=256, BN=128, BK=64 (4 tiles), Block=512 (4wm x 4wn -> 4M x 2N)
+ * - 32 half-waves decode ONLY 1 tile each -> 2x less quarter-rate v_mul_lo_u32 decode & 2x weight reuse!
+ * - 4x2 wave tiling = 0.75 ds_load_b128/WMMA (vs 1.00 in 128x128), software-pipelined global loads,
+ *   32,768 B LDS, 112 VGPRs, 0 spills, 100% 0-bit exact (INT32 accumulation is associative). Requires K % 64 == 0.
+ * Grid: (((m + 255)/256) * (n / 128), 1, 1), Block: 512.
+ * ============================================================================ */
+template <bool OutBf16>
+static __device__ __forceinline__ void tf_ds_fitq_lin_pre_t4_256_body(
+    const uint32_t* __restrict__ streams, const __half* __restrict__ s_row,
+    const uint32_t* __restrict__ out_signs, const int8_t* __restrict__ act_i8,
+    const float* __restrict__ act_scale, const int32_t* __restrict__ act_sum,
+    void* __restrict__ y, int32_t m, int32_t n, int32_t k, int64_t ldy,
+    float unit, float c_shift, int32_t accumulate, uint32_t out_col_base) {
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int wm = wave >> 2;
+    const int wn = wave & 3;
+    const int lane = tid & 31;
+    const int sub_lane = lane & 15;
+    const int half_id = lane >> 4;
+    const int half_base = lane & 16;
+
+    const int num_m = (m + 255) >> 8;
+    const int num_n = n >> 7;
+    const int bid = blockIdx.x;
+    constexpr int kGroupM = 4;
+    const int tiles_per_grp = kGroupM * num_n;
+    const int grp = bid / tiles_per_grp;
+    const int first_m = grp * kGroupM;
+    const int gm = min(num_m - first_m, kGroupM);
+    const int rem = bid - grp * tiles_per_grp;
+    const int tile_m = first_m + (rem % gm);
+    const int tile_n = rem / gm;
+    if (tile_m >= num_m || tile_n >= num_n) return;
+
+    const int row0_blk = tile_m * 256;
+    const int m_rows_blk = min(256, m - row0_blk);
+    const uint32_t nt_k = static_cast<uint32_t>(k) >> 4;
+    const int jb = wm * 4;
+    const int nb = wn * 2;
+
+    __shared__ union {
+        struct {
+            tf_ds_i32x4_t b[4][16][16]; // 16,384 B
+            tf_ds_i32x4_t a[4][8][16];  //  8,192 B (24,576 B active in K-loop)
+        } k;
+        float epi[64][128];             // 32,768 B exact (4 stages of 64 rows)
+    } sh;
+
+    const uint32_t hw = static_cast<uint32_t>(tid >> 4); // 0..31
+    const uint32_t dec_ti_loc = hw & 7u;                 // 0..7
+    const uint32_t dec_dt = hw >> 3;                     // 0..3 (1 tile/half-wave!)
+    tf_ds_cgptr_t<uint32_t> row_tiles =
+        tf_ds_gconst<uint32_t>(reinterpret_cast<uintptr_t>(streams)) +
+        static_cast<uint64_t>(static_cast<uint32_t>(tile_n) * 8u + dec_ti_loc) * nt_k * 32ULL;
+    tf_ds_cgptr_t<tf_ds_i32x4_t> act_v4 =
+        tf_ds_gconst<tf_ds_i32x4_t>(reinterpret_cast<uintptr_t>(act_i8));
+
+    const uint32_t rm0 = static_cast<uint32_t>(tid) >> 2;
+    const uint32_t dt_b = static_cast<uint32_t>(tid) & 3u;
+    const uint32_t rm1 = rm0 + 128u;
+    const bool v_rm0 = (static_cast<int>(rm0) < m_rows_blk);
+    const bool v_rm1 = (static_cast<int>(rm1) < m_rows_blk);
+
+    tf_ds_i32x8_t acc[4][2];
+#pragma unroll
+    for (int im = 0; im < 4; ++im)
+#pragma unroll
+        for (int in = 0; in < 2; ++in) acc[im][in] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    const uint32_t n_chunks = nt_k >> 2;
+    const uint32_t chunk_start = (static_cast<uint32_t>(bid) * 5u) % n_chunks;
+
+    uint32_t w0, w1;
+    tf_ds_i32x4_t rx0, rx1;
+    auto prefetch = [&](uint32_t ci) {
+        const uint32_t tj0 = ci * 4u;
+        tf_ds_cgptr_t<uint32_t> wp = row_tiles + static_cast<uint64_t>(tj0 + dec_dt) * 32ULL;
+        w0 = wp[sub_lane];
+        w1 = wp[16 + sub_lane];
+        rx0 = v_rm0 ? act_v4[static_cast<uint64_t>(row0_blk + static_cast<int>(rm0)) * nt_k + tj0 + dt_b]
+                    : tf_ds_i32x4_t{0, 0, 0, 0};
+        rx1 = v_rm1 ? act_v4[static_cast<uint64_t>(row0_blk + static_cast<int>(rm1)) * nt_k + tj0 + dt_b]
+                    : tf_ds_i32x4_t{0, 0, 0, 0};
+    };
+
+    uint32_t ci = chunk_start;
+    prefetch(ci);
+
+    for (uint32_t cs = 0; cs < n_chunks; ++cs) {
+        sh.k.b[dt_b][rm0 >> 4][(rm0 & 15u) ^ (dt_b << 1)] = rx0;
+        sh.k.b[dt_b][rm1 >> 4][(rm1 & 15u) ^ (dt_b << 1)] = rx1;
+        uint32_t q[4];
+        FqlDecodeTileT4(w0, w1, sub_lane, half_base, q);
+        sh.k.a[dec_dt][dec_ti_loc][sub_lane] = {
+            static_cast<int>(q[0]), static_cast<int>(q[1]), static_cast<int>(q[2]), static_cast<int>(q[3])};
+        __syncthreads();
+
+        if (cs + 1u < n_chunks) {
+            ci += 1u;
+            if (ci >= n_chunks) ci -= n_chunks;
+            prefetch(ci);
+        }
+
+#pragma unroll
+        for (uint32_t d = 0; d < 4u; ++d) {
+            const uint32_t sl = static_cast<uint32_t>(sub_lane) ^ (d << 1);
+            const tf_ds_i32x4_t a0 = sh.k.a[d][nb + 0][sub_lane];
+            const tf_ds_i32x4_t a1 = sh.k.a[d][nb + 1][sub_lane];
+#pragma unroll
+            for (int im = 0; im < 4; ++im) {
+                const tf_ds_i32x4_t bv = sh.k.b[d][jb + im][sl];
+                acc[im][0] = tf_ds_wmma_i8(a0, bv, acc[im][0]);
+                acc[im][1] = tf_ds_wmma_i8(a1, bv, acc[im][1]);
+            }
+        }
+        __syncthreads();
+    }
+
+    const __half* s_row_blk = s_row + static_cast<uint32_t>(tile_n) * 128u;
+    float sr_reg[2][8];
+#pragma unroll
+    for (int in = 0; in < 2; ++in) {
+#pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            sr_reg[in][l] = __half2float(s_row_blk[(nb + in) * 16 + 2 * l + half_id]);
+        }
+    }
+
+#pragma unroll
+    for (int im = 0; im < 4; ++im) {
+        const int ml = wm * 64 + im * 16 + sub_lane;
+        if (ml < m_rows_blk) {
+            const float sc = act_scale[row0_blk + ml] * unit;
+            const float ct = c_shift * static_cast<float>(act_sum[row0_blk + ml]);
+            const int epi_r = wm * 16 + sub_lane;
+#pragma unroll
+            for (int in = 0; in < 2; ++in) {
+#pragma unroll
+                for (int l = 0; l < 8; ++l) {
+                    sh.epi[epi_r][(nb + in) * 16 + 2 * l + half_id] =
+                        (static_cast<float>(acc[im][in][l]) - ct) * sc * sr_reg[in][l];
+                }
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int epi_r = wave * 4 + u;
+            const int out_ml = (epi_r >> 4) * 64 + im * 16 + (epi_r & 15);
+            if (out_ml < m_rows_blk) {
+                const uint64_t row_idx = static_cast<uint64_t>(row0_blk + out_ml);
+                void* dst_row = OutBf16
+                    ? static_cast<void*>(reinterpret_cast<__hip_bfloat16*>(y) + row_idx * ldy)
+                    : static_cast<void*>(reinterpret_cast<float*>(y) + row_idx * ldy);
+                FqlUnrotateStore<OutBf16>(
+                    sh.epi[epi_r], out_signs, dst_row, static_cast<uint32_t>(tile_n) * 128u, out_col_base, accumulate, lane);
+            }
+        }
+        if (im < 3) __syncthreads();
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_lin_pre_t4_256_f32(
+    const uint32_t* streams, const __half* s_row, const uint32_t* out_signs,
+    const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,
+    float* y, int32_t m, int32_t n, int32_t k, int64_t ldy,
+    float unit, float c_shift, int32_t accumulate) {
+    tf_ds_fitq_lin_pre_t4_256_body<false>(streams, s_row, out_signs, act_i8, act_scale, act_sum,
+                                          y, m, n, k, ldy, unit, c_shift, accumulate, 0u);
+}
+
+extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_lin_pre_t4_256_bf16(
+    const uint32_t* streams, const __half* s_row, const uint32_t* out_signs,
+    const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,
+    __hip_bfloat16* y, int32_t m, int32_t n, int32_t k, int64_t ldy,
+    float unit, float c_shift) {
+    tf_ds_fitq_lin_pre_t4_256_body<true>(streams, s_row, out_signs, act_i8, act_scale, act_sum,
+                                         y, m, n, k, ldy, unit, c_shift, 0, 0u);
+}
+
+extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_woa_pre_t4_256_bf16(
+    const uint32_t* st0, const uint32_t* st1, const uint32_t* st2, const uint32_t* st3,
+    const __half* sr0, const __half* sr1, const __half* sr2, const __half* sr3,
+    const uint32_t* os0, const uint32_t* os1, const uint32_t* os2, const uint32_t* os3,
+    const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,
+    __hip_bfloat16* y, int32_t n_group, int32_t k, int32_t groups, int32_t rows,
+    int64_t ldy, float unit, float c_shift) {
+    const uint32_t g = blockIdx.y;
+    if (g >= static_cast<uint32_t>(groups)) return;
+    const uint32_t* st = (g == 0) ? st0 : (g == 1) ? st1 : (g == 2) ? st2 : st3;
+    const __half* sr   = (g == 0) ? sr0 : (g == 1) ? sr1 : (g == 2) ? sr2 : sr3;
+    const uint32_t* os = (g == 0) ? os0 : (g == 1) ? os1 : (g == 2) ? os2 : os3;
+    const uint32_t slot_off = g * static_cast<uint32_t>(rows);
+    tf_ds_fitq_lin_pre_t4_256_body<true>(
         st, sr, os,
         act_i8 + static_cast<uint64_t>(slot_off) * k,
         act_scale + slot_off,
