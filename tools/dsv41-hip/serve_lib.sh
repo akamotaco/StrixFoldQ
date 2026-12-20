@@ -285,6 +285,7 @@ serve_env() {
   [ "$RANK" = 1 ] && [ -n "${ENGRAM_ROW_CACHE_MIB_R1:-}" ] && SERVE_ENV+=(TF_DS_ENGRAM_ROW_CACHE_MIB_R1="$ENGRAM_ROW_CACHE_MIB_R1")
   [ "${ENGRAM_PIN_SCALES:-0}" != 0 ] && SERVE_ENV+=(TF_DS_ENGRAM_PIN_SCALES="$ENGRAM_PIN_SCALES")
   [ "${ENGRAM_APST_KEEP:-1}" != 1 ] && SERVE_ENV+=(TF_DS_ENGRAM_APST_KEEP="$ENGRAM_APST_KEEP")
+  [ "${ENGRAM_SHARD:-contiguous}" != contiguous ] && SERVE_ENV+=(TF_DS_ENGRAM_SHARD="$ENGRAM_SHARD")
   # the launch's identity in the peers' handshake (U46): the deployed commit, the bundle's and serve.conf's hashes
   local commit
   commit=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["commit"])' "$DEPLOY_DIR/DEPLOY.json")

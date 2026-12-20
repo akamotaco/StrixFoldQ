@@ -1152,6 +1152,8 @@ pub const EngramHost = struct {
     pool: *engram_io.Pool,
     lo: usize,
     hi: usize,
+    cols_map: [engram.max_cols]u8 = undefined,
+    n_cols: usize = 0,
     hashes: []i64, // [cap][layers][cols]
     flat: []i64, // [cap * (hi - lo)]
     w: []u8, // FP8 rows
@@ -1187,11 +1189,21 @@ pub const EngramHost = struct {
     p_gate: u64 = 0,
     p_calls: u64 = 0,
 
+    pub fn colsMap(eh: *const EngramHost) []const u8 {
+        return eh.cols_map[0..eh.n_cols];
+    }
+
     pub fn init(gpa: std.mem.Allocator, c: *const Config, hasher: engram.Hasher, tables: *const engram_io.Tables, pool: *engram_io.Pool, rank: usize, world: usize, cap: usize) !EngramHost {
+        return initWithShard(gpa, c, hasher, tables, pool, rank, world, cap, .contiguous);
+    }
+
+    pub fn initWithShard(gpa: std.mem.Allocator, c: *const Config, hasher: engram.Hasher, tables: *const engram_io.Tables, pool: *engram_io.Pool, rank: usize, world: usize, cap: usize, shard: engram.Shard) !EngramHost {
         const cols = hasher.cols();
         const lo = rank * cols / world;
         const hi = (rank + 1) * cols / world;
-        const k = hi - lo;
+        var cmap: [engram.max_cols]u8 = undefined;
+        const mapped = try engram.rankCols(c.*, rank, world, shard, &cmap);
+        const k = mapped.len;
         const t = tables.layers.get(@intCast(c.engram_layers.slice()[0])) orelse return error.MissingEngramTable;
         var aw: [2][]u8 = .{ &.{}, &.{} };
         var as: [2][]u8 = .{ &.{}, &.{} };
@@ -1214,6 +1226,8 @@ pub const EngramHost = struct {
             .pool = pool,
             .lo = lo,
             .hi = hi,
+            .cols_map = cmap,
+            .n_cols = k,
             .hashes = try gpa.alloc(i64, cap * hasher.layers * k),
             .flat = try gpa.alloc(i64, cap * k),
             .w = try gpa.alloc(u8, cap * k * t.row_w),
@@ -1245,8 +1259,9 @@ pub fn engramReadAheadAll(eh: *EngramHost, c: *const Config, seq: []const i32, s
 fn engramAhead1(eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: usize, j: usize) !void {
     const li = c.engram_layers.slice()[j];
     const t = eh.tables.layers.get(@intCast(li)) orelse return error.MissingEngramTable;
-    const k = eh.hi - eh.lo;
-    if (j == 0) eh.hasher.hashesRange(seq, start, n, eh.lo, eh.hi, eh.hashes[0 .. n * eh.hasher.layers * k]);
+    const cmap = eh.colsMap();
+    const k = cmap.len;
+    if (j == 0) eh.hasher.hashesCols(seq, start, n, cmap, eh.hashes[0 .. n * eh.hasher.layers * k]);
     for (0..n) |r| {
         @memcpy(eh.ahead_flat[j][r * k ..][0..k], eh.hashes[(r * eh.hasher.layers + j) * k ..][0..k]);
     }
@@ -1315,7 +1330,8 @@ pub fn engramRows(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq:
     const li32: u16 = @intCast(li);
     const l = std.mem.indexOfScalar(u16, c.engram_layers.slice(), li32) orelse return error.NotAnEngramLayer;
     const t = eh.tables.layers.get(@intCast(li)) orelse return error.MissingEngramTable;
-    const k = eh.hi - eh.lo;
+    const cmap = eh.colsMap();
+    const k = cmap.len;
     const m = n * k;
     const prof = eh.io != null;
     var tq = if (prof) pstamp(e, eh) else 0;
@@ -1325,7 +1341,7 @@ pub fn engramRows(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq:
         rows = eh.ahead_rows[l][(ch.start - eh.ahead_start) * k * t.row_w ..];
         if (ch.start + n == eh.ahead_start + eh.ahead_n) eh.ahead_ready[l] = false;
     } else {
-        eh.hasher.hashesRange(seq, ch.start, n, eh.lo, eh.hi, eh.hashes[0 .. n * eh.hasher.layers * k]);
+        eh.hasher.hashesCols(seq, ch.start, n, cmap, eh.hashes[0 .. n * eh.hasher.layers * k]);
         for (0..n) |r| {
             @memcpy(eh.flat[r * k ..][0..k], eh.hashes[(r * eh.hasher.layers + l) * k ..][0..k]);
         }
@@ -1459,6 +1475,81 @@ fn engramRowsAt(e: *const Engine, ch: *const Chunk, k: usize, q: usize) u64 {
 fn engramPeer(e: *const Engine, li: usize) ?weights.Linear {
     const j = std.mem.indexOfScalar(u16, e.c.engram_layers.slice(), @intCast(li)) orelse return null;
     return if (j < e.engram_peer.len) e.engram_peer[j] else null;
+}
+
+/// OPT-6 interleaved Engram sharding: swaps ONLY the middle K-third (`heads/2` hash columns = K=[1024..2048))
+/// of each Engram layer's `engram_wkv` weight (and FP8 scales) in-place across TP=2 ranks once at startup,
+/// right before `engramPeerLoad`. Both ranks then own 4× 2-gram + 4× 3-gram + 4× 4-gram heads with zero
+/// checkpoint modification and zero persistent VRAM overhead.
+pub fn engramSwapInterleaved(e: *Engine) !void {
+    if (e.world != 2) return error.BadSetting;
+    const c = e.c;
+    if (c.engram_ngram != 4 or c.engram_heads % 2 != 0) return error.BadSetting;
+    const r: usize = e.comm.rank;
+    const h = c.engram_heads / 2;
+    const blk_k: usize = h * c.engram_head_dim;
+    const ne = @min(engram.max_layers, c.engram_layers.slice().len);
+    const chunk_cap: usize = 4 * 1024 * 1024;
+    var stage = try gpu.DeviceBuffer.alloc(e.d, 2 * chunk_cap);
+    defer {
+        e.s.synchronize() catch {};
+        stage.free();
+    }
+    for (c.engram_layers.slice()[0..ne]) |li16| {
+        const li: usize = li16;
+        const ew = e.w.layers[li].engram_wkv orelse continue;
+        if (ew.fitq != null or ew.dense == 0) return error.BadSetting;
+        if (ew.k != 3 * blk_k) return error.EngramShape;
+        const is_fp8 = ew.fp8_scales != 0;
+        const elem_b: usize = if (is_fp8) 1 else 2;
+        const row_stride: usize = @as(usize, ew.k) * elem_b;
+        const slice_off: usize = blk_k * elem_b;
+        const slice_bytes: usize = blk_k * elem_b;
+        if (slice_bytes % 16 != 0 or row_stride % 16 != 0) return error.EngramShape;
+        const max_rows = @min(@as(usize, 65535), chunk_cap / slice_bytes);
+        var row_off: usize = 0;
+        while (row_off < ew.n) {
+            const rows: usize = @min(max_rows, ew.n - row_off);
+            const bytes = rows * slice_bytes;
+            const own = stage.ptr + r * bytes;
+            const peer = stage.ptr + (1 - r) * bytes;
+            const w_base = ew.dense + @as(u64, row_off) * row_stride + slice_off;
+            try e.ops.copyRows(e.s, w_base, row_stride, own, slice_bytes, slice_bytes, rows);
+            try e.comm.allGather(.at(.prompt_engram, li), own, stage.ptr, bytes / 4, .u32, e.s);
+            try e.ops.copyRows(e.s, peer, slice_bytes, w_base, row_stride, slice_bytes, rows);
+            try e.s.synchronize();
+            row_off += rows;
+        }
+        var total_bytes: usize = @as(usize, ew.n) * slice_bytes;
+        if (is_fp8) {
+            const s_stride: usize = ew.k / 32;
+            const s_off: usize = blk_k / 32;
+            const s_bytes: usize = blk_k / 32;
+            if (s_bytes % 4 != 0 or s_stride % 4 != 0) return error.EngramShape;
+            const s_max_rows = @min(@as(usize, 65535), chunk_cap / s_bytes);
+            var s_row: usize = 0;
+            while (s_row < ew.n) {
+                const rows: usize = @min(s_max_rows, ew.n - s_row);
+                const bytes = rows * s_bytes;
+                const own = stage.ptr + r * bytes;
+                const peer = stage.ptr + (1 - r) * bytes;
+                const s_base = ew.fp8_scales + @as(u64, s_row) * s_stride + s_off;
+                try e.ops.copyRows(e.s, s_base, s_stride, own, s_bytes, s_bytes, rows);
+                try e.comm.allGather(.at(.prompt_engram, li), own, stage.ptr, bytes / 4, .u32, e.s);
+                try e.ops.copyRows(e.s, peer, s_bytes, s_base, s_stride, s_bytes, rows);
+                try e.s.synchronize();
+                s_row += rows;
+            }
+            total_bytes += @as(usize, ew.n) * s_bytes;
+        }
+        std.log.info("dsv41: engramSwapInterleaved layer {d}: swapped {s} K=[{d}..{d}) ({d:.1} MiB)", .{
+            li,
+            if (is_fp8) "fp8" else "bf16",
+            blk_k,
+            2 * blk_k,
+            @as(f64, @floatFromInt(total_bytes)) / (1024.0 * 1024.0),
+        });
+    }
 }
 
 /// engramHalves' rows exchange (model.zig, TF_DS_ENGRAM_ROWS): each rank keeps the peer's projection of its own column

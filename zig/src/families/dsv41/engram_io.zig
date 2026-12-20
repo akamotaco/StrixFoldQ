@@ -9,7 +9,18 @@ const dio = @import("core").direct_io;
 /// Storage format of an Engram embedding table on disk.
 pub const Format = enum { fp8_e4m3, int8row };
 
-/// One layer's table: [row_base, rows) weights ([rows, row_w]) and scales ([rows, row_s]), by file and offset;
+pub const max_spans = 4;
+
+/// One contiguous global row-ID span `[row_lo, row_hi)` stored at `base_w`/`base_s` in the layer's files.
+pub const Span = struct {
+    row_lo: u64,
+    row_hi: u64,
+    base_w: u64,
+    base_s: u64,
+};
+
+/// One layer's table: either a single range `[row_base, rows)` (`n_spans == 0`) or up to `max_spans` disjoint
+/// row spans (`n_spans > 0`, e.g. OPT-6 interleaved 4-head slices packed 4K-aligned in one file).
 /// fd_wd / fd_sd the same files through O_DIRECT (-1 where the file system refuses it: the buffered ones serve).
 pub const Table = struct {
     fd_w: std.c.fd_t,
@@ -20,20 +31,34 @@ pub const Table = struct {
     row_s: usize,
     rows: u64,
     row_base: u64 = 0,
+    spans: [max_spans]Span = undefined,
+    n_spans: u8 = 0,
     fd_wd: std.c.fd_t = -1,
     fd_sd: std.c.fd_t = -1,
     format: Format = .fp8_e4m3,
 
     pub inline fn hasRow(t: Table, row: u64) bool {
-        return row >= t.row_base and row < t.rows;
+        if (t.n_spans == 0) return row >= t.row_base and row < t.rows;
+        for (t.spans[0..t.n_spans]) |sp| {
+            if (row >= sp.row_lo and row < sp.row_hi) return true;
+        }
+        return false;
     }
 
     pub inline fn weightOffset(t: Table, row: u64) u64 {
-        return t.base_w + (row - t.row_base) * t.row_w;
+        if (t.n_spans == 0) return t.base_w + (row - t.row_base) * t.row_w;
+        for (t.spans[0..t.n_spans]) |sp| {
+            if (row >= sp.row_lo and row < sp.row_hi) return sp.base_w + (row - sp.row_lo) * t.row_w;
+        }
+        unreachable;
     }
 
     pub inline fn scaleOffset(t: Table, row: u64) u64 {
-        return t.base_s + (row - t.row_base) * t.row_s;
+        if (t.n_spans == 0) return t.base_s + (row - t.row_base) * t.row_s;
+        for (t.spans[0..t.n_spans]) |sp| {
+            if (row >= sp.row_lo and row < sp.row_hi) return sp.base_s + (row - sp.row_lo) * t.row_s;
+        }
+        unreachable;
     }
 };
 
@@ -82,6 +107,31 @@ pub const Tables = struct {
                     if (rb != .integer or rb.integer < 0 or rb.integer >= nr.integer) return error.BadEngramTable;
                     row_base = @intCast(rb.integer);
                 }
+                var spans: [max_spans]Span = undefined;
+                var n_spans: u8 = 0;
+                if (obj.get("spans")) |sp_val| {
+                    if (sp_val != .array or sp_val.array.items.len == 0 or sp_val.array.items.len > max_spans) return error.BadEngramTable;
+                    for (sp_val.array.items, 0..) |item, si| {
+                        if (item != .object) return error.BadEngramTable;
+                        const slo = item.object.get("row_lo") orelse return error.BadEngramTable;
+                        const shi = item.object.get("row_hi") orelse return error.BadEngramTable;
+                        const sbw = item.object.get("base_w") orelse return error.BadEngramTable;
+                        const sbs = item.object.get("base_s") orelse return error.BadEngramTable;
+                        if (slo != .integer or shi != .integer or sbw != .integer or sbs != .integer) return error.BadEngramTable;
+                        if (slo.integer < 0 or shi.integer <= slo.integer or shi.integer > nr.integer or sbw.integer < 0 or sbs.integer < 0) return error.BadEngramTable;
+                        const sp: Span = .{
+                            .row_lo = @intCast(slo.integer),
+                            .row_hi = @intCast(shi.integer),
+                            .base_w = @intCast(sbw.integer),
+                            .base_s = @intCast(sbs.integer),
+                        };
+                        for (spans[0..si]) |prev| {
+                            if (sp.row_lo < prev.row_hi and prev.row_lo < sp.row_hi) return error.BadEngramTable;
+                        }
+                        spans[si] = sp;
+                    }
+                    n_spans = @intCast(sp_val.array.items.len);
+                }
                 var opened: [2]Opened = undefined;
                 for ([_][]const u8{ pw.string, ps.string }, 0..) |p_str, idx| {
                     if (by_path.get(p_str)) |o| {
@@ -113,6 +163,8 @@ pub const Tables = struct {
                     .row_s = @intCast(rs.integer),
                     .rows = @intCast(nr.integer),
                     .row_base = row_base,
+                    .spans = spans,
+                    .n_spans = n_spans,
                     .fd_wd = opened[0].dfd,
                     .fd_sd = opened[1].dfd,
                     .format = .int8row,

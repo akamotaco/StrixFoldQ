@@ -1228,7 +1228,8 @@ fn submitEngramLayer(e: *const Engine, eh: *prompt.EngramHost, ah: *Ahead, j: us
 fn engramAhead(e: *const Engine, eh: *prompt.EngramHost, seq: []const i32, rows: Rows, ah: *Ahead) !void {
     const c = e.c;
     const R = rows.ids.len;
-    const k = eh.hi - eh.lo;
+    const cmap = eh.colsMap();
+    const k = cmap.len;
     const one = [_]Window{.{ .row = 0, .n = R, .seq = seq }};
     const windows = rows.windows orelse &one;
     if (c.engram_layers.slice().len > 2 or eh.flat.len < 2 * max_rows * k) return error.EngramShape;
@@ -1237,7 +1238,7 @@ fn engramAhead(e: *const Engine, eh: *prompt.EngramHost, seq: []const i32, rows:
     for (windows) |w| {
         const start: usize = @intCast(rows.pos[w.row]);
         if (w.row + w.n > R or w.seq.len < start + w.n) return error.ShortSequence;
-        eh.hasher.hashesRange(w.seq, start, w.n, eh.lo, eh.hi, eh.hashes[w.row * per .. (w.row + w.n) * per]);
+        eh.hasher.hashesCols(w.seq, start, w.n, cmap, eh.hashes[w.row * per .. (w.row + w.n) * per]);
     }
     ah.* = .{ .aio = eh.aio != null, .R = R };
     const n_el = c.engram_layers.slice().len;

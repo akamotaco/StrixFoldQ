@@ -188,6 +188,7 @@ pub const Model = struct {
     // TF_DS_ENGRAM_ROWS=0: fillSplit's Engram phase 0 moves the fp32 projections of the peer's columns, as before the
     // rows exchange (prompt.engramPeerLoad; the same bits either way)
     engram_rows: bool = true,
+    engram_shard: engram.Shard = .contiguous, // TF_DS_ENGRAM_SHARD=contiguous|interleaved (OPT-6)
     split_zip: bool = true, // TF_DS_PREFILL_SPLIT_ZIP=0: the halves one after the other (fillWhole), to compare with
     // TF_DS_WINDOW_LOGITS=DIR (every rank alike): the replay window's teacher-forced logits of each prompt, written by
     // rank 0 (dumpWindow); the head's columns and their gather for 16 rows, and the prompts dumped so far
@@ -320,6 +321,7 @@ pub const Model = struct {
         m.split_min = if (std.c.getenv("TF_DS_PREFILL_SPLIT")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.BadSetting else 0;
         m.split_zip = if (std.c.getenv("TF_DS_PREFILL_SPLIT_ZIP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         m.engram_rows = if (std.c.getenv("TF_DS_ENGRAM_ROWS")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        m.engram_shard = try engram.shardSetting(if (std.c.getenv(engram.shard_env)) |v| std.mem.span(v) else null);
         // TF_DS_HC_INLINE, before identity builds the plan text that carries it: the value the rounds run with
         _ = try resolveHcInline();
         m.phase_timer = o.phase_timer;
@@ -635,7 +637,7 @@ pub const Model = struct {
             };
             m.tables = try engram_io.Tables.open(gpa, io, edir);
             m.epool = try engram_io.Pool.init(gpa, io, 64);
-            m.eh = try prompt.EngramHost.init(a, c, engram.Hasher.init(c.*, map, mult), &m.tables.?, m.epool.?, sp.rank, sp.world, chunk_rows);
+            m.eh = try prompt.EngramHost.initWithShard(a, c, engram.Hasher.init(c.*, map, mult), &m.tables.?, m.epool.?, sp.rank, sp.world, chunk_rows, m.engram_shard);
             if (o.engram_aio) {
                 // a round's reads, 2 x 12 x its rows at most: 1,024 slots for each 16 rows of the round-row setting
                 m.aio = try engram_aio.Aio.init(gpa, io, 1024 * ((o.round_rows + 15) / 16));
@@ -655,6 +657,9 @@ pub const Model = struct {
             if (gpu.backend == .hip) m.img_buf = try gpu.DeviceBuffer.alloc(m.ctx.d, m.image_rows * c.hidden * 2);
         }
 
+        // OPT-6: swap middle K-third of engram_wkv in-place across ranks BEFORE engramPeerLoad so both ranks
+        // own 4× 2-gram + 4× 3-gram + 4× 4-gram heads with zero checkpoint edits and zero extra VRAM.
+        if (m.engram_shard == .interleaved and m.eh != null) try prompt.engramSwapInterleaved(&m.eng);
         // engramHalves' Engram rows exchange: the peer's projection of this rank's columns (both ranks alike;
         // Phase 9C P1: enabled for both fillWhole and fillSplit so 2048-row chunks stay <= 40 MiB RDMA).
         if (m.engram_rows and m.eh != null and prompt.engramHalves(&m.eng)) try prompt.engramPeerLoad(&m.eng, &m.arena);
@@ -681,14 +686,15 @@ pub const Model = struct {
             var cache_bytes: usize = req_cache_mib << 20;
             var pin_bytes: usize = 0;
             if (pin_scales) {
-                const cols = eh.hasher.cols();
+                const cmap = eh.colsMap();
                 for (c.engram_layers.slice(), 0..) |li, j| {
                     if (j >= engram.max_layers) break;
                     if (m.tables.?.layers.get(li)) |t| {
-                        if (t.format == .int8row and t.row_s <= 4 and eh.lo < eh.hi and eh.hi <= cols) {
-                            const rlo: u64 = @intCast(eh.hasher.offsets[j][eh.lo]);
-                            const rhi: u64 = if (eh.hi < cols) @intCast(eh.hasher.offsets[j][eh.hi]) else t.rows;
-                            if (rhi > rlo) pin_bytes += @as(usize, @intCast(rhi - rlo)) * t.row_s;
+                        if (t.format == .int8row and t.row_s <= 4 and cmap.len > 0) {
+                            var sp_buf: [4]engram.RowSpan = undefined;
+                            for (eh.hasher.rankRowSpans(j, cmap, t.rows, &sp_buf)) |sp_r| {
+                                if (sp_r.hi > sp_r.lo) pin_bytes += @as(usize, @intCast(sp_r.hi - sp_r.lo)) * t.row_s;
+                            }
                         }
                     }
                 }
@@ -717,15 +723,15 @@ pub const Model = struct {
                 }
             }
             const t_ec = std.Io.Timestamp.now(io, .awake);
-            const k = eh.hi - eh.lo;
-            m.engram_cache = try engram_cache.EngramCache.init(
+            const cmap = eh.colsMap();
+            const k = cmap.len;
+            m.engram_cache = try engram_cache.EngramCache.initCols(
                 gpa,
                 io,
                 c.engram_layers.slice(),
                 &m.tables.?,
                 &eh.hasher,
-                eh.lo,
-                eh.hi,
+                cmap,
                 round.max_rows * k,
                 chunk_rows * k,
                 .{ .row_cache_bytes = cache_bytes, .pin_scales = pin_scales },
@@ -859,6 +865,7 @@ pub const Model = struct {
             .disk = o.disk,
             .edit = m.edit_id,
             .hc_inline = tri_hc.inline_mix,
+            .engram_shard = m.engram_shard,
             .image_rows = o.image_rows,
         });
         return id;
@@ -889,6 +896,7 @@ pub const Model = struct {
         disk: bool, // sf-disk: " disk=1" at the end, only when on (the text is the stock one when off)
         edit: []const u8 = "", // TF_DS_EDIT's file by its hash: " edit=<16 hex>" at the end, only when set
         hc_inline: bool = false, // TF_DS_HC_INLINE (tri_hc.inline_mix): " hc_inline=1" after edit=, only when on
+        engram_shard: engram.Shard = .contiguous, // TF_DS_ENGRAM_SHARD: " engram_shard=interleaved" only when interleaved
         image_rows: usize = image_rows_default, // " image_tokens=N" last, only when not the default
     };
 
@@ -898,11 +906,12 @@ pub const Model = struct {
         const ctx = if (p.context != 0 and p.context != p.pool) try std.fmt.bufPrint(&cb, " context={d}", .{p.context}) else "";
         var ib: [32]u8 = undefined;
         const img = if (p.image_rows != image_rows_default) try std.fmt.bufPrint(&ib, " image_tokens={d}", .{p.image_rows}) else "";
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}", .{
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
             kv_format,      p.strict, if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
             if (p.hc_inline) " hc_inline=1" else "",
+            if (p.engram_shard == .interleaved) " engram_shard=interleaved" else "",
             img,
         });
     }
@@ -1448,7 +1457,9 @@ pub const Model = struct {
         const ls = m.eng.c.engram_layers.slice();
         if (ls.len == 0) return;
         const tbl = eh.tables.layers.get(ls[0]) orelse return;
-        aio.touchOne(tbl, eh.hasher.offsets[0][eh.lo]) catch {};
+        const cmap = eh.colsMap();
+        if (cmap.len == 0) return;
+        aio.touchOne(tbl, eh.hasher.offsets[0][cmap[0]]) catch {};
     }
 
     /// TF_DS_WINDOW_LOGITS=DIR: before the head, every row the chunk took through the decoder (the replay window) gets

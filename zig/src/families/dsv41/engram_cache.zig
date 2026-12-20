@@ -60,21 +60,46 @@ fn readSpanDirect(gpa: std.mem.Allocator, fd_direct: std.c.fd_t, fd_buf: std.c.f
     }
 }
 
-/// Immutable rank-local contiguous scale slice `[row_lo, row_hi)` of one Engram layer.
+/// Immutable rank-local scale slice(s) (1 contiguous range or up to `max_spans` interleaved spans) of one Engram layer.
 pub const ScalePin = struct {
-    row_lo: u64 = 0,
-    row_hi: u64 = 0,
+    pub const PinSpan = struct {
+        row_lo: u64,
+        row_hi: u64,
+        data_off: usize,
+    };
+
+    spans: [engram_io.max_spans]PinSpan = undefined,
+    n_spans: u8 = 0,
     row_s: usize = 0,
     data: []u8 = &.{},
 
     pub fn load(gpa: std.mem.Allocator, t: engram_io.Table, row_lo: u64, row_hi: u64) !ScalePin {
-        if (row_hi <= row_lo or row_lo < t.row_base or row_hi > t.rows or t.row_s == 0) return .{};
-        const count: usize = @intCast(row_hi - row_lo);
-        const total = count * t.row_s;
-        const data = try gpa.alloc(u8, total);
+        return loadSpans(gpa, t, &.{.{ .lo = row_lo, .hi = row_hi }});
+    }
+
+    pub fn loadSpans(gpa: std.mem.Allocator, t: engram_io.Table, req_spans: []const engram.RowSpan) !ScalePin {
+        if (req_spans.len == 0 or req_spans.len > engram_io.max_spans or t.row_s == 0) return .{};
+        var total_rows: usize = 0;
+        var out_spans: [engram_io.max_spans]PinSpan = undefined;
+        var n_out: u8 = 0;
+        for (req_spans) |sp| {
+            if (sp.hi <= sp.lo) continue;
+            if (!t.hasRow(sp.lo) or !t.hasRow(sp.hi - 1)) return .{};
+            // Verify the requested span is contiguous in the underlying scale file.
+            const count: usize = @intCast(sp.hi - sp.lo);
+            if (t.scaleOffset(sp.hi - 1) - t.scaleOffset(sp.lo) != @as(u64, count - 1) * t.row_s) return error.BadEngramTable;
+            out_spans[n_out] = .{ .row_lo = sp.lo, .row_hi = sp.hi, .data_off = total_rows * t.row_s };
+            n_out += 1;
+            total_rows += count;
+        }
+        if (n_out == 0 or total_rows == 0) return .{};
+        const data = try gpa.alloc(u8, total_rows * t.row_s);
         errdefer gpa.free(data);
-        try readSpanDirect(gpa, t.fd_sd, t.fd_s, data, t.scaleOffset(row_lo));
-        return .{ .row_lo = row_lo, .row_hi = row_hi, .row_s = t.row_s, .data = data };
+        for (out_spans[0..n_out]) |ps| {
+            const bytes: usize = @intCast((ps.row_hi - ps.row_lo) * t.row_s);
+            try readSpanDirect(gpa, t.fd_sd, t.fd_s, data[ps.data_off..][0..bytes], t.scaleOffset(ps.row_lo));
+        }
+        return .{ .spans = out_spans, .n_spans = n_out, .row_s = t.row_s, .data = data };
     }
 
     pub fn deinit(p: *ScalePin, gpa: std.mem.Allocator) void {
@@ -87,9 +112,13 @@ pub const ScalePin = struct {
     }
 
     pub inline fn get(p: *const ScalePin, row: u64) ?[]const u8 {
-        if (row < p.row_lo or row >= p.row_hi) return null;
-        const idx: usize = @intCast(row - p.row_lo);
-        return p.data[idx * p.row_s ..][0..p.row_s];
+        for (p.spans[0..p.n_spans]) |ps| {
+            if (row >= ps.row_lo and row < ps.row_hi) {
+                const idx: usize = @intCast(row - ps.row_lo);
+                return p.data[ps.data_off + idx * p.row_s ..][0..p.row_s];
+            }
+        }
+        return null;
     }
 };
 
@@ -345,14 +374,13 @@ pub const EngramCache = struct {
     disk_rows: std.atomic.Value(u64) = .init(0),
     pin_scale_hits: std.atomic.Value(u64) = .init(0),
 
-    pub fn init(
+    pub fn initCols(
         gpa: std.mem.Allocator,
         io: std.Io,
         engram_layers: []const u16,
         tables: *const engram_io.Tables,
         hasher: *const engram.Hasher,
-        lo: usize,
-        hi: usize,
+        cols_map: []const u8,
         decode_cap: usize,
         prefill_cap: usize,
         opt: Options,
@@ -362,7 +390,6 @@ pub const EngramCache = struct {
         ec.* = .{ .gpa = gpa, .io = io, .n_layers = @min(engram.max_layers, engram_layers.len) };
         errdefer ec.deinit();
 
-        const cols = hasher.cols();
         var max_rw: usize = 0;
         var max_rs: usize = 0;
         const per_layer_cache = if (ec.n_layers > 0) opt.row_cache_bytes / ec.n_layers else 0;
@@ -373,10 +400,10 @@ pub const EngramCache = struct {
             max_rw = @max(max_rw, t.row_w);
             max_rs = @max(max_rs, t.row_s);
 
-            if (opt.pin_scales and t.format == .int8row and t.row_s <= 4 and lo < hi and hi <= cols) {
-                const row_lo: u64 = @intCast(hasher.offsets[j][lo]);
-                const row_hi: u64 = if (hi < cols) @intCast(hasher.offsets[j][hi]) else t.rows;
-                ec.pins[j] = try ScalePin.load(gpa, t, row_lo, row_hi);
+            if (opt.pin_scales and t.format == .int8row and t.row_s <= 4 and cols_map.len > 0) {
+                var sp_buf: [4]engram.RowSpan = undefined;
+                const spans = hasher.rankRowSpans(j, cols_map, t.rows, &sp_buf);
+                ec.pins[j] = try ScalePin.loadSpans(gpa, t, spans);
             }
             const store_s = !ec.pins[j].active();
             if (per_layer_cache > 0) {
@@ -390,6 +417,24 @@ pub const EngramCache = struct {
             ec.prefill_plan = try BatchPlan.init(gpa, prefill_cap, max_rw, max_rs);
         }
         return ec;
+    }
+
+    pub fn init(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        engram_layers: []const u16,
+        tables: *const engram_io.Tables,
+        hasher: *const engram.Hasher,
+        lo: usize,
+        hi: usize,
+        decode_cap: usize,
+        prefill_cap: usize,
+        opt: Options,
+    ) !*EngramCache {
+        var cmap: [engram.max_cols]u8 = undefined;
+        const k = if (hi > lo) @min(hi - lo, engram.max_cols) else 0;
+        for (0..k) |i| cmap[i] = @intCast(lo + i);
+        return initCols(gpa, io, engram_layers, tables, hasher, cmap[0..k], decode_cap, prefill_cap, opt);
     }
 
     pub fn deinit(ec: *EngramCache) void {
@@ -712,5 +757,109 @@ test "rank-sliced 4K-aligned engram table (row_base > 0) is bit-identical to ful
             try std.testing.expectEqualSlices(u8, full_s[u * row_s ..][0..row_s], got_s[k * row_s ..][0..row_s]);
         }
         try std.testing.expectError(error.RowOutOfRange, aio.start(tab, &.{1499}, got_w[0..row_w], got_s[0..row_s]));
+    } else |_| {}
+}
+
+test "OPT-6 multi-span 4K-aligned interleaved engram table matches full table across ScalePin, Pool, Cache, and AIO" {
+    const engram_aio = @import("engram_aio.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    // 24 columns of 100 rows each = 2400 total rows; rank 1 interleaved spans: [400..800), [1200..1600), [2000..2400)
+    const n_rows: usize = 2400;
+    const row_w: usize = 256;
+    const row_s: usize = 2;
+    const full_w = try a.alloc(u8, n_rows * row_w);
+    defer a.free(full_w);
+    const full_s = try a.alloc(u8, n_rows * row_s);
+    defer a.free(full_s);
+    for (full_w, 0..) |*b, i| b.* = @intCast((i * 59 + 11) & 0xff);
+    for (full_s, 0..) |*b, i| b.* = @intCast((i * 31 + 3) & 0xff);
+
+    const spans_def = [_][2]usize{ .{ 400, 800 }, .{ 1200, 1600 }, .{ 2000, 2400 } };
+    var packed_w: std.ArrayList(u8) = .empty;
+    defer packed_w.deinit(a);
+    var packed_s: std.ArrayList(u8) = .empty;
+    defer packed_s.deinit(a);
+    var base_w: [3]usize = undefined;
+    var base_s: [3]usize = undefined;
+    for (spans_def, 0..) |sp, idx| {
+        while (packed_w.items.len % 4096 != 0) try packed_w.append(a, 0);
+        while (packed_s.items.len % 4096 != 0) try packed_s.append(a, 0);
+        base_w[idx] = packed_w.items.len;
+        base_s[idx] = packed_s.items.len;
+        try packed_w.appendSlice(a, full_w[sp[0] * row_w .. sp[1] * row_w]);
+        try packed_s.appendSlice(a, full_s[sp[0] * row_s .. sp[1] * row_s]);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "l1_r1_il_u8.bin", .data = packed_w.items });
+    try tmp.dir.writeFile(io, .{ .sub_path = "l1_r1_il_scale.bin", .data = packed_s.items });
+
+    const dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer a.free(dir);
+    const pw = try std.fs.path.join(a, &.{ dir, "l1_r1_il_u8.bin" });
+    defer a.free(pw);
+    const ps = try std.fs.path.join(a, &.{ dir, "l1_r1_il_scale.bin" });
+    defer a.free(ps);
+
+    var json_buf: [1536]u8 = undefined;
+    const json = try std.fmt.bufPrint(&json_buf,
+        \\{{"format":"int8row","layers":{{"1":{{"path_w":"{s}","base_w":0,"row_w":{d},"path_s":"{s}","base_s":0,"row_s":{d},"rows":{d},"spans":[{{"row_lo":400,"row_hi":800,"base_w":{d},"base_s":{d}}},{{"row_lo":1200,"row_hi":1600,"base_w":{d},"base_s":{d}}},{{"row_lo":2000,"row_hi":2400,"base_w":{d},"base_s":{d}}}]}}}}}}
+    , .{ pw, row_w, ps, row_s, n_rows, base_w[0], base_s[0], base_w[1], base_s[1], base_w[2], base_s[2] });
+    try tmp.dir.writeFile(io, .{ .sub_path = "engram_fitq.json", .data = json });
+
+    var tables = try engram_io.Tables.open(a, io, dir);
+    defer tables.close();
+    const tab = tables.layers.get(1).?;
+    try std.testing.expectEqual(@as(u8, 3), tab.n_spans);
+    try std.testing.expect(!tab.hasRow(399));
+    try std.testing.expect(tab.hasRow(400));
+    try std.testing.expect(!tab.hasRow(800));
+    try std.testing.expect(tab.hasRow(1200));
+    try std.testing.expect(!tab.hasRow(1600));
+    try std.testing.expect(tab.hasRow(2399));
+    try std.testing.expect(!tab.hasRow(2400));
+
+    var h: engram.Hasher = .{ .layers = 1, .ngram = 4, .heads = 8, .mult = @splat(@splat(1)), .map = &.{0}, .pad = 0 };
+    for (0..24) |c_i| {
+        h.primes[0][c_i] = 100;
+        h.offsets[0][c_i] = @intCast(c_i * 100);
+    }
+    const r1_cols = [_]u8{ 12, 13, 14, 15, 4, 5, 6, 7, 20, 21, 22, 23 };
+    const ec = try EngramCache.initCols(a, io, &.{1}, &tables, &h, &r1_cols, 32, 32, .{ .row_cache_bytes = 32 * 1024, .pin_scales = true });
+    defer ec.deinit();
+    try std.testing.expectEqual(@as(usize, 1200 * row_s), ec.totalPinBytes());
+
+    const pool = try engram_io.Pool.init(a, io, 2);
+    defer pool.deinit(a);
+    const ids = [_]i64{ 400, 799, 1200, 1599, 2000, 2399, 400, 2000 };
+    var got_w: [ids.len * row_w]u8 = @splat(0);
+    var got_s: [ids.len * row_s]u8 = @splat(0);
+    const plan = &ec.decode_plans[0];
+    try ec.prepare(0, tab, &ids, &got_w, &got_s, plan);
+    try std.testing.expect(!plan.need_scales);
+    if (plan.n_miss > 0) try pool.gatherDirect(tab, plan.missIds(), plan.missW(), plan.missSAlways());
+    ec.finish(0, tab, &got_w, &got_s, plan);
+    for (ids, 0..) |id, k| {
+        const u: usize = @intCast(id);
+        try std.testing.expectEqualSlices(u8, full_w[u * row_w ..][0..row_w], got_w[k * row_w ..][0..row_w]);
+        try std.testing.expectEqualSlices(u8, full_s[u * row_s ..][0..row_s], got_s[k * row_s ..][0..row_s]);
+    }
+    // Gap rows between spans are rejected cleanly.
+    try std.testing.expectError(error.RowOutOfRange, ec.prepare(0, tab, &.{850}, got_w[0..row_w], got_s[0..row_s], plan));
+
+    if (engram_aio.Aio.init(a, io, 64)) |aio| {
+        defer aio.deinit();
+        @memset(&got_w, 0);
+        @memset(&got_s, 0);
+        const bid = try aio.start(tab, &ids, &got_w, &got_s);
+        try aio.wait(bid);
+        for (ids, 0..) |id, k| {
+            const u: usize = @intCast(id);
+            try std.testing.expectEqualSlices(u8, full_w[u * row_w ..][0..row_w], got_w[k * row_w ..][0..row_w]);
+            try std.testing.expectEqualSlices(u8, full_s[u * row_s ..][0..row_s], got_s[k * row_s ..][0..row_s]);
+        }
+        try std.testing.expectError(error.RowOutOfRange, aio.start(tab, &.{850}, got_w[0..row_w], got_s[0..row_s]));
     } else |_| {}
 }

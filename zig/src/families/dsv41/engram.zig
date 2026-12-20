@@ -9,6 +9,53 @@ pub const max_ngram = 4;
 pub const max_heads = 8;
 pub const max_cols = (max_ngram - 1) * max_heads;
 
+/// How Engram n-gram hash columns are split across TP=2 ranks (OPT-6).
+/// - `contiguous`: rank 0 owns columns [0..12) (2-gram + half 3-gram), rank 1 owns [12..24) (half 3-gram + 4-gram).
+/// - `interleaved`: middle 4-head block (K=[1024..2048)) is swapped across ranks at startup so both ranks own
+///   4× 2-gram + 4× 3-gram + 4× 4-gram heads (balanced NVMe cold-miss rate and cache hit rate across nodes).
+pub const Shard = enum { contiguous, interleaved };
+
+pub const shard_env = "TF_DS_ENGRAM_SHARD";
+
+/// Parse `TF_DS_ENGRAM_SHARD`: unset/empty/`contiguous` -> `.contiguous`, `interleaved` -> `.interleaved`.
+pub fn shardSetting(val: ?[]const u8) error{BadSetting}!Shard {
+    const s = val orelse return .contiguous;
+    if (s.len == 0 or std.mem.eql(u8, s, "contiguous")) return .contiguous;
+    if (std.mem.eql(u8, s, "interleaved")) return .interleaved;
+    return error.BadSetting;
+}
+
+/// One contiguous global row-ID span `[lo, hi)` owned by a rank in one Engram layer.
+pub const RowSpan = struct { lo: u64, hi: u64 };
+
+/// Local hash-column indices (in `engram_wkv` K-block order) owned by `rank` of `world`.
+/// For `interleaved` (TP=2, 4-gram, even heads): swaps ONLY the middle K-third (`heads/2` columns)
+/// between rank 0 and rank 1 so rank 0 gets `[0..h, 4h..5h, 2h..3h]` and rank 1 gets `[3h..4h, h..2h, 5h..6h]`.
+pub fn rankCols(c: Config, rank: usize, world: usize, shard: Shard, out: *[max_cols]u8) error{BadSetting}![]const u8 {
+    const cols = (c.engram_ngram - 1) * c.engram_heads;
+    if (world == 0 or rank >= world or cols % world != 0 or cols > max_cols) return error.BadSetting;
+    const k = cols / world;
+    switch (shard) {
+        .contiguous => {
+            for (0..k) |i| out[i] = @intCast(rank * k + i);
+            return out[0..k];
+        },
+        .interleaved => {
+            if (world != 2 or c.engram_ngram != 4 or c.engram_heads % 2 != 0) return error.BadSetting;
+            const h = c.engram_heads / 2;
+            const blk0: usize = if (rank == 0) 0 else 3 * h;
+            const blk1: usize = if (rank == 0) 4 * h else h; // swapped middle third
+            const blk2: usize = if (rank == 0) 2 * h else 5 * h;
+            for (0..h) |i| {
+                out[i] = @intCast(blk0 + i);
+                out[h + i] = @intCast(blk1 + i);
+                out[2 * h + i] = @intCast(blk2 + i);
+            }
+            return out[0..k];
+        },
+    }
+}
+
 /// Miller-Rabin with the bases ops._is_prime uses (deterministic far past the bucket sizes).
 pub fn isPrime(n: u64) bool {
     if (n < 2) return false;
@@ -93,16 +140,55 @@ pub const Hasher = struct {
         return (h.ngram - 1) * h.heads;
     }
 
+    /// Merged ascending global row-ID spans `[lo, hi)` owned by `cols_map` in Engram layer `layer_idx`.
+    pub fn rankRowSpans(h: *const Hasher, layer_idx: usize, cols_map: []const u8, table_rows: u64, out: *[4]RowSpan) []const RowSpan {
+        if (cols_map.len == 0 or layer_idx >= h.layers) return out[0..0];
+        var sorted: [max_cols]u8 = undefined;
+        @memcpy(sorted[0..cols_map.len], cols_map);
+        std.mem.sort(u8, sorted[0..cols_map.len], {}, std.sort.asc(u8));
+        var n_out: usize = 0;
+        var run_start: usize = sorted[0];
+        var run_end: usize = sorted[0];
+        const total_cols = h.cols();
+        for (sorted[1..cols_map.len]) |c_u8| {
+            const c_idx: usize = c_u8;
+            if (c_idx == run_end + 1) {
+                run_end = c_idx;
+            } else {
+                if (n_out < out.len) {
+                    const hi: u64 = if (run_end + 1 < total_cols) @intCast(h.offsets[layer_idx][run_end + 1]) else table_rows;
+                    out[n_out] = .{ .lo = @intCast(h.offsets[layer_idx][run_start]), .hi = hi };
+                    n_out += 1;
+                }
+                run_start = c_idx;
+                run_end = c_idx;
+            }
+        }
+        if (n_out < out.len) {
+            const hi: u64 = if (run_end + 1 < total_cols) @intCast(h.offsets[layer_idx][run_end + 1]) else table_rows;
+            out[n_out] = .{ .lo = @intCast(h.offsets[layer_idx][run_start]), .hi = hi };
+            n_out += 1;
+        }
+        return out[0..n_out];
+    }
+
     /// `ids`: the whole sequence so far (negative at image positions, which no n-gram reaches across); `out`:
-    /// [n][layers][hi - lo] row ids for columns [lo, hi) only, skipping @mod for other ranks' columns.
-    pub fn hashesRange(h: Hasher, ids: []const i32, start: usize, n: usize, lo: usize, hi: usize, out: []i64) void {
-        const k = hi - lo;
+    /// [n][layers][cols_map.len] row ids in `cols_map` slot order, skipping `@mod` for other ranks' columns.
+    pub fn hashesCols(h: Hasher, ids: []const i32, start: usize, n: usize, cols_map: []const u8, out: []i64) void {
+        const k = cols_map.len;
+        const Entry = struct { slot: u8, col: u8 };
+        var by_ord: [max_ngram - 1][max_heads]Entry = undefined;
+        var ord_len: [max_ngram - 1]usize = @splat(0);
+        for (cols_map, 0..) |c_u8, slot| {
+            const ord = c_u8 / h.heads;
+            by_ord[ord][ord_len[ord]] = .{ .slot = @intCast(slot), .col = c_u8 };
+            ord_len[ord] += 1;
+        }
         for (0..n) |r| {
             const pos = start + r;
             var toks: [max_ngram]i64 = undefined;
             var blocked = false;
             for (0..h.ngram) |shift| {
-                // numpy: src = comp[clip(pos - shift - lo, 0)], blocked |= pos < shift or src < 0 (cumulative)
                 const src: i64 = if (pos >= shift) comp(h, ids[pos - shift]) else comp(h, ids[0]);
                 blocked = blocked or pos < shift or src < 0;
                 toks[shift] = if (blocked) h.pad else src;
@@ -111,17 +197,22 @@ pub const Hasher = struct {
                 var rolling: i64 = toks[0] *% h.mult[l][0];
                 for (1..h.ngram) |i| {
                     rolling ^= toks[i] *% h.mult[l][i];
-                    const c0 = (i - 1) * h.heads;
-                    const c1 = c0 + h.heads;
-                    if (c1 <= lo or c0 >= hi) continue;
-                    const j0 = @max(c0, lo);
-                    const j1 = @min(c1, hi);
-                    for (j0..j1) |c| {
-                        out[(r * h.layers + l) * k + (c - lo)] = @mod(rolling, h.primes[l][c]) + h.offsets[l][c];
+                    const ord = i - 1;
+                    for (by_ord[ord][0..ord_len[ord]]) |ent| {
+                        out[(r * h.layers + l) * k + ent.slot] = @mod(rolling, h.primes[l][ent.col]) + h.offsets[l][ent.col];
                     }
                 }
             }
         }
+    }
+
+    /// `ids`: the whole sequence so far (negative at image positions, which no n-gram reaches across); `out`:
+    /// [n][layers][hi - lo] row ids for columns [lo, hi) only, skipping @mod for other ranks' columns.
+    pub fn hashesRange(h: Hasher, ids: []const i32, start: usize, n: usize, lo: usize, hi: usize, out: []i64) void {
+        var cmap: [max_cols]u8 = undefined;
+        const k = hi - lo;
+        for (0..k) |i| cmap[i] = @intCast(lo + i);
+        h.hashesCols(ids, start, n, cmap[0..k], out);
     }
 
     /// `ids`: the whole sequence so far (negative at image positions, which no n-gram reaches across); `out`:
@@ -343,4 +434,59 @@ test "FITQ int8row rows decode as HalfToFloat(scale) * (u8 - 128) rounded to bf1
     var out2: [5]u16 = undefined;
     decodeRowsFmt(.int8row, &w, &s, &out2, 1, 5, 2, 1);
     try std.testing.expectEqualSlices(u16, &out, &out2);
+}
+
+test "OPT-6 interleaved sharding: rankCols, rankRowSpans, and hashesCols cover all 24 heads symmetrically" {
+    try std.testing.expectEqual(Shard.contiguous, try shardSetting(null));
+    try std.testing.expectEqual(Shard.contiguous, try shardSetting("contiguous"));
+    try std.testing.expectEqual(Shard.interleaved, try shardSetting("interleaved"));
+    try std.testing.expectError(error.BadSetting, shardSetting("bogus"));
+
+    var why: @import("config.zig").Why = .{};
+    var c = try @import("config.zig").parse(std.testing.allocator, @import("config.zig").test_config, &why);
+    c.engram_vocab = 100;
+    c.engram_heads = 8;
+    c.engram_ngram = 4;
+    c.engram_pad = 0;
+
+    var m0_buf: [max_cols]u8 = undefined;
+    var m1_buf: [max_cols]u8 = undefined;
+    const m0 = try rankCols(c, 0, 2, .interleaved, &m0_buf);
+    const m1 = try rankCols(c, 1, 2, .interleaved, &m1_buf);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 3, 16, 17, 18, 19, 8, 9, 10, 11 }, m0);
+    try std.testing.expectEqualSlices(u8, &.{ 12, 13, 14, 15, 4, 5, 6, 7, 20, 21, 22, 23 }, m1);
+
+    const map = [_]i32{ 7, 11, 22, 33, 44, 55, 66 };
+    const h = Hasher.init(c, &map, .{ .{ 3, 5, 7, 9 }, .{ 11, 13, 15, 17 } });
+    const seq = [_]i32{ 1, 2, 3, -1, 4, 5, 6, 2 };
+    var full: [6 * 2 * 24]i64 = undefined;
+    var r0: [6 * 2 * 12]i64 = undefined;
+    var r1: [6 * 2 * 12]i64 = undefined;
+    h.hashes(&seq, 2, 6, &full);
+    h.hashesCols(&seq, 2, 6, m0, &r0);
+    h.hashesCols(&seq, 2, 6, m1, &r1);
+    for (0..6) |row| {
+        for (0..2) |l| {
+            const fbase = (row * 2 + l) * 24;
+            const sbase = (row * 2 + l) * 12;
+            for (m0, 0..) |col, slot| try std.testing.expectEqual(full[fbase + col], r0[sbase + slot]);
+            for (m1, 0..) |col, slot| try std.testing.expectEqual(full[fbase + col], r1[sbase + slot]);
+        }
+    }
+
+    // 3 disjoint spans per rank, partitioning [0, total_rows) cleanly with zero overlap.
+    const total_rows: u64 = @intCast(h.offsets[0][23] + h.primes[0][23]);
+    var sp0_buf: [4]RowSpan = undefined;
+    var sp1_buf: [4]RowSpan = undefined;
+    const sp0 = h.rankRowSpans(0, m0, total_rows, &sp0_buf);
+    const sp1 = h.rankRowSpans(0, m1, total_rows, &sp1_buf);
+    try std.testing.expectEqual(@as(usize, 3), sp0.len);
+    try std.testing.expectEqual(@as(usize, 3), sp1.len);
+    try std.testing.expectEqual(@as(u64, 0), sp0[0].lo);
+    try std.testing.expectEqual(sp0[0].hi, sp1[0].lo);
+    try std.testing.expectEqual(sp1[0].hi, sp0[1].lo);
+    try std.testing.expectEqual(sp0[1].hi, sp1[1].lo);
+    try std.testing.expectEqual(sp1[1].hi, sp0[2].lo);
+    try std.testing.expectEqual(sp0[2].hi, sp1[2].lo);
+    try std.testing.expectEqual(total_rows, sp1[2].hi);
 }
