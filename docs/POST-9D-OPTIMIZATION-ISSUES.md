@@ -15,8 +15,11 @@
 | **OPT-3** | **P2** | **`DONE` (`05768a458`)** | 초장문 인덱싱 후단 `aux_gather_tiles` + `aux_topk_i64` 개선 | `256K` 합계 `3.30 s` (`gather 1.65s` + `topk 1.58s` + `_topk_finish 0.07s`), 5-커널 파이프라인 + `cand` `35~109 MiB` DRAM 왕복 | 단일 융합 `aux.topk_pruned` 단독 `2.47~3.03×+`(디코드 `1.94×+`), 직접 `topk_i64` `1.18~1.23×`; E2E `140K` **`1,899.8 tok/s (-0.94s)`**·`280K` **`1,791.7 tok/s (-0.99s)`** (`OPT-2+3` 합계 `-3.4s / +38.3 tok/s`)·`280K` 디코드 `67.43 tok/s` | 0-bit SHA 100% 일치 (`e0d3b5a616e7`, `7188a571ba5c`, `207398c96af1`), 22/22 구/신 `.hsaco` 0-bit 동치 |
 | **OPT-4** | **P2** | **`DONE` (`91fc7c832`)** | 간헐적 `>20 ms` 커널 아웃라이어 & 디코드 `>1 ms` RDMA 스파이크 원인 규명 | `256K` `>20ms` 6건(`444 ms`), `W1/W2` 디코드 `>1ms` RDMA `20~21건` | **원인 100% 규명**: 비프로파일 실측 `>75ms` 아웃라이어 `0건` (`rocprofv3` 플러시/오버헤드 + L1 콜드 NVMe `2.4~4.3 ms`); AIO 0-할당·해시 ½·`waitSend` 클럭 제거 적용 | 0-bit SHA 100% 일치 (`e0d3b5a616e7`, `7188a571ba5c`, `207398c96af1`) |
 | **OPT-5** | **P3** | **`DONE` (`5aa3d0c6c`)** | 잔존 Triton 소형 커널 네이티브 HIP 전환 & HIP 커널 미세 최적화 | 프리필 `_hc_partial` `0.995s` + `_engram_gate` `0.597s`; `index_rows_pooled` `245 VGPR`, `gather_rows` 바이트 복사 | `hcPre→aux.hc_mix_pf`(`1.78×`), `aux.engram_gate`(`76 VGPR`, `rows>256` NT, `1.14~1.31×`), `index_rows_pooled` `245→210 VGPR`(+50% 점유), `gather_rows` `1.78×`; E2E `69.9K` **`1,953.3`**·`139.9K` **`1,904.0`**·`279.9K` **`1,798.6 tok/s (-0.61s)`** | 0-bit SHA 100% 일치 (`e0d3b5a616e7`, `7188a571ba5c`, `207398c96af1`), `run_gpu_tests` 3/3 |
-| **OPT-6** | **P3** | `OPEN` | Engram 2-gram / 3-gram 헤드 인터리브 샤딩 (근본 균형화) | `rank 0` 2-gram 8개 vs `rank 1` 3-gram 8개 구조적 편중 | OPT-1 후에도 편차 잔존 시 근본 해소 (중기 아키텍처 옵션) | 높음 (가중치/피어 로더 구조 변경) |
+| **OPT-6** | **P1 (Wave 2 #1)** | `IN PROGRESS` | Engram 2/3/4-gram 헤드 인터리브 샤딩 (근본 균형화) | `rank 0` 2-gram 8개 vs `rank 1` 4-gram 8개 편중 (`real_code 145K` `1,671 tok/s`, `coll_collect` L1/L14 `~2.24s`) | 기동 시 `engram_wkv` `K=[1024..2048)` 25 MiB×2 RDMA 1회 스왑(체크포인트 무변경·VRAM 0 증가)으로 양 랭크 `4/4/4` 대칭화(`n1/n0` I/O `2.55×→~1.0×`) | 중간 (FP32 랭크 합산 분할점 변경 → 0-bit SHA/품질 실측 판정, 토글 가능) |
 | **OPT-7** | **P3** | **`DONE` (`91fc7c832`)** | 유지보수 정리 + 코드베이스 전수 데드/중복 코드·버그·호스트 핫패스 최적화 | 프록시↔릴레이 ~160줄 중복, `prefill_rate` 새치기 대기 포함, `engram_cache` `row_base` 경계 누락, AIO 배치당 5회 힙 할당, 데드 코드 다수 | `relay/protocol.py` 통합, `job.fill_ns` 보정, `engram_cache.hasRow` 버그 수정, AIO 0-할당, `hashesRange` 나눗셈 ½, 데드 코드 정리 (**순 `-36` LOC**, 신규 단위 테스트 3종 포함) | 0-bit SHA 100% 일치, `test_relay` 5/5 + 호스트/GPU 테스트 전수 통과 |
+| **OPT-8** | **P1 (Wave 2 #2)** | `OPEN` | FITQ MoE 프리필 GEMM 심층 최적화 (`fitq_gateup_pre_t3` + `fitq_down_pre_t3` + `fitq_combine`) | 최신 트레이스 합계 **`39.0%` (`61.6 s`)**: `gateup_pre` `23.1%` + `down_pre` `13.4%` + `combine` `2.5%` | `DecodeTileT3` `v_alignbit_b32`화, `WmmaChunkT3`(`LT=3..4`) 2× 파이프라이닝·LDS 더블버퍼(`18→32 KiB`)·`lds_sync`, `fitq_combine` NT 스트리밍으로 프리필 핵심 1·2위 커널 가속 | 낮음~중간 (0-bit 동치 유지) |
+| **OPT-9** | **P1 (Wave 2 #3)** | `OPEN` | FITQ/FP8 Linear 프리필 GEMM 심층 최적화 (`fitq_lin_pre_t4_128_*` + `fp8_gemm_wmma_128_*`) | 최신 트레이스 합계 **`22.5%` (`35.4 s`)**: `fitq_lin_pre_128` `13.1%` + `fp8_gemm_128` `9.4%` | `fp8_gemm_128` XOR 스위즐(`LDS 36→32 KiB`, `VGPR 106→≤96` → **점유율 1→2 WG/CU 2×**) + 벡터 스토어(`gs 32→8`); `fitq_lin_pre_128` 여유 21 VGPR 활용 K-청크 소프트웨어 프리페치 파이프라이닝 | 낮음 (0-bit 동치 유지) |
+| **OPT-10** | **P2 (Wave 2 #4)** | `OPEN` | `524K` 풀 컨텍스트 & 장시간 복합 스트레스 테스트 | 현재 `280K`까지 정밀 검증 완료 (`524K` 실전 프리필/디코드·장시간 복합 부하 미실측) | `524K` 프리필/디코드 속도·메모리·RDMA 무손실·다중 세션/새치기/`compact` 안정성 최종 입증 | 매우 낮음 (검증 전용) |
 
 ---
 
@@ -138,10 +141,50 @@
 
 ---
 
-### OPT-6: Engram 2-gram / 3-gram / 4-gram 헤드 인터리브 샤딩 (중기 아키텍처 검토)
+### OPT-6: Engram 2-gram / 3-gram / 4-gram 헤드 인터리브 샤딩 (Wave 2 #1) — **`IN PROGRESS`**
 
-- **배경**: OPT-1(4K 정렬 + 비대칭 행 캐시)로 `n1 / n0` I/O 대기 편차를 `2.04× → 1.34×`까지 줄였으나, 4-gram 8개가 모두 `rank 1`에 몰려 있어 고엔트로피 코드(`real_code_128k` `1,671 tok/s`) 및 느린 NVMe 환경에서는 구조적 편차가 남습니다. 각 랭크에 `2-gram 4개 + 3-gram 4개 + 4-gram 4개`를 균등 교차 배치하면 어떤 NVMe 조합에서도 미스율이 완전히 대칭화됩니다.
-- **조건**: `engramPeerLoad` / 투영 가중치 열 순서 동기화가 필요해 변경 범위가 크므로, 별도 설계·요청 시 착수(`OPEN` 유지).
+- **배경 및 목표**: OPT-1(4K 정렬 + 비대칭 행 캐시)로 `n1 / n0` I/O 대기 편차를 `2.04× → 1.34×`까지 줄였으나, 4-gram 8개가 모두 `rank 1`에 몰려 있어 고엔트로피 코드(`real_code_128k` `1,671 tok/s`) 및 느린 NVMe 환경에서는 구조적 편차가 남습니다.
+- **무변경·제로오버헤드 설계 (`TF_DS_ENGRAM_SHARD=contiguous|interleaved`)**:
+  1. `engram_wkv` (`[N=25600, K=3072]` FP8 + UE8M0)의 가운데 4헤드 블록 **`K=[1024..2048)` (`25 MiB` FP8 + `0.78 MiB` scales, 레이어당 1블록)**만 기동 시 RDMA로 1회 인플레이스 스왑(`~15 ms`, 원본 `model.fitq` / `rank-cache` 무변경, VRAM 0 증가). 직후 `engramPeerLoad`가 스왑된 가중치를 자동 동기화.
+  2. 스왑 후 양 랭크 컬럼 구성:
+     - `rank 0`: `heads {0..3 (2-gram), 16..19 (4-gram), 8..11 (3-gram)}` = **`4/4/4` 균등**
+     - `rank 1`: `heads {12..15 (3-gram), 4..7 (2-gram), 20..23 (4-gram)}` = **`4/4/4` 균등**
+  3. [engram.zig](../zig/src/families/dsv41/engram.zig) `hashesCols`, [engram_io.zig](../zig/src/families/dsv41/engram_io.zig) 다중 스팬(`spans[0..3]`), [engram_cache.zig](../zig/src/families/dsv41/engram_cache.zig) 다중 스팬 `ScalePin` 지원.
+  4. **안전 검증 절차**: 먼저 `node1`의 기존 `orig_model_fitq`로 NVMe 쓰기 없이 0-bit SHA/품질 및 `real_code 145K`·`280K` A/B 속도를 검증한 뒤, 이득 확정 시 `extract_engram_rank.py --interleave`로 `node1` 전용 3-스팬 4K 정렬 추출(`92.27 GiB` 동일 용량) 적용.
+
+---
+
+### OPT-8: FITQ MoE 프리필 GEMM 심층 최적화 (Wave 2 #2) — **`OPEN`**
+
+- **현상 및 ISA 진단 (`prof_opt3_05768a458`, 전체 GPU 시간의 `39.0%` = `61.6 s`)**:
+  - `fitq.moe.gateup_pre`: **`36.455 s` (`23.11%`)**, `VGPR=89, SGPR=54, LDS=18,176 B, Scratch=0, flat=0, insns=4,525, bperm=20, barr=18`
+  - `fitq.moe.down_pre`: **`21.140 s` (`13.40%`)**, `VGPR=77, SGPR=52, LDS=18,176 B, Scratch=0, flat=0, insns=3,378, bperm=20, barr=18`
+  - `fitq.moe.combine`: **`3.992 s` (`2.53%`)**, `VGPR=13, LDS=0` (캐시드 로드/스토어로 `60~120 MiB` `down_out`이 32 MiB MALL 스래시)
+- **최적화 후보 (단독 `.hsaco` 어블레이션 + 0-bit 동치 검증)**:
+  1. `DecodeTileT3`의 분기+시프트/OR 8명령을 `4× v_alignbit_b32`로 치환(0-bit 동일).
+  2. `WmmaChunkT3` (`LT=3..4`, 대형 청크 핫 엑스퍼트)의 2× 가중치 프리페치 파이프라이닝 + 컴파일 타임 `LT` 특수화 + `s_b` LDS 더블버퍼링(`18 → 32 KiB`, 16 waves/SIMD 유지) + `lds_sync()`(`vmcnt(0)` 스톨 제거).
+  3. `fitq.moe.combine` 및 `down_pre` 에필로그에 대용량(`rows > 256`) 비임시(NT) 스트리밍 적용해 `down_out` MALL 축출/RFO 제거.
+  4. `WmmaWidePipe2T3` (`LT=1..2`) 및 `rot_in`/`rot_mid` 추가 병목 확인.
+
+---
+
+### OPT-9: FITQ/FP8 Linear 프리필 GEMM 심층 최적화 (Wave 2 #3) — **`OPEN`**
+
+- **현상 및 ISA 진단 (`prof_opt3_05768a458`, 전체 GPU 시간의 `22.5%` = `35.4 s`)**:
+  - `fitq.lin.pre_t4_128_{f32,bf16}` + `woa_pre_t4_128_bf16`: **`20.681 s` (`13.11%`)**, `VGPR=75~76, LDS=32,768 B, wmma=32` — **21개 여유 VGPR이 놀고 있으며 K-청크 간 전역 로드 소프트웨어 프리페치 파이프라이닝이 전무**(매 청크 32× WMMA 동안 다음 청크 로드 0건).
+  - `fp8.gemm_wmma_128_{f32,bf16}`: **`14.763 s` (`9.36%`)**, **`VGPR=106, LDS=36,864 B (>32 KiB → 1 WG/CU = 4 waves/SIMD로 점유율 절반!)`**, 에필로그 **`gs=32` 스칼라 스토어**.
+- **최적화 후보 (단독 `.hsaco` 어블레이션 + 0-bit 동치 검증)**:
+  1. `fp8_gemm_wmma_128_*`: `sX`/`sW` 패딩(`StrideK=72`)을 **XOR 스위즐 `StrideK=64` (`LDS 36,864 → 32,768 B` 정확히 32 KiB)**로 전환 + `VGPR 106 → ≤96` 축소로 **점유율 `1 → 2 WG/CU (2×)`** 확보 + 에필로그 벡터화 스토어(`gs 32→8`) / `lds_sync()`.
+  2. `fitq_lin_pre_t4_128_*`: 여유 21 VGPR을 활용해 다음 K-청크(`cs+1`) 가중치(`w0a/w1a/w0b/w1b`) 및 활성화(`rx[2]`)를 32× WMMA 전에 레지스터로 프리페치하고 `lds_sync()` 적용(0-bit 동일).
+
+---
+
+### OPT-10: `524K` 풀 컨텍스트 & 장시간 복합 스트레스 테스트 (Wave 2 #4) — **`OPEN`**
+
+- **검증 항목**:
+  1. `500K~520K` 콜드 프리필 속도·메모리 헤드룸·`sf-disk` 저장·RDMA 무손실 검증.
+  2. `500K+` 웜 디코드 속도 및 정확성(`aux.topk_pruned` + `aux.sparse_attn` 풀 컨텍스트 경로).
+  3. 4세션 동시 부하 + 긴 프리필 중 짧은 요청 인터럽트 새치기 + 취소/복구 복합 안정성 테스트.
 
 ---
 
