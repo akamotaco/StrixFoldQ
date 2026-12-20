@@ -35,15 +35,6 @@ typedef float tf_f32x8 __attribute__((ext_vector_type(8)));
 namespace {
 constexpr int H = 32, HD = 512, CH = 16, WIN = 128, NWAVE = 8;
 
-__device__ inline float bf16_to_f32(uint16_t b) { return __uint_as_float(uint32_t(b) << 16); }
-
-// E2M1 magnitude code 0..7 -> 0, .5, 1, 1.5, 2, 3, 4, 6; bit 3 the sign
-__device__ inline float e2m1(uint32_t c) {
-    const uint32_t m = c & 7u;
-    const uint32_t bits = m >= 2u ? ((((m >> 1) + 126u) << 23) | ((m & 1u) << 22)) : (m == 1u ? 0x3F000000u : 0u);
-    return __uint_as_float(bits | ((c & 8u) << 28));
-}
-
 // E4M3 (fn) byte -> fp32, exactly (bias 7, subnormal step 2^-9, S.1111.111 NaN)
 __device__ inline float e4m3(uint32_t c) {
     c &= 0xFFu;
@@ -139,10 +130,6 @@ __device__ inline void fp4x4_bf16(uint32_t c, tf_h2 sc2, uint32_t& lo, uint32_t&
     lo = __builtin_amdgcn_perm(__float_as_uint((float)a.y), __float_as_uint((float)a.x), 0x07060302u);
     hi = __builtin_amdgcn_perm(__float_as_uint((float)b.y), __float_as_uint((float)b.x), 0x07060302u);
 }
-
-// bf16 bits of an exact float (its low 16 bits are zero: an E2M1 value times an E4M3 scale has at most 7 significant
-// bits), by truncation
-__device__ inline uint32_t bf16_exact(float v) { return __float_as_uint(v) >> 16; }
 
 // at most 6 waves a SIMD (VGPRs held to fit): three workgroups a WGP
 extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6)))

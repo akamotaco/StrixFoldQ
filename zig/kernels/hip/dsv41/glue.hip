@@ -74,8 +74,15 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_glue_gather_rows(const u
         if (threadIdx.x == 0) atomicExch(invalid, 1u);
         return;
     }
-    for (uint64_t i = threadIdx.x; i < row_bytes; i += blockDim.x)
-        destination[row * row_bytes + i] = source[uint64_t(pick) * row_bytes + i];
+    const uint8_t* s = source + uint64_t(pick) * row_bytes;
+    uint8_t* d = destination + row * row_bytes;
+    if ((((uintptr_t)s | (uintptr_t)d | (uintptr_t)row_bytes) & 15) == 0) {
+        const uint4* s4 = (const uint4*)s;
+        uint4* d4 = (uint4*)d;
+        for (uint64_t i = threadIdx.x; i < row_bytes / 16; i += blockDim.x) d4[i] = s4[i];
+    } else {
+        for (uint64_t i = threadIdx.x; i < row_bytes; i += blockDim.x) d[i] = s[i];
+    }
 }
 
 // `.contiguous()` of an [outer, middle, inner_bytes] byte view with the given outer and middle strides, a block an

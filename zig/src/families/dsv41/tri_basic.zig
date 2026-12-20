@@ -18,7 +18,15 @@ fn ci(name: []const u8, v: usize) aot.Const {
 
 /// hc_pre: h [R, 4, D] bf16 -> out [R, D] = RMSNorm(sum_j pre_in[j] h_j); pre_out / post / comb from h's own mixes.
 pub fn hcPre(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, norm_w: u64, eps: f32, hc_eps: f32, iters: usize, out: u64, pre_out: u64, post: u64, comb: u64, part: u64, rows: usize, d: usize) !void {
-    try t.run("_hc_partial", .{ u(rows), hc_blocks, 1 }, &.{ p("X", "*bf16", h), p("FN", "*fp32", fn_w), p("PART", "*fp32", part) }, &.{ ci("WIDE", 4 * d), ci("NB", hc_blocks), ci("SUB", 128) });
+    const mix_hip = if (t.aux) |ax| if (ax.hc_mix) |f| if (d == tri_aux.hc_d and hc_blocks == tri_aux.hc_nb and (h | fn_w) % 16 == 0) f else null else null else null;
+    if (mix_hip) |f| {
+        try t.runHip("aux.hc_mix_pf", f, tri_aux.hcGrid(rows), tri_aux.HcMixArgs{
+            .x = h, .xo = h, .g = h, .post = part, .comb = part, .@"fn" = fn_w, .part = part,
+            .rs = 0, .rows = @intCast(rows), .world = 1, .flags = 0,
+        });
+    } else {
+        try t.run("_hc_partial", .{ u(rows), hc_blocks, 1 }, &.{ p("X", "*bf16", h), p("FN", "*fp32", fn_w), p("PART", "*fp32", part) }, &.{ ci("WIDE", 4 * d), ci("NB", hc_blocks), ci("SUB", 128) });
+    }
     if (t.aux) |ax| if (ax.hc_finish) |f| if (d == tri_aux.hc_d and hc_blocks == tri_aux.hc_nb and iters >= 1 and (h | norm_w | out) % 16 == 0) {
         return t.runHipBlock("aux.hc_finish", f, .{ u(rows), 1, 1 }, tri_aux.hc_finish_block, tri_aux.HcFinishArgs{
             .x = h, .part = part, .base = base, .scale = scale, .pre_in = pre_in, .nw = norm_w,
@@ -65,6 +73,11 @@ pub fn collapse(t: Tri, h: u64, pre: u64, out: u64, rows: usize, d: usize) !void
 
 /// engram_gate: h [R, 4, D] bf16, kv [R, 5 D] bf16 (4 keys, the value), qk [4, D] fp32 -> out [R, 4, D].
 pub fn engramGate(t: Tri, h: u64, kv: u64, qk: u64, out: u64, eps: f32, rows: usize, d: usize) !void {
+    if (t.aux) |ax| if (ax.engram_gate) |f| if (d == tri_aux.hc_d and (h | kv | qk | out) % 16 == 0) {
+        return t.runHipBlock("aux.engram_gate", f, .{ u(rows), 1, 1 }, tri_aux.engram_gate_block, tri_aux.EngramGateArgs{
+            .h = h, .kv = kv, .qk = qk, .out = out, .eps = eps, .rows = @intCast(rows),
+        });
+    };
     try t.run("_engram_gate", .{ u(rows), 4, 1 }, &.{ p("H", "*bf16", h), p("KV", "*bf16", kv), p("QK", "*fp32", qk), p("OUT", "*bf16", out), aot.float("eps", eps) }, &.{ ci("D", d), ci("BLOCK", 1024), t.pdlConst() });
 }
 

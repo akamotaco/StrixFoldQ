@@ -1177,11 +1177,13 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_aux_compress2(const floa
         float m = -3.402823466e+38f;   // numeric_limits<float>::lowest()
         m = m < s0 ? s0 : m;
         m = m < s1 ? s1 : m;
+        const float e0 = expf(__fsub_rn(s0, m));
+        const float e1 = expf(__fsub_rn(s1, m));
         float sum = 0.f;
-        sum = __fadd_rn(sum, expf(__fsub_rn(s0, m)));
-        sum = __fadd_rn(sum, expf(__fsub_rn(s1, m)));
-        const float p0 = __fdiv_rn(expf(__fsub_rn(s0, m)), sum);
-        const float p1 = __fdiv_rn(expf(__fsub_rn(s1, m)), sum);
+        sum = __fadd_rn(sum, e0);
+        sum = __fadd_rn(sum, e1);
+        const float p0 = __fdiv_rn(e0, sum);
+        const float p1 = __fdiv_rn(e1, sum);
         const float y0 = __fmul_rn(kv[(g * 2) * C + c], p0);
         const float y1 = __fmul_rn(kv[(g * 2 + 1) * C + c], p1);
         float t = __fadd_rn(__fadd_rn(0.f, y0), __fadd_rn(0.f, y1));

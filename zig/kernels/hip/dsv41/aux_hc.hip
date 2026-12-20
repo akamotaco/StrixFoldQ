@@ -199,7 +199,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_hc_mix_pf_d5120(tf_d
 #pragma unroll
         for (int h = 0; h < KB / 64; ++h) {
             wstore(wr2[h & 1]);
-            wload((h + 2) & 7, wr2[h & 1]);   // (past the last step: two halves' weights read for nothing)
+            if (more || h < (KB / 64) - 2) wload((h + 2) & 7, wr2[h & 1]);
             if ((h & 1) == 0 && more) load1(step + 1, h >> 1, cur[h >> 1]);
             lds_sync();
             mix_half(h);
@@ -437,4 +437,114 @@ extern "C" __global__ __launch_bounds__(320) void tf_ds_aux_hc_finish_d5120(tf_d
         }
         if (lane < 16) gp<float>(a.comb)[(int64_t)r * 16 + lane] = comb;
     }
+}
+
+namespace {
+template <bool NT>
+__device__ __forceinline__ void engram_gate_body(tf_ds_aux_engram_gate_args a) {
+    const int r = blockIdx.x;
+    if (r >= a.rows) return;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ float s_sh[10];
+    __shared__ float s_sk[10];
+    __shared__ float s_sd[10];
+
+    const TF_GLOBAL uint16_t* h_row = gp<const uint16_t>(a.h) + (int64_t)r * WIDE;
+    const TF_GLOBAL uint16_t* kv_row = gp<const uint16_t>(a.kv) + (int64_t)r * (5 * D);
+    const TF_GLOBAL float* qk_base = gp<const float>(a.qk);
+    TF_GLOBAL uint16_t* out_row = gp<uint16_t>(a.out) + (int64_t)r * WIDE;
+
+    // Read V[r, 4*D..5*D] once into registers (16 bf16/thread = 8 packed VGPRs) instead of 4x across streams.
+    tf_u32x4 vp[2];
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const TF_GLOBAL tf_u32x4* pv = reinterpret_cast<const TF_GLOBAL tf_u32x4*>(kv_row + 4 * D + k * 2560 + tid * 8);
+        vp[k] = NT ? __builtin_nontemporal_load(pv) : *pv;
+    }
+
+    const float inv_sqrt_d = 1.0f / sqrtf(static_cast<float>(D));
+    for (int s = 0; s < HC; ++s) {
+        tf_u32x4 hp[2];
+        float sh = 0.0f, sk = 0.0f, sd = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int col = k * 2560 + tid * 8;
+            const TF_GLOBAL tf_u32x4* ph = reinterpret_cast<const TF_GLOBAL tf_u32x4*>(h_row + s * D + col);
+            const TF_GLOBAL tf_u32x4* pk = reinterpret_cast<const TF_GLOBAL tf_u32x4*>(kv_row + s * D + col);
+            const tf_u32x4 hv = NT ? __builtin_nontemporal_load(ph) : *ph;
+            const tf_u32x4 kv = NT ? __builtin_nontemporal_load(pk) : *pk;
+            hp[k] = hv;
+            const tf_f32x4 w0 = *reinterpret_cast<const TF_GLOBAL tf_f32x4*>(qk_base + s * D + col);
+            const tf_f32x4 w1 = *reinterpret_cast<const TF_GLOBAL tf_f32x4*>(qk_base + s * D + col + 4);
+            const uint32_t hu[4] = {hv.x, hv.y, hv.z, hv.w};
+            const uint32_t ku[4] = {kv.x, kv.y, kv.z, kv.w};
+            const float wf[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const float h0 = lo_f(hu[u]), h1 = hi_f(hu[u]);
+                const float k0 = lo_f(ku[u]), k1 = hi_f(ku[u]);
+                sh = fmaf(h0, h0, sh);
+                sh = fmaf(h1, h1, sh);
+                sk = fmaf(k0, k0, sk);
+                sk = fmaf(k1, k1, sk);
+                sd = fmaf(h0 * wf[2 * u], k0, sd);
+                sd = fmaf(h1 * wf[2 * u + 1], k1, sd);
+            }
+        }
+        const float wsh = wave_sum32(sh);
+        const float wsk = wave_sum32(sk);
+        const float wsd = wave_sum32(sd);
+        if (lane == 0) {
+            s_sh[wave] = wsh;
+            s_sk[wave] = wsk;
+            s_sd[wave] = wsd;
+        }
+        lds_sync();
+
+        float tsh = 0.0f, tsk = 0.0f, tsd = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 10; ++w) {
+            tsh += s_sh[w];
+            tsk += s_sk[w];
+            tsd += s_sd[w];
+        }
+        const float rstd = (1.0f / sqrtf(tsh / static_cast<float>(D) + a.eps)) *
+                           (1.0f / sqrtf(tsk / static_cast<float>(D) + a.eps));
+        const float dot = tsd * rstd * inv_sqrt_d;
+        const float mag = sqrtf(fmaxf(fabsf(dot), 1e-6f));
+        const float sg = (dot < 0.0f) ? -mag : mag;
+        const float gate = 1.0f / (1.0f + expf(-sg));
+
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int col = k * 2560 + tid * 8;
+            const uint32_t hu[4] = {hp[k].x, hp[k].y, hp[k].z, hp[k].w};
+            const uint32_t vu[4] = {vp[k].x, vp[k].y, vp[k].z, vp[k].w};
+            uint32_t ow[4];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const uint32_t o0 = bf16_rne(fmaf(gate, lo_f(vu[u]), lo_f(hu[u])));
+                const uint32_t o1 = bf16_rne(fmaf(gate, hi_f(vu[u]), hi_f(hu[u])));
+                ow[u] = o0 | (o1 << 16);
+            }
+            TF_GLOBAL tf_u32x4* po = reinterpret_cast<TF_GLOBAL tf_u32x4*>(out_row + s * D + col);
+            const tf_u32x4 res = {ow[0], ow[1], ow[2], ow[3]};
+            if constexpr (NT) __builtin_nontemporal_store(res, po);
+            else *po = res;
+        }
+        if (s < HC - 1) lds_sync();
+    }
+}
+}  // namespace
+
+/* OPT-5: single-pass mHC Engram gate (d == 5120), replacing Triton _engram_gate.
+ * Reads V once per row (vs 4x) and H once per stream (vs 2x), streaming non-temporally when the working set exceeds
+ * MALL (rows > 256, >33 MiB) and cached for smaller batches (rows <= 256) with identical reduction order for
+ * chunk-size invariance. Grid (rows, 1, 1), block 320. */
+extern "C" __global__ __launch_bounds__(320) void tf_ds_aux_engram_gate_d5120(tf_ds_aux_engram_gate_args a) {
+    if (a.rows > 256) engram_gate_body<true>(a);
+    else engram_gate_body<false>(a);
 }

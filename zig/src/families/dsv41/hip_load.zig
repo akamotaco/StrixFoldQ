@@ -47,6 +47,7 @@ pub const params = struct {
     pub const AuxTopkPruned = extern struct { a: tri_aux.TopkPrunedArgs };
     pub const AuxHcMix = extern struct { a: tri_aux.HcMixArgs };
     pub const AuxHcFinish = extern struct { a: tri_aux.HcFinishArgs };
+    pub const AuxEngramGate = extern struct { a: tri_aux.EngramGateArgs };
     pub const AuxGate = extern struct { a: tri_aux.GateArgs };
     pub const AuxRoute = extern struct { a: tri_aux.RouteArgs };
     pub const AuxRowmmParts = extern struct { a: tri_aux.RowmmPartsArgs };
@@ -102,6 +103,7 @@ comptime {
     sameLayout(fitq_linear.AttnRot1024Args, C.tf_ds_fitq_attn_rot1024_args);
     sameLayout(tri_aux.HcMixArgs, C.tf_ds_aux_hc_mix_args);
     sameLayout(tri_aux.HcFinishArgs, C.tf_ds_aux_hc_finish_args);
+    sameLayout(tri_aux.EngramGateArgs, C.tf_ds_aux_engram_gate_args);
     sameLayout(tri_aux.RouteArgs, C.tf_ds_aux_route_args);
     sameLayout(tri_aux.RowmmPartsArgs, C.tf_ds_aux_rowmm_parts_args);
     sameLayout(fitq_experts.Args, C.tf_ds_fitq_moe_args);
@@ -280,6 +282,7 @@ pub fn aux(kit: *const gpu.Kit, which: tri_aux.Which) !tri_aux.Aux {
         .hc_mix = if (which.hc) (try gpu.Kernel("aux.hc_mix_pf", p.AuxHcMix).bind(kit, &aux_specs.hc)).f else null,
         .hc_mix_dec = if (which.hc) try optionalSpec(kit, "aux.hc_mix_dec", p.AuxHcMix, &aux_specs.hc) else null,
         .hc_finish = if (which.hc) try optionalSpec(kit, "aux.hc_finish", p.AuxHcFinish, &aux_specs.hc) else null,
+        .engram_gate = if (which.hc) try optionalSpec(kit, "aux.engram_gate", p.AuxEngramGate, &aux_specs.engram_gate) else null,
         .gate = if (which.gate) (try gpu.Kernel("aux.gate_logits", p.AuxGate).bind(kit, &aux_specs.gate)).f else null,
         .gate32 = if (which.idxw) (try gpu.Kernel("aux.gate_logits", p.AuxGate).bind(kit, &aux_specs.gate32)).f else null,
         .route = if (which.gate) try optional(kit, "aux.route", p.AuxRoute) else null,
@@ -297,6 +300,7 @@ const aux_specs = struct {
     const index = [_]gpu.kit.SpecItem{ .{ .key = "heads", .value = tri_aux.index_heads }, .{ .key = "dim", .value = tri_aux.index_dim } };
     const gather_tiles = [_]gpu.kit.SpecItem{.{ .key = "bn", .value = tri_aux.gather_tiles_bn }};
     const hc = [_]gpu.kit.SpecItem{ .{ .key = "d", .value = tri_aux.hc_d }, .{ .key = "nb", .value = tri_aux.hc_nb } };
+    const engram_gate = [_]gpu.kit.SpecItem{.{ .key = "d", .value = tri_aux.hc_d }};
     const gate = [_]gpu.kit.SpecItem{ .{ .key = "d", .value = tri_aux.gate_d }, .{ .key = "bn", .value = tri_aux.gate_bn } };
     const gate32 = [_]gpu.kit.SpecItem{ .{ .key = "d", .value = tri_aux.gate_d }, .{ .key = "bn", .value = tri_aux.gate32_ne } };
     const rowmm_w2 = [_]gpu.kit.SpecItem{ .{ .key = "ewg", .value = tri_aux.rowmm_ewg }, .{ .key = "epw", .value = tri_aux.rowmm_epw_w2 } };
@@ -316,6 +320,7 @@ test "the aux kernels' specs are registry.json's" {
         .{ "aux.topk_pruned", &aux_specs.gather_tiles, tri_aux.topk_pruned_block },
         .{ "aux.hc_mix_pf", &aux_specs.hc, 256 },
         .{ "aux.hc_mix_dec", &aux_specs.hc, tri_aux.hc_dec_block }, .{ "aux.hc_finish", &aux_specs.hc, tri_aux.hc_finish_block },
+        .{ "aux.engram_gate", &aux_specs.engram_gate, tri_aux.engram_gate_block },
         .{ "aux.gate_logits", &aux_specs.gate, 256 }, .{ "aux.gate_logits", &aux_specs.gate32, tri_aux.gate32_block },
         .{ "aux.route", &aux_specs.rope, tri_aux.route_block },
         .{ "aux.rowmm_parts", &aux_specs.rowmm_w2, tri_aux.rowmm_block_w2 },
@@ -455,7 +460,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(x.hcMean4(s, 16, 32, 5120, 4, 5120), .{.{ x.k_hc_mean4, p.HcMean4 }});
 
     // w-tri's kernels for Triton launches, through the Triton wrappers that hand them over (prompt-chunk shapes)
-    const ax: tri_aux.Aux = .{ .attn = fake(&n), .index = fake(&n), .index_kt = fake(&n), .index_pooled = fake(&n), .index_dec = fake(&n), .gather_tiles = fake(&n), .topk_pruned = fake(&n), .hc_mix = fake(&n), .hc_mix_dec = fake(&n), .hc_finish = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .route = fake(&n), .rowmm_parts = fake(&n), .rowmm_parts_small = fake(&n), .rope = fake(&n), .markov_race = fake(&n) };
+    const ax: tri_aux.Aux = .{ .attn = fake(&n), .index = fake(&n), .index_kt = fake(&n), .index_pooled = fake(&n), .index_dec = fake(&n), .gather_tiles = fake(&n), .topk_pruned = fake(&n), .hc_mix = fake(&n), .hc_mix_dec = fake(&n), .hc_finish = fake(&n), .engram_gate = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .route = fake(&n), .rowmm_parts = fake(&n), .rowmm_parts_small = fake(&n), .rope = fake(&n), .markov_race = fake(&n) };
     const t: @import("tri.zig").Tri = .{ .stream = s, .aux = &ax };
     const attn = @import("tri_attn.zig");
     try expectPacked(attn.sparseAttn(t, .{ .q = 16, .out = 32, .rows = 2048, .h = 32, .hd = 512, .sink = 48, .wsrc = 64, .wsrc_rows = 2048, .wlo = 80, .ring = false, .comp = .{ .fp4 = .{ .codes = 96, .scales = 112 } }, .idx = 128, .n_idx = 512, .pos = 144, .scale = 0.044194173, .window = 128 }), .{.{ ax.attn.?, p.AuxAttn }});
@@ -467,6 +472,8 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(@import("tri_index.zig").indexKeysCand(t, 16, .{ .fp4 = .{ .codes = 32, .scales = 48 } }, 64, 80, 65536, 144, 64, 64, 128, 128, 96, 4, 32, 128), .{.{ ax.index_dec.?, p.AuxIndexDec }});
     try expectPacked(dropValue(@import("tri_hc.zig").hcMixPf(t, 16, 32, 48, .{ .gathered = 64, .world = 2, .h_out = 80 }, 96, 112, 2048, 5120)), .{.{ ax.hc_mix.?, p.AuxHcMix }});
     try expectPacked(dropValue(@import("tri_hc.zig").hcPrePf(t, 16, 32, 48, 64, 80, 96, 1e-20, 1e-6, 20, 112, 128, 144, 160, 176, .{ .gathered = 192, .world = 2, .h_out = 208 }, 1024, 5120)), .{ .{ ax.hc_mix.?, p.AuxHcMix }, .{ ax.hc_finish.?, p.AuxHcFinish } });
+    try expectPacked(@import("tri_basic.zig").hcPre(t, 16, 32, 48, 64, 80, 96, 1e-20, 1e-6, 20, 112, 128, 144, 160, 176, 1024, 5120), .{ .{ ax.hc_mix.?, p.AuxHcMix }, .{ ax.hc_finish.?, p.AuxHcFinish } });
+    try expectPacked(@import("tri_basic.zig").engramGate(t, 16, 32, 48, 64, 1e-6, 1024, 5120), .{.{ ax.engram_gate.?, p.AuxEngramGate }});
     const norm = @import("tri_norm.zig");
     try expectPacked(dropValue(norm.gateLogits(t, 16, 32, 48, 2048, 5120, 384)), .{.{ ax.gate.?, p.AuxGate }});
     try expectPacked(dropValue(norm.gateLogits(t, 16, 32, 48, 2048, 5120, 32)), .{.{ ax.gate32.?, p.AuxGate }});

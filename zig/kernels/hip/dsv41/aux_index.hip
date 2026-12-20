@@ -162,7 +162,7 @@ __device__ inline void stage_quarter(const Quarter& cur, __bf16 kc[2][NT][KPAD],
 // masked-out 64-key tiles (FP4 load + decode + barrier) and 16-key subtiles (16 WMMAs) with wave-uniform SGPR masks.
 // Stores to a.out are nontemporal (ch.keys is up to ~133 MiB, >4x MALL), avoiding RFO and preserving K in MALL;
 // a.tmax stays cached (~2 MiB, immediately read by aux_topk_i64).
-template <bool POOLED, bool KEYS_TMAX>
+template <bool POOLED, bool KEYS_TMAX, bool ALLOW_KEYS = true>
 __device__ __forceinline__ void index_rows_body(tf_ds_aux_index_args a) {
     __shared__ __attribute__((aligned(32))) __bf16 kc[2][NT][KPAD];   // two key tiles, bf16, rows padded (2 x 17 KB)
     __shared__ float w_s[RT][IH];                                      // POOLED: head weights in LDS (-16 VGPRs, 1 KB)
@@ -170,8 +170,8 @@ __device__ __forceinline__ void index_rows_body(tf_ds_aux_index_args a) {
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
     const int r0 = blockIdx.x * RT, row = r0 + w;
     const bool live = row < a.rows;
-    const bool keys = KEYS_TMAX ? true : ((a.flags & 1) != 0);
-    const bool tmax_on = KEYS_TMAX ? true : ((a.flags & 2) != 0);
+    const bool keys = KEYS_TMAX ? true : (ALLOW_KEYS ? ((a.flags & 1) != 0) : false);
+    const bool tmax_on = KEYS_TMAX ? true : (ALLOW_KEYS ? ((a.flags & 2) != 0) : false);
     const int n = a.n, nt = a.nt, pool_ms = a.pool_ms, cb = a.cb;
 
     // this wave's Q fragments (row, head 16 g + l16, 8 k-steps) and head weights (head 16 g + 2 i + hi).
@@ -447,7 +447,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_rows_kt_h32_d1
 }
 
 extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_rows_pooled_h32_d128(tf_ds_aux_index_args a) {
-    index_rows_body<true, false>(a);
+    index_rows_body<true, false, false>(a);
 }
 
 /* Phase 8C: Native HIP decode indexer for gfx1151 (wave32 WMMA, 0 scratch), reusing fp4x4_e8/score_key above.
@@ -619,9 +619,8 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_dec_h32_d128(t
 
 /* Phase 9D: Native HIP pruned-topk tile gather for gfx1151 (BN = 64 int64s = 512 B = 1 wave32 per tile, 8 tiles/WG).
  * Replaces Triton _gather_tiles bit-for-bit (0-bit exact): each wave loads its wave-uniform tile position TPOS[r, j],
- * copies 64 int64 keys via one coalesced b128 load/store per lane (nontemporal store for rows > 32 to eliminate MALL
- * write-allocate traffic; cached store for small decode windows rows <= 32 so aux_topk_i64 hits MALL).
- * Grid (ceil(kk / 8), rows, 1), block 256 (9 VGPR, 0 LDS, 0 scratch, 0 flat). */
+ * copies 64 int64 keys via one coalesced b128 load/store per lane (nontemporal store to eliminate MALL write-allocate
+ * traffic). Grid (ceil(kk / 8), rows, 1), block 256 (9 VGPR, 0 LDS, 0 scratch, 0 flat). */
 extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_gather_tiles(tf_ds_aux_gather_tiles_args a) {
     const int tid = threadIdx.x;
     const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);

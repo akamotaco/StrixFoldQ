@@ -131,6 +131,16 @@ pub const HcFinishArgs = extern struct {
     pad0: i32 = 0,
 };
 
+/// tf_ds_aux_engram_gate_args: single-pass mHC Engram gate (reads V once/row, H once/stream).
+pub const EngramGateArgs = extern struct {
+    h: u64,
+    kv: u64,
+    qk: u64,
+    out: u64,
+    eps: f32,
+    rows: i32,
+};
+
 /// tf_ds_aux_route_args: 8-wave MoE top-k router (kc > 0: chunk partials S[R, kc, ne]; kc == 0: logits L[R, ne]).
 pub const RouteArgs = extern struct {
     src: u64,
@@ -202,10 +212,11 @@ pub const hc_nb = 40;
 /// aux.hc_mix_pf: rows a workgroup, and the column blocks of a row group.
 pub const hc_rows_wg = 32;
 pub const hc_cols = 10;
-/// aux.hc_mix_dec (decode mHC mix) and aux.hc_finish (single-pass prefill mHC finish).
+/// aux.hc_mix_dec (decode mHC mix), aux.hc_finish (single-pass prefill mHC finish), and aux.engram_gate.
 pub const hc_dec_max_rows = 16;
 pub const hc_dec_block = 384;
 pub const hc_finish_block = 320;
+pub const engram_gate_block = 320;
 /// aux.route (8-wave MoE router, ne <= 512, topk <= 16, slots <= 32).
 pub const route_max_ne = 512;
 pub const route_max_topk = 16;
@@ -292,6 +303,7 @@ pub const Aux = struct {
     hc_mix: ?gpu.Function = null,
     hc_mix_dec: ?gpu.Function = null,
     hc_finish: ?gpu.Function = null,
+    engram_gate: ?gpu.Function = null,
     gate: ?gpu.Function = null, // aux.gate_logits, ne a multiple of 64 (the router)
     gate32: ?gpu.Function = null, // aux.gate_logits, ne = 32 (the indexer's head weights)
     route: ?gpu.Function = null, // aux.route, ne <= 512 (replacing _route_parts and _route)

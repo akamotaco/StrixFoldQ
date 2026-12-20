@@ -256,6 +256,22 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, iters) == 92, "iters");
 TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, flags) == 96, "flags");
 TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, pad0) == 100, "pad0");
 
+/* OPT-5: single-pass mHC Engram gate (aux_hc.hip, tf_ds_aux_engram_gate_d5120), replacing Triton _engram_gate.
+ * Reads V once per row and H/K once per stream (NT loads/stores for rows > 256, cached for rows <= 256; identical
+ * reduction order across all row counts for chunk-size invariance). Grid (rows, 1, 1), block 320. */
+typedef struct {
+    uint64_t h, kv, qk, out;
+    float eps;
+    int32_t rows;
+} tf_ds_aux_engram_gate_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_engram_gate_args) == 40, "tf_ds_aux_engram_gate_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_engram_gate_args, h) == 0, "h");
+TF_DS_ASSERT(offsetof(tf_ds_aux_engram_gate_args, kv) == 8, "kv");
+TF_DS_ASSERT(offsetof(tf_ds_aux_engram_gate_args, qk) == 16, "qk");
+TF_DS_ASSERT(offsetof(tf_ds_aux_engram_gate_args, out) == 24, "out");
+TF_DS_ASSERT(offsetof(tf_ds_aux_engram_gate_args, eps) == 32, "eps");
+TF_DS_ASSERT(offsetof(tf_ds_aux_engram_gate_args, rows) == 36, "rows");
+
 /* Phase 7B: 8-wave MoE router (aux_gate.hip, tf_ds_aux_route_parts_512), replacing Triton _route_parts (kc > 0) and
  * _route (kc == 0) for ne <= 512, topk <= 16, slots <= 32. Grid (rows, 1, 1), block 256. */
 typedef struct {
