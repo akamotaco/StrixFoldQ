@@ -83,8 +83,8 @@ pub const ring_bytes = 4456448;
 pub const image_rows_default = 4096;
 /// The least cap: one picture of a whole span (picture.zig).
 pub const image_rows_min = 1024;
-/// The largest cap (vision.md's --vision-image-tokens ceiling): 640 MiB of device memory per rank.
-pub const image_rows_max = 65536;
+/// The largest cap (vision.md's --vision-image-tokens ceiling): 960 MiB of device memory per rank.
+pub const image_rows_max = 98304;
 
 /// A request's image tokens at most, from TF_DS_IMAGE_TOKENS / --image-tokens (unset: image_rows_default); HIP only.
 pub fn imageRowsFrom(v: ?[]const u8, hip: bool) error{ BadImageTokens, ImageTokensNeedHip }!usize {
@@ -95,13 +95,14 @@ pub fn imageRowsFrom(v: ?[]const u8, hip: bool) error{ BadImageTokens, ImageToke
     return n;
 }
 
-test "TF_DS_IMAGE_TOKENS: 4096 unless set, 1024 .. 65536, and only on HIP" {
+test "TF_DS_IMAGE_TOKENS: 4096 unless set, 1024 .. 98304, and only on HIP" {
     try std.testing.expectEqual(@as(usize, 4096), try imageRowsFrom(null, true));
     try std.testing.expectEqual(@as(usize, 4096), try imageRowsFrom(null, false));
     try std.testing.expectEqual(@as(usize, 32768), try imageRowsFrom("32768", true));
     try std.testing.expectEqual(@as(usize, 1024), try imageRowsFrom("1024", true));
     try std.testing.expectEqual(@as(usize, 65536), try imageRowsFrom("65536", true));
-    for ([_][]const u8{ "1023", "65537", "0", "32k", "", "-4096" }) |v| try std.testing.expectError(error.BadImageTokens, imageRowsFrom(v, true));
+    try std.testing.expectEqual(@as(usize, 98304), try imageRowsFrom("98304", true));
+    for ([_][]const u8{ "1023", "98305", "0", "32k", "", "-4096" }) |v| try std.testing.expectError(error.BadImageTokens, imageRowsFrom(v, true));
     try std.testing.expectError(error.ImageTokensNeedHip, imageRowsFrom("32768", false));
 }
 

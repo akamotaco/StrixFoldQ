@@ -369,7 +369,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.NoVisionWeights => "text_image on HIP needs the vision tower's weights: TF_DS_VISION_DIR (a sidecar made by tools/dsv41-hip/extract_fitq_vision.py) with model.safetensors.index.json",
         error.MissingVisionTensor, error.BadVisionTensor => "the vision weights (TF_DS_VISION_DIR) lack a tower tensor or hold one of another dtype or shape",
         error.TooManyImageRows => "a request's images take more image tokens than this engine reserved (TF_DS_IMAGE_TOKENS, 4096 unless set; serve.conf MAX_IMAGE_TOKENS): send fewer or smaller images",
-        error.BadImageTokens => "TF_DS_IMAGE_TOKENS (rank 1: --image-tokens): a request's image tokens at most, 1024 .. 65536 (unset: 4096)",
+        error.BadImageTokens => "TF_DS_IMAGE_TOKENS (rank 1: --image-tokens): a request's image tokens at most, 1024 .. 98304 (unset: 4096)",
         error.ImageTokensNeedHip => "TF_DS_IMAGE_TOKENS is HIP only: CUDA grows its image buffer as a request needs, so unset it",
         error.VisionUnsupported => "image input is not implemented on this backend: serve text only (TF_DS_MODALITIES=text)",
         error.BadModalities => "TF_DS_MODALITIES: text or text_image",

@@ -33,8 +33,9 @@ except Exception:
     _PILImage = None
     HAS_PILLOW = False
 
-DEFAULT_MAX_IMAGE_PIXELS = 134_217_728  # 128 Mi pixels (matches StrixFold default)
-DEFAULT_MAX_IMAGE_TOKENS = 65_536       # matches StrixFold MAX_IMAGE_TOKENS=65536 (640 MiB/rank)
+_SINGLE_IMAGE_MAX_PIXELS = 134_217_728  # 128 Mi pixels per single image (matches picture_png.zig DOS guard)
+DEFAULT_MAX_IMAGE_PIXELS = 268_435_456   # 256 Mi pixels per request (pairs with 96K image tokens: ~100+ FHD images)
+DEFAULT_MAX_IMAGE_TOKENS = 98_304        # matches StrixFold MAX_IMAGE_TOKENS=98304 (960 MiB/rank)
 DEFAULT_MAX_IMAGES = 128
 DEFAULT_MAX_IMAGE_DIM = 1680            # close to DeepSeek ViT 1024-token cap (~1764x980 / ~1302x1302)
 DEFAULT_CACHE_ENTRIES = 512
@@ -250,10 +251,10 @@ class ImageGuard:
             if need_open:
                 try:
                     # Guard against single-image decompression bombs (> 128M pixels) before PIL unpacks
-                    if w * h <= DEFAULT_MAX_IMAGE_PIXELS:
+                    if w * h <= _SINGLE_IMAGE_MAX_PIXELS:
                         with _PILImage.open(io.BytesIO(raw)) as im:
                             w, h = im.size
-                            if max(w, h) > self.max_dim and (w * h <= DEFAULT_MAX_IMAGE_PIXELS):
+                            if max(w, h) > self.max_dim and (w * h <= _SINGLE_IMAGE_MAX_PIXELS):
                                 scale = self.max_dim / float(max(w, h))
                                 nw = max(1, int(round(w * scale)))
                                 nh = max(1, int(round(h * scale)))

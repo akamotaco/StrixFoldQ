@@ -3,7 +3,7 @@
 #
 # 사용법:
 #   ~/llm.sh                                                                                    (대화형 제어판 — searxng.sh 스타일)
-#   ~/llm.sh start [524k|1m|wide|16k] [--unbound] [--thermal=MODE] [--no-cut-in] [--body-mib=N] [--max-pixels=128m|256m|512m]
+#   ~/llm.sh start [524k|1m|wide|16k] [--unbound] [--thermal=MODE] [--no-cut-in] [--body-mib=N] [--image-tokens=64k|96k] [--max-pixels=128m|256m|512m]
 #   ~/llm.sh start [stock|unbound] [524k|1m|wide|16k]                                           (기존 순서도 호환)
 #   ~/llm.sh stop                                                   (안전 종료)
 #   ~/llm.sh status                                                 (USB4 · 메모리 · GPU · HTTPS · 전력/팬 상태)
@@ -31,10 +31,11 @@ DEFAULT_CUT_IN_TOKENS="8192"
 DEFAULT_CUT_IN_SLICE_MS="1000"
 DEFAULT_COLL_PROGRESS_MS="10000"
 DEFAULT_BODY_LIMIT_MIB="128"
-# 비전 메모리 안전 기본값: 반복 턴 이미지 재디코딩 방지(IMAGE_MEMO=4096 ≈ 400 KiB) + 인코더 RAM 예산(1 GiB) + 요청당 픽셀 상한(기본 128M)
+# 비전 메모리 안전 기본값: 반복 턴 이미지 재디코딩 방지(IMAGE_MEMO=4096 ≈ 400 KiB) + 인코더 RAM 예산(1 GiB) + 요청당 이미지 토큰(96K)/픽셀(256M) 상한
 DEFAULT_IMAGE_MEMO="4096"
 DEFAULT_IMAGE_ROWS_BUDGET_MIB="1024"
-DEFAULT_MAX_IMAGE_PIXELS="134217728"
+DEFAULT_MAX_IMAGE_TOKENS="98304"
+DEFAULT_MAX_IMAGE_PIXELS="268435456"
 # OPT-1: rank 0(2-gram+3-gram, ViT 상주) 256 MiB / rank 1(3-gram+4-gram, ViT 없음) 1536 MiB 비대칭 Engram 행 캐시
 DEFAULT_ENGRAM_CACHE_R0="256"
 DEFAULT_ENGRAM_CACHE_R1="1536"
@@ -242,13 +243,16 @@ upsert_conf_key() {
 }
 
 apply_cut_in_to_conf() {
-  local conf=$1 tokens=$2 body_mib=${3:-$DEFAULT_BODY_LIMIT_MIB} max_pixels=${4:-$DEFAULT_MAX_IMAGE_PIXELS}
+  local conf=$1 tokens=$2 body_mib=${3:-$DEFAULT_BODY_LIMIT_MIB} max_pixels=${4:-$DEFAULT_MAX_IMAGE_PIXELS} max_image_tokens=${5:-$DEFAULT_MAX_IMAGE_TOKENS}
   upsert_conf_key "$conf" "COLL_PROGRESS_MS" "$DEFAULT_COLL_PROGRESS_MS"
   upsert_conf_key "$conf" "HTTP_BODY_LIMIT_MIB" "$body_mib"
   upsert_conf_key "$conf" "ENGRAM_ROW_CACHE_MIB_R0" "$DEFAULT_ENGRAM_CACHE_R0"
   upsert_conf_key "$conf" "ENGRAM_ROW_CACHE_MIB_R1" "$DEFAULT_ENGRAM_CACHE_R1"
   upsert_conf_key "$conf" "IMAGE_MEMO" "$DEFAULT_IMAGE_MEMO"
   upsert_conf_key "$conf" "IMAGE_ROWS_BUDGET_MIB" "$DEFAULT_IMAGE_ROWS_BUDGET_MIB"
+  if grep -q '^MODALITIES=text_image' "$conf" 2>/dev/null; then
+    upsert_conf_key "$conf" "MAX_IMAGE_TOKENS" "$max_image_tokens"
+  fi
   if [ "${max_pixels:-0}" -gt 0 ] 2>/dev/null; then
     upsert_conf_key "$conf" "MAX_IMAGE_PIXELS" "$max_pixels"
   else
@@ -266,8 +270,8 @@ apply_cut_in_to_conf() {
 parse_max_pixels() {
   local raw="${1,,}"
   case "$raw" in
-    ""|default|128m|128mi) echo "134217728" ;;
-    256m|256mi)            echo "268435456" ;;
+    ""|default|256m|256mi) echo "268435456" ;;
+    128m|128mi)            echo "134217728" ;;
     512m|512mi)            echo "536870912" ;;
     1g|1gi|1024m|1024mi)   echo "1073741824" ;;
     *m|*mi)
@@ -281,6 +285,32 @@ parse_max_pixels() {
       ;;
     *)
       if [[ "$raw" =~ ^[0-9]{7,10}$ ]] && [ "$((10#$raw))" -ge 1048576 ] && [ "$((10#$raw))" -le 4294967296 ]; then
+        echo "$((10#$raw))"
+      else
+        return 1
+      fi
+      ;;
+  esac
+}
+
+parse_max_image_tokens() {
+  local raw="${1,,}"
+  case "$raw" in
+    ""|default|96k) echo "98304" ;;
+    64k)            echo "65536" ;;
+    32k)            echo "32768" ;;
+    16k)            echo "16384" ;;
+    4k)             echo "4096" ;;
+    *k)
+      local num="${raw%k}"
+      if [[ "$num" =~ ^[0-9]{1,2}$ ]] && [ "$((10#$num))" -ge 1 ] && [ "$((10#$num))" -le 96 ]; then
+        echo "$((10#$num * 1024))"
+      else
+        return 1
+      fi
+      ;;
+    *)
+      if [[ "$raw" =~ ^[0-9]{4,5}$ ]] && [ "$((10#$raw))" -ge 1024 ] && [ "$((10#$raw))" -le 98304 ]; then
         echo "$((10#$raw))"
       else
         return 1
@@ -577,7 +607,7 @@ build_profile_conf() {
         -e 's|^CONTEXT=.*|CONTEXT=524288|' \
         -e 's|^POOL=.*|POOL=1048576|' \
         -e 's|^MAX_IMAGES=.*|MAX_IMAGES=128|' \
-        -e 's|^MAX_IMAGE_TOKENS=.*|MAX_IMAGE_TOKENS=65536|' \
+        -e 's|^MAX_IMAGE_TOKENS=.*|MAX_IMAGE_TOKENS=98304|' \
         -e 's|^PROMPT_CACHE_GIB=.*|PROMPT_CACHE_GIB=0.5|' \
         -e 's|^MEMORY_LIMIT_GB=.*|MEMORY_LIMIT_GB=111|' \
         -e 's|^MEMORY_RESERVE_GIB=.*|MEMORY_RESERVE_GIB=7|' \
@@ -589,7 +619,7 @@ build_profile_conf() {
         -e 's|^CONTEXT=.*|CONTEXT=1046528|' \
         -e 's|^POOL=.*|POOL=2097152|' \
         -e 's|^MAX_IMAGES=.*|MAX_IMAGES=128|' \
-        -e 's|^MAX_IMAGE_TOKENS=.*|MAX_IMAGE_TOKENS=65536|' \
+        -e 's|^MAX_IMAGE_TOKENS=.*|MAX_IMAGE_TOKENS=98304|' \
         -e 's|^PROMPT_CACHE_GIB=.*|PROMPT_CACHE_GIB=0.5|' \
         -e 's|^MEMORY_LIMIT_GB=.*|MEMORY_LIMIT_GB=113|' \
         -e 's|^MEMORY_RESERVE_GIB=.*|MEMORY_RESERVE_GIB=6|' \
@@ -601,7 +631,7 @@ build_profile_conf() {
         -e 's|^CONTEXT=.*|CONTEXT=524288|' \
         -e 's|^POOL=.*|POOL=2097152|' \
         -e 's|^MAX_IMAGES=.*|MAX_IMAGES=128|' \
-        -e 's|^MAX_IMAGE_TOKENS=.*|MAX_IMAGE_TOKENS=65536|' \
+        -e 's|^MAX_IMAGE_TOKENS=.*|MAX_IMAGE_TOKENS=98304|' \
         -e 's|^PROMPT_CACHE_GIB=.*|PROMPT_CACHE_GIB=1.0|' \
         -e 's|^MEMORY_LIMIT_GB=.*|MEMORY_LIMIT_GB=113|' \
         -e 's|^MEMORY_RESERVE_GIB=.*|MEMORY_RESERVE_GIB=6|' \
@@ -652,8 +682,10 @@ cmd_start() {
   local cut_in_opt="on"
   local cut_in_tokens="$DEFAULT_CUT_IN_TOKENS"
   local body_limit_mib="$DEFAULT_BODY_LIMIT_MIB"
-  local max_pixels_opt="128m"
+  local max_pixels_opt="256m"
   local max_image_pixels="$DEFAULT_MAX_IMAGE_PIXELS"
+  local max_tokens_opt="96k"
+  local max_image_tokens="$DEFAULT_MAX_IMAGE_TOKENS"
   local conf=""
   local base_conf=""
   local model_id=""
@@ -687,9 +719,12 @@ cmd_start() {
       --max-pixels-128m)            max_pixels_opt="128m" ;;
       --max-pixels-256m)            max_pixels_opt="256m" ;;
       --max-pixels-512m)            max_pixels_opt="512m" ;;
+      --image-tokens=*)             max_tokens_opt="${arg#--image-tokens=}" ;;
+      --image-tokens-64k)           max_tokens_opt="64k" ;;
+      --image-tokens-96k)           max_tokens_opt="96k" ;;
       "") ;;
       *)
-        err "알 수 없는 옵션/프로필: $arg (사용 가능: [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] [--cut-in=on|off|토큰수 | --no-cut-in] [--body-mib=32|128] [--max-pixels=128m|256m|512m])"
+        err "알 수 없는 옵션/프로필: $arg (사용 가능: [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] [--cut-in=on|off|토큰수 | --no-cut-in] [--body-mib=32|128] [--image-tokens=64k|96k] [--max-pixels=128m|256m|512m])"
         return 2
         ;;
     esac
@@ -697,6 +732,10 @@ cmd_start() {
 
   if ! max_image_pixels=$(parse_max_pixels "$max_pixels_opt"); then
     err "알 수 없는 --max-pixels 값: '${max_pixels_opt}' (사용 가능: 128m | 256m | 512m | 1048576..4294967296)"
+    return 2
+  fi
+  if ! max_image_tokens=$(parse_max_image_tokens "$max_tokens_opt"); then
+    err "알 수 없는 --image-tokens 값: '${max_tokens_opt}' (사용 가능: 64k | 96k | 1024..98304)"
     return 2
   fi
 
@@ -751,22 +790,23 @@ cmd_start() {
     pi_ctx=16384
   else
     [ -f "$base_conf" ] || { err "기본 설정 파일이 없습니다: $base_conf"; return 1; }
+    local img_k="$((max_image_tokens / 1024))K"
     case "$profile" in
       524k)
         conf="$base_conf"
-        desc="${v_label} · 524K 기본 (524K / 1M 풀 / 4동시성 / 이미지 128장·64K / 캐시 0.5G)"
+        desc="${v_label} · 524K 기본 (524K / 1M 풀 / 4동시성 / 이미지 128장·${img_k} / 캐시 0.5G)"
         pi_ctx=524288
         ;;
       1m)
         conf="${CONF_DIR}/fitq1214-dspark-1m-2mcache-vision${suffix}.conf"
         build_profile_conf "$base_conf" "1m" "$conf"
-        desc="${v_label} · 1M 풀스펙 (1M / 2M 풀 / 4동시성 / 이미지 128장·64K / 캐시 0.5G)"
+        desc="${v_label} · 1M 풀스펙 (1M / 2M 풀 / 4동시성 / 이미지 128장·${img_k} / 캐시 0.5G)"
         pi_ctx=1046528
         ;;
       wide)
         conf="${CONF_DIR}/fitq1214-dspark-wide-2mcache-vision${suffix}.conf"
         build_profile_conf "$base_conf" "wide" "$conf"
-        desc="${v_label} · 넓게 4세션 (524K / 2M 풀 / 3~4명 최적화 / 이미지 128장·64K / 캐시 1.0G)"
+        desc="${v_label} · 넓게 4세션 (524K / 2M 풀 / 3~4명 최적화 / 이미지 128장·${img_k} / 캐시 1.0G)"
         pi_ctx=524288
         ;;
     esac
@@ -783,7 +823,7 @@ cmd_start() {
     info "짧은 요청 새치기: OFF (새치기 비활성화)"
   fi
   info "HTTP 요청 본문 상한: ${body_limit_mib} MiB (--body-mib=32|128 변경 가능)"
-  info "이미지 픽셀 상한: $((max_image_pixels / 1048576)) Mi 픽셀 (${max_image_pixels}) | IMAGE_MEMO=${DEFAULT_IMAGE_MEMO} | 인코더 RAM 예산=${DEFAULT_IMAGE_ROWS_BUDGET_MIB} MiB (--max-pixels=128m|256m|512m)"
+  info "이미지 상한: ${max_image_tokens} 토큰 ($((max_image_tokens / 1024))K) · $((max_image_pixels / 1048576)) Mi 픽셀 | IMAGE_MEMO=${DEFAULT_IMAGE_MEMO} | 인코더 RAM 예산=${DEFAULT_IMAGE_ROWS_BUDGET_MIB} MiB (--image-tokens=64k|96k --max-pixels=128m|256m|512m)"
   wait_node0 || return 1
 
   # 0. 동적 전력/팬 제어 ON 요청 시 Beelink GTR9 Pro 하드웨어 필터링 + 데몬 준비 사전 검증
@@ -802,7 +842,7 @@ cmd_start() {
     return 1
   fi
 
-  apply_cut_in_to_conf "$conf" "$cut_in_tokens" "$body_limit_mib" "$max_image_pixels"
+  apply_cut_in_to_conf "$conf" "$cut_in_tokens" "$body_limit_mib" "$max_image_pixels" "$max_image_tokens"
 
   # 1. USB4 링크 확인 (RDMA / TCP 자동 감지 및 설정 정합)
   local tr_mode
@@ -857,8 +897,8 @@ cmd_start() {
   fi
   ok "메모리 여유 충분 (OOM 안전)"
 
-  # 4. 설정 파일 node0 동기화 및 HTTPS 프록시 기동 보장 (프록시 이미지 가드 max_pixels 동시 반영)
-  ssh "$NODE0_SSH" "mkdir -p ~/tfp/run/conf ~/.config/strixfold && printf '%s\n' '${max_image_pixels}' > ~/.config/strixfold/image_max_pixels"
+  # 4. 설정 파일 node0 동기화 및 HTTPS 프록시 기동 보장 (프록시 이미지 가드 max_pixels / max_tokens 동시 반영)
+  ssh "$NODE0_SSH" "mkdir -p ~/tfp/run/conf ~/.config/strixfold && printf '%s\n' '${max_image_pixels}' > ~/.config/strixfold/image_max_pixels && printf '%s\n' '${max_image_tokens}' > ~/.config/strixfold/image_max_tokens"
   scp -q "$conf" "${NODE0_SSH}:~/tfp/run/conf/$(basename "$conf")"
   ensure_https_proxy
   ok "node0 HTTPS 프록시 대기 완료 (${HTTPS_BASE})"
@@ -1084,17 +1124,17 @@ menu_start_profile() {
   esac
 
   echo ""
-  echo "  요청당 누적 이미지 픽셀 상한 (IMAGE_MEMO=${DEFAULT_IMAGE_MEMO} · 인코더 예산 ${DEFAULT_IMAGE_ROWS_BUDGET_MIB}MiB 자동 적용):"
-  echo "    1) 128M 픽셀 — 기본 안전 (~64~84장 FHD)               [기본]"
-  echo "    2) 256M 픽셀 — 확장 (~128~168장 FHD, 65장+ 에이전트용)"
+  echo "  요청당 누적 이미지 픽셀 상한 (이미지 96K 토큰 · IMAGE_MEMO=${DEFAULT_IMAGE_MEMO} · 인코더 예산 ${DEFAULT_IMAGE_ROWS_BUDGET_MIB}MiB 자동 적용):"
+  echo "    1) 256M 픽셀 — 96K 토큰 권장 (~100~150장 FHD)         [기본]"
+  echo "    2) 128M 픽셀 — 절약 안전 (~64~84장 FHD)"
   echo "    3) 512M 픽셀 — 최대 확장 (초다수 이미지 요청용)"
   echo "    0) 취소 (메뉴로 돌아가기)"
   local pchoice px_arg
-  read -r -p "  이미지 픽셀 상한 선택 [1-3, 기본 1(128M)]: " pchoice || return 0
+  read -r -p "  이미지 픽셀 상한 선택 [1-3, 기본 1(256M)]: " pchoice || return 0
   pchoice="${pchoice:-1}"
   case "$pchoice" in
-    1|128|128m) px_arg="128m" ;;
-    2|256|256m) px_arg="256m" ;;
+    1|256|256m) px_arg="256m" ;;
+    2|128|128m) px_arg="128m" ;;
     3|512|512m) px_arg="512m" ;;
     0|q|c) return 0 ;;
     *) warn "잘못된 선택입니다: $pchoice"; return 0 ;;
@@ -1119,9 +1159,9 @@ interactive_menu() {
     echo "  StrixFold DeepSeek-V4.1-Flash-1214 제어판"
     menu_status_summary
     echo "============================================================"
-    echo "  1) 시작 - 524K 기본      (524K / 1M 풀 / 이미지 128장·64K)"
-    echo "  2) 시작 - 1M 풀스펙      (1M   / 2M 풀 / 이미지 128장·64K)"
-    echo "  3) 시작 - 넓게(4세션)    (524K / 2M 풀 / 이미지 128장·64K / 캐시 1G)"
+    echo "  1) 시작 - 524K 기본      (524K / 1M 풀 / 이미지 128장·96K)"
+    echo "  2) 시작 - 1M 풀스펙      (1M   / 2M 풀 / 이미지 128장·96K)"
+    echo "  3) 시작 - 넓게(4세션)    (524K / 2M 풀 / 이미지 128장·96K / 캐시 1G)"
     echo "  4) 시작 - 16K 빠른테스트 (텍스트 전용)"
     echo "  5) 서버 상태 상세 확인   (USB4 · 메모리 · GPU · HTTPS) (status)"
     echo "  6) HTTPS + API Key 테스트                             (test)"
@@ -1171,7 +1211,7 @@ case "${1:-menu}" in
   poweroff|off|shutdown) shift; exec "$CLUSTER_POWER_SCRIPT" off "$@" ;;
   reboot)  shift; exec "$CLUSTER_POWER_SCRIPT" reboot "$@" ;;
   *)
-    echo "사용법: $0 [start [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] [--cut-in=on|off|8192|--no-cut-in] [--body-mib=32|128] [--max-pixels=128m|256m|512m] | stop | status | test | info | models-json [--https] [--text-only] [--ip=192.x.x.x] | ip | thermal [off|boost-140w|summer-120w|summer-140w|status] | dashboard [start|stop|restart|status] | poweroff | reboot]"
+    echo "사용법: $0 [start [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] [--cut-in=on|off|8192|--no-cut-in] [--body-mib=32|128] [--image-tokens=64k|96k] [--max-pixels=128m|256m|512m] | stop | status | test | info | models-json [--https] [--text-only] [--ip=192.x.x.x] | ip | thermal [off|boost-140w|summer-120w|summer-140w|status] | dashboard [start|stop|restart|status] | poweroff | reboot]"
     exit 2
     ;;
 esac

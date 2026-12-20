@@ -621,9 +621,29 @@ async def test_image_guard() -> None:
     p69 = json.loads(res_69.body)
     assert p69["messages"][0]["content"][0]["type"] == "text"
     assert p69["messages"][-1]["content"][0]["type"] == "image_url"
+
+    # 5) Default 96K (98,304) token cap & 256M pixel cap: 105 images (101,010 tok, 185.2M px) -> keeps newest 102 (98,124 tok)
+    g_96k = ImageGuard(max_dim=0)
+    assert g_96k.max_tokens == 98_304 and g_96k.max_pixels == 268_435_456
+    req_105 = json.dumps({
+        "model": "m",
+        "messages": [
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_1680}"}}]}
+            for _ in range(105)
+        ],
+    }).encode()
+    res_105 = g_96k.process_json_body(req_105)
+    assert res_105.modified and res_105.total_images == 105
+    assert res_105.kept_images == 102 and res_105.pruned_images == 3
+    assert res_105.kept_tokens == 102 * 962 and res_105.kept_tokens <= 98_304
+    p105 = json.loads(res_105.body)
+    assert p105["messages"][0]["content"][0]["type"] == "text"
+    assert p105["messages"][2]["content"][0]["type"] == "text"
+    assert p105["messages"][3]["content"][0]["type"] == "image_url"
     print(
         f"[PASS] image_guard (PNG header parser, text fast-path, OpenAI/Anthropic pruning, "
-        f"69-img token cap: {tok_one} tok/img -> kept {res_69.kept_images}/69, {res_69.kept_tokens}/65536 tok)"
+        f"64K cap: {res_69.kept_images}/69={res_69.kept_tokens} tok, "
+        f"96K cap: {res_105.kept_images}/105={res_105.kept_tokens}/98304 tok)"
     )
 
 

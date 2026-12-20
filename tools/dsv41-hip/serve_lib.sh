@@ -25,8 +25,8 @@ serve_load() {
   [ -z "$MAX_IMAGES" ] || [[ $MAX_IMAGES =~ ^[1-9][0-9]*$ ]] || die "MAX_IMAGES must be an image count from 1 (empty: the server's 32), not $MAX_IMAGES"
   MAX_IMAGE_TOKENS=${MAX_IMAGE_TOKENS:-}
   [ -z "$MAX_IMAGE_TOKENS" ] ||
-    { [[ $MAX_IMAGE_TOKENS =~ ^[1-9][0-9]{3,4}$ ]] && [ "$MAX_IMAGE_TOKENS" -ge 1024 ] && [ "$MAX_IMAGE_TOKENS" -le 65536 ]; } ||
-    die "MAX_IMAGE_TOKENS must be an image token count from 1024 to 65536 (empty: the engine's 4096), not $MAX_IMAGE_TOKENS"
+    { [[ $MAX_IMAGE_TOKENS =~ ^[1-9][0-9]{3,4}$ ]] && [ "$MAX_IMAGE_TOKENS" -ge 1024 ] && [ "$MAX_IMAGE_TOKENS" -le 98304 ]; } ||
+    die "MAX_IMAGE_TOKENS must be an image token count from 1024 to 98304 (empty: the engine's 4096), not $MAX_IMAGE_TOKENS"
   MAX_IMAGE_PIXELS=${MAX_IMAGE_PIXELS:-0}
   [[ $MAX_IMAGE_PIXELS =~ ^[0-9]{1,10}$ ]] || die "MAX_IMAGE_PIXELS must be 0 (default 134217728) or 1048576..4294967296, not $MAX_IMAGE_PIXELS"
   MAX_IMAGE_PIXELS=$((10#$MAX_IMAGE_PIXELS))

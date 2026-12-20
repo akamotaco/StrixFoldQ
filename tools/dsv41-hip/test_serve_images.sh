@@ -78,6 +78,9 @@ check "MAX_IMAGE_PIXELS=268435456 on rank 0 (text_image)" 0 "ENV TF_DS_IMAGE_MAX
 check "MAX_IMAGE_PIXELS=0 omitted" 0 "ENV TF_FILL_SLICE_MS=1000" "ENV TF_DS_IMAGE_MAX_PIXELS=.*" 0 MODALITIES=text_image VISION_DIR=/tmp MAX_IMAGE_PIXELS=0
 check "MAX_IMAGE_PIXELS=100 refused" 1 ".*MAX_IMAGE_PIXELS must be.*" "" 0 MAX_IMAGE_PIXELS=100
 check "MAX_IMAGE_PIXELS=5000000000 refused" 1 ".*MAX_IMAGE_PIXELS must be.*" "" 0 MAX_IMAGE_PIXELS=5000000000
+check "MAX_IMAGE_TOKENS=98304 on rank 0" 0 "ENV TF_DS_IMAGE_TOKENS=98304" "" 0 MODALITIES=text_image VISION_DIR=/tmp MAX_IMAGE_TOKENS=98304
+check "MAX_IMAGE_TOKENS=98304 on rank 1" 0 "CMD 98304" "" 1 MODALITIES=text_image VISION_DIR=/tmp MAX_IMAGE_TOKENS=98304
+check "MAX_IMAGE_TOKENS=98305 refused" 1 ".*MAX_IMAGE_TOKENS must be.*" "" 0 MAX_IMAGE_TOKENS=98305
 
 # the dry run: rank 0's resolved.json names every key (env and argv); one without them names none
 resolved() {

@@ -141,6 +141,7 @@ class ProxyServer:
         image_guard: ImageGuard | None = None,
         max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
         image_pixels_file: str = "",
+        image_tokens_file: str = "",
     ):
         self.upstream_host = upstream_host
         self.upstream_port = upstream_port
@@ -148,23 +149,37 @@ class ProxyServer:
         self.image_guard = image_guard
         self.max_body_bytes = max_body_bytes
         self.image_pixels_file = image_pixels_file
+        self.image_tokens_file = image_tokens_file
         self._pixels_file_mtime: int = -1
+        self._tokens_file_mtime: int = -1
 
-    def _sync_image_pixels_limit(self) -> None:
-        if self.image_guard is None or not self.image_pixels_file:
+    def _sync_image_limits(self) -> None:
+        if self.image_guard is None:
             return
-        try:
-            st = os.stat(self.image_pixels_file)
-            if st.st_mtime_ns == self._pixels_file_mtime:
-                return
-            self._pixels_file_mtime = st.st_mtime_ns
-            val = Path(self.image_pixels_file).read_text(encoding="utf-8").strip()
-            if val.isdigit():
-                n = int(val)
-                if n >= 0:
-                    self.image_guard.max_pixels = n if n > 0 else DEFAULT_MAX_IMAGE_PIXELS
-        except OSError:
-            pass
+        if self.image_pixels_file:
+            try:
+                st = os.stat(self.image_pixels_file)
+                if st.st_mtime_ns != self._pixels_file_mtime:
+                    self._pixels_file_mtime = st.st_mtime_ns
+                    val = Path(self.image_pixels_file).read_text(encoding="utf-8").strip()
+                    if val.isdigit():
+                        n = int(val)
+                        if n >= 0:
+                            self.image_guard.max_pixels = n if n > 0 else DEFAULT_MAX_IMAGE_PIXELS
+            except OSError:
+                pass
+        if self.image_tokens_file:
+            try:
+                st = os.stat(self.image_tokens_file)
+                if st.st_mtime_ns != self._tokens_file_mtime:
+                    self._tokens_file_mtime = st.st_mtime_ns
+                    val = Path(self.image_tokens_file).read_text(encoding="utf-8").strip()
+                    if val.isdigit():
+                        n = int(val)
+                        if n >= 0:
+                            self.image_guard.max_tokens = n if n > 0 else DEFAULT_MAX_IMAGE_TOKENS
+            except OSError:
+                pass
 
     async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         up_writer: asyncio.StreamWriter | None = None
@@ -252,8 +267,8 @@ class ProxyServer:
                 return
 
             # Optional OpenAI/Anthropic multimodal image guard (fast-path skips text-only bodies without JSON parse).
-            # Syncs per-request max_pixels dynamically with llm.sh --max-pixels via image_pixels_file.
-            self._sync_image_pixels_limit()
+            # Syncs per-request max_pixels & max_tokens dynamically with llm.sh via state files.
+            self._sync_image_limits()
             guarded_body: bytes | None = None
             want_guard = (
                 has_req_body
@@ -470,6 +485,7 @@ async def run_server(args: argparse.Namespace) -> None:
         max_dim=args.max_image_dim,
     )
     pixels_file = args.image_pixels_file or str(Path(args.api_key_file).resolve().parent / "image_max_pixels")
+    tokens_file = args.image_tokens_file or str(Path(args.api_key_file).resolve().parent / "image_max_tokens")
     proxy = ProxyServer(
         args.upstream_host,
         args.upstream_port,
@@ -477,8 +493,9 @@ async def run_server(args: argparse.Namespace) -> None:
         image_guard=image_guard,
         max_body_bytes=args.max_body_mib * 1024 * 1024,
         image_pixels_file=pixels_file,
+        image_tokens_file=tokens_file,
     )
-    proxy._sync_image_pixels_limit()
+    proxy._sync_image_limits()
     servers = [
         await asyncio.start_server(
             proxy.handle_client,
@@ -535,6 +552,7 @@ def main() -> None:
     ap.add_argument("--max-image-tokens", type=int, default=int(os.environ.get("IMAGE_MAX_TOKENS", str(DEFAULT_MAX_IMAGE_TOKENS))))
     ap.add_argument("--max-image-dim", type=int, default=int(os.environ.get("IMAGE_MAX_DIM", str(DEFAULT_MAX_IMAGE_DIM))))
     ap.add_argument("--image-pixels-file", default=os.environ.get("IMAGE_PIXELS_FILE", ""))
+    ap.add_argument("--image-tokens-file", default=os.environ.get("IMAGE_TOKENS_FILE", ""))
     args = ap.parse_args()
     asyncio.run(run_server(args))
 
