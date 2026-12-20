@@ -1128,8 +1128,11 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
 
 /* 9. EP=2/TP=2 Vectorized Weighted Combine: out[r, col] = sum_{k=0..top_k-1, local} wts[r, k] * down_out[pos, col].
  * Writes 0.0f if no local experts were selected for token r. Requires d % 4 == 0 and ldo % 4 == 0.
+ * Prefill (rows > 256) uses non-temporal streaming loads/stores + unrolled top_k==6 parallel-load MLP to avoid
+ * polluting L2 and hide DRAM latency; decode (rows <= 256) stays cached. Exact k=0..top_k-1 FMA order (0-bit).
  * Grid: (((d / 4) + 255) / 256 = 5, rows, 1), Block: 256. */
-extern "C" __global__ void __launch_bounds__(256) tf_ds_fitq_combine(tf_ds_fitq_moe_args a) {
+template <bool NT>
+static __device__ __forceinline__ void FitqCombineBody(tf_ds_fitq_moe_args a) {
     const uint32_t r = blockIdx.y;
     const uint32_t col4 = blockIdx.x * 256u + static_cast<uint32_t>(threadIdx.x);
     const uint32_t d4 = a.d >> 2;
@@ -1140,18 +1143,54 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fitq_combine(tf_ds_fitq_
     tf_ds_cgptr_t<tf_ds_f32x4_t> down_out = tf_ds_gconst<tf_ds_f32x4_t>(a.down_out);
     tf_ds_gptr_t<tf_ds_f32x4_t> out = tf_ds_gmut<tf_ds_f32x4_t>(a.out);
 
+    auto ld = [](tf_ds_cgptr_t<tf_ds_f32x4_t> p) -> tf_ds_f32x4_t {
+        if constexpr (NT) return __builtin_nontemporal_load(p);
+        else return *p;
+    };
+
     tf_ds_f32x4_t acc = {0.0f, 0.0f, 0.0f, 0.0f};
     const uint32_t tk = a.top_k;
-    for (uint32_t k = 0; k < tk; ++k) {
-        const int32_t pos = __builtin_amdgcn_readfirstlane(slot_to_pos[r * tk + k]);
-        if (pos >= 0) {
-            const float w = tf_ds_readfirstlane_f32(wts[r * a.pick_stride + k]);
-            const tf_ds_f32x4_t v = down_out[static_cast<uint64_t>(pos) * d4 + col4];
-            acc[0] = fmaf(w, v[0], acc[0]);
-            acc[1] = fmaf(w, v[1], acc[1]);
-            acc[2] = fmaf(w, v[2], acc[2]);
-            acc[3] = fmaf(w, v[3], acc[3]);
+    if (tk == 6u) {
+        int32_t pos[6];
+        float w[6];
+        tf_ds_f32x4_t v[6];
+#pragma unroll
+        for (int k = 0; k < 6; ++k) {
+            pos[k] = __builtin_amdgcn_readfirstlane(slot_to_pos[r * 6u + static_cast<uint32_t>(k)]);
+            w[k] = (pos[k] >= 0) ? tf_ds_readfirstlane_f32(wts[r * a.pick_stride + static_cast<uint32_t>(k)]) : 0.0f;
+        }
+#pragma unroll
+        for (int k = 0; k < 6; ++k) {
+            v[k] = (pos[k] >= 0) ? ld(down_out + static_cast<uint64_t>(pos[k]) * d4 + col4) : tf_ds_f32x4_t{0.0f, 0.0f, 0.0f, 0.0f};
+        }
+#pragma unroll
+        for (int k = 0; k < 6; ++k) {
+            if (pos[k] >= 0) {
+                acc[0] = fmaf(w[k], v[k][0], acc[0]);
+                acc[1] = fmaf(w[k], v[k][1], acc[1]);
+                acc[2] = fmaf(w[k], v[k][2], acc[2]);
+                acc[3] = fmaf(w[k], v[k][3], acc[3]);
+            }
+        }
+    } else {
+        for (uint32_t k = 0; k < tk; ++k) {
+            const int32_t pos = __builtin_amdgcn_readfirstlane(slot_to_pos[r * tk + k]);
+            if (pos >= 0) {
+                const float w = tf_ds_readfirstlane_f32(wts[r * a.pick_stride + k]);
+                const tf_ds_f32x4_t v = ld(down_out + static_cast<uint64_t>(pos) * d4 + col4);
+                acc[0] = fmaf(w, v[0], acc[0]);
+                acc[1] = fmaf(w, v[1], acc[1]);
+                acc[2] = fmaf(w, v[2], acc[2]);
+                acc[3] = fmaf(w, v[3], acc[3]);
+            }
         }
     }
-    out[static_cast<uint64_t>(r) * (a.ldo >> 2) + col4] = acc;
+    tf_ds_gptr_t<tf_ds_f32x4_t> dst = out + static_cast<uint64_t>(r) * (a.ldo >> 2) + col4;
+    if constexpr (NT) __builtin_nontemporal_store(acc, dst);
+    else *dst = acc;
+}
+
+extern "C" __global__ void __launch_bounds__(256) tf_ds_fitq_combine(tf_ds_fitq_moe_args a) {
+    if (a.rows > 256u) FitqCombineBody<true>(a);
+    else FitqCombineBody<false>(a);
 }
