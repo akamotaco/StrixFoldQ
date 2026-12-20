@@ -543,34 +543,37 @@ pub const EngramCache = struct {
     }
 
     /// Scatter completed miss reads from `plan` into `out_w`/`out_s` (including duplicates) and populate cache.
+    /// Fuses scatter + cache insert per miss while each 128 B row is hot in L1 cache.
     pub fn finish(ec: *EngramCache, j: usize, t: engram_io.Table, out_w: []u8, out_s: []u8, plan: *const BatchPlan) void {
         if (plan.n_miss == 0) return;
         const rw = t.row_w;
         const rs = t.row_s;
         const copy_s = plan.need_scales;
-
-        for (0..plan.n_miss) |u| {
-            const dst_i: usize = plan.miss_dst[u];
-            @memcpy(out_w[dst_i * rw ..][0..rw], plan.miss_w[u * rw ..][0..rw]);
-            if (copy_s) @memcpy(out_s[dst_i * rs ..][0..rs], plan.miss_s[u * rs ..][0..rs]);
+        const lc = &ec.caches[j];
+        if (lc.sets > 0) {
+            lc.mutex.lockUncancelable(ec.io);
+            defer lc.mutex.unlock(ec.io);
+            for (0..plan.n_miss) |u| {
+                const dst_i: usize = plan.miss_dst[u];
+                const sw = plan.miss_w[u * rw ..][0..rw];
+                @memcpy(out_w[dst_i * rw ..][0..rw], sw);
+                if (copy_s) @memcpy(out_s[dst_i * rs ..][0..rs], plan.miss_s[u * rs ..][0..rs]);
+                const row: u64 = @intCast(plan.miss_ids[u]);
+                const ss: ?[]const u8 = if (lc.store_s) plan.miss_s[u * rs ..][0..rs] else null;
+                lc.insertLocked(row, sw, ss);
+            }
+        } else {
+            for (0..plan.n_miss) |u| {
+                const dst_i: usize = plan.miss_dst[u];
+                @memcpy(out_w[dst_i * rw ..][0..rw], plan.miss_w[u * rw ..][0..rw]);
+                if (copy_s) @memcpy(out_s[dst_i * rs ..][0..rs], plan.miss_s[u * rs ..][0..rs]);
+            }
         }
         for (plan.dups[0..plan.n_dups]) |d| {
             const dst_i: usize = d.dst_i;
             const u: usize = d.miss_idx;
             @memcpy(out_w[dst_i * rw ..][0..rw], plan.miss_w[u * rw ..][0..rw]);
             if (copy_s) @memcpy(out_s[dst_i * rs ..][0..rs], plan.miss_s[u * rs ..][0..rs]);
-        }
-
-        const lc = &ec.caches[j];
-        if (lc.sets > 0) {
-            lc.mutex.lockUncancelable(ec.io);
-            defer lc.mutex.unlock(ec.io);
-            for (0..plan.n_miss) |u| {
-                const row: u64 = @intCast(plan.miss_ids[u]);
-                const sw = plan.miss_w[u * rw ..][0..rw];
-                const ss: ?[]const u8 = if (lc.store_s) plan.miss_s[u * rs ..][0..rs] else null;
-                lc.insertLocked(row, sw, ss);
-            }
         }
     }
 };

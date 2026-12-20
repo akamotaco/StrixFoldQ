@@ -1234,20 +1234,18 @@ fn engramAhead(e: *const Engine, eh: *prompt.EngramHost, seq: []const i32, rows:
     const windows = rows.windows orelse &one;
     if (c.engram_layers.slice().len > 2 or eh.flat.len < 2 * max_rows * k) return error.EngramShape;
     const t0 = stamp(eh);
-    const per = eh.hasher.layers * k;
+    const n_el = c.engram_layers.slice().len;
+    var layer_outs: [2][]i64 = undefined;
     for (windows) |w| {
         const start: usize = @intCast(rows.pos[w.row]);
         if (w.row + w.n > R or w.seq.len < start + w.n) return error.ShortSequence;
-        eh.hasher.hashesCols(w.seq, start, w.n, cmap, eh.hashes[w.row * per .. (w.row + w.n) * per]);
+        for (0..n_el) |j| {
+            const f0 = aheadRow(j) * k;
+            layer_outs[j] = eh.flat[f0 + w.row * k .. f0 + (w.row + w.n) * k];
+        }
+        eh.hasher.hashesColsSplit(w.seq, start, w.n, cmap, layer_outs[0..n_el]);
     }
     ah.* = .{ .aio = eh.aio != null, .R = R };
-    const n_el = c.engram_layers.slice().len;
-    for (0..n_el) |j| {
-        const f0 = aheadRow(j) * k;
-        for (0..R) |r| {
-            @memcpy(eh.flat[f0 + r * k ..][0..k], eh.hashes[(r * eh.hasher.layers + j) * k ..][0..k]);
-        }
-    }
     if (eh.aio != null and n_el > 0) {
         if (eh.apst_keep) {
             try submitEngramLayer(e, eh, ah, 0);

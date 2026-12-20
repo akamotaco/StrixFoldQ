@@ -528,8 +528,82 @@ async def test_helper_e2e(cert_pair: tuple[Path, Path]) -> None:
     print("[PASS] relay_helper (env update, start, 6-step HTTPS+SSE self-test, info, stop)")
 
 
+async def test_image_guard() -> None:
+    import base64
+    import struct
+    import zlib
+    from image_guard import ImageGuard, parse_image_dimensions
+
+    def make_png(w: int, h: int) -> bytes:
+        def chunk(tag: bytes, data: bytes) -> bytes:
+            crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+            return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+        ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+        # minimal valid 1-row-per-scanline zlib payload for small test images; for huge synthetic dims just IHDR is enough for header parse
+        raw_idat = zlib.compress(b"\x00" + b"\x00" * (min(w, 4) * 3))
+        return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", raw_idat) + chunk(b"IEND", b"")
+
+    png_2000 = make_png(2000, 1000)  # 2,000,000 px
+    assert parse_image_dimensions(png_2000) == (2000, 1000)
+    b64_2m = base64.b64encode(png_2000).decode("ascii")
+
+    # 1) Text-only fast path: zero modification, identical bytes object
+    g = ImageGuard(max_images=2, max_pixels=5_000_000, max_dim=0)
+    text_body = json.dumps({"model": "m", "messages": [{"role": "user", "content": "hello"}]}).encode()
+    res_txt = g.process_json_body(text_body)
+    assert not res_txt.modified and res_txt.body is text_body
+
+    # 2) OpenAI 4 images (8M px total > 5M px limit & > 2 max_images): keeps newest 2 (images 3 & 4 = 4M px)
+    oa_body = json.dumps({
+        "model": "m",
+        "messages": [
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_2m}"}},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_2m}"}},
+            ]},
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_2m}"}},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_2m}"}},
+            ]},
+        ],
+    }).encode()
+    res_oa = g.process_json_body(oa_body)
+    assert res_oa.modified and res_oa.total_images == 4 and res_oa.kept_images == 2 and res_oa.pruned_images == 2
+    assert res_oa.kept_pixels == 4_000_000
+    parsed_oa = json.loads(res_oa.body)
+    assert parsed_oa["messages"][0]["content"][0]["type"] == "text"
+    assert parsed_oa["messages"][0]["content"][1]["type"] == "text"
+    assert parsed_oa["messages"][1]["content"][0]["type"] == "image_url"
+    assert parsed_oa["messages"][1]["content"][1]["type"] == "image_url"
+
+    # 3) Anthropic including nested tool_result.content: 3 images (6M px > 5M px) -> drops oldest (1/3), keeps newest 2
+    g_px = ImageGuard(max_images=10, max_pixels=5_000_000, max_dim=0)
+    ant_body = json.dumps({
+        "model": "m",
+        "messages": [
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64_2m}},
+                ]},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64_2m}},
+            ]},
+            {"role": "user", "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64_2m}},
+            ]},
+        ],
+    }).encode()
+    res_ant = g_px.process_json_body(ant_body)
+    assert res_ant.modified and res_ant.kept_images == 2 and res_ant.pruned_images == 1
+    parsed_ant = json.loads(res_ant.body)
+    assert parsed_ant["messages"][0]["content"][0]["content"][0]["type"] == "text"
+    assert parsed_ant["messages"][0]["content"][1]["type"] == "image"
+    assert parsed_ant["messages"][1]["content"][0]["type"] == "image"
+    print("[PASS] image_guard (PNG header parser, text fast-path, OpenAI & Anthropic tool_result pixel/count pruning)")
+
+
 async def main() -> None:
     await test_protocol_units()
+    await test_image_guard()
     await test_init_wizard()
     with tempfile.TemporaryDirectory() as td:
         cert_pair = make_temp_cert(Path(td))

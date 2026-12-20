@@ -27,6 +27,11 @@ serve_load() {
   [ -z "$MAX_IMAGE_TOKENS" ] ||
     { [[ $MAX_IMAGE_TOKENS =~ ^[1-9][0-9]{3,4}$ ]] && [ "$MAX_IMAGE_TOKENS" -ge 1024 ] && [ "$MAX_IMAGE_TOKENS" -le 65536 ]; } ||
     die "MAX_IMAGE_TOKENS must be an image token count from 1024 to 65536 (empty: the engine's 4096), not $MAX_IMAGE_TOKENS"
+  MAX_IMAGE_PIXELS=${MAX_IMAGE_PIXELS:-0}
+  [[ $MAX_IMAGE_PIXELS =~ ^[0-9]{1,10}$ ]] || die "MAX_IMAGE_PIXELS must be 0 (default 134217728) or 1048576..4294967296, not $MAX_IMAGE_PIXELS"
+  MAX_IMAGE_PIXELS=$((10#$MAX_IMAGE_PIXELS))
+  [ "$MAX_IMAGE_PIXELS" = 0 ] || { [ "$MAX_IMAGE_PIXELS" -ge 1048576 ] && [ "$MAX_IMAGE_PIXELS" -le 4294967296 ]; } ||
+    die "MAX_IMAGE_PIXELS must be 0 (default 134217728) or 1048576..4294967296, not $MAX_IMAGE_PIXELS"
   [ -n "$VISION_DIR" ] && eval "VISION_DIR=\"$VISION_DIR\""
   EDIT=${EDIT:-} EDIT_SHA256=${EDIT_SHA256:-}
   [ -n "$EDIT" ] && eval "EDIT=\"$EDIT\""
@@ -277,6 +282,7 @@ serve_env() {
   [ "$MODALITIES" = text_image ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_VISION_DIR="$VISION_DIR")
   # a request's image tokens at most (rank 1: --image-tokens, serve_lanes_cmd); empty: the engine's 4096
   [ "$MODALITIES" = text_image ] && [ "$RANK" = 0 ] && [ -n "$MAX_IMAGE_TOKENS" ] && SERVE_ENV+=(TF_DS_IMAGE_TOKENS="$MAX_IMAGE_TOKENS")
+  [ "$MODALITIES" = text_image ] && [ "$RANK" = 0 ] && [ "$MAX_IMAGE_PIXELS" != 0 ] && SERVE_ENV+=(TF_DS_IMAGE_MAX_PIXELS="$MAX_IMAGE_PIXELS")
   [ -n "$TEST_FAULT" ] && SERVE_ENV+=(TF_DS_TEST_FAULT="$TEST_FAULT")
   [ -n "$EDIT" ] && SERVE_ENV+=(TF_DS_EDIT="$EDIT")
   [ -n "$WEIGHT_OVERRIDE" ] && SERVE_ENV+=(TF_DS_WEIGHT_OVERRIDE="$WEIGHT_OVERRIDE")

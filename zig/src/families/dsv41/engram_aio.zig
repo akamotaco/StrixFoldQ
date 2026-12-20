@@ -51,12 +51,18 @@ fn ioGetevents(ctx: aio_context_t, min: usize, n: usize, ev: [*]IoEvent, ts: ?*l
     return @bitCast(linux.syscall5(.io_getevents, ctx, min, n, @intFromPtr(ev), @intFromPtr(ts)));
 }
 
+const max_batches = 256;
+const batch_mask = max_batches - 1;
+const mask_words = max_batches / 64;
+
 const Batch = struct {
-    first: u64, // reads [first, first + n) of the ring
-    n: usize,
-    left: usize, // still in flight
+    id: u64 = 0,
+    first: u64 = 0, // reads [first, first + n) of the ring
+    n: usize = 0,
+    left: usize = 0, // still in flight
     failed: bool = false,
     touch: bool = false,
+    active: bool = false,
 };
 
 pub const Aio = struct {
@@ -75,8 +81,9 @@ pub const Aio = struct {
     ptrs: []*Iocb,
     head: u64 = 0, // reads issued so far (slot = index % slots)
     next_id: u64 = 1,
-    batches: std.AutoHashMapUnmanaged(u64, Batch) = .empty,
-    live: std.ArrayList([2]u64) = .empty, // (batch id, first read) in issue order
+    // Fixed ring-indexed active batch table (O(1) lookup, zero hash/ArrayList/orderedRemove overhead).
+    batches: [max_batches]Batch = @splat(.{}),
+    active_mask: [mask_words]u64 = @splat(0),
     mutex: std.Io.Mutex = .init,
 
     /// The AIO context and a ring of `slots` bounce slots (8 KiB each); error.AioUnavailable when the kernel refuses.
@@ -115,11 +122,9 @@ pub const Aio = struct {
     pub fn deinit(a: *Aio) void {
         // every read in flight lands before the ring goes
         a.mutex.lockUncancelable(a.io);
-        while (a.inFlight()) a.reap();
+        while (a.inFlight()) _ = a.reap();
         a.mutex.unlock(a.io);
         _ = ioDestroy(a.ctx);
-        a.batches.deinit(a.gpa);
-        a.live.deinit(a.gpa);
         a.gpa.free(a.ptrs);
         a.gpa.free(a.cbs);
         a.gpa.free(a.slot_bytes);
@@ -129,23 +134,52 @@ pub const Aio = struct {
         a.gpa.destroy(a);
     }
 
+    inline fn batchIdx(id: u64) usize {
+        return @intCast(id & batch_mask);
+    }
+
+    inline fn batchPtr(a: *Aio, id: u64) ?*Batch {
+        const b = &a.batches[batchIdx(id)];
+        return if (b.active and b.id == id) b else null;
+    }
+
+    inline fn setActive(a: *Aio, idx: usize) void {
+        a.batches[idx].active = true;
+        a.active_mask[idx >> 6] |= @as(u64, 1) << @intCast(idx & 63);
+    }
+
+    inline fn clearActive(a: *Aio, idx: usize) void {
+        a.batches[idx].active = false;
+        a.active_mask[idx >> 6] &= ~(@as(u64, 1) << @intCast(idx & 63));
+    }
+
     fn inFlight(a: *Aio) bool {
-        var it = a.batches.valueIterator();
-        while (it.next()) |b| if (b.left > 0) return true;
+        for (a.active_mask, 0..) |word_init, wi| {
+            var w = word_init;
+            while (w != 0) {
+                const bit: usize = @ctz(w);
+                w &= w - 1;
+                if (a.batches[wi * 64 + bit].left > 0) return true;
+            }
+        }
         return false;
     }
 
     /// Whatever has completed (no wait): rows copied out, batches counted down. Holds `mutex`.
-    fn reap(a: *Aio) void {
+    /// Returns the number of events reaped.
+    fn reap(a: *Aio) usize {
         var ev: [256]IoEvent = undefined;
         var zero: linux.timespec = .{ .sec = 0, .nsec = 0 };
+        var total: usize = 0;
         while (true) {
             const r = ioGetevents(a.ctx, 0, ev.len, &ev, &zero);
-            if (r <= 0) return;
-            for (ev[0..@intCast(r)]) |e| {
+            if (r <= 0) return total;
+            const n_ev: usize = @intCast(r);
+            total += n_ev;
+            for (ev[0..n_ev]) |e| {
                 const id = e.data >> 20;
                 const j: usize = @intCast(e.data & 0xFFFFF);
-                const b = a.batches.getPtr(id) orelse continue;
+                const b = a.batchPtr(id) orelse continue;
                 const s: usize = @intCast((b.first + j) % a.slots);
                 if (e.res < @as(i64, @intCast(a.slot_skew[s] + a.slot_bytes[s]))) {
                     b.failed = true;
@@ -154,6 +188,19 @@ pub const Aio = struct {
                     @memcpy(d[0..a.slot_bytes[s]], a.ring[at..][0..a.slot_bytes[s]]);
                 }
                 b.left -= 1;
+            }
+        }
+    }
+
+    fn pruneDoneTouches(a: *Aio) void {
+        for (a.active_mask, 0..) |word_init, wi| {
+            var w = word_init;
+            while (w != 0) {
+                const bit: usize = @ctz(w);
+                w &= w - 1;
+                const idx = wi * 64 + bit;
+                const b = &a.batches[idx];
+                if (b.touch and b.left == 0) a.clearActive(idx);
             }
         }
     }
@@ -169,29 +216,53 @@ pub const Aio = struct {
         for (ids) |x| if (x < 0 or !t.hasRow(@intCast(x))) return error.RowOutOfRange; // before the batch allocates
         const fd_w = if (t.fd_wd >= 0) t.fd_wd else t.fd_w;
         const fd_s = if (t.fd_sd >= 0) t.fd_sd else t.fd_s;
-        // the ring's slots [head, head + reads) must be free: reap until no live batch of the last lap holds them
+        const id = a.next_id;
+        const bidx = batchIdx(id);
+        // the ring's slots [head, head + reads) and our batch table slot must be free
         while (true) {
             var busy = false;
-            for (a.live.items) |l| {
-                const b = a.batches.get(l[0]) orelse continue;
-                const lap_lo = a.head -| a.slots;
-                const lap_hi = (a.head + reads) -| a.slots;
-                if (b.left > 0 and l[1] < lap_hi and l[1] + b.n > lap_lo) {
+            const lap_lo = a.head -| a.slots;
+            const lap_hi = (a.head + reads) -| a.slots;
+            for (a.active_mask, 0..) |word_init, wi| {
+                var w = word_init;
+                while (w != 0) {
+                    const bit: usize = @ctz(w);
+                    w &= w - 1;
+                    const idx = wi * 64 + bit;
+                    const b = &a.batches[idx];
+                    if (b.touch and b.left == 0) {
+                        a.clearActive(idx);
+                        continue;
+                    }
+                    if (b.left > 0 and b.first < lap_hi and b.first + b.n > lap_lo) {
+                        busy = true;
+                        break;
+                    }
+                }
+                if (busy) break;
+            }
+            if (!busy and a.batches[bidx].active) {
+                if (a.batches[bidx].touch and a.batches[bidx].left == 0) {
+                    a.clearActive(bidx);
+                } else if (a.batches[bidx].touch) {
                     busy = true;
-                    break;
+                } else {
+                    return error.TooManyBatches;
                 }
             }
             if (!busy) break;
-            a.reap();
+            if (a.reap() == 0) std.atomic.spinLoopHint();
         }
-        const id = a.next_id;
         a.next_id += 1;
-        const b: Batch = .{
+        a.batches[bidx] = .{
+            .id = id,
             .first = a.head,
             .n = reads,
             .left = reads,
             .touch = out_w == null,
+            .active = true,
         };
+        a.setActive(bidx);
         const cbs = a.cbs[0..reads];
         const ptrs = a.ptrs[0..reads];
         for (0..reads) |j| {
@@ -216,13 +287,11 @@ pub const Aio = struct {
             ptrs[j] = &cbs[j];
         }
         a.head += reads;
-        try a.batches.put(a.gpa, id, b);
-        try a.live.append(a.gpa, .{ id, b.first });
         var sent: usize = 0;
         while (sent < reads) {
             const r = ioSubmit(a.ctx, reads - sent, ptrs[sent..].ptr);
             if (r <= 0) {
-                const bp = a.batches.getPtr(id).?;
+                const bp = &a.batches[bidx];
                 bp.left -= reads - sent; // never submitted
                 bp.failed = true;
                 break;
@@ -230,16 +299,8 @@ pub const Aio = struct {
             sent += @intCast(r);
         }
         // finished touches leave the bookkeeping (a waited-for batch leaves in wait)
-        a.reap();
-        var k: usize = 0;
-        while (k < a.live.items.len) {
-            const lid = a.live.items[k][0];
-            const lb = a.batches.get(lid);
-            if (lb == null or (lb.?.touch and lb.?.left == 0)) {
-                _ = a.batches.remove(lid);
-                _ = a.live.orderedRemove(k);
-            } else k += 1;
-        }
+        _ = a.reap();
+        a.pruneDoneTouches();
         return id;
     }
 
@@ -281,22 +342,17 @@ pub const Aio = struct {
     /// Reap (polling) until batch `id`'s rows are all in; error.ReadFailed when one failed. A batch is waited for once.
     pub fn wait(a: *Aio, id: u64) !void {
         if (id == 0) return;
-        while (true) {
-            a.mutex.lockUncancelable(a.io);
-            defer a.mutex.unlock(a.io);
-            const b = a.batches.getPtr(id) orelse return;
-            a.reap();
-            if (b.left == 0) {
-                const failed = b.failed;
-                _ = a.batches.remove(id);
-                for (a.live.items, 0..) |l, k| if (l[0] == id) {
-                    _ = a.live.orderedRemove(k);
-                    break;
-                };
-                if (failed) return error.ReadFailed;
-                return;
-            }
+        a.mutex.lockUncancelable(a.io);
+        defer a.mutex.unlock(a.io);
+        const idx = batchIdx(id);
+        const b = &a.batches[idx];
+        if (!b.active or b.id != id) return;
+        while (b.left > 0) {
+            if (a.reap() == 0) std.atomic.spinLoopHint();
         }
+        const failed = b.failed;
+        a.clearActive(idx);
+        if (failed) return error.ReadFailed;
     }
 };
 

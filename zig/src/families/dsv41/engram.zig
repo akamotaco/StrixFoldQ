@@ -116,6 +116,8 @@ pub const Hasher = struct {
     ngram: usize,
     heads: usize,
     primes: [max_layers][max_cols]i64 = undefined,
+    prime_inv: [max_layers][max_cols]u64 = undefined,
+    prime_neg_adj: [max_layers][max_cols]u64 = undefined,
     offsets: [max_layers][max_cols]i64 = undefined,
     mult: [max_layers][max_ngram]i64,
     /// Token id -> compressed id (the tokenizer-normalized classes engram.py builds; the lane caches them as JSON).
@@ -129,11 +131,30 @@ pub const Hasher = struct {
         for (0..h.layers) |l| {
             var acc: i64 = 0;
             for (0..h.cols()) |k| {
+                const p: u64 = @intCast(h.primes[l][k]);
+                h.prime_inv[l][k] = @intCast((@as(u128, 1) << 64) / p);
+                const rem: u64 = @intCast((@as(u128, 1) << 64) % p);
+                h.prime_neg_adj[l][k] = if (rem == 0) 0 else p - rem;
                 h.offsets[l][k] = acc;
                 acc += h.primes[l][k];
             }
         }
         return h;
+    }
+
+    /// Exact Euclidean `@mod(x, p)` for any `x: i64` and `p in [2, 2^63 - 1]` using precomputed Barrett reciprocal.
+    /// Replaces 35-90 cycle signed `idiv` with 1 widening multiply + 1 multiply + branchless correction.
+    inline fn fastModSigned(x: i64, p_i64: i64, inv: u64, neg_adj: u64) i64 {
+        const p: u64 = @intCast(p_i64);
+        const u: u64 = @bitCast(x);
+        const q: u64 = @intCast((@as(u128, u) * @as(u128, inv)) >> 64);
+        var r = u -% q *% p;
+        if (r >= p) r -= p;
+        if (x < 0) {
+            r += neg_adj;
+            if (r >= p) r -= p;
+        }
+        return @intCast(r);
     }
 
     pub fn cols(h: Hasher) usize {
@@ -173,7 +194,7 @@ pub const Hasher = struct {
     }
 
     /// `ids`: the whole sequence so far (negative at image positions, which no n-gram reaches across); `out`:
-    /// [n][layers][cols_map.len] row ids in `cols_map` slot order, skipping `@mod` for other ranks' columns.
+    /// [n][layers][cols_map.len] row ids in `cols_map` slot order, skipping modulo for other ranks' columns.
     pub fn hashesCols(h: Hasher, ids: []const i32, start: usize, n: usize, cols_map: []const u8, out: []i64) void {
         const k = cols_map.len;
         const Entry = struct { slot: u8, col: u8 };
@@ -184,25 +205,126 @@ pub const Hasher = struct {
             by_ord[ord][ord_len[ord]] = .{ .slot = @intCast(slot), .col = c_u8 };
             ord_len[ord] += 1;
         }
+        // Maintain sliding compressed token history so `comp()` is evaluated once per position instead of `ngram` times.
+        var hist: [max_ngram]i64 = undefined;
+        const ng = h.ngram;
+        if (n > 0) {
+            for (1..ng) |s| {
+                hist[s] = if (start >= s) comp(h, ids[start - s]) else -1;
+            }
+        }
         for (0..n) |r| {
             const pos = start + r;
+            hist[0] = comp(h, ids[pos]);
             var toks: [max_ngram]i64 = undefined;
             var blocked = false;
-            for (0..h.ngram) |shift| {
-                const src: i64 = if (pos >= shift) comp(h, ids[pos - shift]) else comp(h, ids[0]);
+            for (0..ng) |shift| {
+                const src = hist[shift];
                 blocked = blocked or pos < shift or src < 0;
                 toks[shift] = if (blocked) h.pad else src;
             }
             for (0..h.layers) |l| {
                 var rolling: i64 = toks[0] *% h.mult[l][0];
-                for (1..h.ngram) |i| {
+                const base = (r * h.layers + l) * k;
+                for (1..ng) |i| {
                     rolling ^= toks[i] *% h.mult[l][i];
                     const ord = i - 1;
                     for (by_ord[ord][0..ord_len[ord]]) |ent| {
-                        out[(r * h.layers + l) * k + ent.slot] = @mod(rolling, h.primes[l][ent.col]) + h.offsets[l][ent.col];
+                        out[base + ent.slot] = fastModSigned(rolling, h.primes[l][ent.col], h.prime_inv[l][ent.col], h.prime_neg_adj[l][ent.col]) + h.offsets[l][ent.col];
                     }
                 }
             }
+            var s = ng - 1;
+            while (s > 0) : (s -= 1) hist[s] = hist[s - 1];
+        }
+    }
+
+    /// Directly writes per-layer flat buffers (`layer_outs[l][r * k + slot]`) for layers `0..layer_outs.len`,
+    /// avoiding the intermediate `[n][layers][k]` -> `[layers][n][k]` transpose copy.
+    pub fn hashesColsSplit(h: Hasher, ids: []const i32, start: usize, n: usize, cols_map: []const u8, layer_outs: []const []i64) void {
+        const k = cols_map.len;
+        const n_layers = @min(h.layers, layer_outs.len);
+        const Entry = struct { slot: u8, col: u8 };
+        var by_ord: [max_ngram - 1][max_heads]Entry = undefined;
+        var ord_len: [max_ngram - 1]usize = @splat(0);
+        for (cols_map, 0..) |c_u8, slot| {
+            const ord = c_u8 / h.heads;
+            by_ord[ord][ord_len[ord]] = .{ .slot = @intCast(slot), .col = c_u8 };
+            ord_len[ord] += 1;
+        }
+        var hist: [max_ngram]i64 = undefined;
+        const ng = h.ngram;
+        if (n > 0) {
+            for (1..ng) |s| {
+                hist[s] = if (start >= s) comp(h, ids[start - s]) else -1;
+            }
+        }
+        for (0..n) |r| {
+            const pos = start + r;
+            hist[0] = comp(h, ids[pos]);
+            var toks: [max_ngram]i64 = undefined;
+            var blocked = false;
+            for (0..ng) |shift| {
+                const src = hist[shift];
+                blocked = blocked or pos < shift or src < 0;
+                toks[shift] = if (blocked) h.pad else src;
+            }
+            const base = r * k;
+            for (0..n_layers) |l| {
+                var rolling: i64 = toks[0] *% h.mult[l][0];
+                const dst = layer_outs[l];
+                for (1..ng) |i| {
+                    rolling ^= toks[i] *% h.mult[l][i];
+                    const ord = i - 1;
+                    for (by_ord[ord][0..ord_len[ord]]) |ent| {
+                        dst[base + ent.slot] = fastModSigned(rolling, h.primes[l][ent.col], h.prime_inv[l][ent.col], h.prime_neg_adj[l][ent.col]) + h.offsets[l][ent.col];
+                    }
+                }
+            }
+            var s = ng - 1;
+            while (s > 0) : (s -= 1) hist[s] = hist[s - 1];
+        }
+    }
+
+    /// Directly computes row ids for a single Engram layer `l` into flat `out[r * k + slot]`.
+    pub fn hashesColsLayer(h: Hasher, ids: []const i32, start: usize, n: usize, l: usize, cols_map: []const u8, out: []i64) void {
+        const k = cols_map.len;
+        const Entry = struct { slot: u8, col: u8 };
+        var by_ord: [max_ngram - 1][max_heads]Entry = undefined;
+        var ord_len: [max_ngram - 1]usize = @splat(0);
+        for (cols_map, 0..) |c_u8, slot| {
+            const ord = c_u8 / h.heads;
+            by_ord[ord][ord_len[ord]] = .{ .slot = @intCast(slot), .col = c_u8 };
+            ord_len[ord] += 1;
+        }
+        var hist: [max_ngram]i64 = undefined;
+        const ng = h.ngram;
+        if (n > 0) {
+            for (1..ng) |s| {
+                hist[s] = if (start >= s) comp(h, ids[start - s]) else -1;
+            }
+        }
+        for (0..n) |r| {
+            const pos = start + r;
+            hist[0] = comp(h, ids[pos]);
+            var toks: [max_ngram]i64 = undefined;
+            var blocked = false;
+            for (0..ng) |shift| {
+                const src = hist[shift];
+                blocked = blocked or pos < shift or src < 0;
+                toks[shift] = if (blocked) h.pad else src;
+            }
+            var rolling: i64 = toks[0] *% h.mult[l][0];
+            const base = r * k;
+            for (1..ng) |i| {
+                rolling ^= toks[i] *% h.mult[l][i];
+                const ord = i - 1;
+                for (by_ord[ord][0..ord_len[ord]]) |ent| {
+                    out[base + ent.slot] = fastModSigned(rolling, h.primes[l][ent.col], h.prime_inv[l][ent.col], h.prime_neg_adj[l][ent.col]) + h.offsets[l][ent.col];
+                }
+            }
+            var s = ng - 1;
+            while (s > 0) : (s -= 1) hist[s] = hist[s - 1];
         }
     }
 
@@ -239,11 +361,28 @@ pub fn decodeRow(w: []const u8, s: []const u8, out: []u16) void {
 }
 
 /// One row's FITQ int8row values: uint8 u (centered at 128) times one fp16 row scale (2 bytes little-endian),
-/// rounded to bf16.
+/// rounded to bf16. Uses 16-wide SIMD for finite scales (0-bit identical to scalar `bf16(sc * v)`).
 pub fn decodeRowInt8Row(w: []const u8, s: []const u8, out: []u16) void {
     const h: f16 = @bitCast(std.mem.readInt(u16, s[0..2], .little));
     const sc: f32 = @floatCast(h);
-    for (w, out) |b, *o| {
+    var i: usize = 0;
+    if (std.math.isFinite(sc)) {
+        const V = 16;
+        const sc_v: @Vector(V, f32) = @splat(sc);
+        const bias_v: @Vector(V, i32) = @splat(128);
+        const r0_v: @Vector(V, u32) = @splat(0x7fff);
+        const one_v: @Vector(V, u32) = @splat(1);
+        const sh16: @Vector(V, u5) = @splat(16);
+        while (i + V <= w.len) : (i += V) {
+            const bv: @Vector(V, u8) = w[i..][0..V].*;
+            const iv: @Vector(V, i32) = @as(@Vector(V, i32), bv) - bias_v;
+            const prod: @Vector(V, f32) = sc_v * @as(@Vector(V, f32), @floatFromInt(iv));
+            const u: @Vector(V, u32) = @bitCast(prod);
+            const res: @Vector(V, u16) = @intCast((u +% r0_v +% ((u >> sh16) & one_v)) >> sh16);
+            out[i..][0..V].* = res;
+        }
+    }
+    for (w[i..], out[i..]) |b, *o| {
         const v: f32 = @floatFromInt(@as(i32, b) - 128);
         o.* = bf16(sc * v);
     }
@@ -489,4 +628,88 @@ test "OPT-6 interleaved sharding: rankCols, rankRowSpans, and hashesCols cover a
     try std.testing.expectEqual(sp1[1].hi, sp0[2].lo);
     try std.testing.expectEqual(sp0[2].hi, sp1[2].lo);
     try std.testing.expectEqual(total_rows, sp1[2].hi);
+}
+
+test "fastModSigned matches @mod across edge cases and hashesColsSplit/Layer match hashesCols" {
+    // Exhaustive edge-case check on Barrett signed Euclidean modulo
+    const ps = [_]i64{ 2, 3, 7, 17, 1009, 15999997, 16000057, 1_000_000_007, (1 << 62) - 57 };
+    const xs = [_]i64{
+        0, 1, -1, 2, -2, 7, -7, 15999997, -15999997, 15999996, -15999996, 15999998, -15999998,
+        std.math.maxInt(i64), std.math.maxInt(i64) - 1, std.math.minInt(i64), std.math.minInt(i64) + 1,
+        0x1234_5678_9abc_def0, -0x1234_5678_9abc_def0,
+    };
+    for (ps) |p_i64| {
+        const p: u64 = @intCast(p_i64);
+        const inv: u64 = @intCast((@as(u128, 1) << 64) / p);
+        const rem: u64 = @intCast((@as(u128, 1) << 64) % p);
+        const neg_adj: u64 = if (rem == 0) 0 else p - rem;
+        for (xs) |x| {
+            try std.testing.expectEqual(@mod(x, p_i64), Hasher.fastModSigned(x, p_i64, inv, neg_adj));
+        }
+        var prng = std.Random.DefaultPrng.init(0xdeadbeef ^ p);
+        const rng = prng.random();
+        for (0..500) |_| {
+            const x: i64 = rng.int(i64);
+            try std.testing.expectEqual(@mod(x, p_i64), Hasher.fastModSigned(x, p_i64, inv, neg_adj));
+        }
+    }
+
+    // hashesColsSplit and hashesColsLayer 0-bit parity against hashesCols
+    var why: @import("config.zig").Why = .{};
+    var c = try @import("config.zig").parse(std.testing.allocator, @import("config.zig").test_config, &why);
+    c.engram_ngram = 4;
+    c.engram_heads = 8;
+    c.engram_vocab = 1009;
+    c.engram_pad = 0;
+    const map = [_]i32{ 7, 11, 22, 33, 44, 55, 66 };
+    const h = Hasher.init(c, &map, .{ .{ -3, 5, -7, 9 }, .{ 11, -13, 15, -17 } });
+    const seq = [_]i32{ 1, 2, 3, -1, 4, 5, 6, 2, 0, 3 };
+    var m0_buf: [max_cols]u8 = undefined;
+    const m0 = try rankCols(c, 0, 2, .interleaved, &m0_buf);
+    for ([_]usize{ 0, 1, 2, 3, 5 }) |st| {
+        const n = seq.len - st;
+        var ref: [10 * 2 * 12]i64 = undefined;
+        var out0: [10 * 12]i64 = undefined;
+        var out1: [10 * 12]i64 = undefined;
+        var l1_only: [10 * 12]i64 = undefined;
+        h.hashesCols(&seq, st, n, m0, ref[0 .. n * 2 * 12]);
+        h.hashesColsSplit(&seq, st, n, m0, &.{ out0[0 .. n * 12], out1[0 .. n * 12] });
+        h.hashesColsLayer(&seq, st, n, 1, m0, l1_only[0 .. n * 12]);
+        for (0..n) |r| {
+            try std.testing.expectEqualSlices(i64, ref[(r * 2 + 0) * 12 ..][0..12], out0[r * 12 ..][0..12]);
+            try std.testing.expectEqualSlices(i64, ref[(r * 2 + 1) * 12 ..][0..12], out1[r * 12 ..][0..12]);
+            try std.testing.expectEqualSlices(i64, out1[r * 12 ..][0..12], l1_only[r * 12 ..][0..12]);
+        }
+    }
+}
+
+test "SIMD decodeRowInt8Row matches scalar bf16(sc * v) for all 256 bytes and edge f16 scales" {
+    var w: [261]u8 = undefined; // includes non-multiple-of-16 tail
+    for (&w, 0..) |*b, i| b.* = @intCast(i & 0xff);
+    var out: [261]u16 = undefined;
+    const scale_bits = [_]u16{
+        0x0000, // +0.0
+        0x8000, // -0.0
+        0x0001, // min subnormal
+        0x03ff, // max subnormal
+        0x3c00, // +1.0
+        0xbc00, // -1.0
+        0x2e66, // ~0.1
+        0x7bff, // max finite f16 (65504)
+        0xfbff, // -65504
+        0x7c00, // +inf
+        0xfc00, // -inf
+        0x7e00, // NaN
+    };
+    for (scale_bits) |sb| {
+        var s: [2]u8 = undefined;
+        std.mem.writeInt(u16, &s, sb, .little);
+        decodeRowInt8Row(&w, &s, &out);
+        const h_sc: f16 = @bitCast(sb);
+        const sc: f32 = @floatCast(h_sc);
+        for (w, out) |b, got| {
+            const want = bf16(sc * @as(f32, @floatFromInt(@as(i32, b) - 128)));
+            try std.testing.expectEqual(want, got);
+        }
+    }
 }

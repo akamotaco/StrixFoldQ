@@ -145,7 +145,7 @@ test "live snapshot omits prefill_progress when idle and includes it when active
     const v_act = try snapshot(arena.allocator(), active.eng());
     try std.testing.expectEqual(@as(f64, 1642.3), v_act.object.get("prefill_tokens_per_second").?.float);
     const pp = v_act.object.get("prefill_progress").?.object;
-    try std.testing.expectEqual(@as(i64, 65536), pp.get("done").?.integer);
-    try std.testing.expectEqual(@as(i64, 327680), pp.get("total").?.integer);
-    try std.testing.expectEqual(@as(i64, 8192), pp.get("cached").?.integer);
+    try std.testing.expectEqualStrings("65536", pp.get("done").?.int);
+    try std.testing.expectEqualStrings("327680", pp.get("total").?.int);
+    try std.testing.expectEqualStrings("8192", pp.get("cached").?.int);
 }

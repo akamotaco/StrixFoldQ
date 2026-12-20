@@ -74,6 +74,10 @@ for k in IMAGE_ROWS_CACHE_MIB IMAGE_ROWS_BUDGET_MIB TOWER_SLICE_MS; do
 done
 check "IMAGE_MEMO=x refused" 1 ".*IMAGE_MEMO must be a whole number.*" "" 0 IMAGE_MEMO=x
 check "IMAGE_MEMO=12345678 refused" 1 ".*IMAGE_MEMO must be a whole number.*" "" 0 IMAGE_MEMO=12345678
+check "MAX_IMAGE_PIXELS=268435456 on rank 0 (text_image)" 0 "ENV TF_DS_IMAGE_MAX_PIXELS=268435456" "" 0 MODALITIES=text_image VISION_DIR=/tmp MAX_IMAGE_PIXELS=268435456
+check "MAX_IMAGE_PIXELS=0 omitted" 0 "ENV TF_FILL_SLICE_MS=1000" "ENV TF_DS_IMAGE_MAX_PIXELS=.*" 0 MODALITIES=text_image VISION_DIR=/tmp MAX_IMAGE_PIXELS=0
+check "MAX_IMAGE_PIXELS=100 refused" 1 ".*MAX_IMAGE_PIXELS must be.*" "" 0 MAX_IMAGE_PIXELS=100
+check "MAX_IMAGE_PIXELS=5000000000 refused" 1 ".*MAX_IMAGE_PIXELS must be.*" "" 0 MAX_IMAGE_PIXELS=5000000000
 
 # the dry run: rank 0's resolved.json names every key (env and argv); one without them names none
 resolved() {

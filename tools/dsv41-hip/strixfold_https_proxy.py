@@ -24,11 +24,20 @@ for _cand in (_HERE, _HERE.parent.parent / "relay"):
         break
 
 from protocol import (  # noqa: E402
+    BodyTooLargeError,
+    DEFAULT_MAX_BODY_BYTES,
     MAX_HEADER_BYTES,
     ProtocolError,
     graceful_early_close,
+    iter_http_body,
     open_upstream_connection as open_upstream,
     read_http_head,
+)
+from image_guard import (  # noqa: E402
+    DEFAULT_MAX_IMAGES,
+    DEFAULT_MAX_IMAGE_DIM,
+    DEFAULT_MAX_IMAGE_PIXELS,
+    ImageGuard,
 )
 
 CHUNK_SIZE = 16384
@@ -122,10 +131,39 @@ async def relay_fixed_body(reader: asyncio.StreamReader, up_writer: asyncio.Stre
 
 
 class ProxyServer:
-    def __init__(self, upstream_host: str, upstream_port: int, valid_keys: list[str]):
+    def __init__(
+        self,
+        upstream_host: str,
+        upstream_port: int,
+        valid_keys: list[str],
+        *,
+        image_guard: ImageGuard | None = None,
+        max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+        image_pixels_file: str = "",
+    ):
         self.upstream_host = upstream_host
         self.upstream_port = upstream_port
         self.valid_keys = valid_keys
+        self.image_guard = image_guard
+        self.max_body_bytes = max_body_bytes
+        self.image_pixels_file = image_pixels_file
+        self._pixels_file_mtime: int = -1
+
+    def _sync_image_pixels_limit(self) -> None:
+        if self.image_guard is None or not self.image_pixels_file:
+            return
+        try:
+            st = os.stat(self.image_pixels_file)
+            if st.st_mtime_ns == self._pixels_file_mtime:
+                return
+            self._pixels_file_mtime = st.st_mtime_ns
+            val = Path(self.image_pixels_file).read_text(encoding="utf-8").strip()
+            if val.isdigit():
+                n = int(val)
+                if n >= 0:
+                    self.image_guard.max_pixels = n if n > 0 else DEFAULT_MAX_IMAGE_PIXELS
+        except OSError:
+            pass
 
     async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         up_writer: asyncio.StreamWriter | None = None
@@ -212,13 +250,52 @@ class ProxyServer:
                     await graceful_early_close(reader, writer)
                 return
 
+            # Optional OpenAI/Anthropic multimodal image guard (fast-path skips text-only bodies without JSON parse).
+            # Syncs per-request max_pixels dynamically with llm.sh --max-pixels via image_pixels_file.
+            self._sync_image_pixels_limit()
+            guarded_body: bytes | None = None
+            want_guard = (
+                has_req_body
+                and self.image_guard is not None
+                and self.image_guard.should_inspect(method, path_only, hdr_map.get("content-type", ""))
+                and (("chunked" in te) or (cl_int <= self.max_body_bytes))
+            )
+            if want_guard:
+                try:
+                    chunks = bytearray()
+                    async for chunk in iter_http_body(reader, hdr_map, max_bytes=self.max_body_bytes):
+                        chunks.extend(chunk)
+                    raw_bytes = bytes(chunks)
+                    gres = await asyncio.to_thread(self.image_guard.process_json_body, raw_bytes)
+                    guarded_body = gres.body
+                    if gres.modified:
+                        print(
+                            f"[https-proxy] image-guard: resized={gres.resized_images} pruned={gres.pruned_images} "
+                            f"kept={gres.kept_images}/{gres.total_images} pixels={gres.kept_pixels}/{self.image_guard.max_pixels}",
+                            flush=True,
+                        )
+                except BodyTooLargeError:
+                    lim_mib = max(1, self.max_body_bytes // (1024 * 1024))
+                    await send_json(
+                        writer,
+                        413,
+                        "Payload Too Large",
+                        {"error": {"message": f"Request body exceeds proxy limit ({lim_mib} MiB)", "type": "invalid_request_error"}},
+                    )
+                    await graceful_early_close(reader, writer)
+                    return
+
             # Forward request head (strip hop-by-hop connection & auth headers so backend sees clean local request)
             out_lines = [f"{method} {target} HTTP/1.1"]
             for k, v in raw_headers:
                 kl = k.lower()
                 if kl in ("connection", "keep-alive", "proxy-connection", "authorization", "x-api-key"):
                     continue
+                if guarded_body is not None and kl in ("content-length", "transfer-encoding"):
+                    continue
                 out_lines.append(f"{k}: {v}")
+            if guarded_body is not None:
+                out_lines.append(f"Content-Length: {len(guarded_body)}")
             out_lines.append("Connection: close")
             up_writer.write(("\r\n".join(out_lines) + "\r\n\r\n").encode("iso-8859-1"))
             await up_writer.drain()
@@ -227,9 +304,41 @@ class ProxyServer:
             # (e.g. 400 body limit / 429 queue full) stop body writes immediately and deliver
             # the backend's exact HTTP JSON error to the client without TCP RST data loss.
             resp_head_task = asyncio.create_task(read_http_head(up_reader))
-            body_complete = not has_req_body
+            body_complete = (not has_req_body) or (guarded_body is not None)
 
-            if has_req_body:
+            if guarded_body is not None:
+                async def _send_guarded_body() -> None:
+                    view = memoryview(guarded_body)
+                    for off in range(0, len(view), 256 * 1024):
+                        if up_writer.is_closing():
+                            raise BrokenPipeError("Upstream closed during body")
+                        up_writer.write(view[off : off + 256 * 1024])
+                        await up_writer.drain()
+
+                body_task = asyncio.create_task(_send_guarded_body())
+                done, _ = await asyncio.wait({body_task, resp_head_task}, return_when=asyncio.FIRST_COMPLETED)
+                if resp_head_task in done:
+                    if not body_task.done():
+                        body_task.cancel()
+                        try:
+                            await body_task
+                        except (asyncio.CancelledError, BrokenPipeError, ConnectionResetError, EOFError):
+                            pass
+                    up_head = resp_head_task.result()
+                else:
+                    body_exc = body_task.exception()
+                    if body_exc is None:
+                        up_head = await asyncio.wait_for(resp_head_task, timeout=UPSTREAM_TIMEOUT)
+                    elif isinstance(body_exc, (BrokenPipeError, ConnectionResetError)):
+                        up_head = await asyncio.wait_for(resp_head_task, timeout=10.0)
+                    else:
+                        resp_head_task.cancel()
+                        try:
+                            await resp_head_task
+                        except BaseException:
+                            pass
+                        raise body_exc
+            elif has_req_body:
                 body_coro = (
                     relay_chunked_body(reader, up_writer)
                     if "chunked" in te
@@ -351,7 +460,21 @@ async def run_server(args: argparse.Namespace) -> None:
     ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ssl_ctx.load_cert_chain(certfile=args.cert, keyfile=args.key)
 
-    proxy = ProxyServer(args.upstream_host, args.upstream_port, valid_keys)
+    image_guard = ImageGuard(
+        max_images=args.max_images,
+        max_pixels=args.max_image_pixels,
+        max_dim=args.max_image_dim,
+    )
+    pixels_file = args.image_pixels_file or str(Path(args.api_key_file).resolve().parent / "image_max_pixels")
+    proxy = ProxyServer(
+        args.upstream_host,
+        args.upstream_port,
+        valid_keys,
+        image_guard=image_guard,
+        max_body_bytes=args.max_body_mib * 1024 * 1024,
+        image_pixels_file=pixels_file,
+    )
+    proxy._sync_image_pixels_limit()
     servers = [
         await asyncio.start_server(
             proxy.handle_client,
@@ -375,7 +498,8 @@ async def run_server(args: argparse.Namespace) -> None:
     http_note = f" + http://{args.listen_host}:{args.http_port}" if args.http_port > 0 else ""
     print(
         f"[https-proxy] listening on https://{args.listen_host}:{args.listen_port}{http_note} -> "
-        f"http://{args.upstream_host}:{args.upstream_port} (keys={len(valid_keys)})",
+        f"http://{args.upstream_host}:{args.upstream_port} (keys={len(valid_keys)}, "
+        f"image_guard=dim:{image_guard.max_dim}/cnt:{image_guard.max_images}/px:{image_guard.max_pixels})",
         flush=True,
     )
     stop_evt = asyncio.Event()
@@ -401,6 +525,11 @@ def main() -> None:
     ap.add_argument("--cert", required=True)
     ap.add_argument("--key", required=True)
     ap.add_argument("--api-key-file", required=True)
+    ap.add_argument("--max-body-mib", type=int, default=int(os.environ.get("MAX_BODY_MIB", "136")))
+    ap.add_argument("--max-images", type=int, default=int(os.environ.get("IMAGE_MAX_COUNT", str(DEFAULT_MAX_IMAGES))))
+    ap.add_argument("--max-image-pixels", type=int, default=int(os.environ.get("IMAGE_MAX_PIXELS", str(DEFAULT_MAX_IMAGE_PIXELS))))
+    ap.add_argument("--max-image-dim", type=int, default=int(os.environ.get("IMAGE_MAX_DIM", str(DEFAULT_MAX_IMAGE_DIM))))
+    ap.add_argument("--image-pixels-file", default=os.environ.get("IMAGE_PIXELS_FILE", ""))
     args = ap.parse_args()
     asyncio.run(run_server(args))
 

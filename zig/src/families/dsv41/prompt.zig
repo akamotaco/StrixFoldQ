@@ -183,6 +183,35 @@ pub fn overlap(sp: Span, start: usize, n: usize) ?[2]usize {
     return if (lo < hi) .{ lo - start, hi - start } else null;
 }
 
+/// Tracks which chunk-invariant host-to-device index buffers have already been uploaded for the current
+/// `(start, n, floor, ratio)` geometry, avoiding ~160 redundant H2D copies across 40 layers per chunk.
+const UploadCache = struct {
+    rslot_valid: bool = false,
+    rslot_start: usize = 0,
+    rslot_n: usize = 0,
+    ridx_valid: bool = false,
+    ridx_lo: usize = 0,
+    ridx_len: usize = 0,
+    wlo_valid: bool = false,
+    wlo_val: i64 = 0,
+    keep_valid: bool = false,
+    keep_start: usize = 0,
+    keep_n: usize = 0,
+    keep_len: usize = 0,
+    vis_valid: bool = false,
+    vis_start: usize = 0,
+    vis_n: usize = 0,
+    vis_ratio: usize = 0,
+    raw_valid: bool = false,
+    raw_start: usize = 0,
+    raw_n: usize = 0,
+    raw_keep: usize = 0,
+    grp_valid: bool = false,
+    grp_start: usize = 0,
+    grp_full: usize = 0,
+    grp_ratio: usize = 0,
+};
+
 pub const Chunk = struct {
     cap: usize,
     spans: []const Span = &.{}, // the prompt's image spans (absolute positions)
@@ -215,8 +244,10 @@ pub const Chunk = struct {
     pa: u64, // fp32 [cap, D]: the attention partial
     ga: u64, // fp32 [world, cap, D]: its gather
     neg: u64, // int64 [cap], -1: no ring slot (model.py _neg)
-    ring_idx: u64, // int64 [ring]
+    ring_idx: u64, // int64 [ring]: gather indices before attention
+    ring_keep_idx: u64 = 0, // int64 [ring]: scatter indices after attention (separate from ring_idx for hoisting)
     rslot: u64 = 0, // int64 [RING_EXTRA]: ring mode's slots, pos % R
+    up: UploadCache = .{},
     pm_: u64 = 0, // fp32 [16, heads, 8]: the split attention's partials (ring mode's rows)
     pl_: u64 = 0,
     po_: u64 = 0, // fp32 [16, heads, 8, head_dim]
@@ -345,7 +376,9 @@ pub const Chunk = struct {
         ch.ga = try a.take(e.world * cap * d * 4);
         ch.neg = try a.take(cap * 8);
         ch.ring_idx = try a.take((c.window + ring_extra) * 8);
+        ch.ring_keep_idx = try a.take((c.window + ring_extra) * 8);
         ch.rslot = try a.take(ring_extra * 8);
+        ch.up = .{};
         ch.pm_ = try a.take(ring_extra * hl * tri_attn.attn_splits * 4);
         ch.pl_ = try a.take(ring_extra * hl * tri_attn.attn_splits * 4);
         ch.po_ = try a.take(ring_extra * hl * tri_attn.attn_splits * hd * 4);
@@ -765,21 +798,36 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     const wsrc_rows = if (ring_mode) ring_rows else start - lo + n;
     if (ring_mode) {
         // kv_norm_rope into ring rows pos % R (and its rows out), the attention's window keys the ring, WLO zero
-        var slots: [ring_extra]i64 = undefined;
-        for (0..n) |j| slots[j] = @intCast((start + j) % ring_rows);
-        try upload(e, ch.rslot, &slots, n * 8);
+        if (!ch.up.rslot_valid or ch.up.rslot_start != start or ch.up.rslot_n != n) {
+            var slots: [ring_extra]i64 = undefined;
+            for (0..n) |j| slots[j] = @intCast((start + j) % ring_rows);
+            try upload(e, ch.rslot, &slots, n * 8);
+            ch.up.rslot_valid = true;
+            ch.up.rslot_start = start;
+            ch.up.rslot_n = n;
+        }
         try tri_norm.kvNormRope(e.t, ch.y, lay.kv_norm, rope.cos, rope.sin, ch.pos, ring, ring_rows, ch.rslot, c.eps, true, rd, ch.wsrc, n, hd);
     } else if (start > lo) {
         // wsrc[:start - lo] = ring[arange(lo, start) % R]
-        var ridx: [256]i64 = undefined;
-        if (start - lo > ridx.len) return error.WindowTooLong;
-        for (0..start - lo) |j| ridx[j] = @intCast((lo + j) % ring_rows);
-        try upload(e, ch.ring_idx, &ridx, (start - lo) * 8);
+        const rlen = start - lo;
+        if (!ch.up.ridx_valid or ch.up.ridx_lo != lo or ch.up.ridx_len != rlen) {
+            var ridx: [256]i64 = undefined;
+            if (rlen > ridx.len) return error.WindowTooLong;
+            for (0..rlen) |j| ridx[j] = @intCast((lo + j) % ring_rows);
+            try upload(e, ch.ring_idx, &ridx, rlen * 8);
+            ch.up.ridx_valid = true;
+            ch.up.ridx_lo = lo;
+            ch.up.ridx_len = rlen;
+        }
         try fill(e, ch.invalid, 0, 4);
-        try e.ops.gatherRows(e.s, ring, ring_rows, ch.ring_idx, ch.wsrc, hd * 2, start - lo, ch.invalid);
+        try e.ops.gatherRows(e.s, ring, ring_rows, ch.ring_idx, ch.wsrc, hd * 2, rlen, ch.invalid);
     }
     var lo64: i64 = if (ring_mode) 0 else @intCast(lo);
-    try upload(e, ch.wlo, &lo64, 8);
+    if (!ch.up.wlo_valid or ch.up.wlo_val != lo64) {
+        try upload(e, ch.wlo, &lo64, 8);
+        ch.up.wlo_valid = true;
+        ch.up.wlo_val = lo64;
+    }
     const kv = ch.wsrc + (start - lo) * hd * 2;
     // slots -1: the keys go to wsrc only (ring_mode is off); the ring is written after the attention
     if (!ring_mode) try tri_norm.kvNormRope(e.t, ch.y, lay.kv_norm, rope.cos, rope.sin, ch.pos, ring, ring_rows, ch.neg, c.eps, true, rd, kv, n, hd);
@@ -792,10 +840,16 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
         const src = sh.kv_layer orelse return error.NoKvSource;
         const n_comp_end = (start + n) / r;
         // vis = (pos + 1) // ratio: the compressed entries row i may see (host-made: the same integers)
-        var vis_host: [4096]i64 = undefined;
-        if (n > vis_host.len) return error.ChunkTooLong;
-        for (0..n) |i| vis_host[i] = @intCast((start + i + 1) / r);
-        try upload(e, ch.vis, &vis_host, n * 8);
+        if (!ch.up.vis_valid or ch.up.vis_start != start or ch.up.vis_n != n or ch.up.vis_ratio != r) {
+            var vis_host: [4096]i64 = undefined;
+            if (n > vis_host.len) return error.ChunkTooLong;
+            for (0..n) |i| vis_host[i] = @intCast((start + i + 1) / r);
+            try upload(e, ch.vis, &vis_host, n * 8);
+            ch.up.vis_valid = true;
+            ch.up.vis_start = start;
+            ch.up.vis_n = n;
+            ch.up.vis_ratio = r;
+        }
         if (lay.idx_wq_b) |wqb| try indexer(e, ch, cs, sh, li, wqb, src, n_comp_end, rope);
         const kk = sh.kk orelse return error.NoIndexerSelection;
         comp = .{ .fp4 = .{ .codes = cs.comp_codes[src], .scales = cs.comp_scales[src] } };
@@ -836,10 +890,16 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     // ring[pos[-keep:] % R] = kv[-keep:] (ring mode wrote them before the attention)
     const keep: usize = if (ring_mode) 0 else @min(n, ring_rows);
     if (keep > 0) {
-        var idx: [256]i64 = undefined;
-        for (0..keep) |j| idx[j] = @intCast((start + n - keep + j) % ring_rows);
-        try upload(e, ch.ring_idx, &idx, keep * 8);
-        try e.ops.scatterRows(e.s, kv + (n - keep) * hd * 2, hd * 2, ch.ring_idx, ring, hd * 2, hd * 2, keep);
+        if (!ch.up.keep_valid or ch.up.keep_start != start or ch.up.keep_n != n or ch.up.keep_len != keep) {
+            var idx: [256]i64 = undefined;
+            for (0..keep) |j| idx[j] = @intCast((start + n - keep + j) % ring_rows);
+            try upload(e, ch.ring_keep_idx, &idx, keep * 8);
+            ch.up.keep_valid = true;
+            ch.up.keep_start = start;
+            ch.up.keep_n = n;
+            ch.up.keep_len = keep;
+        }
+        try e.ops.scatterRows(e.s, kv + (n - keep) * hd * 2, hd * 2, ch.ring_keep_idx, ring, hd * 2, hd * 2, keep);
     }
     // wo_a: each group's column block of o read in place, written into its column block of u; then wo_b to fp32
     const gk = hl * hd / groups;
@@ -901,9 +961,15 @@ fn kvSourceUpdate(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, 
         try mm(e, ch, lay.comp_wgate.?, ch.x, c.hidden, ch.scc, .fp32, hd);
         // rk[pw] = kv[-keep:], rs[pw] = score[-keep:]: pw = positions start + n - keep .. % RAW
         const keep: usize = @min(n, raw_rows);
-        var idx: [raw_rows]i64 = undefined;
-        for (0..keep) |j| idx[j] = @intCast((start + n - keep + j) % raw_rows);
-        try upload(e, ch.raw_idx, &idx, keep * 8);
+        if (!ch.up.raw_valid or ch.up.raw_start != start or ch.up.raw_n != n or ch.up.raw_keep != keep) {
+            var idx: [raw_rows]i64 = undefined;
+            for (0..keep) |j| idx[j] = @intCast((start + n - keep + j) % raw_rows);
+            try upload(e, ch.raw_idx, &idx, keep * 8);
+            ch.up.raw_valid = true;
+            ch.up.raw_start = start;
+            ch.up.raw_n = n;
+            ch.up.raw_keep = keep;
+        }
         try e.ops.scatterRows(e.s, ch.kvc + (n - keep) * hd * 4, hd * 4, ch.raw_idx, cs.raw_kv[li], hd * 4, hd * 4, keep);
         try e.ops.scatterRows(e.s, ch.scc + (n - keep) * hd * 4, hd * 4, ch.raw_idx, cs.raw_score[li], hd * 4, hd * 4, keep);
         if (full == 0) { // a one-row chunk (a prompt one past a chunk end): its row waits in the store, no new group
@@ -915,15 +981,21 @@ fn kvSourceUpdate(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, 
     }
     sh.kv_layer = li;
     // groups first // r .. and their positions group * r (the rotations _rot reads)
-    var g_host: [4096]i64 = undefined;
-    var p_host: [4096]i64 = undefined;
-    if (full > g_host.len) return error.ChunkTooLong;
-    for (0..full) |j| {
-        g_host[j] = @intCast(start / r + j);
-        p_host[j] = @intCast((start / r + j) * r);
+    if (!ch.up.grp_valid or ch.up.grp_start != start or ch.up.grp_full != full or ch.up.grp_ratio != r) {
+        var g_host: [4096]i64 = undefined;
+        var p_host: [4096]i64 = undefined;
+        if (full > g_host.len) return error.ChunkTooLong;
+        for (0..full) |j| {
+            g_host[j] = @intCast(start / r + j);
+            p_host[j] = @intCast((start / r + j) * r);
+        }
+        try upload(e, ch.groups, &g_host, full * 8);
+        try upload(e, ch.gpos, &p_host, full * 8);
+        ch.up.grp_valid = true;
+        ch.up.grp_start = start;
+        ch.up.grp_full = full;
+        ch.up.grp_ratio = r;
     }
-    try upload(e, ch.groups, &g_host, full * 8);
-    try upload(e, ch.gpos, &p_host, full * 8);
     const rot = e.compressed;
     if (lay.idx_wk) |iwk| {
         const id = c.index_head_dim;
@@ -1261,11 +1333,13 @@ fn engramAhead1(eh: *EngramHost, c: *const Config, seq: []const i32, start: usiz
     const t = eh.tables.layers.get(@intCast(li)) orelse return error.MissingEngramTable;
     const cmap = eh.colsMap();
     const k = cmap.len;
-    if (j == 0) eh.hasher.hashesCols(seq, start, n, cmap, eh.hashes[0 .. n * eh.hasher.layers * k]);
-    for (0..n) |r| {
-        @memcpy(eh.ahead_flat[j][r * k ..][0..k], eh.hashes[(r * eh.hasher.layers + j) * k ..][0..k]);
-    }
     const m = n * k;
+    if (j == 0) {
+        const n_el = @min(2, c.engram_layers.slice().len);
+        var outs: [2][]i64 = undefined;
+        for (0..n_el) |el| outs[el] = eh.ahead_flat[el][0..m];
+        eh.hasher.hashesColsSplit(seq, start, n, cmap, outs[0..n_el]);
+    }
     // by AIO on the prompt's ring when it is open (the main thread reads by it only after joining this one)
     try readEngramBatch(eh, j, t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]);
     engram.decodeRowsFmt(t.format, eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s], eh.ahead_rows[j][0 .. m * t.row_w], m, t.row_w, t.row_s, 8);
@@ -1341,10 +1415,7 @@ pub fn engramRows(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq:
         rows = eh.ahead_rows[l][(ch.start - eh.ahead_start) * k * t.row_w ..];
         if (ch.start + n == eh.ahead_start + eh.ahead_n) eh.ahead_ready[l] = false;
     } else {
-        eh.hasher.hashesCols(seq, ch.start, n, cmap, eh.hashes[0 .. n * eh.hasher.layers * k]);
-        for (0..n) |r| {
-            @memcpy(eh.flat[r * k ..][0..k], eh.hashes[(r * eh.hasher.layers + l) * k ..][0..k]);
-        }
+        eh.hasher.hashesColsLayer(seq, ch.start, n, l, cmap, eh.flat[0..m]);
         try readEngramBatch(eh, l, t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]);
         engram.decodeRowsFmt(t.format, eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s], eh.rows[0 .. m * t.row_w], m, t.row_w, t.row_s, 8); // the rows on 8 threads
     }

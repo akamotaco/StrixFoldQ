@@ -262,6 +262,9 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []
     st.lanes.encoder = st.encoder;
     var hook: ?lanes.stream.Vision = if (gpu.features.vision) (if (st.vision) |v| v.hook() else null) else null;
     if (hook) |*x| x.max_tokens = if (st.m.imageRowsCap()) |cap| @intCast(cap) else 0;
+    if (hook) |*x| if (try maxPixelsOf(getenv("TF_DS_IMAGE_MAX_PIXELS"))) |mp| {
+        x.max_pixels = mp;
+    };
     if (hook) |*x| if (st.encoder) |enc| {
         x.encode = enc.hook();
     };
@@ -277,6 +280,17 @@ fn fillImagesOf(v: ?[]const u8) error{BadFillImages}!bool {
     if (t.len == 0 or std.mem.eql(u8, t, "0")) return false;
     if (std.mem.eql(u8, t, "1")) return true;
     return error.BadFillImages;
+}
+
+/// TF_DS_IMAGE_MAX_PIXELS: per-request cumulative decoded pixel limit (unset, empty or 0: default 134,217,728).
+/// Single-image decompression bomb limit remains picture.max_pixels (134,217,728).
+fn maxPixelsOf(v: ?[]const u8) error{BadImageMaxPixels}!?u64 {
+    const t = v orelse return null;
+    if (t.len == 0) return null;
+    const n = std.fmt.parseInt(u64, t, 10) catch return error.BadImageMaxPixels;
+    if (n == 0) return null;
+    if (n < (1 << 20) or n > (4 << 30)) return error.BadImageMaxPixels;
+    return n;
 }
 
 /// A MiB setting in bytes (TF_DS_IMAGE_ROWS_CACHE_MIB, TF_DS_IMAGE_ROWS_BUDGET_MIB; unset, empty or 0: 0, off).
@@ -295,6 +309,10 @@ test "TF_DS_FILL_IMAGES and the image rows MiB settings: unset, empty and 0 are 
     try std.testing.expectEqual(@as(usize, 64 << 20), try mibBytes("64"));
     try std.testing.expectEqual(@as(usize, 1280 << 20), try mibBytes("1280"));
     for ([_][]const u8{ "-1", "x", "1e3", "99999999999999999999" }) |v| try std.testing.expectError(error.BadMib, mibBytes(v));
+    for ([_]?[]const u8{ null, "", "0" }) |v| try std.testing.expectEqual(@as(?u64, null), try maxPixelsOf(v));
+    try std.testing.expectEqual(@as(?u64, 268435456), try maxPixelsOf("268435456"));
+    try std.testing.expectEqual(@as(?u64, 536870912), try maxPixelsOf("536870912"));
+    for ([_][]const u8{ "100", "-1", "abc", "5000000000" }) |v| try std.testing.expectError(error.BadImageMaxPixels, maxPixelsOf(v));
 }
 
 fn stopEncoder(gpa: std.mem.Allocator, enc: *encoder_mod.Encoder) void {
@@ -338,6 +356,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.BadFillImages => "TF_DS_FILL_IMAGES: 0 (prompt passes with images read whole) or 1 (in slices, as TF_FILL_SLICE_MS)",
         error.BadImageRowsCache => "TF_DS_IMAGE_ROWS_CACHE_MIB: the encoded pictures' rows kept on rank 0, in MiB (empty or 0: none)",
         error.BadImageRowsBudget => "TF_DS_IMAGE_ROWS_BUDGET_MIB: the rows rank 0's encoder jobs may hold together, in MiB (empty or 0: no budget)",
+        error.BadImageMaxPixels => "TF_DS_IMAGE_MAX_PIXELS: per-request cumulative decoded image pixels, 1048576 .. 4294967296 (empty or 0: default 134217728)",
         error.BadRoundMs => "TF_DS_ROUND_MS: a round's cost in ms by its rows from 1, comma separated, each finite and above 0 (at most 48)",
         error.BadDraftMs => "TF_DS_DRAFT_MS: a drafter pass's cost in ms, finite and not negative",
         error.BadStreams => "TF_DS_STREAMS: the pool's streams, 1 .. 16",

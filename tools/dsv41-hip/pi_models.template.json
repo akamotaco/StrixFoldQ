@@ -27,7 +27,15 @@
             "supportsReasoningEffort": true,
             "supportsUsageInStreaming": true,
             "maxTokensField": "max_tokens",
-            "thinkingFormat": "openai"
+            "thinkingFormat": "deepseek"
+          },
+          "thinkingLevelMap": {
+            "minimal": null,
+            "medium": null,
+            "xhigh": null,
+            "low": "low",
+            "high": "high",
+            "max": "max"
           }
         },
         {
@@ -52,7 +60,15 @@
             "supportsReasoningEffort": true,
             "supportsUsageInStreaming": true,
             "maxTokensField": "max_tokens",
-            "thinkingFormat": "openai"
+            "thinkingFormat": "deepseek"
+          },
+          "thinkingLevelMap": {
+            "minimal": null,
+            "medium": null,
+            "xhigh": null,
+            "low": "low",
+            "high": "high",
+            "max": "max"
           }
         }
       ]
@@ -77,6 +93,17 @@
             "output": 0,
             "cacheRead": 0,
             "cacheWrite": 0
+          },
+          "thinkingLevelMap": {
+            "minimal": null,
+            "medium": null,
+            "xhigh": null,
+            "low": "low",
+            "high": "high",
+            "max": "max"
+          },
+          "compat": {
+            "forceAdaptiveThinking": true
           }
         },
         {
@@ -94,6 +121,17 @@
             "output": 0,
             "cacheRead": 0,
             "cacheWrite": 0
+          },
+          "thinkingLevelMap": {
+            "minimal": null,
+            "medium": null,
+            "xhigh": null,
+            "low": "low",
+            "high": "high",
+            "max": "max"
+          },
+          "compat": {
+            "forceAdaptiveThinking": true
           }
         }
       ]

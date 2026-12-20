@@ -3,12 +3,13 @@
 #
 # 사용법:
 #   ~/llm.sh                                                                                    (대화형 제어판 — searxng.sh 스타일)
-#   ~/llm.sh start [524k|1m|wide|16k] [--unbound] [--thermal=MODE] [--no-cut-in] [--body-mib=N] (기본 cut-in ON 8192t · body 128MiB)
+#   ~/llm.sh start [524k|1m|wide|16k] [--unbound] [--thermal=MODE] [--no-cut-in] [--body-mib=N] [--max-pixels=128m|256m|512m]
 #   ~/llm.sh start [stock|unbound] [524k|1m|wide|16k]                                           (기존 순서도 호환)
 #   ~/llm.sh stop                                                   (안전 종료)
 #   ~/llm.sh status                                                 (USB4 · 메모리 · GPU · HTTPS · 전력/팬 상태)
 #   ~/llm.sh test                                                   (HTTPS + API Key + 실시간 스트리밍 응답 테스트)
 #   ~/llm.sh info                                                   (접속 URL, API Key, CA 인증서, pi models.json 안내)
+#   ~/llm.sh models-json [--https] [--text-only] [--ip=192.x.x.x]   (pi agent용 models.json 복사/붙여넣기 출력)
 #   ~/llm.sh ip [wired|lan|<IP>|status]                             (node0 IP / 유선 Standalone 전환)
 #   ~/llm.sh thermal [off|boost-140w|summer-120w|summer-140w|status](GTR9 Pro 전용 전력/팬 동적 제어)
 #   ~/llm.sh dashboard [start|stop|restart|status|logs]             (실시간 웹 모니터링 대시보드 :8899)
@@ -30,6 +31,10 @@ DEFAULT_CUT_IN_TOKENS="8192"
 DEFAULT_CUT_IN_SLICE_MS="1000"
 DEFAULT_COLL_PROGRESS_MS="10000"
 DEFAULT_BODY_LIMIT_MIB="128"
+# 비전 메모리 안전 기본값: 반복 턴 이미지 재디코딩 방지(IMAGE_MEMO=4096 ≈ 400 KiB) + 인코더 RAM 예산(1 GiB) + 요청당 픽셀 상한(기본 128M)
+DEFAULT_IMAGE_MEMO="4096"
+DEFAULT_IMAGE_ROWS_BUDGET_MIB="1024"
+DEFAULT_MAX_IMAGE_PIXELS="134217728"
 # OPT-1: rank 0(2-gram+3-gram, ViT 상주) 256 MiB / rank 1(3-gram+4-gram, ViT 없음) 1536 MiB 비대칭 Engram 행 캐시
 DEFAULT_ENGRAM_CACHE_R0="256"
 DEFAULT_ENGRAM_CACHE_R1="1536"
@@ -237,11 +242,18 @@ upsert_conf_key() {
 }
 
 apply_cut_in_to_conf() {
-  local conf=$1 tokens=$2 body_mib=${3:-$DEFAULT_BODY_LIMIT_MIB}
+  local conf=$1 tokens=$2 body_mib=${3:-$DEFAULT_BODY_LIMIT_MIB} max_pixels=${4:-$DEFAULT_MAX_IMAGE_PIXELS}
   upsert_conf_key "$conf" "COLL_PROGRESS_MS" "$DEFAULT_COLL_PROGRESS_MS"
   upsert_conf_key "$conf" "HTTP_BODY_LIMIT_MIB" "$body_mib"
   upsert_conf_key "$conf" "ENGRAM_ROW_CACHE_MIB_R0" "$DEFAULT_ENGRAM_CACHE_R0"
   upsert_conf_key "$conf" "ENGRAM_ROW_CACHE_MIB_R1" "$DEFAULT_ENGRAM_CACHE_R1"
+  upsert_conf_key "$conf" "IMAGE_MEMO" "$DEFAULT_IMAGE_MEMO"
+  upsert_conf_key "$conf" "IMAGE_ROWS_BUDGET_MIB" "$DEFAULT_IMAGE_ROWS_BUDGET_MIB"
+  if [ "${max_pixels:-0}" -gt 0 ] 2>/dev/null; then
+    upsert_conf_key "$conf" "MAX_IMAGE_PIXELS" "$max_pixels"
+  else
+    upsert_conf_key "$conf" "MAX_IMAGE_PIXELS" ""
+  fi
   if [ "${tokens:-0}" -gt 0 ] 2>/dev/null; then
     upsert_conf_key "$conf" "FILL_SLICE_MS" "$DEFAULT_CUT_IN_SLICE_MS"
     upsert_conf_key "$conf" "FILL_CUT_IN" "$tokens"
@@ -249,6 +261,32 @@ apply_cut_in_to_conf() {
     upsert_conf_key "$conf" "FILL_SLICE_MS" "1000"
     upsert_conf_key "$conf" "FILL_CUT_IN" ""
   fi
+}
+
+parse_max_pixels() {
+  local raw="${1,,}"
+  case "$raw" in
+    ""|default|128m|128mi) echo "134217728" ;;
+    256m|256mi)            echo "268435456" ;;
+    512m|512mi)            echo "536870912" ;;
+    1g|1gi|1024m|1024mi)   echo "1073741824" ;;
+    *m|*mi)
+      local num="${raw%mi}"
+      num="${num%m}"
+      if [[ "$num" =~ ^[0-9]{1,4}$ ]] && [ "$((10#$num))" -ge 1 ] && [ "$((10#$num))" -le 4096 ]; then
+        echo "$((10#$num * 1048576))"
+      else
+        return 1
+      fi
+      ;;
+    *)
+      if [[ "$raw" =~ ^[0-9]{7,10}$ ]] && [ "$((10#$raw))" -ge 1048576 ] && [ "$((10#$raw))" -le 4294967296 ]; then
+        echo "$((10#$raw))"
+      else
+        return 1
+      fi
+      ;;
+  esac
 }
 
 cmd_status() {
@@ -315,6 +353,8 @@ cmd_status() {
           /^CONTEXT=/          {ctx=$2}
           /^POOL=/             {pool=$2}
           /^MAX_IMAGE_TOKENS=/ {img=$2}
+          /^MAX_IMAGE_PIXELS=/ {imgpx=$2}
+          /^IMAGE_MEMO=/       {imemo=$2}
           /^PROMPT_CACHE_GIB=/ {cache=$2}
           /^PARALLEL=/         {par=$2}
           /^THINKING=/         {think=$2}
@@ -329,8 +369,9 @@ cmd_status() {
             r0 = (ecr0 != "" ? ecr0 : (ec != "" ? ec : "0"))
             r1 = (ecr1 != "" ? ecr1 : (ec != "" ? ec : "0"))
             ec_s = (r0 == r1) ? (r0 "MiB") : (r0 "/" r1 "MiB")
-            printf "  프로필: CONTEXT=%s | POOL=%s | PARALLEL=%s | THINKING=%s | MAX_IMAGE_TOKENS=%s | PROMPT_CACHE=%s GiB | CUT_IN=%s | BODY=%sMiB | ENGRAM=%s\n",
-              (ctx?ctx:"?"), (pool?pool:"?"), (par?par:"?"), (think?think:"1"), (img?img:"4096"), (cache?cache:"0.5"), ci, (bmib?bmib:"32"), ec_s
+            px_m = (imgpx != "" && imgpx != "0") ? int(imgpx / 1048576) : 128
+            printf "  프로필: CONTEXT=%s | POOL=%s | PARALLEL=%s | THINKING=%s | IMG=%sT/%dMP(memo=%s) | CACHE=%sG | CUT_IN=%s | BODY=%sM | ENGRAM=%s\n",
+              (ctx?ctx:"?"), (pool?pool:"?"), (par?par:"?"), (think?think:"1"), (img?img:"4096"), px_m, (imemo?imemo:"0"), (cache?cache:"0.5"), ci, (bmib?bmib:"32"), ec_s
           }' "$active_conf"
       fi
     else
@@ -447,10 +488,84 @@ cmd_info() {
   echo "   - 원본 모드   (Stock)      : dsv41-fitq"
   echo ""
   echo "  [pi agent 실행 (집 LAN — 인증서 설정 불필요)]"
-  echo "   1) models.json → ~/.pi/agent/models.json 배치"
-  echo "   2) 바로 'pi' 실행 후 /model 에서 선택"
+  echo "   1) models.json 복사/붙여넣기 출력: ~/llm.sh models-json"
+  echo "      (텍스트 전용 출력: ~/llm.sh models-json --text-only | HTTPS: --https)"
+  echo "   2) ~/.pi/agent/models.json 에 배치 후 'pi' 실행 → /model 에서 선택"
   echo "  [Standalone / node0 IP 전환]: ~/set_node0_ip.sh (또는 ~/llm.sh ip)"
   echo "============================================================"
+}
+
+cmd_models_json() {
+  local use_https=0
+  local text_only=0
+  local ip_override=""
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --https|https)         use_https=1 ;;
+      --http|http)           use_https=0 ;;
+      --text-only|text-only) text_only=1 ;;
+      --ip=*)                ip_override="${arg#--ip=}" ;;
+      "") ;;
+      *)
+        err "알 수 없는 models-json 옵션: $arg (사용 가능: [--http|--https] [--text-only] [--ip=192.168.x.x])"
+        return 2
+        ;;
+    esac
+  done
+
+  local target_ip="$ip_override"
+  if [ -z "$target_ip" ]; then
+    # Prefer internal 192.x LAN IP for copy-paste into external/LAN pi agent clients
+    if [[ "$NODE0_LAN_IP" == 192.* ]]; then
+      target_ip="$NODE0_LAN_IP"
+    else
+      target_ip=$(ssh -n -o BatchMode=yes -o ConnectTimeout=2 "$NODE0_SSH" \
+        "ip -4 -o addr show | awk '\$4 ~ /^192\\./ {sub(/\\/.*/, \"\", \$4); print \$4; exit}'" 2>/dev/null || true)
+      target_ip="${target_ip:-$NODE0_LAN_IP}"
+    fi
+  fi
+
+  local api_key="YOUR_STRIXFOLD_API_KEY"
+  [ -s "$KEY_FILE" ] && api_key=$(tr -d '[:space:]' < "$KEY_FILE")
+
+  local ctx=524288
+  if [ -f "$ACTIVE_FILE" ] && [ -f "$(cat "$ACTIVE_FILE")" ]; then
+    local cval
+    cval=$(awk -F= '/^CONTEXT=/{print $2; exit}' "$(cat "$ACTIVE_FILE")")
+    [[ "${cval:-}" =~ ^[0-9]+$ ]] && ctx="$cval"
+  fi
+  local usable=$((ctx > 18 ? ctx - 18 : ctx))
+  local scheme="http" port="$HTTP_PORT"
+  if [ "$use_https" = 1 ]; then
+    scheme="https"
+    port="$HTTPS_PORT"
+  fi
+  local base="${scheme}://${target_ip}:${port}"
+
+  python3 - "$base" "$api_key" "$usable" "$text_only" "${SCRIPT_REAL_DIR}/pi_models.template.json" <<'PY'
+import json, os, sys
+base, api_key, usable, text_only, tpl_path = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4] == "1", sys.argv[5]
+inputs = ["text"] if text_only else ["text", "image"]
+if os.path.isfile(tpl_path):
+    data = json.load(open(tpl_path, encoding="utf-8"))
+else:
+    data = {"providers": {}}
+for pname, prov in data.get("providers", {}).items():
+    if not pname.startswith("strixfold"):
+        continue
+    prov["apiKey"] = api_key
+    if prov.get("api") == "anthropic-messages":
+        prov["baseUrl"] = base
+    else:
+        prov["baseUrl"] = f"{base}/v1"
+    for m in prov.get("models", []):
+        m["contextWindow"] = usable
+        m["input"] = inputs
+        if text_only and "Vision" in m.get("name", ""):
+            m["name"] = m["name"].replace("Vision", "Text")
+print(json.dumps(data, indent=2, ensure_ascii=False))
+PY
 }
 
 build_profile_conf() {
@@ -537,6 +652,8 @@ cmd_start() {
   local cut_in_opt="on"
   local cut_in_tokens="$DEFAULT_CUT_IN_TOKENS"
   local body_limit_mib="$DEFAULT_BODY_LIMIT_MIB"
+  local max_pixels_opt="128m"
+  local max_image_pixels="$DEFAULT_MAX_IMAGE_PIXELS"
   local conf=""
   local base_conf=""
   local model_id=""
@@ -566,13 +683,22 @@ cmd_start() {
       --body-mib=*)                 body_limit_mib="${arg#--body-mib=}" ;;
       --body-32m)                   body_limit_mib="32" ;;
       --body-128m)                  body_limit_mib="128" ;;
+      --max-pixels=*)               max_pixels_opt="${arg#--max-pixels=}" ;;
+      --max-pixels-128m)            max_pixels_opt="128m" ;;
+      --max-pixels-256m)            max_pixels_opt="256m" ;;
+      --max-pixels-512m)            max_pixels_opt="512m" ;;
       "") ;;
       *)
-        err "알 수 없는 옵션/프로필: $arg (사용 가능: [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] [--cut-in=on|off|토큰수 | --no-cut-in] [--body-mib=32|128])"
+        err "알 수 없는 옵션/프로필: $arg (사용 가능: [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] [--cut-in=on|off|토큰수 | --no-cut-in] [--body-mib=32|128] [--max-pixels=128m|256m|512m])"
         return 2
         ;;
     esac
   done
+
+  if ! max_image_pixels=$(parse_max_pixels "$max_pixels_opt"); then
+    err "알 수 없는 --max-pixels 값: '${max_pixels_opt}' (사용 가능: 128m | 256m | 512m | 1048576..4294967296)"
+    return 2
+  fi
 
   if ! [[ "$body_limit_mib" =~ ^[0-9]{1,4}$ ]] || [ "$((10#$body_limit_mib))" -lt 1 ] || [ "$((10#$body_limit_mib))" -gt 1024 ]; then
     err "알 수 없는 --body-mib 값: '${body_limit_mib}' (사용 가능: 1~1024 MiB, 권장: 32 또는 128)"
@@ -657,6 +783,7 @@ cmd_start() {
     info "짧은 요청 새치기: OFF (새치기 비활성화)"
   fi
   info "HTTP 요청 본문 상한: ${body_limit_mib} MiB (--body-mib=32|128 변경 가능)"
+  info "이미지 픽셀 상한: $((max_image_pixels / 1048576)) Mi 픽셀 (${max_image_pixels}) | IMAGE_MEMO=${DEFAULT_IMAGE_MEMO} | 인코더 RAM 예산=${DEFAULT_IMAGE_ROWS_BUDGET_MIB} MiB (--max-pixels=128m|256m|512m)"
   wait_node0 || return 1
 
   # 0. 동적 전력/팬 제어 ON 요청 시 Beelink GTR9 Pro 하드웨어 필터링 + 데몬 준비 사전 검증
@@ -675,7 +802,7 @@ cmd_start() {
     return 1
   fi
 
-  apply_cut_in_to_conf "$conf" "$cut_in_tokens" "$body_limit_mib"
+  apply_cut_in_to_conf "$conf" "$cut_in_tokens" "$body_limit_mib" "$max_image_pixels"
 
   # 1. USB4 링크 확인 (RDMA / TCP 자동 감지 및 설정 정합)
   local tr_mode
@@ -730,8 +857,8 @@ cmd_start() {
   fi
   ok "메모리 여유 충분 (OOM 안전)"
 
-  # 4. 설정 파일 node0 동기화 및 HTTPS 프록시 기동 보장
-  ssh "$NODE0_SSH" "mkdir -p ~/tfp/run/conf"
+  # 4. 설정 파일 node0 동기화 및 HTTPS 프록시 기동 보장 (프록시 이미지 가드 max_pixels 동시 반영)
+  ssh "$NODE0_SSH" "mkdir -p ~/tfp/run/conf ~/.config/strixfold && printf '%s\n' '${max_image_pixels}' > ~/.config/strixfold/image_max_pixels"
   scp -q "$conf" "${NODE0_SSH}:~/tfp/run/conf/$(basename "$conf")"
   ensure_https_proxy
   ok "node0 HTTPS 프록시 대기 완료 (${HTTPS_BASE})"
@@ -956,16 +1083,33 @@ menu_start_profile() {
     *) warn "잘못된 선택입니다: $bchoice"; return 0 ;;
   esac
 
+  echo ""
+  echo "  요청당 누적 이미지 픽셀 상한 (IMAGE_MEMO=${DEFAULT_IMAGE_MEMO} · 인코더 예산 ${DEFAULT_IMAGE_ROWS_BUDGET_MIB}MiB 자동 적용):"
+  echo "    1) 128M 픽셀 — 기본 안전 (~64~84장 FHD)               [기본]"
+  echo "    2) 256M 픽셀 — 확장 (~128~168장 FHD, 65장+ 에이전트용)"
+  echo "    3) 512M 픽셀 — 최대 확장 (초다수 이미지 요청용)"
+  echo "    0) 취소 (메뉴로 돌아가기)"
+  local pchoice px_arg
+  read -r -p "  이미지 픽셀 상한 선택 [1-3, 기본 1(128M)]: " pchoice || return 0
+  pchoice="${pchoice:-1}"
+  case "$pchoice" in
+    1|128|128m) px_arg="128m" ;;
+    2|256|256m) px_arg="256m" ;;
+    3|512|512m) px_arg="512m" ;;
+    0|q|c) return 0 ;;
+    *) warn "잘못된 선택입니다: $pchoice"; return 0 ;;
+  esac
+
   if check_running; then
     local yn
-    read -r -p "  이미 실행 중입니다. 기존 서버를 중지하고 새 설정(${variant}/${prof}/thermal=${tmode}/cut-in=${cut_in_arg}/body=${body_arg}MiB)으로 전환할까요? [y/N]: " yn || return 0
+    read -r -p "  이미 실행 중입니다. 기존 서버를 중지하고 새 설정(${variant}/${prof}/thermal=${tmode}/cut-in=${cut_in_arg}/body=${body_arg}MiB/px=${px_arg})으로 전환할까요? [y/N]: " yn || return 0
     case "$yn" in
       y|Y|yes|YES) cmd_stop || return 0 ;;
       *) info "전환을 취소했습니다."; return 0 ;;
     esac
   fi
 
-  cmd_start "$prof" "--${variant}" "--thermal=${tmode}" "--cut-in=${cut_in_arg}" "--body-mib=${body_arg}" || true
+  cmd_start "$prof" "--${variant}" "--thermal=${tmode}" "--cut-in=${cut_in_arg}" "--body-mib=${body_arg}" "--max-pixels=${px_arg}" || true
 }
 
 interactive_menu() {
@@ -987,9 +1131,10 @@ interactive_menu() {
     echo " 10) 전력/팬 동적 제어 (GTR9 Pro 전용: off/140W/여름)   (thermal)"
     echo " 11) 양쪽 노드 동시 종료 / 재부팅 (장비 전원)            (poweroff/reboot)"
     echo " 12) 실시간 모니터링 웹 대시보드 (:8899)                 (dashboard)"
+    echo " 13) pi agent용 models.json 출력 (192 IP 복사용)         (models-json)"
     echo "  0) 나가기"
     echo "============================================================"
-    read -r -p "번호를 선택하세요 [0-12]: " choice || exit 0
+    read -r -p "번호를 선택하세요 [0-13]: " choice || exit 0
     case "${choice:-}" in
       1) menu_start_profile 524k ;;
       2) menu_start_profile 1m ;;
@@ -1005,8 +1150,9 @@ interactive_menu() {
       12) "$DASHBOARD_CTL_SCRIPT" status || true
           read -r -p "  동작 선택 [start/stop/restart/Enter=돌아가기]: " dact || true
           [ -n "${dact:-}" ] && "$DASHBOARD_CTL_SCRIPT" "$dact" || true ;;
+      13) echo ""; cmd_models_json || true ;;
       0) exit 0 ;;
-      *) warn "0~12 중에서 선택해 주세요." ;;
+      *) warn "0~13 중에서 선택해 주세요." ;;
     esac
   done
 }
@@ -1018,13 +1164,14 @@ case "${1:-menu}" in
   status)  cmd_status ;;
   test)    cmd_test ;;
   info)    cmd_info ;;
+  models-json|models) shift; cmd_models_json "$@" ;;
   ip)      shift; exec "$SET_NODE0_IP_SCRIPT" "$@" ;;
   thermal) shift; exec "$THERMAL_CTL_SCRIPT" "$@" ;;
   dashboard|dash|mon|monitor) shift; exec "$DASHBOARD_CTL_SCRIPT" "$@" ;;
   poweroff|off|shutdown) shift; exec "$CLUSTER_POWER_SCRIPT" off "$@" ;;
   reboot)  shift; exec "$CLUSTER_POWER_SCRIPT" reboot "$@" ;;
   *)
-    echo "사용법: $0 [start [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] [--cut-in=on|off|8192|--no-cut-in] [--body-mib=32|128] | stop | status | test | info | ip | thermal [off|boost-140w|summer-120w|summer-140w|status] | dashboard [start|stop|restart|status] | poweroff | reboot]"
+    echo "사용법: $0 [start [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] [--cut-in=on|off|8192|--no-cut-in] [--body-mib=32|128] [--max-pixels=128m|256m|512m] | stop | status | test | info | models-json [--https] [--text-only] [--ip=192.x.x.x] | ip | thermal [off|boost-140w|summer-120w|summer-140w|status] | dashboard [start|stop|restart|status] | poweroff | reboot]"
     exit 2
     ;;
 esac
