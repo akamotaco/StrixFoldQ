@@ -98,6 +98,7 @@
    "kit": "dsv41",
    "kernels": [
     {"id": "aux.index_rows", "symbol": "tf_ds_aux_index_rows_h32_d128", "spec": {"heads": 32, "dim": 128}, "block": [256, 1, 1], "numerics": "index_scores_fp32_bound"},
+    {"id": "aux.index_rows_kt", "symbol": "tf_ds_aux_index_rows_kt_h32_d128", "spec": {"heads": 32, "dim": 128}, "block": [256, 1, 1], "numerics": "index_scores_fp32_bound"},
     {"id": "aux.index_rows_pooled", "symbol": "tf_ds_aux_index_rows_pooled_h32_d128", "spec": {"heads": 32, "dim": 128}, "block": [256, 1, 1], "numerics": "index_scores_fp32_bound"},
     {"id": "aux.index_dec", "symbol": "tf_ds_aux_index_dec_h32_d128", "spec": {"heads": 32, "dim": 128}, "block": [256, 1, 1], "numerics": "index_scores_fp32_bound"},
     {"id": "aux.gather_tiles", "symbol": "tf_ds_aux_gather_tiles", "spec": {"bn": 64}, "block": [256, 1, 1], "numerics": "exact"}

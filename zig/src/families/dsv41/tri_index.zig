@@ -85,9 +85,11 @@ pub fn indexScore(t: Tri, q: u64, k: IndexK, w: u64, vis: u64, n: usize, out: u6
     const nt = tri.cdiv(n, tile);
     if (t.aux) |x| {
         if (x.index) |f| if (base == null and !rowwise and k == .fp4 and ih == tri_aux.index_heads and id == tri_aux.index_dim) {
-            // aux.index_rows: the same scores (or keys and tile maxima) a row, whatever the row count
+            // aux.index_rows: the same scores (or keys and tile maxima) a row, whatever the row count.
+            // Specialized aux.index_rows_kt (flags == 3: keys + tmax) removes runtime branches from the hot prefill path.
             const flags = @as(i32, @intFromBool(keys)) | @as(i32, @intFromBool(keys and tmax != null)) << 1;
-            return t.runHip("aux.index_rows", f, tri_aux.indexGrid(rows, nt), tri_aux.IndexArgs{
+            const use_kt = flags == 3 and x.index_kt != null;
+            return t.runHip(if (use_kt) "aux.index_rows_kt" else "aux.index_rows", if (use_kt) x.index_kt.? else f, tri_aux.indexGrid(rows, nt), tri_aux.IndexArgs{
                 .q = q, .k = k.codes(), .ks = k.scales(), .w = w, .vis = vis, .out = out, .tmax = tmax orelse out,
                 .rows = @intCast(rows), .n = @intCast(n), .nt = @intCast(nt), .flags = flags,
             });
@@ -368,4 +370,11 @@ test "aux.index_rows takes the scores without a base at any row count, and leave
     try std.testing.expectEqualStrings("_index_score", it[2].name);
     try std.testing.expectEqualStrings("_index_score_rows", it[3].name);
     try std.testing.expectEqualStrings("_index_score_rows", it[4].name);
+    // When index_kt is bound, flags==3 (keys + tmax) routes to aux.index_rows_kt while non-kt stays on aux.index_rows.
+    const aux_kt: tri_aux.Aux = .{ .index = f, .index_kt = f };
+    const t_kt: Tri = .{ .log = &log, .aux = &aux_kt };
+    try indexScore(t_kt, 0x100, k, 0x400, 0x500, 8192, 0x600, null, true, 0x700, false, 2048, 32, 128);
+    try indexScore(t_kt, 0x100, k, 0x400, 0x500, 8192, 0x600, null, true, null, false, 2048, 32, 128);
+    try std.testing.expectEqualStrings("aux.index_rows_kt", log.items.items[5].name);
+    try std.testing.expectEqualStrings("aux.index_rows", log.items.items[6].name);
 }

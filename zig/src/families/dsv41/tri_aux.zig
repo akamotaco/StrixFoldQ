@@ -170,9 +170,12 @@ pub const attn_window = 128;
 pub const attn_max_idx = 512;
 pub const index_heads = 32;
 pub const index_dim = 128;
-/// aux.index_rows: rows a workgroup, and about this many workgroups in all (grid y splits the key tiles).
+/// aux.index_rows: rows a workgroup, base WG target (240) for small-nt saturation, and wide WG target (512)
+/// whenever each split still holds >= 32 key tiles (2048 keys) to eliminate large-row tail-wave quantization.
 pub const index_rows_wg = 8;
 pub const index_target_wgs = 240;
+pub const index_wide_target_wgs = 512;
+pub const index_wide_min_tiles = 32;
 /// aux.gather_tiles: BN=64 int64s/tile, 8 tiles (8 wave32s) per 256-thread workgroup.
 pub const gather_tiles_bn = 64;
 pub const gather_tiles_per_wg = 8;
@@ -264,6 +267,7 @@ pub const Which = struct {
 pub const Aux = struct {
     attn: ?gpu.Function = null,
     index: ?gpu.Function = null,
+    index_kt: ?gpu.Function = null,
     index_pooled: ?gpu.Function = null,
     index_dec: ?gpu.Function = null,
     gather_tiles: ?gpu.Function = null,
@@ -279,11 +283,13 @@ pub const Aux = struct {
     markov_race: ?gpu.Function = null, // the drafter's Markov step of a sampled pass (tri_markov.raceBest; no Triton form)
 };
 
-/// aux.index_rows' grid: groups of 8 rows by key-tile ranges, about 240 workgroups in all.
+/// aux.index_rows' grid: groups of 8 rows by key-tile ranges (240 WGs baseline; up to 512 WGs when each split
+/// still holds >= 32 tiles so 512..2048-row prefill chunks avoid tail-wave stalls across GPU CU counts).
 pub fn indexGrid(rows: usize, nt: usize) [3]u32 {
     const groups = (rows + index_rows_wg - 1) / index_rows_wg;
-    const splits = @max(1, @min(nt, index_target_wgs / groups));
-    return .{ @intCast(groups), @intCast(splits), 1 };
+    const base_splits = @max(1, @min(nt, index_target_wgs / groups));
+    const wide_splits = @min(nt / index_wide_min_tiles, index_wide_target_wgs / groups);
+    return .{ @intCast(groups), @intCast(@max(base_splits, wide_splits)), 1 };
 }
 
 /// aux.index_dec's grid: 1 row a workgroup by key-tile ranges, about 240 workgroups in all.
@@ -336,8 +342,12 @@ test "TF_DS_AUX: hip, triton, or the kernels listed" {
 }
 
 test "the grids follow w-tri's launches" {
-    // 2048 prompt rows over 8192 keys (128 tiles): 256 groups, one range each; one row: 128 tiles over 128 ranges
-    try std.testing.expectEqual([3]u32{ 256, 1, 1 }, indexGrid(2048, 128));
+    // 2048 prompt rows over 8192 keys (128 tiles): 256 groups x 2 splits (512 WGs, 64 tiles/WG);
+    // 1024 rows over 16384 keys (256 tiles): 128 groups x 4 splits (512 WGs, 64 tiles/WG);
+    // small-nt / small-row shapes keep the 240-WG baseline without over-splitting Q loads.
+    try std.testing.expectEqual([3]u32{ 256, 2, 1 }, indexGrid(2048, 128));
+    try std.testing.expectEqual([3]u32{ 128, 4, 1 }, indexGrid(1024, 256));
+    try std.testing.expectEqual([3]u32{ 5, 48, 1 }, indexGrid(37, 65));
     try std.testing.expectEqual([3]u32{ 1, 128, 1 }, indexGrid(1, 128));
     try std.testing.expectEqual([3]u32{ 3, 80, 1 }, indexGrid(17, 128));
     try std.testing.expectEqual([3]u32{ 10, 1, 1 }, hcGrid(1));

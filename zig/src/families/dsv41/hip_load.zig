@@ -270,6 +270,7 @@ pub fn aux(kit: *const gpu.Kit, which: tri_aux.Which) !tri_aux.Aux {
     return .{
         .attn = if (which.attn) (try gpu.Kernel("aux.sparse_attn", p.AuxAttn).bind(kit, &aux_specs.attn)).f else null,
         .index = if (which.index) (try gpu.Kernel("aux.index_rows", p.AuxIndex).bind(kit, &aux_specs.index)).f else null,
+        .index_kt = if (which.index) try optionalSpec(kit, "aux.index_rows_kt", p.AuxIndex, &aux_specs.index) else null,
         .index_pooled = if (which.index) try optionalSpec(kit, "aux.index_rows_pooled", p.AuxIndex, &aux_specs.index) else null,
         .index_dec = if (which.index) try optionalSpec(kit, "aux.index_dec", p.AuxIndexDec, &aux_specs.index) else null,
         .gather_tiles = if (which.index) try optionalSpec(kit, "aux.gather_tiles", p.AuxGatherTiles, &aux_specs.gather_tiles) else null,
@@ -307,7 +308,7 @@ test "the aux kernels' specs are registry.json's" {
     const v = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), reg, .{});
     const want = [_]struct { []const u8, []const gpu.kit.SpecItem, i64 }{
         .{ "aux.sparse_attn", &aux_specs.attn, 256 },  .{ "aux.index_rows", &aux_specs.index, 256 },
-        .{ "aux.index_rows_pooled", &aux_specs.index, 256 }, .{ "aux.index_dec", &aux_specs.index, 256 },
+        .{ "aux.index_rows_kt", &aux_specs.index, 256 }, .{ "aux.index_rows_pooled", &aux_specs.index, 256 }, .{ "aux.index_dec", &aux_specs.index, 256 },
         .{ "aux.gather_tiles", &aux_specs.gather_tiles, tri_aux.gather_tiles_block },
         .{ "aux.hc_mix_pf", &aux_specs.hc, 256 },
         .{ "aux.hc_mix_dec", &aux_specs.hc, tri_aux.hc_dec_block }, .{ "aux.hc_finish", &aux_specs.hc, tri_aux.hc_finish_block },
@@ -450,11 +451,12 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(x.hcMean4(s, 16, 32, 5120, 4, 5120), .{.{ x.k_hc_mean4, p.HcMean4 }});
 
     // w-tri's kernels for Triton launches, through the Triton wrappers that hand them over (prompt-chunk shapes)
-    const ax: tri_aux.Aux = .{ .attn = fake(&n), .index = fake(&n), .index_pooled = fake(&n), .index_dec = fake(&n), .gather_tiles = fake(&n), .hc_mix = fake(&n), .hc_mix_dec = fake(&n), .hc_finish = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .route = fake(&n), .rowmm_parts = fake(&n), .rowmm_parts_small = fake(&n), .rope = fake(&n), .markov_race = fake(&n) };
+    const ax: tri_aux.Aux = .{ .attn = fake(&n), .index = fake(&n), .index_kt = fake(&n), .index_pooled = fake(&n), .index_dec = fake(&n), .gather_tiles = fake(&n), .hc_mix = fake(&n), .hc_mix_dec = fake(&n), .hc_finish = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .route = fake(&n), .rowmm_parts = fake(&n), .rowmm_parts_small = fake(&n), .rope = fake(&n), .markov_race = fake(&n) };
     const t: @import("tri.zig").Tri = .{ .stream = s, .aux = &ax };
     const attn = @import("tri_attn.zig");
     try expectPacked(attn.sparseAttn(t, .{ .q = 16, .out = 32, .rows = 2048, .h = 32, .hd = 512, .sink = 48, .wsrc = 64, .wsrc_rows = 2048, .wlo = 80, .ring = false, .comp = .{ .fp4 = .{ .codes = 96, .scales = 112 } }, .idx = 128, .n_idx = 512, .pos = 144, .scale = 0.044194173, .window = 128 }), .{.{ ax.attn.?, p.AuxAttn }});
-    try expectPacked(@import("tri_index.zig").indexScore(t, 16, .{ .fp4 = .{ .codes = 32, .scales = 48 } }, 64, 80, 8192, 96, null, true, 112, false, 2048, 32, 128), .{.{ ax.index.?, p.AuxIndex }});
+    try expectPacked(@import("tri_index.zig").indexScore(t, 16, .{ .fp4 = .{ .codes = 32, .scales = 48 } }, 64, 80, 8192, 96, null, true, 112, false, 2048, 32, 128), .{.{ ax.index_kt.?, p.AuxIndex }});
+    try expectPacked(@import("tri_index.zig").indexScore(t, 16, .{ .fp4 = .{ .codes = 32, .scales = 48 } }, 64, 80, 8192, 96, null, false, null, false, 2048, 32, 128), .{.{ ax.index.?, p.AuxIndex }});
     try expectPacked(dropValue(@import("tri_index.zig").indexScorePooled(t, 16, .{ .fp4 = .{ .codes = 32, .scales = 48 } }, 64, 80, 32768, 96, 112, 4096, 8, 256, 32, 128)), .{.{ ax.index_pooled.?, p.AuxIndex }});
     try expectPacked(@import("tri_index.zig").indexScore(t, 16, .{ .fp4 = .{ .codes = 32, .scales = 48 } }, 64, 80, 8192, 96, 128, false, null, false, 4, 32, 128), .{.{ ax.index_dec.?, p.AuxIndexDec }});
     try expectPacked(@import("tri_index.zig").indexKeys(t, 16, .{ .fp4 = .{ .codes = 32, .scales = 48 } }, 64, 80, 8192, 128, .{ .mask = 144, .stride = 64 }, 128, 112, 512, 96, 4, 32, 128), .{.{ ax.index_dec.?, p.AuxIndexDec }});
