@@ -6,41 +6,8 @@
       "apiKey": "YOUR_STRIXFOLD_API_KEY",
       "models": [
         {
-          "id": "dsv41-fitq-unbound",
-          "name": "DeepSeek-V4.1-Flash 1214 Unbound (524K, Vision)",
-          "reasoning": true,
-          "input": [
-            "text",
-            "image"
-          ],
-          "contextWindow": 524270,
-          "maxTokens": 65536,
-          "cost": {
-            "input": 0,
-            "output": 0,
-            "cacheRead": 0,
-            "cacheWrite": 0
-          },
-          "compat": {
-            "supportsStore": false,
-            "supportsDeveloperRole": true,
-            "supportsReasoningEffort": true,
-            "supportsUsageInStreaming": true,
-            "maxTokensField": "max_tokens",
-            "thinkingFormat": "deepseek"
-          },
-          "thinkingLevelMap": {
-            "minimal": null,
-            "medium": null,
-            "xhigh": null,
-            "low": "low",
-            "high": "high",
-            "max": "max"
-          }
-        },
-        {
           "id": "dsv41-fitq",
-          "name": "DeepSeek-V4.1-Flash 1214 Stock (524K, Vision)",
+          "name": "DeepSeek-V4.1-Flash 1214 (524K, Vision)",
           "reasoning": true,
           "input": [
             "text",
@@ -79,36 +46,8 @@
       "apiKey": "YOUR_STRIXFOLD_API_KEY",
       "models": [
         {
-          "id": "dsv41-fitq-unbound",
-          "name": "DeepSeek-V4.1-Flash 1214 Unbound [Anthropic API]",
-          "reasoning": true,
-          "input": [
-            "text",
-            "image"
-          ],
-          "contextWindow": 524270,
-          "maxTokens": 65536,
-          "cost": {
-            "input": 0,
-            "output": 0,
-            "cacheRead": 0,
-            "cacheWrite": 0
-          },
-          "thinkingLevelMap": {
-            "minimal": null,
-            "medium": null,
-            "xhigh": null,
-            "low": "low",
-            "high": "high",
-            "max": "max"
-          },
-          "compat": {
-            "forceAdaptiveThinking": true
-          }
-        },
-        {
           "id": "dsv41-fitq",
-          "name": "DeepSeek-V4.1-Flash 1214 Stock [Anthropic API]",
+          "name": "DeepSeek-V4.1-Flash 1214 [Anthropic API]",
           "reasoning": true,
           "input": [
             "text",
