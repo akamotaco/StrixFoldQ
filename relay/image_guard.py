@@ -17,6 +17,7 @@ import base64
 import hashlib
 import io
 import json
+import math
 import re
 import struct
 import threading
@@ -33,6 +34,7 @@ except Exception:
     HAS_PILLOW = False
 
 DEFAULT_MAX_IMAGE_PIXELS = 134_217_728  # 128 Mi pixels (matches StrixFold default)
+DEFAULT_MAX_IMAGE_TOKENS = 65_536       # matches StrixFold MAX_IMAGE_TOKENS=65536 (640 MiB/rank)
 DEFAULT_MAX_IMAGES = 128
 DEFAULT_MAX_IMAGE_DIM = 1680            # close to DeepSeek ViT 1024-token cap (~1764x980 / ~1302x1302)
 DEFAULT_CACHE_ENTRIES = 512
@@ -109,6 +111,54 @@ def parse_image_dimensions(raw: bytes) -> tuple[int, int] | None:
     return None
 
 
+def estimate_image_tokens(
+    width0: int,
+    height0: int,
+    *,
+    patch: int = 14,
+    ratio: int = 3,
+    max_tokens: int = 1024,
+    min_pixels: int = 544 * 544,
+) -> int:
+    """Exact DeepSeek-V4.1 ViT span token count (1:1 port of picture.zig:plan).
+
+    Returns `max_tokens` (1024) conservatively when dimensions are unknown.
+    """
+    if width0 <= 0 or height0 <= 0:
+        return max_tokens
+    width = float(width0)
+    height = float(height0)
+    area = width0 * height0
+    if 0 < area < min_pixels:
+        sc = (min_pixels / float(area)) ** 0.5
+        width = float(math.trunc(width * sc))
+        height = float(math.trunc(height * sc))
+    best_w = math.ceil(width / patch) * patch
+    best_h = math.ceil(height / patch) * patch
+    n_llm_h = math.ceil((best_h / patch) / ratio)
+    n_llm_w = math.ceil((best_w / patch) / ratio)
+    span = n_llm_h * (n_llm_w + 1) + 2
+    if span > max_tokens:
+        r = height / width
+        max_w = math.sqrt((max_tokens - 2) / r + 0.25) - 0.5
+        max_h = max_w * r
+        cell = patch * ratio
+        if max_w < 1.0:
+            best_h = ((max_tokens - 2) // 2) * cell
+            best_w = cell
+        elif max_h < 1.0:
+            best_h = cell
+            best_w = (max_tokens - 3) * cell
+        else:
+            beta = min(math.floor(max_w) * cell / width, math.floor(max_h) * cell / height)
+            best_h = int(math.floor(height * beta / patch)) * patch
+            best_w = int(math.floor(width * beta / patch)) * patch
+        n_llm_h = math.ceil((best_h / patch) / ratio)
+        n_llm_w = math.ceil((best_w / patch) / ratio)
+        span = n_llm_h * (n_llm_w + 1) + 2
+    return span
+
+
 @dataclass
 class GuardResult:
     body: bytes
@@ -118,6 +168,7 @@ class GuardResult:
     resized_images: int = 0
     pruned_images: int = 0
     kept_pixels: int = 0
+    kept_tokens: int = 0
 
 
 @dataclass
@@ -129,6 +180,7 @@ class _ImageRef:
     b64_data: str
     width: int = 0
     height: int = 0
+    tokens: int = 0
     resized: bool = False
 
     @property
@@ -137,18 +189,20 @@ class _ImageRef:
 
 
 class ImageGuard:
-    """Thread-safe OpenAI/Anthropic request image guard (optional resize + budget pruning)."""
+    """Thread-safe OpenAI/Anthropic request image guard (optional resize + count/pixel/token pruning)."""
 
     def __init__(
         self,
         *,
         max_images: int = DEFAULT_MAX_IMAGES,
         max_pixels: int = DEFAULT_MAX_IMAGE_PIXELS,
+        max_tokens: int = DEFAULT_MAX_IMAGE_TOKENS,
         max_dim: int = DEFAULT_MAX_IMAGE_DIM,
         cache_entries: int = DEFAULT_CACHE_ENTRIES,
     ) -> None:
         self.max_images = max(0, int(max_images))
         self.max_pixels = max(0, int(max_pixels))
+        self.max_tokens = max(0, int(max_tokens))
         self.max_dim = max(0, int(max_dim))
         self._cache_cap = max(0, int(cache_entries))
         self._lock = threading.Lock()
@@ -157,7 +211,7 @@ class ImageGuard:
 
     @property
     def enabled(self) -> bool:
-        return (self.max_images > 0) or (self.max_pixels > 0) or (self.max_dim > 0 and HAS_PILLOW)
+        return (self.max_images > 0) or (self.max_pixels > 0) or (self.max_tokens > 0) or (self.max_dim > 0 and HAS_PILLOW)
 
     def should_inspect(self, method: str, path_only: str, content_type: str) -> bool:
         if not self.enabled:
@@ -293,6 +347,7 @@ class ImageGuard:
             ref.b64_data = new_b64
             ref.width = w
             ref.height = h
+            ref.tokens = estimate_image_tokens(w, h)
             ref.resized = did_resize
             if did_resize:
                 resized_cnt += 1
@@ -311,20 +366,25 @@ class ImageGuard:
 
         total = len(refs)
         total_px = sum(r.pixels for r in refs)
+        total_tok = sum(r.tokens for r in refs)
         over_count = (self.max_images > 0) and (total > self.max_images)
         over_pixels = (self.max_pixels > 0) and (total_px > self.max_pixels)
+        over_tokens = (self.max_tokens > 0) and (total_tok > self.max_tokens)
 
         pruned_cnt = 0
         kept_cnt = total
         kept_px = total_px
+        kept_tok = total_tok
 
-        if over_count or over_pixels:
+        if over_count or over_pixels or over_tokens:
             keep_flags = [False] * total
             kept_cnt = 0
             kept_px = 0
-            # Keep newest images first until either image count or cumulative pixel budget is reached
+            kept_tok = 0
+            # Keep newest images first until image count, cumulative pixel, or image-token budget is reached
             for i in range(total - 1, -1, -1):
                 px = refs[i].pixels
+                tk = refs[i].tokens
                 if self.max_images > 0 and kept_cnt + 1 > self.max_images:
                     continue
                 if self.max_pixels > 0 and kept_px + px > self.max_pixels:
@@ -334,17 +394,26 @@ class ImageGuard:
                         keep_flags[i] = True
                         kept_cnt = 1
                         kept_px = px
+                        kept_tok = tk
+                    continue
+                if self.max_tokens > 0 and kept_tok + tk > self.max_tokens:
+                    if kept_cnt == 0 and i == total - 1:
+                        keep_flags[i] = True
+                        kept_cnt = 1
+                        kept_px = px
+                        kept_tok = tk
                     continue
                 keep_flags[i] = True
                 kept_cnt += 1
                 kept_px += px
+                kept_tok += tk
 
             for i, ref in enumerate(refs):
                 if not keep_flags[i]:
                     pruned_cnt += 1
                     ref.container[ref.index] = {
                         "type": "text",
-                        "text": f"[이전 이미지 생략됨 ({i + 1}/{total}) — 요청당 이미지/픽셀 한도 유지]",
+                        "text": f"[이전 이미지 생략됨 ({i + 1}/{total}) — 요청당 이미지/픽셀/토큰 한도 유지]",
                     }
 
         if resized_cnt == 0 and pruned_cnt == 0:
@@ -354,6 +423,7 @@ class ImageGuard:
                 total_images=total,
                 kept_images=kept_cnt,
                 kept_pixels=kept_px,
+                kept_tokens=kept_tok,
             )
 
         encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -365,4 +435,5 @@ class ImageGuard:
             resized_images=resized_cnt,
             pruned_images=pruned_cnt,
             kept_pixels=kept_px,
+            kept_tokens=kept_tok,
         )

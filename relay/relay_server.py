@@ -72,6 +72,7 @@ from image_guard import (
     DEFAULT_MAX_IMAGES,
     DEFAULT_MAX_IMAGE_DIM,
     DEFAULT_MAX_IMAGE_PIXELS,
+    DEFAULT_MAX_IMAGE_TOKENS,
     ImageGuard,
 )
 
@@ -125,6 +126,7 @@ class RelayConfig:
     enable_chat_ui: bool = True
     image_max_count: int = DEFAULT_MAX_IMAGES
     image_max_pixels: int = DEFAULT_MAX_IMAGE_PIXELS
+    image_max_tokens: int = DEFAULT_MAX_IMAGE_TOKENS
     image_max_dim: int = DEFAULT_MAX_IMAGE_DIM
 
     @property
@@ -163,6 +165,7 @@ class RelayConfig:
             enable_chat_ui=os.environ.get("ENABLE_CHAT_UI", "1").strip() not in ("0", "false", "no"),
             image_max_count=int(os.environ.get("IMAGE_MAX_COUNT", str(DEFAULT_MAX_IMAGES))),
             image_max_pixels=int(os.environ.get("IMAGE_MAX_PIXELS", str(DEFAULT_MAX_IMAGE_PIXELS))),
+            image_max_tokens=int(os.environ.get("IMAGE_MAX_TOKENS", str(DEFAULT_MAX_IMAGE_TOKENS))),
             image_max_dim=int(os.environ.get("IMAGE_MAX_DIM", str(DEFAULT_MAX_IMAGE_DIM))),
         )
 
@@ -349,6 +352,7 @@ class RelayServer:
         self.image_guard = ImageGuard(
             max_images=cfg.image_max_count,
             max_pixels=cfg.image_max_pixels,
+            max_tokens=cfg.image_max_tokens,
             max_dim=cfg.image_max_dim,
         )
 
@@ -576,9 +580,10 @@ class RelayServer:
         gres = await asyncio.to_thread(self.image_guard.process_json_body, raw_body)
         if gres.modified:
             log.info(
-                "image-guard (%s %s): resized=%d pruned=%d kept=%d/%d pixels=%d/%d",
+                "image-guard (%s %s): resized=%d pruned=%d kept=%d/%d pixels=%d/%d tokens=%d/%d",
                 method, path_only, gres.resized_images, gres.pruned_images,
                 gres.kept_images, gres.total_images, gres.kept_pixels, self.image_guard.max_pixels,
+                gres.kept_tokens, self.image_guard.max_tokens,
             )
         return gres.body
 

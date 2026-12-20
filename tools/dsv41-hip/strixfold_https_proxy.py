@@ -37,6 +37,7 @@ from image_guard import (  # noqa: E402
     DEFAULT_MAX_IMAGES,
     DEFAULT_MAX_IMAGE_DIM,
     DEFAULT_MAX_IMAGE_PIXELS,
+    DEFAULT_MAX_IMAGE_TOKENS,
     ImageGuard,
 )
 
@@ -271,7 +272,9 @@ class ProxyServer:
                     if gres.modified:
                         print(
                             f"[https-proxy] image-guard: resized={gres.resized_images} pruned={gres.pruned_images} "
-                            f"kept={gres.kept_images}/{gres.total_images} pixels={gres.kept_pixels}/{self.image_guard.max_pixels}",
+                            f"kept={gres.kept_images}/{gres.total_images} "
+                            f"pixels={gres.kept_pixels}/{self.image_guard.max_pixels} "
+                            f"tokens={gres.kept_tokens}/{self.image_guard.max_tokens}",
                             flush=True,
                         )
                 except BodyTooLargeError:
@@ -463,6 +466,7 @@ async def run_server(args: argparse.Namespace) -> None:
     image_guard = ImageGuard(
         max_images=args.max_images,
         max_pixels=args.max_image_pixels,
+        max_tokens=args.max_image_tokens,
         max_dim=args.max_image_dim,
     )
     pixels_file = args.image_pixels_file or str(Path(args.api_key_file).resolve().parent / "image_max_pixels")
@@ -499,7 +503,7 @@ async def run_server(args: argparse.Namespace) -> None:
     print(
         f"[https-proxy] listening on https://{args.listen_host}:{args.listen_port}{http_note} -> "
         f"http://{args.upstream_host}:{args.upstream_port} (keys={len(valid_keys)}, "
-        f"image_guard=dim:{image_guard.max_dim}/cnt:{image_guard.max_images}/px:{image_guard.max_pixels})",
+        f"image_guard=dim:{image_guard.max_dim}/cnt:{image_guard.max_images}/px:{image_guard.max_pixels}/tok:{image_guard.max_tokens})",
         flush=True,
     )
     stop_evt = asyncio.Event()
@@ -528,6 +532,7 @@ def main() -> None:
     ap.add_argument("--max-body-mib", type=int, default=int(os.environ.get("MAX_BODY_MIB", "136")))
     ap.add_argument("--max-images", type=int, default=int(os.environ.get("IMAGE_MAX_COUNT", str(DEFAULT_MAX_IMAGES))))
     ap.add_argument("--max-image-pixels", type=int, default=int(os.environ.get("IMAGE_MAX_PIXELS", str(DEFAULT_MAX_IMAGE_PIXELS))))
+    ap.add_argument("--max-image-tokens", type=int, default=int(os.environ.get("IMAGE_MAX_TOKENS", str(DEFAULT_MAX_IMAGE_TOKENS))))
     ap.add_argument("--max-image-dim", type=int, default=int(os.environ.get("IMAGE_MAX_DIM", str(DEFAULT_MAX_IMAGE_DIM))))
     ap.add_argument("--image-pixels-file", default=os.environ.get("IMAGE_PIXELS_FILE", ""))
     args = ap.parse_args()

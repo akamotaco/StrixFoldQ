@@ -532,7 +532,7 @@ async def test_image_guard() -> None:
     import base64
     import struct
     import zlib
-    from image_guard import ImageGuard, parse_image_dimensions
+    from image_guard import ImageGuard, estimate_image_tokens, parse_image_dimensions
 
     def make_png(w: int, h: int) -> bytes:
         def chunk(tag: bytes, data: bytes) -> bytes:
@@ -598,7 +598,33 @@ async def test_image_guard() -> None:
     assert parsed_ant["messages"][0]["content"][0]["content"][0]["type"] == "text"
     assert parsed_ant["messages"][0]["content"][1]["type"] == "image"
     assert parsed_ant["messages"][1]["content"][0]["type"] == "image"
-    print("[PASS] image_guard (PNG header parser, text fast-path, OpenAI & Anthropic tool_result pixel/count pruning)")
+
+    # 4) Token-cap guard (exact DeepSeek ViT formula parity + 69 images under 128M px & 128 count, exceeding 65,536 tokens)
+    assert estimate_image_tokens(644, 462) == 189  # exact parity with vision.zig:250 test
+    png_1680 = make_png(1680, 1050)  # 1.764M px; 962 tokens each -> 69 * 962 = 66,378 > 65,536
+    tok_one = estimate_image_tokens(1680, 1050)
+    assert tok_one == 962, f"unexpected token estimate {tok_one}"
+    b64_1680 = base64.b64encode(png_1680).decode("ascii")
+    g_tok = ImageGuard(max_images=128, max_pixels=134_217_728, max_tokens=65_536, max_dim=0)
+    req_69 = json.dumps({
+        "model": "m",
+        "messages": [
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_1680}"}}]}
+            for _ in range(69)
+        ],
+    }).encode()
+    res_69 = g_tok.process_json_body(req_69)
+    assert res_69.modified and res_69.total_images == 69
+    assert res_69.kept_tokens <= 65_536, f"kept_tokens={res_69.kept_tokens}"
+    assert res_69.pruned_images == 1 and res_69.kept_images == 68
+    # Verify oldest was pruned and newest kept
+    p69 = json.loads(res_69.body)
+    assert p69["messages"][0]["content"][0]["type"] == "text"
+    assert p69["messages"][-1]["content"][0]["type"] == "image_url"
+    print(
+        f"[PASS] image_guard (PNG header parser, text fast-path, OpenAI/Anthropic pruning, "
+        f"69-img token cap: {tok_one} tok/img -> kept {res_69.kept_images}/69, {res_69.kept_tokens}/65536 tok)"
+    )
 
 
 async def main() -> None:
