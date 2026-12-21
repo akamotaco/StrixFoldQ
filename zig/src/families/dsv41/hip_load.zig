@@ -206,10 +206,13 @@ pub fn fitqLinear(kit: *const gpu.Kit) !?fitq_linear.Kernels {
 /// vision.hip's kernels (the tower, for text_image): null when the kit has none of them, an error when only some.
 pub fn vision(kit: *const gpu.Kit) !?vit_hip.Kernels {
     const vp = vit_hip.params;
+    const scalar_only = if (std.c.getenv("TF_DS_VISION_SCALAR")) |v| (v[0] == '1' and v[1] == 0) else false;
     const k: vit_hip.Kernels = .{
         .linear = try optional(kit, "vision.linear", vp.Linear) orelse return if (kit.find("vision.rms_norm", &.{}) == null) null else error.MissingKernel,
+        .linear_wmma = if (scalar_only) null else try optional(kit, "vision.linear_wmma", vp.Linear),
         .rms_norm = try optional(kit, "vision.rms_norm", vp.RmsNorm) orelse return error.MissingKernel,
         .attention = try optional(kit, "vision.attention", vp.Attention) orelse return error.MissingKernel,
+        .attention_wmma = if (scalar_only) null else try optional(kit, "vision.attention_wmma", vp.Attention),
         .rope = try optional(kit, "vision.rope", vp.Rope) orelse return error.MissingKernel,
         .add = try optional(kit, "vision.add", vp.Add) orelse return error.MissingKernel,
         .silu_mul = try optional(kit, "vision.silu_mul", vp.SiluMul) orelse return error.MissingKernel,

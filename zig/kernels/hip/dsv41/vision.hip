@@ -342,3 +342,355 @@ tf_ds_vision_span(const uint16_t* rows, const uint16_t* start, const uint16_t* n
     }
     out[i] = v;
 }
+
+// ============================================================================
+// gfx1151 RDNA3.5 BF16 WMMA accelerated Vision kernels (linear_wmma, attention_wmma)
+// ============================================================================
+// Uses native wave32 v_wmma_f32_16x16x16_bf16 (same layout proven in dense.hip & aux_attn.hip):
+//   A: lane l holds row (l & 15), 16 contiguous bf16 along K (lanes 16..31 duplicate 0..15)
+//   B: lane l holds col (l & 15), 16 contiguous bf16 along K
+//   D: lane l holds col (l & 15), rows 2*i + (l >> 4) for i = 0..7
+using tf_ds_v_bf16x16_t = __attribute__((__vector_size__(16 * sizeof(short)))) short;
+using tf_ds_v_f32x8_t   = __attribute__((__vector_size__(8 * sizeof(float)))) float;
+
+static __device__ __forceinline__ void tf_ds_v_lds_sync() {
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+}
+
+static __device__ __forceinline__ void tf_ds_v_lds_wait_wave() {
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+}
+
+static __device__ __forceinline__ float tf_ds_v_exp2_hw(float x) {
+    float r;
+    asm("v_exp_f32 %0, %1" : "=v"(r) : "v"(x));
+    return r;
+}
+
+// Half-wave (16-lane row) XOR butterfly via RDNA3.5 DPP row_xmask (zero LDS / ds_bpermute / waitcnt).
+template <int M> static __device__ __forceinline__ float tf_ds_v_dpp_xor16(float v) {
+    return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x160 | M, 0xF, 0xF, false));
+}
+static __device__ __forceinline__ float tf_ds_v_dpp_half_max(float v) {
+    v = fmaxf(v, tf_ds_v_dpp_xor16<1>(v));
+    v = fmaxf(v, tf_ds_v_dpp_xor16<2>(v));
+    v = fmaxf(v, tf_ds_v_dpp_xor16<4>(v));
+    v = fmaxf(v, tf_ds_v_dpp_xor16<8>(v));
+    return v;
+}
+static __device__ __forceinline__ float tf_ds_v_dpp_half_sum(float v) {
+    v = v + tf_ds_v_dpp_xor16<1>(v);
+    v = v + tf_ds_v_dpp_xor16<2>(v);
+    v = v + tf_ds_v_dpp_xor16<4>(v);
+    v = v + tf_ds_v_dpp_xor16<8>(v);
+    return v;
+}
+
+// linear_wmma: y [M, O] bf16 = bf16(x [M, K] bf16 . w [O, K]^T bf16 (+ bias)), K positive multiple of 32.
+// BM=128, BN=128, BK=32, 8 waves (256 threads): 2x4 wave grid, each wave 64x32 (4x2 WMMA).
+// 1D grid = ((M + 127) / 128) * ((O + 127) / 128) with 8-row L2/MALL tile swizzle and K-staggered register prefetch.
+extern "C" __global__ void __launch_bounds__(256)
+tf_ds_vision_linear_wmma(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, const uint16_t* __restrict__ bias,
+                         uint16_t* __restrict__ y, int32_t M, int32_t O, int32_t K) {
+    if (M <= 0 || O <= 0 || K <= 0 || (K & 31) != 0) return;
+
+    const int tid = (int)threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int wm = wave >> 2;
+    const int wn = wave & 3;
+
+    const int num_m = (M + 127) >> 7;
+    const int num_n = (O + 127) >> 7;
+    const int bid = (int)blockIdx.x;
+    constexpr int kGroupM = 8;
+    const int tiles_per_grp = kGroupM * num_n;
+    const int grp = bid / tiles_per_grp;
+    const int first_m = grp * kGroupM;
+    const int gm = min(num_m - first_m, kGroupM);
+    const int rem = bid - grp * tiles_per_grp;
+    const int tile_m = first_m + (rem % gm);
+    const int tile_n = rem / gm;
+    if (tile_m >= num_m || tile_n >= num_n) return;
+
+    const int bm = tile_m * 128;
+    const int bn = tile_n * 128;
+
+    __shared__ uint16_t sX[128][40];
+    __shared__ uint16_t sW[128][40];
+
+    tf_ds_v_f32x8_t acc[4][2];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j) acc[i][j] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    const int l16 = lane & 15;
+    const int k_tiles = K >> 5;
+    const int k_start = (bid * 5) % k_tiles;
+    const int lr = tid >> 2;
+    const int lc = (tid & 3) * 8;
+
+    int kt0 = k_start;
+    const int k0 = kt0 << 5;
+    uint4 rx0 = (bm + lr      < M) ? *reinterpret_cast<const uint4*>(x + (int64_t)(bm + lr)      * K + k0 + lc) : make_uint4(0, 0, 0, 0);
+    uint4 rx1 = (bm + lr + 64 < M) ? *reinterpret_cast<const uint4*>(x + (int64_t)(bm + lr + 64) * K + k0 + lc) : make_uint4(0, 0, 0, 0);
+    uint4 rw0 = (bn + lr      < O) ? *reinterpret_cast<const uint4*>(w + (int64_t)(bn + lr)      * K + k0 + lc) : make_uint4(0, 0, 0, 0);
+    uint4 rw1 = (bn + lr + 64 < O) ? *reinterpret_cast<const uint4*>(w + (int64_t)(bn + lr + 64) * K + k0 + lc) : make_uint4(0, 0, 0, 0);
+
+    for (int step = 0; step < k_tiles; ++step) {
+        *reinterpret_cast<uint4*>(&sX[lr][lc])      = rx0;
+        *reinterpret_cast<uint4*>(&sX[lr + 64][lc]) = rx1;
+        *reinterpret_cast<uint4*>(&sW[lr][lc])      = rw0;
+        *reinterpret_cast<uint4*>(&sW[lr + 64][lc]) = rw1;
+        tf_ds_v_lds_sync();
+
+        if (step + 1 < k_tiles) {
+            int ktn = kt0 + 1;
+            if (ktn >= k_tiles) ktn -= k_tiles;
+            kt0 = ktn;
+            const int kn = ktn << 5;
+            rx0 = (bm + lr      < M) ? *reinterpret_cast<const uint4*>(x + (int64_t)(bm + lr)      * K + kn + lc) : make_uint4(0, 0, 0, 0);
+            rx1 = (bm + lr + 64 < M) ? *reinterpret_cast<const uint4*>(x + (int64_t)(bm + lr + 64) * K + kn + lc) : make_uint4(0, 0, 0, 0);
+            rw0 = (bn + lr      < O) ? *reinterpret_cast<const uint4*>(w + (int64_t)(bn + lr)      * K + kn + lc) : make_uint4(0, 0, 0, 0);
+            rw1 = (bn + lr + 64 < O) ? *reinterpret_cast<const uint4*>(w + (int64_t)(bn + lr + 64) * K + kn + lc) : make_uint4(0, 0, 0, 0);
+        }
+
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            tf_ds_v_bf16x16_t a_frag[4];
+            tf_ds_v_bf16x16_t b_frag[2];
+#pragma unroll
+            for (int mi = 0; mi < 4; ++mi) a_frag[mi] = *reinterpret_cast<const tf_ds_v_bf16x16_t*>(&sX[wm * 64 + mi * 16 + l16][ks * 16]);
+#pragma unroll
+            for (int ni = 0; ni < 2; ++ni) b_frag[ni] = *reinterpret_cast<const tf_ds_v_bf16x16_t*>(&sW[wn * 32 + ni * 16 + l16][ks * 16]);
+#pragma unroll
+            for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+                for (int ni = 0; ni < 2; ++ni)
+                    acc[mi][ni] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_frag[mi], b_frag[ni], acc[mi][ni]);
+        }
+        tf_ds_v_lds_sync();
+    }
+
+    const int l_hi = lane >> 4;
+#pragma unroll
+    for (int ni = 0; ni < 2; ++ni) {
+        const int col = bn + wn * 32 + ni * 16 + l16;
+        if (col >= O) continue;
+        const float bv = bias ? tf_ds_v_bf16_float(bias[col]) : 0.0f;
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int row = bm + wm * 64 + mi * 16 + i * 2 + l_hi;
+                if (row < M) y[(int64_t)row * O + col] = tf_ds_v_bf16_round(acc[mi][ni][i] + bv);
+            }
+        }
+    }
+}
+
+static __device__ __forceinline__ tf_ds_v_bf16x16_t tf_ds_v_frag_swz(const uint16_t* row_base, int ks, int row_swz) {
+    const uint4 lo = *reinterpret_cast<const uint4*>(row_base + (((ks * 2) ^ row_swz) << 3));
+    const uint4 hi = *reinterpret_cast<const uint4*>(row_base + (((ks * 2 + 1) ^ row_swz) << 3));
+    uint32_t w[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+    tf_ds_v_bf16x16_t v;
+    __builtin_memcpy(&v, w, 32);
+    return v;
+}
+
+// attention_wmma: bidirectional FlashAttention for ViT (HD=64, scale=0.125), 8 waves (256 threads), QT=128, KB=64.
+// Each wave owns 16 query rows x all 64 HD x all 64 keys in registers -> zero cross-wave softmax barriers;
+// QT=128 doubles K/V arithmetic intensity (128 FLOP/Byte vs 64) and halves DRAM K/V traffic for N=8424..9189;
+// Q stays in registers; sK (8K), sVt (8K), sP (16K) use bank-conflict-free XOR swizzle (32 KiB LDS, 2 barriers/tile).
+// Grid: x = (N + 127) / 128, y = heads (16); block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+tf_ds_vision_attention_wmma(const uint16_t* __restrict__ qkv, uint16_t* __restrict__ attn, int32_t N, int32_t D) {
+    if (N <= 0) return;
+    constexpr int kQT = 128;
+    constexpr int kKB = 64;
+    constexpr int kHD = 64;
+    constexpr float kScaleLog2E = 0.125f * 1.4426950408889634f;  // (1 / sqrt(64)) * log2(e)
+
+    __shared__ __attribute__((aligned(16))) uint16_t sK[kKB][kHD];
+    __shared__ __attribute__((aligned(16))) uint16_t sVt[kHD][kKB];
+    __shared__ __attribute__((aligned(16))) uint16_t sP[8][16][kKB];
+
+    const int hh = (int)blockIdx.y;
+    const int q0 = (int)blockIdx.x * kQT;
+    const int tid = (int)threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int l_hi = lane >> 4;
+    const int64_t row3 = 3LL * D;
+    const int head_off = hh * kHD;
+
+    // 1. Load this wave's 16 query rows directly into WMMA A-fragments (permanently resident in registers).
+    tf_ds_v_bf16x16_t qf[4];
+    {
+        const int qr = q0 + wave * 16 + l16;
+        if (qr < N) {
+            const uint16_t* qp = qkv + (int64_t)qr * row3 + head_off;
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const uint4 lo = *reinterpret_cast<const uint4*>(qp + ks * 16);
+                const uint4 hi = *reinterpret_cast<const uint4*>(qp + ks * 16 + 8);
+                uint32_t w[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+                __builtin_memcpy(&qf[ks], w, 32);
+            }
+        } else {
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                uint32_t z[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                __builtin_memcpy(&qf[ks], z, 32);
+            }
+        }
+    }
+
+    // Running output accumulator O[16][64] (4 WMMA f32x8 tiles) and online softmax state (8 query rows/lane).
+    tf_ds_v_f32x8_t o[4];
+#pragma unroll
+    for (int dj = 0; dj < 4; ++dj) o[dj] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float m[8], lsum[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        m[i] = -__builtin_inff();
+        lsum[i] = 0.0f;
+    }
+
+    // Cooperative K/V tile loader: 256 threads load 64x64 bf16 -> 1 thread = 16 contiguous bf16 (2 x uint4).
+    const int load_r = tid >> 2;          // key index within tile: 0..63
+    const int load_seg = tid & 3;         // 0..3 -> 16 bf16 per thread, 4 threads = 128B coalesced cache line
+    const int load_c0 = load_seg * 16;    // dim start: 0, 16, 32, 48
+    const int load_u4_base = load_seg * 2;
+    const int load_r_swz = load_r & 7;
+    const int load_r_hi = load_r >> 3;
+
+    uint4 nk[2], nv[2];
+    auto fetch_kv = [&](int jstart) {
+        const int gr = jstart + load_r;
+        if (gr < N) {
+            const uint16_t* kp = qkv + (int64_t)gr * row3 + D + head_off + load_c0;
+            const uint16_t* vp = qkv + (int64_t)gr * row3 + 2LL * D + head_off + load_c0;
+#pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                nk[u] = *reinterpret_cast<const uint4*>(kp + u * 8);
+                nv[u] = *reinterpret_cast<const uint4*>(vp + u * 8);
+            }
+        } else {
+#pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                nk[u] = make_uint4(0, 0, 0, 0);
+                nv[u] = make_uint4(0, 0, 0, 0);
+            }
+        }
+    };
+
+    fetch_kv(0);
+
+    for (int j0 = 0; j0 < N; j0 += kKB) {
+        if (j0 > 0) tf_ds_v_lds_sync();  // previous iteration's K/V reads done before overwrite
+
+        // Stage K (swizzled row-major) and V (swizzled transposed [d][key]) into LDS.
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            *reinterpret_cast<uint4*>(&sK[load_r][((load_u4_base + u) ^ load_r_swz) << 3]) = nk[u];
+        }
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const uint32_t words[4] = {nv[u].x, nv[u].y, nv[u].z, nv[u].w};
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const int d0 = load_c0 + u * 8 + p * 2;
+                const int d1 = d0 + 1;
+                sVt[d0][((load_r_hi ^ (d0 & 7)) << 3) | load_r_swz] = (uint16_t)(words[p] & 0xFFFFu);
+                sVt[d1][((load_r_hi ^ (d1 & 7)) << 3) | load_r_swz] = (uint16_t)(words[p] >> 16u);
+            }
+        }
+        tf_ds_v_lds_sync();
+
+        // Prefetch next K/V tile into registers while this tile's 32 WMMAs + softmax execute.
+        if (j0 + kKB < N) fetch_kv(j0 + kKB);
+
+        // 2. Scores: S[16][64] = Q[16][64] . K[64][64]^T via 16 WMMA ops.
+        tf_ds_v_f32x8_t s[4];
+#pragma unroll
+        for (int kb = 0; kb < 4; ++kb) s[kb] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+#pragma unroll
+            for (int kb = 0; kb < 4; ++kb) {
+                const int kr = kb * 16 + l16;
+                s[kb] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qf[ks], tf_ds_v_frag_swz(&sK[kr][0], ks, l16 & 7), s[kb]);
+            }
+        }
+
+        // 3. Online softmax completely inside this wave (half-wave shuffles, zero workgroup barrier).
+        const bool v0 = (j0 + 0  + l16) < N;
+        const bool v1 = (j0 + 16 + l16) < N;
+        const bool v2 = (j0 + 32 + l16) < N;
+        const bool v3 = (j0 + 48 + l16) < N;
+        const int col_lo = l16 & 7;
+        const int l16_hi = l16 >> 3;
+
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float sv0 = v0 ? (s[0][i] * kScaleLog2E) : -__builtin_inff();
+            const float sv1 = v1 ? (s[1][i] * kScaleLog2E) : -__builtin_inff();
+            const float sv2 = v2 ? (s[2][i] * kScaleLog2E) : -__builtin_inff();
+            const float sv3 = v3 ? (s[3][i] * kScaleLog2E) : -__builtin_inff();
+
+            float mb = fmaxf(fmaxf(sv0, sv1), fmaxf(sv2, sv3));
+            mb = tf_ds_v_dpp_half_max(mb);
+            const float mn = fmaxf(m[i], mb);
+            const float al = (j0 == 0) ? 0.0f : tf_ds_v_exp2_hw(m[i] - mn);
+            m[i] = mn;
+
+            const float p0 = v0 ? tf_ds_v_exp2_hw(sv0 - mn) : 0.0f;
+            const float p1 = v1 ? tf_ds_v_exp2_hw(sv1 - mn) : 0.0f;
+            const float p2 = v2 ? tf_ds_v_exp2_hw(sv2 - mn) : 0.0f;
+            const float p3 = v3 ? tf_ds_v_exp2_hw(sv3 - mn) : 0.0f;
+
+            const float g = tf_ds_v_dpp_half_sum((p0 + p1) + (p2 + p3));
+            lsum[i] = lsum[i] * al + g;
+
+            // Rescale running output rows in registers.
+#pragma unroll
+            for (int dj = 0; dj < 4; ++dj) o[dj][i] = o[dj][i] * al;
+
+            // Store bf16(P) into this wave's swizzled LDS scratch for P.V WMMA.
+            const int r_loc = 2 * i + l_hi;
+            const int r_swz = r_loc & 7;
+            sP[wave][r_loc][(((0 + l16_hi) ^ r_swz) << 3) | col_lo] = tf_ds_v_bf16_round(p0);
+            sP[wave][r_loc][(((2 + l16_hi) ^ r_swz) << 3) | col_lo] = tf_ds_v_bf16_round(p1);
+            sP[wave][r_loc][(((4 + l16_hi) ^ r_swz) << 3) | col_lo] = tf_ds_v_bf16_round(p2);
+            sP[wave][r_loc][(((6 + l16_hi) ^ r_swz) << 3) | col_lo] = tf_ds_v_bf16_round(p3);
+        }
+        tf_ds_v_lds_wait_wave();  // intra-wave LDS completion (each wave reads only sP[wave])
+
+        // 4. Output accumulate: O[16][64] += bf16(P[16][64]) . V[64][64] via 16 WMMA ops.
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const tf_ds_v_bf16x16_t pf = tf_ds_v_frag_swz(&sP[wave][l16][0], ks, l16 & 7);
+#pragma unroll
+            for (int dj = 0; dj < 4; ++dj) {
+                const int d = dj * 16 + l16;
+                o[dj] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(pf, tf_ds_v_frag_swz(&sVt[d][0], ks, l16 & 7), o[dj]);
+            }
+        }
+    }
+
+    // 5. Final normalization and bf16 write-back.
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int qr = q0 + wave * 16 + 2 * i + l_hi;
+        if (qr >= N) continue;
+        const float inv_l = 1.0f / lsum[i];
+        uint16_t* dst = attn + (int64_t)qr * D + head_off;
+#pragma unroll
+        for (int dj = 0; dj < 4; ++dj) {
+            dst[dj * 16 + l16] = tf_ds_v_bf16_round(o[dj][i] * inv_l);
+        }
+    }
+}

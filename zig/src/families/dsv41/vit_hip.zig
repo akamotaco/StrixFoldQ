@@ -20,8 +20,10 @@ const theta: f64 = 10000.0;
 /// vision.hip's kernels (hip_load.vision binds them from the kit).
 pub const Kernels = struct {
     linear: gpu.Function,
+    linear_wmma: ?gpu.Function = null,
     rms_norm: gpu.Function,
     attention: gpu.Function,
+    attention_wmma: ?gpu.Function = null,
     rope: gpu.Function,
     add: gpu.Function,
     silu_mul: gpu.Function,
@@ -324,6 +326,11 @@ pub fn linear(k: *const Kernels, s: gpu.Stream, x: u64, w: u64, bias: u64, y: u6
     a.add(@as(i32, @intCast(m)));
     a.add(@as(i32, @intCast(o)));
     a.add(@as(i32, @intCast(kk)));
+    if (k.linear_wmma) |wmma| if (kk > 0 and (kk & 31) == 0) {
+        const tiles: u32 = @intCast(((m + 127) / 128) * ((o + 127) / 128));
+        if (tiles > 0) try gpu.launch.launch(wmma, .{ .grid = .{ .x = tiles }, .block = .{ .x = 256 } }, s, &a);
+        return;
+    };
     try gpu.launch.launch(k.linear, .{ .grid = .{ .x = @intCast((o + 127) / 128), .y = @intCast((m + 127) / 128) }, .block = .{ .x = 256 } }, s, &a);
 }
 
@@ -363,6 +370,10 @@ pub fn attention(k: *const Kernels, s: gpu.Stream, qkv: u64, attn: u64, n: usize
     a.add(attn);
     a.add(@as(i32, @intCast(n)));
     a.add(@as(i32, dim));
+    if (k.attention_wmma) |wmma| {
+        try gpu.launch.launch(wmma, .{ .grid = .{ .x = blocksFor(n, 128), .y = heads }, .block = .{ .x = 256 } }, s, &a);
+        return;
+    }
     try gpu.launch.launch(k.attention, .{ .grid = .{ .x = blocksFor(n, 64), .y = heads }, .block = .{ .x = 256 } }, s, &a);
 }
 

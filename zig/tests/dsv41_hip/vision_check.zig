@@ -104,6 +104,7 @@ pub fn main(init: std.process.Init) !u8 {
     var weights: ?[]const u8 = null;
     var out: ?[]const u8 = null;
     var prep_only = false;
+    var bench = false;
     var cases: std.ArrayList([]const u8) = .empty;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -112,10 +113,21 @@ pub fn main(init: std.process.Init) !u8 {
             prep_only = true;
             continue;
         }
+        if (std.mem.eql(u8, arg, "--bench")) {
+            bench = true;
+            continue;
+        }
         if (i + 1 >= args.len) break;
         const val = args[i + 1];
         i += 1;
         if (std.mem.eql(u8, arg, "--golden")) golden = val else if (std.mem.eql(u8, arg, "--kit")) kit_dir = val else if (std.mem.eql(u8, arg, "--weights")) weights = val else if (std.mem.eql(u8, arg, "--out")) out = val else if (std.mem.eql(u8, arg, "--case")) try cases.append(a, val);
+    }
+    if (bench) {
+        if (kit_dir == null or weights == null) {
+            std.debug.print("usage: tf-dsv41-vision-check --bench --kit DIR --weights DIR\n", .{});
+            return 2;
+        }
+        return runBench(a, io, kit_dir.?, weights.?);
     }
     if (golden == null or (!prep_only and (kit_dir == null or weights == null))) {
         std.debug.print("usage: tf-dsv41-vision-check --golden DIR [--kit DIR --weights DIR] [--case NAME]... [--out DIR] [--prep-only]\n", .{});
@@ -225,5 +237,140 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }
     std.debug.print("{s}: {d} cases, {d} failed\n", .{ if (failed == 0) "PASS" else "FAIL", cases.items.len, failed });
+    return if (failed == 0) 0 else 1;
+}
+
+fn bf16ToF64(b: u16) f64 {
+    const u: u32 = @as(u32, b) << 16;
+    return @floatCast(@as(f32, @bitCast(u)));
+}
+
+/// Real-weights end-to-end 32-layer ViT + aligner benchmark: compares scalar vs WMMA on identical images.
+fn runBench(a: std.mem.Allocator, io: std.Io, kit_dir: []const u8, weights: []const u8) !u8 {
+    var d = try gpu.Driver.open();
+    defer d.close();
+    var ctx = try gpu.Context.init(&d, 0);
+    defer ctx.deinit();
+    const caps = try ctx.caps();
+    const kit = try gpu.Kit.open(a, io, &d, kit_dir, caps.archName(), .{});
+    defer kit.deinit();
+    var k_wmma = (try hip_load.vision(kit)) orelse {
+        std.debug.print("the kit at {s} has no vision.* kernels\n", .{kit_dir});
+        return 1;
+    };
+    var k_scalar = k_wmma;
+    k_scalar.linear_wmma = null;
+    k_scalar.attention_wmma = null;
+
+    var s = try gpu.Stream.init(&d, true);
+    defer s.deinit();
+    var tower = try vit.Tower.open(a, io, &d, s, weights, &k_wmma);
+    defer tower.close();
+    const cells = vit.maxCells(1024);
+    try tower.reserve(cells * 9, cells);
+    var span = try gpu.DeviceBuffer.alloc(&d, 1024 * vit.model_dim * 2);
+    defer span.free();
+
+    const BenchCase = struct { name: []const u8, w: usize, h: usize };
+    const bcases = [_]BenchCase{
+        .{ .name = "small-644x462",   .w = 644,  .h = 462 },
+        .{ .name = "hd-1280x720",     .w = 1280, .h = 720 },
+        .{ .name = "fhd-1680x1050",   .w = 1680, .h = 1050 },
+        .{ .name = "square-1302x1302",.w = 1302, .h = 1302 },
+    };
+
+    std.debug.print("=== Real-Weights 32-Layer ViT + Aligner End-to-End Benchmark ({s}) ===\n", .{weights});
+    std.debug.print("kit manifest: {s} | tower: {d} MiB (weights {d} MiB) | wmma={}\n", .{ &kit.manifest_sha256, tower.bytes() >> 20, tower.weight_bytes >> 20, k_wmma.linear_wmma != null and k_wmma.attention_wmma != null });
+    var failed: usize = 0;
+
+    for (bcases) |bc| {
+        const px = try a.alloc(u8, bc.w * bc.h * 3);
+        defer a.free(px);
+        // Deterministic rich pattern (gradients + high-frequency edges, simulating real screenshots/text)
+        for (0..bc.h) |y| {
+            for (0..bc.w) |x| {
+                const idx = (y * bc.w + x) * 3;
+                const edge: u8 = if (((x / 7) ^ (y / 11)) & 1 == 0) 210 else 35;
+                px[idx + 0] = @truncate((x * 255 / bc.w + edge) / 2);
+                px[idx + 1] = @truncate((y * 255 / bc.h + ((x * 13 + y * 7) & 0x7f)) & 0xff);
+                px[idx + 2] = @truncate(((x ^ y) * 3 + 40) & 0xff);
+            }
+        }
+        const t_prep0 = nowNs();
+        var pic = try picture.fromRgb(a, .{ .w = bc.w, .h = bc.h, .px = px }, .{});
+        defer pic.deinit(a);
+        const prep_ms = @as(f64, @floatFromInt(nowNs() - t_prep0)) / 1e6;
+
+        const tok = pic.grid.spanTokens();
+        const span_bytes = tok * vit.model_dim * 2;
+        const ref_out = try a.alloc(u8, span_bytes);
+        defer a.free(ref_out);
+        const wmma_out = try a.alloc(u8, span_bytes);
+        defer a.free(wmma_out);
+        const wmma_out2 = try a.alloc(u8, span_bytes);
+        defer a.free(wmma_out2);
+
+        // 1) Scalar reference (warmup + 2 timed runs)
+        tower.k = &k_scalar;
+        _ = try tower.encode(pic.grid, pic.patches, null);
+        try s.synchronize();
+        var sc_ms: [2]f64 = undefined;
+        for (&sc_ms) |*m| {
+            const t0 = nowNs();
+            const at = try tower.encode(pic.grid, pic.patches, null);
+            try tower.spanRows(pic.grid, at, span.ptr, 0);
+            try s.synchronize();
+            m.* = @as(f64, @floatFromInt(nowNs() - t0)) / 1e6;
+        }
+        try gpu.copyD2H(&d, ref_out, span.ptr);
+
+        // 2) WMMA accelerated (warmup + 2 timed runs + determinism check)
+        tower.k = &k_wmma;
+        _ = try tower.encode(pic.grid, pic.patches, null);
+        try s.synchronize();
+        var wm_ms: [2]f64 = undefined;
+        for (&wm_ms, 0..) |*m, r| {
+            const t0 = nowNs();
+            const at = try tower.encode(pic.grid, pic.patches, null);
+            try tower.spanRows(pic.grid, at, span.ptr, 0);
+            try s.synchronize();
+            m.* = @as(f64, @floatFromInt(nowNs() - t0)) / 1e6;
+            try gpu.copyD2H(&d, if (r == 0) wmma_out else wmma_out2, span.ptr);
+        }
+
+        const det = std.mem.eql(u8, wmma_out, wmma_out2);
+        const n_elem = tok * vit.model_dim;
+        var max_abs: f64 = 0;
+        var sq: f64 = 0;
+        var dot: f64 = 0;
+        var nr: f64 = 0;
+        var ng: f64 = 0;
+        var bad: usize = 0;
+        for (0..n_elem) |e| {
+            const rv = bf16ToF64(std.mem.readInt(u16, ref_out[e * 2 ..][0..2], .little));
+            const gv = bf16ToF64(std.mem.readInt(u16, wmma_out[e * 2 ..][0..2], .little));
+            if (!std.math.isFinite(gv)) {
+                bad += 1;
+                continue;
+            }
+            const diff = @abs(rv - gv);
+            if (diff > max_abs) max_abs = diff;
+            sq += diff * diff;
+            dot += rv * gv;
+            nr += rv * rv;
+            ng += gv * gv;
+        }
+        const rmse = @sqrt(sq / @as(f64, @floatFromInt(n_elem)));
+        const cos = if (nr > 0 and ng > 0) dot / (@sqrt(nr) * @sqrt(ng)) else 1.0;
+        const sc_avg = (sc_ms[0] + sc_ms[1]) * 0.5;
+        const wm_avg = (wm_ms[0] + wm_ms[1]) * 0.5;
+        const ok = det and bad == 0 and cos >= 0.999;
+        if (!ok) failed += 1;
+        std.debug.print(
+            "  {s:<16} ({d:4} patches, {d:4} tok, prep={d:5.1}ms): scalar={d:7.1}ms -> wmma={d:6.1}ms [{d:4.2}x] cos={d:.6} rmse={d:.4} max={d:.4} det={} bad={d}\n",
+            .{ bc.name, pic.grid.patches(), tok, prep_ms, sc_avg, wm_avg, sc_avg / wm_avg, cos, rmse, max_abs, det, bad },
+        );
+    }
+    std.debug.print("{s}: real-weights 32-layer ViT benchmark ({d} failed)\n", .{ if (failed == 0) "PASS" else "FAIL", failed });
     return if (failed == 0) 0 else 1;
 }
