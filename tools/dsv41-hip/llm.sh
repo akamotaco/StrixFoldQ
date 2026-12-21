@@ -32,9 +32,10 @@ DEFAULT_CUT_IN_SLICE_MS="1000"
 DEFAULT_COLL_PROGRESS_MS="10000"
 DEFAULT_BODY_LIMIT_MIB="128"
 DEFAULT_THINKING="0"
-# 비전 메모리·동시성 안전 기본값: 반복 턴 이미지 재디코딩 방지(IMAGE_MEMO=4096 ≈ 400 KiB) + 인코더 RAM 예산(1 GiB) + 이미지 프리필 슬라이스/새치기(FILL_IMAGES=1) + 요청당 이미지 토큰(96K)/픽셀(256M) 상한
+# 비전 메모리·동시성 안전 기본값: 반복 턴 이미지 재디코딩 방지(IMAGE_MEMO=4096 ≈ 400 KiB) + 인코더 RAM 예산(1 GiB) + ViT 행 캐시(512 MiB ≈ 50장, 반복/KV미스 시 0.001초 스킵) + 이미지 프리필 슬라이스/새치기(FILL_IMAGES=1) + 요청당 이미지 토큰(96K)/픽셀(256M) 상한
 DEFAULT_IMAGE_MEMO="4096"
 DEFAULT_IMAGE_ROWS_BUDGET_MIB="1024"
+DEFAULT_IMAGE_ROWS_CACHE_MIB="512"
 DEFAULT_FILL_IMAGES="1"
 DEFAULT_MAX_IMAGE_TOKENS="98304"
 DEFAULT_MAX_IMAGE_PIXELS="268435456"
@@ -254,6 +255,7 @@ apply_cut_in_to_conf() {
   upsert_conf_key "$conf" "IMAGE_MEMO" "$DEFAULT_IMAGE_MEMO"
   upsert_conf_key "$conf" "IMAGE_ROWS_BUDGET_MIB" "$DEFAULT_IMAGE_ROWS_BUDGET_MIB"
   if grep -q '^MODALITIES=text_image' "$conf" 2>/dev/null; then
+    upsert_conf_key "$conf" "IMAGE_ROWS_CACHE_MIB" "$DEFAULT_IMAGE_ROWS_CACHE_MIB"
     upsert_conf_key "$conf" "MAX_IMAGE_TOKENS" "$max_image_tokens"
     upsert_conf_key "$conf" "FILL_IMAGES" "$DEFAULT_FILL_IMAGES"
   fi
@@ -389,6 +391,7 @@ cmd_status() {
           /^MAX_IMAGE_TOKENS=/ {img=$2}
           /^MAX_IMAGE_PIXELS=/ {imgpx=$2}
           /^IMAGE_MEMO=/       {imemo=$2}
+          /^IMAGE_ROWS_CACHE_MIB=/ {irc=$2}
           /^PROMPT_CACHE_GIB=/ {cache=$2}
           /^PARALLEL=/         {par=$2}
           /^THINKING=/         {think=$2}
@@ -406,8 +409,8 @@ cmd_status() {
             r1 = (ecr1 != "" ? ecr1 : (ec != "" ? ec : "0"))
             ec_s = (r0 == r1) ? (r0 "MiB") : (r0 "/" r1 "MiB")
             px_m = (imgpx != "" && imgpx != "0") ? int(imgpx / 1048576) : 128
-            printf "  프로필: CONTEXT=%s | POOL=%s | PARALLEL=%s | THINKING=%s | IMG=%sT/%dMP(memo=%s) | CACHE=%sG | CUT_IN=%s | BODY=%sM | ENGRAM=%s\n",
-              (ctx?ctx:"?"), (pool?pool:"?"), (par?par:"?"), (think!=""?think:"0"), (img?img:"4096"), px_m, (imemo?imemo:"0"), (cache?cache:"0.5"), ci, (bmib?bmib:"32"), ec_s
+            printf "  프로필: CONTEXT=%s | POOL=%s | PARALLEL=%s | THINKING=%s | IMG=%sT/%dMP(memo=%s,rc=%sM) | CACHE=%sG | CUT_IN=%s | BODY=%sM | ENGRAM=%s\n",
+              (ctx?ctx:"?"), (pool?pool:"?"), (par?par:"?"), (think!=""?think:"0"), (img?img:"4096"), px_m, (imemo?imemo:"0"), (irc?irc:"0"), (cache?cache:"0.5"), ci, (bmib?bmib:"32"), ec_s
           }' "$active_conf"
       fi
     else
@@ -833,7 +836,7 @@ cmd_start() {
   fi
   info "기본 Thinking: $([ "$thinking_val" = "1" ] && echo "ON (미지정 요청도 추론 활성)" || echo "OFF (미지정 요청은 바로 응답 · 요청에서 reasoning_effort 지정 시 자동 추론)")"
   info "HTTP 요청 본문 상한: ${body_limit_mib} MiB (--body-mib=32|128 변경 가능)"
-  info "이미지 상한: ${max_image_tokens} 토큰 ($((max_image_tokens / 1024))K) · $((max_image_pixels / 1048576)) Mi 픽셀 | IMAGE_MEMO=${DEFAULT_IMAGE_MEMO} | 인코더 RAM 예산=${DEFAULT_IMAGE_ROWS_BUDGET_MIB} MiB (--image-tokens=64k|96k --max-pixels=128m|256m|512m)"
+  info "이미지 상한: ${max_image_tokens} 토큰 ($((max_image_tokens / 1024))K) · $((max_image_pixels / 1048576)) Mi 픽셀 | IMAGE_MEMO=${DEFAULT_IMAGE_MEMO} | ViT 행 캐시=${DEFAULT_IMAGE_ROWS_CACHE_MIB} MiB | 인코더 RAM 예산=${DEFAULT_IMAGE_ROWS_BUDGET_MIB} MiB (--image-tokens=64k|96k --max-pixels=128m|256m|512m)"
   wait_node0 || return 1
 
   # 0. 동적 전력/팬 제어 ON 요청 시 Beelink GTR9 Pro 하드웨어 필터링 + 데몬 준비 사전 검증

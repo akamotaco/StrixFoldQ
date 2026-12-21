@@ -210,6 +210,7 @@ pub fn vision(kit: *const gpu.Kit) !?vit_hip.Kernels {
     const k: vit_hip.Kernels = .{
         .linear = try optional(kit, "vision.linear", vp.Linear) orelse return if (kit.find("vision.rms_norm", &.{}) == null) null else error.MissingKernel,
         .linear_wmma = if (scalar_only) null else try optional(kit, "vision.linear_wmma", vp.Linear),
+        .linear_add_wmma = if (scalar_only) null else try optional(kit, "vision.linear_add_wmma", vp.Linear),
         .rms_norm = try optional(kit, "vision.rms_norm", vp.RmsNorm) orelse return error.MissingKernel,
         .attention = try optional(kit, "vision.attention", vp.Attention) orelse return error.MissingKernel,
         .attention_wmma = if (scalar_only) null else try optional(kit, "vision.attention_wmma", vp.Attention),
@@ -616,6 +617,14 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     const vk: vit_hip.Kernels = .{ .linear = fake(&n), .rms_norm = fake(&n), .attention = fake(&n), .rope = fake(&n), .add = fake(&n), .silu_mul = fake(&n), .gelu = fake(&n), .unfold = fake(&n), .span = fake(&n) };
     const vp = vit_hip.params;
     try expectPacked(vit_hip.linear(&vk, s, 0x1000, 0x2000, 0x3000, 0x4000, 8418, 3072, 1024), .{.{ vk.linear, vp.Linear }});
+    try expectPacked(vit_hip.linearAdd(&vk, s, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 8418, 1024, 1024), .{ .{ vk.linear, vp.Linear }, .{ vk.add, vp.Add } });
+    var vkw = vk;
+    vkw.linear_wmma = fake(&n);
+    vkw.linear_add_wmma = fake(&n);
+    vkw.attention_wmma = fake(&n);
+    try expectPacked(vit_hip.linear(&vkw, s, 0x1000, 0x2000, 0x3000, 0x4000, 8418, 3072, 1024), .{.{ vkw.linear_wmma.?, vp.Linear }});
+    try expectPacked(vit_hip.linearAdd(&vkw, s, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 8418, 1024, 1024), .{.{ vkw.linear_add_wmma.?, vp.Linear }});
+    try expectPacked(vit_hip.attention(&vkw, s, 0x1000, 0x2000, 8418), .{.{ vkw.attention_wmma.?, vp.Attention }});
     try expectPacked(vit_hip.rmsNorm(&vk, s, 0x1000, 0x2000, 0x3000, 8418), .{.{ vk.rms_norm, vp.RmsNorm }});
     try expectPacked(vit_hip.add(&vk, s, 0x1000, 0x2000, 8418 * 1024), .{.{ vk.add, vp.Add }});
     try expectPacked(vit_hip.rope(&vk, s, 0x1000, 0x2000, 0x3000, 8418), .{.{ vk.rope, vp.Rope }});

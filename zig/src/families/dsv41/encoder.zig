@@ -410,15 +410,65 @@ pub const Encoder = struct {
         return null;
     }
 
+    /// 1-picture CPU lookahead slot: prepares the next lazy picture on a helper thread while GPU runs the current one.
+    const Prefetch = struct {
+        thread: ?std.Thread = null,
+        pic_idx: usize = 0,
+        e: *Encoder = undefined,
+        p: *const Pic = undefined,
+        res: anyerror![]align(16) u8 = error.EncodeCancelled,
+        has_res: bool = false,
+
+        fn start(pf: *Prefetch, e: *Encoder, idx: usize, p: *const Pic) void {
+            pf.e = e;
+            pf.p = p;
+            pf.pic_idx = idx;
+            pf.has_res = false;
+            pf.thread = std.Thread.spawn(.{}, worker, .{pf}) catch null;
+        }
+
+        fn worker(pf: *Prefetch) void {
+            pf.res = pf.e.prepared(pf.p);
+            pf.has_res = true;
+        }
+
+        fn take(pf: *Prefetch, idx: usize) ?(anyerror![]align(16) u8) {
+            const t = pf.thread orelse return null;
+            t.join();
+            pf.thread = null;
+            if (!pf.has_res) return null;
+            pf.has_res = false;
+            if (pf.pic_idx == idx) return pf.res;
+            if (pf.res) |buf| pf.e.gpa.free(buf) else |_| {}
+            return null;
+        }
+
+        fn deinit(pf: *Prefetch) void {
+            if (pf.thread) |t| {
+                t.join();
+                pf.thread = null;
+            }
+            if (pf.has_res) {
+                pf.has_res = false;
+                if (pf.res) |buf| pf.e.gpa.free(buf) else |_| {}
+            }
+        }
+    };
+
     /// Encodes the job's pictures left; true when it gave way to an urgent job at a picture boundary (paced gate).
     fn encode(e: *Encoder, j: *Job) !bool {
-        for (j.pics) |*p| if (p.data.len > 0) {
+        var pf: Prefetch = .{};
+        defer pf.deinit();
+        for (j.pics, 0..) |*p, idx| if (p.data.len > 0) {
             switch (e.ask(j)) {
                 .cancel => return error.EncodeCancelled,
                 .give_way => return true,
                 .go => {},
             }
-            if (try e.picture(j, p) == .give_way) return true;
+            const next_lazy: ?usize = for (j.pics[idx + 1 ..], idx + 1..) |*np, nidx| {
+                if (np.data.len > 0 and np.lazy) break nidx;
+            } else null;
+            if (try e.picture(j, idx, p, &pf, next_lazy) == .give_way) return true;
         };
         return false;
     }
@@ -433,13 +483,18 @@ pub const Encoder = struct {
     }
 
     /// One picture through the gate (prepared from its source first if sent so), its rows kept, its payload freed.
-    fn picture(e: *Encoder, j: *Job, p: *Pic) !Pass {
-        const payload = if (p.lazy) try e.prepared(p) else p.data;
+    /// Overlaps CPU prepare of `next_lazy` (when present) concurrently with GPU `tower.rows` of `p`.
+    fn picture(e: *Encoder, j: *Job, idx: usize, p: *Pic, pf: *Prefetch, next_lazy: ?usize) !Pass {
+        const payload = if (p.lazy) blk: {
+            if (pf.take(idx)) |res| break :blk try res;
+            break :blk try e.prepared(p);
+        } else p.data;
         defer if (p.lazy) e.gpa.free(payload);
         {
             if (e.gate.begin(j) == .give_way) return .give_way;
             defer e.gate.end();
             if (e.ask(j) == .cancel) return error.EncodeCancelled; // forgotten while it waited to begin
+            if (next_lazy) |nidx| if (pf.thread == null and e.tower.prepare != null) pf.start(e, nidx, &j.pics[nidx]);
             const begin = j.rows.items.len;
             p.tokens = try e.tower.rows(e.tower.ctx, payload, e.gpa, &j.rows, .{ .gate = &e.gate });
             p.range = .{ begin, j.rows.items.len };

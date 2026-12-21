@@ -165,7 +165,7 @@ def compile_and_audit(hsaco_out: Path) -> None:
 
     print(f"[OK] Compiled {VISION_HIP.name} -> {hsaco_out} ({hsaco_out.stat().st_size // 1024} KiB)")
     print("=== Static ISA & Register Audit ===")
-    for name in ("tf_ds_vision_linear_wmma", "tf_ds_vision_attention_wmma", "tf_ds_vision_linear", "tf_ds_vision_attention"):
+    for name in ("tf_ds_vision_linear_wmma", "tf_ds_vision_linear_add_wmma", "tf_ds_vision_attention_wmma", "tf_ds_vision_linear", "tf_ds_vision_attention"):
         m = re.search(rf"<{name}>:(.*?)(?=\n[0-9a-f]+ <|\Z)", dis, re.S)
         assert m, f"Missing symbol in HSACO: {name}"
         body = m.group(1)
@@ -191,6 +191,7 @@ def compile_and_audit(hsaco_out: Path) -> None:
             assert flat == 0, f"{name}: unexpected flat memory ops"
         if name == "tf_ds_vision_attention_wmma":
             assert vexp == 40 and bperm == 0 and xmask == 64, f"{name}: unexpected softmax ISA"
+            assert km.get(".vgpr_count", 999) <= 192, f"{name}: vgpr={km.get('.vgpr_count')} > 192 (breaks 8 waves/SIMD)"
     print("[PASS] Static ISA, bit_cast, spill=0, and fma_mix=0 audit passed!")
 
 
@@ -323,6 +324,8 @@ def run_gpu_tests(hsaco_path: Path, helper: ctypes.CDLL, small_only: bool, iters
     mod, _img = hip.load_module(hsaco_path.read_bytes())
     f_lin_ref = hip.get_func(mod, "tf_ds_vision_linear")
     f_lin_wmma = hip.get_func(mod, "tf_ds_vision_linear_wmma")
+    f_lin_add_wmma = hip.get_func(mod, "tf_ds_vision_linear_add_wmma")
+    f_add_ref = hip.get_func(mod, "tf_ds_vision_add")
     f_att_ref = hip.get_func(mod, "tf_ds_vision_attention")
     f_att_wmma = hip.get_func(mod, "tf_ds_vision_attention_wmma")
 
@@ -407,6 +410,76 @@ def run_gpu_tests(hsaco_path: Path, helper: ctypes.CDLL, small_only: bool, iters
             assert bad == 0 and det and cos >= 0.9998, f"Linear check failed on {label}"
         finally:
             for p in (px, pw, pb, py_ref, py_wmma, py_wmma2):
+                hip.free(p)
+
+    # 1b. Fused Linear+Add WMMA vs Linear+Add reference
+    print("\n--- [1b] tf_ds_vision_linear_add_wmma vs linear + add ---")
+    add_cases = [("edge-m17", 17, 256, 64, False, 1)]
+    if not small_only:
+        add_cases += [
+            ("vit-wo+add", 8424, 1024, 1024, True, iters),
+            ("vit-w2+add", 8424, 1024, 2816, False, iters),
+        ]
+    for idx, (label, M, O, K, use_bias, reps) in enumerate(add_cases):
+        scale = 1.0 / math.sqrt(K)
+        hx = make_bf16(M * K, 300 + idx * 4, scale)
+        hw = make_bf16(O * K, 301 + idx * 4, scale)
+        hb = make_bf16(O, 302 + idx * 4, 0.1) if use_bias else None
+        hy0 = make_bf16(M * O, 303 + idx * 4, 0.5)
+        px = hip.malloc(M * K * 2)
+        pw = hip.malloc(O * K * 2)
+        pb = hip.malloc(O * 2) if hb is not None else 0
+        ptmp = hip.malloc(M * O * 2)
+        py_ref = hip.malloc(M * O * 2)
+        py_fus = hip.malloc(M * O * 2)
+        py_fus2 = hip.malloc(M * O * 2)
+        try:
+            hip.upload(px, hx)
+            hip.upload(pw, hw)
+            if hb is not None:
+                hip.upload(pb, hb)
+            hip.upload(py_ref, hy0)
+            hip.upload(py_fus, hy0)
+            hip.upload(py_fus2, hy0)
+            g_wmma = (((M + 127) // 128) * ((O + 127) // 128), 1, 1)
+            g_add = ((M * O + 255) // 256, 1, 1)
+
+            def lin_args(y_ptr: int) -> list:
+                return [
+                    ctypes.c_uint64(px), ctypes.c_uint64(pw), ctypes.c_uint64(pb), ctypes.c_uint64(y_ptr),
+                    ctypes.c_int32(M), ctypes.c_int32(O), ctypes.c_int32(K),
+                ]
+
+            def add_args(x_ptr: int, y_ptr: int) -> list:
+                return [ctypes.c_uint64(x_ptr), ctypes.c_uint64(y_ptr), ctypes.c_int64(M * O)]
+
+            # Correctness & determinism (single clean pass from identical initial y0)
+            hip.launch(f_lin_wmma, g_wmma, (256, 1, 1), lin_args(ptmp))
+            hip.launch(f_add_ref, g_add, (256, 1, 1), add_args(py_ref, ptmp))
+            hip.launch(f_lin_add_wmma, g_wmma, (256, 1, 1), lin_args(py_fus))
+            hip.launch(f_lin_add_wmma, g_wmma, (256, 1, 1), lin_args(py_fus2))
+            hip.sync()
+            ref_b = hip.download(py_ref, M * O * 2)
+            fus_b = hip.download(py_fus, M * O * 2)
+            fus_b2 = hip.download(py_fus2, M * O * 2)
+            det = bytes(fus_b) == bytes(fus_b2)
+            max_abs, rmse, cos, bad = cmp_bf16(ref_b, fus_b, M * O)
+
+            # Timing: unfused (linear_wmma + add) vs fused (linear_add_wmma)
+            def run_unfused() -> None:
+                hip.launch(f_lin_wmma, g_wmma, (256, 1, 1), lin_args(ptmp))
+                hip.launch(f_add_ref, g_add, (256, 1, 1), add_args(py_ref, ptmp))
+
+            t_unf = hip.time_kernel(run_unfused, reps)
+            t_fus = hip.time_kernel(lambda: hip.launch(f_lin_add_wmma, g_wmma, (256, 1, 1), lin_args(py_fus)), reps)
+            print(
+                f"  {label:11s} [{M:4d}x{O:4d}x{K:4d} bias={int(use_bias)}]: "
+                f"unfused={t_unf:5.2f}ms -> fused={t_fus:5.2f}ms [{t_unf/t_fus:4.2f}x] "
+                f"cos={cos:.6f} max={max_abs:.4g} rmse={rmse:.4g} det={det} bad={bad}"
+            )
+            assert bad == 0 and det and cos >= 0.9999 and max_abs == 0.0, f"Fused linear+add mismatch on {label}"
+        finally:
+            for p in (px, pw, pb, ptmp, py_ref, py_fus, py_fus2):
                 hip.free(p)
 
     # 2. Attention WMMA vs Scalar Reference

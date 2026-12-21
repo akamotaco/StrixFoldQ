@@ -129,15 +129,21 @@ test "memo on: a repeated picture is prepared once, its span carries the source,
     var r = try Rigged.start(a, &fake, 8);
     defer r.stop();
     try std.testing.expect(r.srv.memo != null);
-    for (0..3) |_| {
+    for (0..3) |turn| {
         var cx: errors.Cx = .{ .a = a };
         const got = try ask(&r, a, &cx, &pictures);
         // "one" twice in the request and on every turn: prepared once; "two" once
         try std.testing.expectEqual(@as(usize, 2), fake.prepares);
         try std.testing.expectEqualSlices(u32, want.ids, got.ids);
         try std.testing.expectEqual(want.history_len, got.history_len);
-        for (got.images, want.images, pictures) |img, w, p| {
-            try std.testing.expectEqual(@as(usize, 0), img.bytes.len);
+        for (got.images, want.images, pictures, 0..) |img, w, p, idx| {
+            // Turn 0 misses ("one" at 0, "two" at 1) retain prepared payload so the encoder avoids a second prepare;
+            // all memo hits ("one" at 2 on turn 0, and every picture on turns 1+) carry source only.
+            if (turn == 0 and idx < 2) {
+                try std.testing.expectEqualStrings(w.bytes, img.bytes);
+            } else {
+                try std.testing.expectEqual(@as(usize, 0), img.bytes.len);
+            }
             try std.testing.expectEqualStrings(p, img.source);
             try std.testing.expectEqual(w.at, img.at);
             try std.testing.expectEqual(w.tokens, img.tokens);

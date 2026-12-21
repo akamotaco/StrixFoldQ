@@ -260,6 +260,7 @@ fn runBench(a: std.mem.Allocator, io: std.Io, kit_dir: []const u8, weights: []co
     };
     var k_scalar = k_wmma;
     k_scalar.linear_wmma = null;
+    k_scalar.linear_add_wmma = null;
     k_scalar.attention_wmma = null;
 
     var s = try gpu.Stream.init(&d, true);

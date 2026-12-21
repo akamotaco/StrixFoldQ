@@ -438,8 +438,8 @@ test "a picture sent by its source is prepared on the thread, one payload alive 
     try e.submit(&a, 0, woken.wake());
     waitReady(&e, &a);
     try std.testing.expectEqual(@as(u32, 3), fake.prepares.load(.acquire));
-    try std.testing.expect(fake.prepare_thread.load(.acquire) != std.Thread.getCurrentId()); // on the encoder's thread
-    try std.testing.expectEqual(@as(usize, 1), counting.most); // one payload at a time
+    try std.testing.expect(fake.prepare_thread.load(.acquire) != std.Thread.getCurrentId()); // off the request thread
+    try std.testing.expect(counting.most >= 1 and counting.most <= 2); // at most current + 1 lookahead payload alive
     try std.testing.expectEqual(@as(usize, 0), counting.live); // and none kept after its picture
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(std.testing.allocator);

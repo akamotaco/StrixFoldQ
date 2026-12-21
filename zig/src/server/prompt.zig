@@ -178,6 +178,7 @@ fn placeSpans(srv: *Server, cx: *Cx, ids: []const u32, images: []const []const u
     var cursor: usize = 0;
     var tokens: u64 = 0;
     var pixels: u64 = 0;
+    var fresh_bytes: usize = 0;
     while (cursor < ids.len) {
         const id = ids[cursor];
         if (id != vision.token) {
@@ -193,7 +194,7 @@ fn placeSpans(srv: *Server, cx: *Cx, ids: []const u32, images: []const []const u
         if (k >= images.len or used[k]) return cx.refuse("image input: unknown or repeated image identity");
         used[k] = true;
         cursor = end + 1;
-        const pic = if (srv.memo) |memo| try memoized(srv.io, srv.gpa, memo, vision, cx, images[k], tally) else try prepared(vision, cx, images[k]);
+        const pic = if (srv.memo) |memo| try memoized(srv.io, srv.gpa, memo, vision, cx, images[k], tally, &fresh_bytes) else try prepared(vision, cx, images[k]);
         try placed.append(cx.a, .{ .at = @intCast(out.items.len), .tokens = pic.tokens, .bytes = pic.bytes, .source = pic.source, .digest = pic.digest });
         try out.appendNTimes(cx.a, vision.token, pic.tokens);
         // the limits refuse at the picture that crosses them, before any later one is decoded
@@ -221,24 +222,40 @@ fn prepared(vision: api.Vision, cx: *Cx, source: []const u8) errors.Refused!Pict
     return .{ .tokens = prep.tokens, .pixels = prep.pixels, .bytes = prep.payload, .digest = api.prompt_cache.imageDigest(prep.payload) };
 }
 
-/// By the memo: a new picture is prepared into a scratch freed here, a known one not at all; the span holds the source.
-fn memoized(io: std.Io, gpa: std.mem.Allocator, memo: *image_memo.Memo, vision: api.Vision, cx: *Cx, source: []const u8, tally: *image_memo.Tally) errors.Refused!Picture {
+/// Per-request cap on freshly prepared payloads retained across a memo miss (avoids double CPU prepare on normal
+/// fresh turns while keeping giant bursts bounded so the encoder prepares the tail lazily on its own thread).
+pub const max_fresh_payload_bytes: usize = 128 << 20;
+
+/// By the memo: a known picture is never prepared here (span carries `source` only); a new picture is prepared once
+/// and its payload kept in `cx.a` up to `max_fresh_payload_bytes` so the encoder skips a redundant second prepare.
+fn memoized(io: std.Io, gpa: std.mem.Allocator, memo: *image_memo.Memo, vision: api.Vision, cx: *Cx, source: []const u8, tally: *image_memo.Tally, fresh_bytes: *usize) errors.Refused!Picture {
     const k = image_memo.Memo.key(source);
-    const known = memo.get(io, k);
-    if (known != null) tally.hits += 1 else tally.misses += 1; // a refused picture is a miss
-    const e = known orelse fresh: {
-        var scratch: std.heap.ArenaAllocator = .init(gpa);
-        defer scratch.deinit();
+    if (memo.get(io, k)) |e| {
+        tally.hits += 1;
+        return .{ .tokens = e.tokens, .pixels = e.pixels, .bytes = &.{}, .source = source, .digest = e.digest };
+    }
+    tally.misses += 1; // a refused picture is a miss
+    if (fresh_bytes.* < max_fresh_payload_bytes) {
         var problem: []const u8 = "";
-        const prep = vision.prepare(vision.ctx, scratch.allocator(), source, &problem) catch |err| switch (err) {
+        const prep = vision.prepare(vision.ctx, cx.a, source, &problem) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.BadImage => return cx.refuse(try cx.a.dupe(u8, problem)), // the problem may live in the scratch
+            error.BadImage => return cx.refuse(problem),
         };
         const made: image_memo.Entry = .{ .tokens = prep.tokens, .pixels = prep.pixels, .digest = api.prompt_cache.imageDigest(prep.payload) };
         memo.put(io, k, made);
-        break :fresh made;
+        fresh_bytes.* += prep.payload.len;
+        return .{ .tokens = made.tokens, .pixels = made.pixels, .bytes = prep.payload, .source = source, .digest = made.digest };
+    }
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    var problem: []const u8 = "";
+    const prep = vision.prepare(vision.ctx, scratch.allocator(), source, &problem) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.BadImage => return cx.refuse(try cx.a.dupe(u8, problem)), // the problem may live in the scratch
     };
-    return .{ .tokens = e.tokens, .pixels = e.pixels, .bytes = &.{}, .source = source, .digest = e.digest };
+    const made: image_memo.Entry = .{ .tokens = prep.tokens, .pixels = prep.pixels, .digest = api.prompt_cache.imageDigest(prep.payload) };
+    memo.put(io, k, made);
+    return .{ .tokens = made.tokens, .pixels = made.pixels, .bytes = &.{}, .source = source, .digest = made.digest };
 }
 
 test {

@@ -240,6 +240,7 @@
    "kernels": [
     {"id": "vision.linear", "symbol": "tf_ds_vision_linear", "block": [256, 1, 1], "numerics": "vision_declared"},
     {"id": "vision.linear_wmma", "symbol": "tf_ds_vision_linear_wmma", "block": [256, 1, 1], "numerics": "vision_wmma_bf16_f32"},
+    {"id": "vision.linear_add_wmma", "symbol": "tf_ds_vision_linear_add_wmma", "block": [256, 1, 1], "numerics": "vision_wmma_bf16_f32"},
     {"id": "vision.rms_norm", "symbol": "tf_ds_vision_rms_norm", "block": [256, 1, 1], "numerics": "vision_declared"},
     {"id": "vision.attention", "symbol": "tf_ds_vision_attention", "block": [256, 1, 1], "numerics": "vision_declared"},
     {"id": "vision.attention_wmma", "symbol": "tf_ds_vision_attention_wmma", "block": [256, 1, 1], "numerics": "vision_wmma_bf16_f32"},

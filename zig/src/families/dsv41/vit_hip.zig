@@ -21,6 +21,7 @@ const theta: f64 = 10000.0;
 pub const Kernels = struct {
     linear: gpu.Function,
     linear_wmma: ?gpu.Function = null,
+    linear_add_wmma: ?gpu.Function = null,
     rms_norm: gpu.Function,
     attention: gpu.Function,
     attention_wmma: ?gpu.Function = null,
@@ -141,9 +142,11 @@ pub const Tower = struct {
     work: ?gpu.DeviceBuffer = null,
     work_n: usize = 0,
     work_l: usize = 0,
-    // the host's RoPE tables of the last picture, [n, 32] each
+    // the host's RoPE tables of the last picture, [n, 32] each (cached on device when grid dims repeat)
     cos: std.ArrayList(f32) = .empty,
     sin: std.ArrayList(f32) = .empty,
+    cos_h: usize = 0,
+    cos_w: usize = 0,
     gpa: std.mem.Allocator,
 
     /// The tower's weights (bf16, the checkpoint's own: every name, dtype and shape checked) on the device.
@@ -251,6 +254,8 @@ pub const Tower = struct {
         tw.work = try gpu.DeviceBuffer.alloc(tw.d, need);
         tw.work_n = n;
         tw.work_l = l;
+        tw.cos_h = 0;
+        tw.cos_w = 0;
         try tw.cos.ensureTotalCapacity(tw.gpa, n * 32);
         try tw.sin.ensureTotalCapacity(tw.gpa, n * 32);
     }
@@ -270,10 +275,19 @@ pub const Tower = struct {
         const s = tw.stream;
         // the previous picture's work is done before its inputs are overwritten (blocking copies on the null stream)
         try s.synchronize();
-        try ropeTables(g, &tw.cos, &tw.sin);
+        const same_rope = tw.cos_h == g.n_vit_h and tw.cos_w == g.n_vit_w and tw.cos.items.len == n * (head_dim / 2);
+        if (!same_rope) {
+            tw.cos_h = 0;
+            tw.cos_w = 0;
+            try ropeTables(g, &tw.cos, &tw.sin);
+        }
         try gpu.copyH2D(tw.d, w.patches, std.mem.sliceAsBytes(patches));
-        try gpu.copyH2D(tw.d, w.cos, std.mem.sliceAsBytes(tw.cos.items));
-        try gpu.copyH2D(tw.d, w.sin, std.mem.sliceAsBytes(tw.sin.items));
+        if (!same_rope) {
+            try gpu.copyH2D(tw.d, w.cos, std.mem.sliceAsBytes(tw.cos.items));
+            try gpu.copyH2D(tw.d, w.sin, std.mem.sliceAsBytes(tw.sin.items));
+            tw.cos_h = g.n_vit_h;
+            tw.cos_w = g.n_vit_w;
+        }
         try Probe.call(probe, "cos", 0, w.cos, n * 32 * 4);
         try Probe.call(probe, "sin", 0, w.sin, n * 32 * 4);
         try linear(tw.k, s, w.patches, tw.patch_w, tw.patch_b, w.x, n, dim, patch_in);
@@ -300,13 +314,11 @@ pub const Tower = struct {
         try linear(k, s, w.h, b.wqkv, b.bqkv, w.qkv, n, 3 * dim, dim);
         try rope(k, s, w.qkv, w.cos, w.sin, n);
         try attention(k, s, w.qkv, w.attn, n);
-        try linear(k, s, w.attn, b.wo, b.bo, w.tmp, n, dim, dim);
-        try add(k, s, w.x, w.tmp, n * dim);
+        try linearAdd(k, s, w.attn, b.wo, b.bo, w.x, w.tmp, n, dim, dim);
         try rmsNorm(k, s, w.x, b.norm2, w.h, n);
         try linear(k, s, w.h, b.w1, 0, w.gu, n, 2 * inter, dim);
         try siluMul(k, s, w.gu, w.mid, n);
-        try linear(k, s, w.mid, b.w2, 0, w.tmp, n, dim, inter);
-        try add(k, s, w.x, w.tmp, n * dim);
+        try linearAdd(k, s, w.mid, b.w2, 0, w.x, w.tmp, n, dim, inter);
     }
 
     /// The span's rows bf16 [span tokens, 5120] into `out`: the delimiters around encode's `rows` (`scratch` unused).
@@ -332,6 +344,25 @@ pub fn linear(k: *const Kernels, s: gpu.Stream, x: u64, w: u64, bias: u64, y: u6
         return;
     };
     try gpu.launch.launch(k.linear, .{ .grid = .{ .x = @intCast((o + 127) / 128), .y = @intCast((m + 127) / 128) }, .block = .{ .x = 256 } }, s, &a);
+}
+
+/// y [m, o] bf16 += bf16(x [m, kk] . w [o, kk]^T (+ bias)), fused when linear_add_wmma is bound.
+pub fn linearAdd(k: *const Kernels, s: gpu.Stream, x: u64, w: u64, bias: u64, y: u64, tmp: u64, m: usize, o: usize, kk: usize) !void {
+    if (k.linear_add_wmma) |wmma| if (kk > 0 and (kk & 31) == 0) {
+        var a: gpu.Args = .{};
+        a.add(x);
+        a.add(w);
+        a.add(bias);
+        a.add(y);
+        a.add(@as(i32, @intCast(m)));
+        a.add(@as(i32, @intCast(o)));
+        a.add(@as(i32, @intCast(kk)));
+        const tiles: u32 = @intCast(((m + 127) / 128) * ((o + 127) / 128));
+        if (tiles > 0) try gpu.launch.launch(wmma, .{ .grid = .{ .x = tiles }, .block = .{ .x = 256 } }, s, &a);
+        return;
+    };
+    try linear(k, s, x, w, bias, tmp, m, o, kk);
+    try add(k, s, y, tmp, m * o);
 }
 
 /// out [rows, 1024] = RMSNorm(x) * w (eps 1e-6), one wave a row.
