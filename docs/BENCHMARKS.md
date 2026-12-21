@@ -53,24 +53,49 @@ Measured on **Phase 9D (`kit 615eadfdd3ce`)**, production 524K config (same prom
 
 ---
 
-## 3. Standardized Context Scaling (`0K`–`128K`, Real-Code Corpus, Pure AR vs. DSpark MTP)
+## 3. Standardized Context Scaling (`0K`–`153K`, Real-Code Corpus, Pure AR vs. DSpark MTP — `1032ff889`)
 
-Measured with `temperature=0`, non-repeating real Zig/HIP source files, unique nonce per prompt (`cached_tokens = 0`), `B=1`, pure Autoregressive (`draft=false`) and native lossless **DSpark MTP** (`draft=true`) on **Phase 9D (`752925e20`, `kit 615eadfdd3ce`, 80G RDMA + `amd_iommu=off`, 120W Balanced)**:
+Measured with `temperature=0`, non-repeating real Zig/HIP source files, unique nonce per prompt (`cached_tokens = 0`), `B=1`, pure Autoregressive (`"draft": false`) and native lossless **DSpark MTP** (`"draft": true`) on **Latest `deploy 1032ff889f51` (`kit f59149a5f2f1`, Wave 1+2 + H2D hoisting + Vision WMMA v2, 80G RDMA + `amd_iommu=off`, 120W Balanced, `wide --unbound`, `THINKING=0`)**:
 
-| Context Depth (`N`) | Cold Prefill `pp` (`tok/s`) | Cold `TTFT` | Pure AR `tg128` (`draft=off`) | `TPOT` (AR) | Native DSpark MTP `tg128` (`draft=on`) | Notes |
+| Context Depth (`N`) | Cold Prefill `pp` (`tok/s`) | Cold `TTFT` | Pure AR `tg128` (`draft=off`) | `TPOT` (AR) | Native DSpark MTP `tg128` (`draft=on`) | Notes (`AR==MTP` 0-bit SHA) |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| **`0K`** *(29t)* | — | **`0.144 s`** | **`34.84 – 35.15 tok/s`** | **`28.4 – 28.7 ms`** | **`59.36 – 85.96 tok/s`** | `59.4` (`57%` acc, `tg128`) · `86.0` (`87%` acc, `code_400`, `AR==MTP` 0-bit) |
-| **`512`** *(483t)* | **`821.4 tok/s`** | **`0.59 s`** | **`34.58 tok/s`** | **`28.9 ms`** | — | Cold Engram lookup startup (`+20.2%` vs Phase 8) |
-| **`2K`** *(2,035t)* | **`1,561.7 tok/s`** | **`1.30 s`** | **`33.80 tok/s`** | **`29.6 ms`** | — | Real code (`1,812 tok/s` @ 120W / `1,901 tok/s` @ 140W on `prefill_2k`) |
-| **`8K`** *(8,175t)* | **`1,718.2 tok/s`** | **`4.76 s`** | **`34.24 tok/s`** | **`29.2 ms`** | **`59.77 tok/s`** (`67.2%` acc) | Warm-prefix follow-up TTFT: **`1.34 s`** (`6.1k tok/s` eff.) |
-| **`16K`** *(16,362t)* | **`1,779.2 tok/s`** | **`9.20 s`** | **`34.19 tok/s`** | **`29.3 ms`** | **`57.21 tok/s`** (`66.7%` acc) | Warm-prefix follow-up TTFT: **`1.31 s`** (`12.6k tok/s` eff.) |
-| **`32K`** *(32,752t)* | **`1,775.7 tok/s`** | **`18.46 s`** | **`33.96 tok/s`** | **`29.5 ms`** | **`56.37 tok/s`** (`66.9%` acc) | Warm-prefix follow-up TTFT `1.37 s` |
-| **`64K`** *(65,499t)* | **`1,763.7 tok/s`** | **`37.17 s`** | **`33.49 tok/s`** | **`29.9 ms`** | **`52.95 tok/s`** (`60.3%` acc) | Warm-prefix follow-up TTFT **`1.41 s`** (`47.7k tok/s` eff.) |
-| **`128K`** *(131,060t)* | **`1,714.7 tok/s`** | **`76.49 s`** | **`33.53 tok/s`** | **`29.8 ms`** | **`58.00 tok/s`** (`67.4%` acc) | Sub-30 ms AR decode; warm TTFT **`1.51 s`** (`90.1k tok/s` eff.) |
+| **`0K`** *(44–70t)* | — | **`0.192 s`** | **`35.33 – 35.37 tok/s`** | **`28.3 ms`** | **`90.44` (`128t`) / `85.30` (`400t`) / `50.63` (KR)** | `89.6%` (`128t` code, `5.33 tok/rnd`, `sha_eq=True`) · `57.5%` (KR `200t`) |
+| **`2K`** *(2,367–2,644t)* | **`1,490 – 1,539 tok/s`** | **`1.59 – 1.72 s`** | **`34.19 – 34.34 tok/s`** | **`29.1 ms`** | **`51.02 tok/s`** (`54.8%` acc) | Repeating `prefill_2k` (`2,033t`): **`1,879.6 tok/s`** (`1.082 s` @ 120W); `sha_eq=True` |
+| **`8K`** *(9,466t)* | **`1,784.8 tok/s`** | **`5.30 s`** | **`32.73 tok/s`** | **`30.6 ms`** | **`57.14 tok/s`** (`63.6%` acc) | Warm-prefix TTFT: **`0.93 s`** (`8,192t` cached); `sha_eq=True` |
+| **`16K`** *(18,945t)* | **`1,813.7 tok/s`** | **`10.45 s`** | **`34.16 tok/s`** | **`29.3 ms`** | **`58.21 tok/s`** (`62.9%` acc) | Warm-prefix TTFT: **`0.64 s`** (`18,432t` cached); `sha_eq=True` |
+| **`32K`** *(36,991t)* | **`1,798.0 tok/s`** | **`20.57 s`** | **`34.08 tok/s`** | **`29.3 ms`** | **`64.07 tok/s`** (`75.4%` acc) | Warm-prefix TTFT: **`1.52 s`** (`34,816t` cached); `sha_eq=True` |
+| **`64K`** *(75,237t)* | **`1,795.0 tok/s`** | **`41.92 s`** | **`33.97 tok/s`** | **`29.4 ms`** | **`57.61 tok/s`** (`69.0%` acc) | Only `-3.9%` AR vs `0K`; `70K` rep Engram-hit ceiling: **`2,127.7 tok/s`** (`32.91 s`); `sha_eq=True` |
+| **`128K+`** *(152,684t)* | **`1,753.3 tok/s`** | **`87.08 s`** | **`34.09 tok/s`** | **`29.3 ms`** | **`57.70 tok/s`** (`71.0%` acc) | Only **`-3.6%` AR vs `0K`** (sub-30 ms at 153K!); warm TTFT **`0.99 s`** (`151.6K` cached); `sha_eq=True` |
+
+- **4-Stream Heterogeneous Parallel (`4×200t`, `1032ff889`, 120W)**: `800` tokens in `9.25 s` → **`123.31 sum tok/s` / `86.48 agg tok/s`**.
+- **0-bit Parity**: `AR == MTP` `token_sha` matched **`7/7` (`100%`)** across `0K` through `153K`.
 
 ---
 
-## 4. Interconnect Options & Physical Topology
+## 4. Vision Tower Acceleration (`gfx1151` BF16 WMMA v2 + CPU Pipeline — `1032ff889`)
+
+Native RDNA3.5 BF16 WMMA (`v_wmma_f32_16x16x16_bf16`) kernels (`tf_ds_vision_linear_wmma` 2-stage ping-pong XOR-swizzled LDS, fused `tf_ds_vision_linear_add_wmma`, `tf_ds_vision_attention_wmma` `QT=128` at `189 VGPRs / 0 spills / 8 waves/SIMD` + packed `ds_store_b32`) + RoPE grid caching + zero double-prepare on `IMAGE_MEMO` miss + 1-pic CPU↔GPU lookahead + `IMAGE_ROWS_CACHE_MIB=512` (**0 MiB extra GPU memory**):
+
+### Real-Weights 32-Layer ViT + Aligner (`tf-dsv41-vision-check --bench`)
+
+| Resolution (Patches / Tokens) | Scalar Ref | WMMA v1 (`8b7499724`) | **WMMA v2 (`1032ff889`)** | Speedup vs Scalar | Accuracy / Determinism |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `small-644×462` *(1,518p / 189t)* | `273.0 ms` | `69.8 ms` | **`71.4 ms`** | **`3.82×`** | `cos=0.999844`, `det=true`, `bad=0` |
+| `hd-1280×720` *(4,784p / 578t)* | `1,211.6 ms` | `311.5 ms` | **`292.4 ms`** | **`4.14×`** | `cos=0.999780`, `det=true`, `bad=0` |
+| **`fhd-1680×1050`** *(8,280p / 962t)* | `2,876.5 ms` | `708.0 ms` | **`660.0 ms`** | **`4.36×`** | **`cos=0.999703`**, `det=true`, `bad=0` |
+| **`square-1302×1302`** *(8,649p / 994t)* | `3,118.0 ms` | `762.6 ms` | **`712.7 ms`** | **`4.37×`** | **`cos=0.999688`**, `det=true`, `bad=0` |
+
+### Live 2-Node Cluster E2E (`wide --unbound`, `1680×1050` PNG, `THINKING=0`)
+
+| Workload | WMMA v1 (`8b7499724`) | **WMMA v2 + Pipeline (`1032ff889`)** | `rank0.log` ViT Encoder Time |
+| --- | ---: | ---: | --- |
+| 1× `1680×1050` visual accuracy (3-color flag) | `1.73 s` | **`1.74 s`** | `663 ms` (exact 3-color identification) |
+| **Cold 10× `1680×1050` burst** (`9,646` prompt tok) | `12.82 s` (`1.28 s/img`) | **`12.06 s` (`1.21 s/img`)** | `6,576 ms` (`657.6 ms/img`, 0 double-prepare + RoPE cache) |
+| **Repeat 10× `1680×1050` on KV miss** (`/compact` / new prefix) | `~12.8 s` | **`5.18 s` (`0.52 s/img`)** | **`22 ms`** (`image_memo hits=10`, `encoder cached=10` — **299× ViT skip**) |
+
+---
+
+## 5. Interconnect Options & Physical Topology
 
 All three configurations run from the single `main` branch (zero code fork, identical binary/kernels, auto-detected by [`llm.sh`](../tools/dsv41-hip/llm.sh)):
 
