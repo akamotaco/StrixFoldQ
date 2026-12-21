@@ -407,7 +407,7 @@ cmd_status() {
             ec_s = (r0 == r1) ? (r0 "MiB") : (r0 "/" r1 "MiB")
             px_m = (imgpx != "" && imgpx != "0") ? int(imgpx / 1048576) : 128
             printf "  프로필: CONTEXT=%s | POOL=%s | PARALLEL=%s | THINKING=%s | IMG=%sT/%dMP(memo=%s) | CACHE=%sG | CUT_IN=%s | BODY=%sM | ENGRAM=%s\n",
-              (ctx?ctx:"?"), (pool?pool:"?"), (par?par:"?"), (think?think:"1"), (img?img:"4096"), px_m, (imemo?imemo:"0"), (cache?cache:"0.5"), ci, (bmib?bmib:"32"), ec_s
+              (ctx?ctx:"?"), (pool?pool:"?"), (par?par:"?"), (think!=""?think:"0"), (img?img:"4096"), px_m, (imemo?imemo:"0"), (cache?cache:"0.5"), ci, (bmib?bmib:"32"), ec_s
           }' "$active_conf"
       fi
     else
