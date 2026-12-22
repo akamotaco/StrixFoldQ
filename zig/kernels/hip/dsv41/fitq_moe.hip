@@ -143,22 +143,33 @@ __device__ __forceinline__ void AccumulateRowDirectT3(
     auto dot_one = [&](const ABCWordsT3& wv, uint32_t tj_uni) {
         uint32_t q[4];
         DecodeTileT3ABC(wv, r, q);
-        tf_ds_u32x4_t av[MConst];
+        constexpr int kChunk = (MConst <= 4) ? MConst : ((MConst <= 6) ? 2 : 1);
 #pragma unroll
-        for (int i = 0; i < MConst; ++i) {
-            const uint64_t row_id = ContiguousRows
-                ? static_cast<uint64_t>(start_pos + static_cast<uint32_t>(i))
-                : static_cast<uint64_t>(r_tok[i]);
-            av[i] = act_v4[row_id * nt_k + tj_uni];
+        for (int b = 0; b < MConst; b += kChunk) {
+            tf_ds_u32x4_t av[kChunk];
+#pragma unroll
+            for (int j = 0; j < kChunk; ++j) {
+                if (b + j < MConst) {
+                    const uint32_t row_off = ContiguousRows
+                        ? ((start_pos + static_cast<uint32_t>(b + j)) * nt_k)
+                        : static_cast<uint32_t>(r_tok[b + j]);
+                    av[j] = act_v4[row_off + tj_uni];
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < kChunk; ++j)
+                if (b + j < MConst) acc[b + j] = tf_ds_sdot4(q[0], av[j].x, acc[b + j]);
+#pragma unroll
+            for (int j = 0; j < kChunk; ++j)
+                if (b + j < MConst) acc[b + j] = tf_ds_sdot4(q[1], av[j].y, acc[b + j]);
+#pragma unroll
+            for (int j = 0; j < kChunk; ++j)
+                if (b + j < MConst) acc[b + j] = tf_ds_sdot4(q[2], av[j].z, acc[b + j]);
+#pragma unroll
+            for (int j = 0; j < kChunk; ++j)
+                if (b + j < MConst) acc[b + j] = tf_ds_sdot4(q[3], av[j].w, acc[b + j]);
+            if constexpr (MConst > 4) __builtin_amdgcn_sched_barrier(0);
         }
-#pragma unroll
-        for (int i = 0; i < MConst; ++i) acc[i] = tf_ds_sdot4(q[0], av[i].x, acc[i]);
-#pragma unroll
-        for (int i = 0; i < MConst; ++i) acc[i] = tf_ds_sdot4(q[1], av[i].y, acc[i]);
-#pragma unroll
-        for (int i = 0; i < MConst; ++i) acc[i] = tf_ds_sdot4(q[2], av[i].z, acc[i]);
-#pragma unroll
-        for (int i = 0; i < MConst; ++i) acc[i] = tf_ds_sdot4(q[3], av[i].w, acc[i]);
     };
 
     uint32_t si = s_start_uni;
@@ -895,7 +906,7 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_gateup_dec_ks4_t3(t
 
     if (tid < m) {
         const int32_t tok = tf_ds_gconst<int32_t>(a.rows_token)[start + static_cast<uint32_t>(tid)];
-        s_tok[tid] = tok;
+        s_tok[tid] = static_cast<int32_t>(static_cast<uint32_t>(tok) * nt_k);
         s_sc[tid] = tf_ds_gconst<float>(a.act_scale)[tok] * a.unit_gu;
         s_ct[tid] = a.c_shift * static_cast<float>(tf_ds_gconst<int32_t>(a.act_sum)[tok]);
     }

@@ -821,12 +821,9 @@ static __device__ __forceinline__ void FqlDecDot4Loop(
     tf_ds_cgptr_t<uint32_t> row_tiles, tf_ds_cgptr_t<tf_ds_u32x4_t> act_v4,
     uint32_t nt_k, uint32_t ks_uni, uint32_t tj_start,
     int r_in_tile, int half_base, int r0, int rr, int32_t acc[16]) {
-    uint64_t r_off[MConst];
 #pragma unroll
-    for (int i = 0; i < MConst; ++i) {
-        acc[i] = 0;
-        r_off[i] = static_cast<uint64_t>(r0 + (i < rr ? i : 0)) * nt_k;
-    }
+    for (int i = 0; i < MConst; ++i) acc[i] = 0;
+    tf_ds_cgptr_t<tf_ds_u32x4_t> act_r0 = act_v4 + static_cast<uint64_t>(r0) * nt_k;
     const uint32_t n_steps = (nt_k + 3u - ks_uni) >> 2;
     const uint32_t n_even = n_steps & ~1u;
 
@@ -838,17 +835,35 @@ static __device__ __forceinline__ void FqlDecDot4Loop(
     auto dot_one = [&](uint32_t w0, uint32_t w1, uint32_t tj_uni) {
         uint32_t q[4];
         FqlDecodeTileT4(w0, w1, r_in_tile, half_base, q);
-        tf_ds_u32x4_t av[MConst];
+        tf_ds_cgptr_t<tf_ds_u32x4_t> act_0 = act_r0 + tj_uni;
+        tf_ds_cgptr_t<tf_ds_u32x4_t> act_b = act_0;
+        constexpr int kChunk = (MConst <= 8) ? ((MConst <= 4) ? MConst : 4) : 2;
+        constexpr int kKnown = (MConst == 16) ? 9 : ((MConst == 8) ? 5 : ((MConst == 4) ? 2 : 1));
 #pragma unroll
-        for (int i = 0; i < MConst; ++i) av[i] = act_v4[r_off[i] + tj_uni];
+        for (int b = 0; b < MConst; b += kChunk) {
+            tf_ds_u32x4_t av[kChunk];
 #pragma unroll
-        for (int i = 0; i < MConst; ++i) acc[i] = tf_ds_sdot4(q[0], av[i].x, acc[i]);
+            for (int j = 0; j < kChunk; ++j) {
+                const int i = b + j;
+                if (i < kKnown) {
+                    av[j] = act_b[static_cast<uint32_t>(j) * nt_k];
+                } else {
+                    av[j] = (i < rr) ? act_b[static_cast<uint32_t>(j) * nt_k] : act_0[0];
+                }
+            }
 #pragma unroll
-        for (int i = 0; i < MConst; ++i) acc[i] = tf_ds_sdot4(q[1], av[i].y, acc[i]);
+            for (int j = 0; j < kChunk; ++j) acc[b + j] = tf_ds_sdot4(q[0], av[j].x, acc[b + j]);
 #pragma unroll
-        for (int i = 0; i < MConst; ++i) acc[i] = tf_ds_sdot4(q[2], av[i].z, acc[i]);
+            for (int j = 0; j < kChunk; ++j) acc[b + j] = tf_ds_sdot4(q[1], av[j].y, acc[b + j]);
 #pragma unroll
-        for (int i = 0; i < MConst; ++i) acc[i] = tf_ds_sdot4(q[3], av[i].w, acc[i]);
+            for (int j = 0; j < kChunk; ++j) acc[b + j] = tf_ds_sdot4(q[2], av[j].z, acc[b + j]);
+#pragma unroll
+            for (int j = 0; j < kChunk; ++j) acc[b + j] = tf_ds_sdot4(q[3], av[j].w, acc[b + j]);
+            if constexpr (MConst > 4) {
+                __builtin_amdgcn_sched_barrier(0);
+                if (b + kChunk < MConst) act_b += static_cast<uint32_t>(kChunk) * nt_k;
+            }
+        }
     };
 
     if (n_even >= 2u) {
@@ -974,7 +989,7 @@ static __device__ __forceinline__ void tf_ds_fitq_lin_dec_t4_body(
     }
 }
 
-extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_lin_dec_t4_f32(
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16))) tf_ds_fitq_lin_dec_t4_f32(
     const uint32_t* streams, const __half* s_row, const uint32_t* out_signs,
     const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,
     float* y, int32_t n, int32_t k, int32_t rows, int64_t ldy,
@@ -983,7 +998,7 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_lin_dec_t4_f32(
                                       y, n, k, rows, ldy, unit, c_shift, accumulate, blockIdx.x, 0u);
 }
 
-extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_lin_dec_t4_bf16(
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16))) tf_ds_fitq_lin_dec_t4_bf16(
     const uint32_t* streams, const __half* s_row, const uint32_t* out_signs,
     const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,
     __hip_bfloat16* y, int32_t n, int32_t k, int32_t rows, int64_t ldy,
@@ -993,7 +1008,7 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_lin_dec_t4_bf16(
 }
 
 /* Phase 9B (D2.2): Fused wq_b decode t4 -> BF16 + forward RoPE on last rd dims of each 512-dim head (-40 launches/rnd). */
-extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_lin_dec_t4_bf16_rope(
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16))) tf_ds_fitq_lin_dec_t4_bf16_rope(
     const uint32_t* streams, const __half* s_row, const uint32_t* out_signs,
     const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,
     __hip_bfloat16* y, const float* cos_t, const float* sin_t, const int64_t* pos,
@@ -1007,7 +1022,7 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_lin_dec_t4_bf16_rop
 /* ============================================================================
  * 6. Fused 4-group wo_a decode t4 -> BF16 (Grid: (n_group / 128, groups, 1), Block: 512)
  * ============================================================================ */
-extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_woa_dec_t4_bf16(
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16))) tf_ds_fitq_woa_dec_t4_bf16(
     const uint32_t* st0, const uint32_t* st1, const uint32_t* st2, const uint32_t* st3,
     const __half* sr0, const __half* sr1, const __half* sr2, const __half* sr3,
     const uint32_t* os0, const uint32_t* os1, const uint32_t* os2, const uint32_t* os3,
