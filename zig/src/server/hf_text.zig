@@ -146,7 +146,9 @@ pub const HfText = struct {
 
     /// The tokens ``add_special_tokens`` adds: TemplateProcessing's single template, or Bert and Roberta's cls and sep.
     fn readPostProcessor(t: *HfText, io: std.Io, a: Allocator, dir: []const u8) !void {
-        const doc = readJson(io, a, dir, "tokenizer.json");
+        var scratch = std.heap.ArenaAllocator.init(t.gpa);
+        defer scratch.deinit();
+        const doc = readJson(io, scratch.allocator(), dir, "tokenizer.json");
         if (doc != .object) return;
         const pp = doc.object.get("post_processor") orelse return;
         var prefix: std.ArrayList(u32) = .empty;

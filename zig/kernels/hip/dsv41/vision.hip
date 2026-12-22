@@ -139,10 +139,28 @@ static __device__ __forceinline__ float tf_ds_v_wave_sum(float v) {
 
 // RMSNorm: out = bf16(w * (x * (1 / sqrt(ss / D + eps)))), one wave a row, its lanes summed by the xor butterfly
 extern "C" __global__ void __launch_bounds__(TF_DS_VISION_THREADS)
-tf_ds_vision_rms_norm(const uint16_t* x, const uint16_t* w, uint16_t* out, int32_t rows, int32_t D, float eps) {
+tf_ds_vision_rms_norm(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, uint16_t* __restrict__ out, int32_t rows, int32_t D, float eps) {
     const int row = (int)(blockIdx.x * (TF_DS_VISION_THREADS / 32u) + threadIdx.x / 32u), lane = (int)(threadIdx.x % 32u);
     if (row >= rows) return;
     const uint16_t* xr = x + (int64_t)row * D;
+    uint16_t* dst = out + (int64_t)row * D;
+    if (D == 1024) {
+        float xv[32];
+        float part = 0.0f;
+#pragma unroll
+        for (int u = 0; u < 32; ++u) {
+            const float v = tf_ds_v_bf16_float(xr[lane + u * 32]);
+            xv[u] = v;
+            part = __builtin_fmaf(v, v, part);
+        }
+        const float r = 1.0f / tf_ds_v_sqrt(tf_ds_v_wave_sum(part) / 1024.0f + eps);
+#pragma unroll
+        for (int u = 0; u < 32; ++u) {
+            const int k = lane + u * 32;
+            dst[k] = tf_ds_v_bf16_round(tf_ds_v_bf16_float(w[k]) * (xv[u] * r));
+        }
+        return;
+    }
     float part = 0.0f;
     for (int k = lane; k < D; k += 32) {
         const float v = tf_ds_v_bf16_float(xr[k]);
@@ -150,7 +168,7 @@ tf_ds_vision_rms_norm(const uint16_t* x, const uint16_t* w, uint16_t* out, int32
     }
     const float r = 1.0f / tf_ds_v_sqrt(tf_ds_v_wave_sum(part) / (float)D + eps);
     for (int k = lane; k < D; k += 32)
-        out[(int64_t)row * D + k] = tf_ds_v_bf16_round(tf_ds_v_bf16_float(w[k]) * (tf_ds_v_bf16_float(xr[k]) * r));
+        dst[k] = tf_ds_v_bf16_round(tf_ds_v_bf16_float(w[k]) * (tf_ds_v_bf16_float(xr[k]) * r));
 }
 
 // attention of qkv [N, 3D] (16 heads of 64): a block per (64 rows, head), thread 16 tr + tc on rows 4 tr .. 4 tr + 3
@@ -275,72 +293,233 @@ tf_ds_vision_attention(const uint16_t* qkv, uint16_t* attn, int32_t N, int32_t D
     }
 }
 
-// rotary on q and k in place (rotate-half within each head): one thread per (row, q|k, head, pair)
+static __device__ __forceinline__ uint32_t tf_ds_v_pack2_bf16(uint16_t lo, uint16_t hi) {
+    return (uint32_t)lo | ((uint32_t)hi << 16u);
+}
+
+// rotary on q and k in place (rotate-half within each head): grid-stride, vectorized 4 pairs/thread when aligned
 extern "C" __global__ void __launch_bounds__(TF_DS_VISION_THREADS)
-tf_ds_vision_rope(uint16_t* qkv, const float* cosv, const float* sinv, int32_t N, int32_t D, int32_t heads, int32_t hd) {
+tf_ds_vision_rope(uint16_t* __restrict__ qkv, const float* __restrict__ cosv, const float* __restrict__ sinv,
+                  int32_t N, int32_t D, int32_t heads, int32_t hd) {
     const int half = hd / 2;
-    const int64_t idx = (int64_t)blockIdx.x * TF_DS_VISION_THREADS + threadIdx.x;
+    const int64_t tid = (int64_t)blockIdx.x * TF_DS_VISION_THREADS + threadIdx.x;
+    const int64_t stride = (int64_t)gridDim.x * TF_DS_VISION_THREADS;
+    if ((half & 3) == 0 && (D & 3) == 0 && ((((uintptr_t)qkv | (uintptr_t)cosv | (uintptr_t)sinv) & 7u) == 0u)) {
+        const int half4 = half >> 2;
+        const int64_t total4 = (int64_t)N * 2 * heads * half4;
+        for (int64_t idx = tid; idx < total4; idx += stride) {
+            const int j4 = (int)(idx % half4);
+            const int64_t t1 = idx / half4;
+            const int hh = (int)(t1 % heads);
+            const int64_t t2 = t1 / heads;
+            const int part = (int)(t2 & 1);
+            const int n = (int)(t2 >> 1);
+            const int j = j4 << 2;
+            uint16_t* v = qkv + (int64_t)n * 3 * D + (int64_t)part * D + (int64_t)hh * hd;
+            float x1[4], x2[4];
+            tf_ds_v_unpack(*reinterpret_cast<const uint2*>(v + j), x1);
+            tf_ds_v_unpack(*reinterpret_cast<const uint2*>(v + j + half), x2);
+            const float* cp = cosv + (int64_t)n * half + j;
+            const float* sp = sinv + (int64_t)n * half + j;
+            const float c[4] = {cp[0], cp[1], cp[2], cp[3]};
+            const float s[4] = {sp[0], sp[1], sp[2], sp[3]};
+            uint16_t o1[4], o2[4];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const float a = x1[u] * c[u], b = x2[u] * s[u], d = x2[u] * c[u], e = x1[u] * s[u];
+                o1[u] = tf_ds_v_bf16_round(a - b);
+                o2[u] = tf_ds_v_bf16_round(d + e);
+            }
+            *reinterpret_cast<uint2*>(v + j) = make_uint2(tf_ds_v_pack2_bf16(o1[0], o1[1]), tf_ds_v_pack2_bf16(o1[2], o1[3]));
+            *reinterpret_cast<uint2*>(v + j + half) = make_uint2(tf_ds_v_pack2_bf16(o2[0], o2[1]), tf_ds_v_pack2_bf16(o2[2], o2[3]));
+        }
+        return;
+    }
     const int64_t total = (int64_t)N * 2 * heads * half;
-    if (idx >= total) return;
-    const int j = (int)(idx % half), hh = (int)((idx / half) % heads), part = (int)((idx / half / heads) % 2);
-    const int n = (int)(idx / half / heads / 2);
-    uint16_t* v = qkv + (int64_t)n * 3 * D + (int64_t)part * D + (int64_t)hh * hd;
-    const float x1 = tf_ds_v_bf16_float(v[j]), x2 = tf_ds_v_bf16_float(v[j + half]);
-    const float c = cosv[(int64_t)n * half + j], s = sinv[(int64_t)n * half + j];
-    const float a = x1 * c, b = x2 * s, d = x2 * c, e = x1 * s;
-    v[j] = tf_ds_v_bf16_round(a - b);
-    v[j + half] = tf_ds_v_bf16_round(d + e);
+    for (int64_t idx = tid; idx < total; idx += stride) {
+        const int j = (int)(idx % half), hh = (int)((idx / half) % heads), part = (int)((idx / half / heads) % 2);
+        const int n = (int)(idx / half / heads / 2);
+        uint16_t* v = qkv + (int64_t)n * 3 * D + (int64_t)part * D + (int64_t)hh * hd;
+        const float x1 = tf_ds_v_bf16_float(v[j]), x2 = tf_ds_v_bf16_float(v[j + half]);
+        const float c = cosv[(int64_t)n * half + j], s = sinv[(int64_t)n * half + j];
+        const float a = x1 * c, b = x2 * s, d = x2 * c, e = x1 * s;
+        v[j] = tf_ds_v_bf16_round(a - b);
+        v[j + half] = tf_ds_v_bf16_round(d + e);
+    }
 }
 
 // x = bf16(x + y)
-extern "C" __global__ void __launch_bounds__(TF_DS_VISION_THREADS) tf_ds_vision_add(uint16_t* x, const uint16_t* y, int64_t n) {
-    const int64_t i = (int64_t)blockIdx.x * TF_DS_VISION_THREADS + threadIdx.x;
-    if (i < n) x[i] = tf_ds_v_bf16_round(tf_ds_v_bf16_float(x[i]) + tf_ds_v_bf16_float(y[i]));
+extern "C" __global__ void __launch_bounds__(TF_DS_VISION_THREADS)
+tf_ds_vision_add(uint16_t* __restrict__ x, const uint16_t* __restrict__ y, int64_t n) {
+    const int64_t tid = (int64_t)blockIdx.x * TF_DS_VISION_THREADS + threadIdx.x;
+    const int64_t stride = (int64_t)gridDim.x * TF_DS_VISION_THREADS;
+    if ((((uintptr_t)x | (uintptr_t)y) & 15u) == 0u) {
+        const int64_t n8 = n >> 3;
+        uint4* x4 = reinterpret_cast<uint4*>(x);
+        const uint4* y4 = reinterpret_cast<const uint4*>(y);
+        for (int64_t i = tid; i < n8; i += stride) {
+            const uint4 vx = x4[i], vy = y4[i];
+            const uint32_t ax[4] = {vx.x, vx.y, vx.z, vx.w};
+            const uint32_t ay[4] = {vy.x, vy.y, vy.z, vy.w};
+            uint32_t out[4];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const uint16_t lo = tf_ds_v_bf16_round(tf_ds_v_bf16_float((uint16_t)(ax[u] & 0xFFFFu)) + tf_ds_v_bf16_float((uint16_t)(ay[u] & 0xFFFFu)));
+                const uint16_t hi = tf_ds_v_bf16_round(tf_ds_v_bf16_float((uint16_t)(ax[u] >> 16u)) + tf_ds_v_bf16_float((uint16_t)(ay[u] >> 16u)));
+                out[u] = tf_ds_v_pack2_bf16(lo, hi);
+            }
+            x4[i] = make_uint4(out[0], out[1], out[2], out[3]);
+        }
+        for (int64_t i = (n8 << 3) + tid; i < n; i += stride)
+            x[i] = tf_ds_v_bf16_round(tf_ds_v_bf16_float(x[i]) + tf_ds_v_bf16_float(y[i]));
+        return;
+    }
+    for (int64_t i = tid; i < n; i += stride)
+        x[i] = tf_ds_v_bf16_round(tf_ds_v_bf16_float(x[i]) + tf_ds_v_bf16_float(y[i]));
 }
 
 // mid [N, I] = silu(gate) * up of gu [N, 2I] (gate first)
-extern "C" __global__ void __launch_bounds__(TF_DS_VISION_THREADS) tf_ds_vision_silu_mul(const uint16_t* gu, uint16_t* mid, int32_t N, int32_t I) {
-    const int64_t i = (int64_t)blockIdx.x * TF_DS_VISION_THREADS + threadIdx.x;
-    if (i >= (int64_t)N * I) return;
-    const int64_t n = i / I, k = i % I;
-    mid[i] = tf_ds_v_silu_mul(gu[n * 2 * I + k], gu[n * 2 * I + I + k]);
+extern "C" __global__ void __launch_bounds__(TF_DS_VISION_THREADS)
+tf_ds_vision_silu_mul(const uint16_t* __restrict__ gu, uint16_t* __restrict__ mid, int32_t N, int32_t I) {
+    const int64_t tid = (int64_t)blockIdx.x * TF_DS_VISION_THREADS + threadIdx.x;
+    const int64_t stride = (int64_t)gridDim.x * TF_DS_VISION_THREADS;
+    if ((I & 7) == 0 && ((((uintptr_t)gu | (uintptr_t)mid) & 15u) == 0u)) {
+        const int64_t I8 = (int64_t)I >> 3;
+        const int64_t total8 = (int64_t)N * I8;
+        const uint4* gu4 = reinterpret_cast<const uint4*>(gu);
+        uint4* mid4 = reinterpret_cast<uint4*>(mid);
+        for (int64_t i = tid; i < total8; i += stride) {
+            const int64_t n = i / I8, k8 = i % I8;
+            const uint4 vg = gu4[n * 2 * I8 + k8];
+            const uint4 vu = gu4[n * 2 * I8 + I8 + k8];
+            const uint32_t ag[4] = {vg.x, vg.y, vg.z, vg.w};
+            const uint32_t au[4] = {vu.x, vu.y, vu.z, vu.w};
+            uint32_t out[4];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const uint16_t lo = tf_ds_v_silu_mul((uint16_t)(ag[u] & 0xFFFFu), (uint16_t)(au[u] & 0xFFFFu));
+                const uint16_t hi = tf_ds_v_silu_mul((uint16_t)(ag[u] >> 16u), (uint16_t)(au[u] >> 16u));
+                out[u] = tf_ds_v_pack2_bf16(lo, hi);
+            }
+            mid4[i] = make_uint4(out[0], out[1], out[2], out[3]);
+        }
+        return;
+    }
+    const int64_t total = (int64_t)N * I;
+    for (int64_t i = tid; i < total; i += stride) {
+        const int64_t n = i / I, k = i % I;
+        mid[i] = tf_ds_v_silu_mul(gu[n * 2 * I + k], gu[n * 2 * I + I + k]);
+    }
 }
 
 // v = bf16(gelu(v))
-extern "C" __global__ void __launch_bounds__(TF_DS_VISION_THREADS) tf_ds_vision_gelu(uint16_t* v, int64_t n) {
-    const int64_t i = (int64_t)blockIdx.x * TF_DS_VISION_THREADS + threadIdx.x;
-    if (i < n) v[i] = tf_ds_v_bf16_round(tf_ds_v_gelu(tf_ds_v_bf16_float(v[i])));
+extern "C" __global__ void __launch_bounds__(TF_DS_VISION_THREADS)
+tf_ds_vision_gelu(uint16_t* __restrict__ v, int64_t n) {
+    const int64_t tid = (int64_t)blockIdx.x * TF_DS_VISION_THREADS + threadIdx.x;
+    const int64_t stride = (int64_t)gridDim.x * TF_DS_VISION_THREADS;
+    if (((uintptr_t)v & 15u) == 0u) {
+        const int64_t n8 = n >> 3;
+        uint4* v4 = reinterpret_cast<uint4*>(v);
+        for (int64_t i = tid; i < n8; i += stride) {
+            const uint4 vx = v4[i];
+            const uint32_t ax[4] = {vx.x, vx.y, vx.z, vx.w};
+            uint32_t out[4];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const uint16_t lo = tf_ds_v_bf16_round(tf_ds_v_gelu(tf_ds_v_bf16_float((uint16_t)(ax[u] & 0xFFFFu))));
+                const uint16_t hi = tf_ds_v_bf16_round(tf_ds_v_gelu(tf_ds_v_bf16_float((uint16_t)(ax[u] >> 16u))));
+                out[u] = tf_ds_v_pack2_bf16(lo, hi);
+            }
+            v4[i] = make_uint4(out[0], out[1], out[2], out[3]);
+        }
+        for (int64_t i = (n8 << 3) + tid; i < n; i += stride)
+            v[i] = tf_ds_v_bf16_round(tf_ds_v_gelu(tf_ds_v_bf16_float(v[i])));
+        return;
+    }
+    for (int64_t i = tid; i < n; i += stride)
+        v[i] = tf_ds_v_bf16_round(tf_ds_v_gelu(tf_ds_v_bf16_float(v[i])));
 }
 
 // M x M unfold: feature ch M M + ki M + kj of cell (lh, lw) is patch (M lh + ki, M lw + kj), 0 past the grid
 extern "C" __global__ void __launch_bounds__(TF_DS_VISION_THREADS)
-tf_ds_vision_unfold(const uint16_t* h, uint16_t* unf, int32_t vit_w, int32_t vit_h, int32_t llm_w, int32_t llm_h, int32_t D, int32_t M) {
+tf_ds_vision_unfold(const uint16_t* __restrict__ h, uint16_t* __restrict__ unf, int32_t vit_w, int32_t vit_h,
+                    int32_t llm_w, int32_t llm_h, int32_t D, int32_t M) {
+    const int64_t tid = (int64_t)blockIdx.x * TF_DS_VISION_THREADS + threadIdx.x;
+    const int64_t stride = (int64_t)gridDim.x * TF_DS_VISION_THREADS;
+    if (M == 3) {
+        const int64_t total_cc = (int64_t)llm_w * llm_h * D;
+        for (int64_t idx = tid; idx < total_cc; idx += stride) {
+            const int64_t cell = idx / D;
+            const int ch = (int)(idx % D);
+            const int lh = (int)(cell / llm_w), lw = (int)(cell % llm_w);
+            const int py0 = lh * 3, px0 = lw * 3;
+            uint16_t* dst = unf + idx * 9;
+#pragma unroll
+            for (int ki = 0; ki < 3; ++ki) {
+                const int py = py0 + ki;
+                const bool y_ok = py < vit_h;
+                const int64_t row_off = (int64_t)py * vit_w;
+#pragma unroll
+                for (int kj = 0; kj < 3; ++kj) {
+                    const int px = px0 + kj;
+                    dst[ki * 3 + kj] = (y_ok && px < vit_w) ? h[(row_off + px) * D + ch] : (uint16_t)0;
+                }
+            }
+        }
+        return;
+    }
     const int64_t F = (int64_t)D * M * M;
-    const int64_t i = (int64_t)blockIdx.x * TF_DS_VISION_THREADS + threadIdx.x;
-    if (i >= (int64_t)llm_w * llm_h * F) return;
-    const int64_t cell = i / F, f = i % F;
-    const int ch = (int)(f / (M * M)), ki = (int)((f / M) % M), kj = (int)(f % M);
-    const int lh = (int)(cell / llm_w), lw = (int)(cell % llm_w);
-    const int py = lh * M + ki, px = lw * M + kj;
-    unf[i] = (py < vit_h && px < vit_w) ? h[((int64_t)py * vit_w + px) * D + ch] : (uint16_t)0;
+    const int64_t total = (int64_t)llm_w * llm_h * F;
+    for (int64_t i = tid; i < total; i += stride) {
+        const int64_t cell = i / F, f = i % F;
+        const int ch = (int)(f / (M * M)), ki = (int)((f / M) % M), kj = (int)(f % M);
+        const int lh = (int)(cell / llm_w), lw = (int)(cell % llm_w);
+        const int py = lh * M + ki, px = lw * M + kj;
+        unf[i] = (py < vit_h && px < vit_w) ? h[((int64_t)py * vit_w + px) * D + ch] : (uint16_t)0;
+    }
 }
 
 // the span [llm_h * (llm_w + 1) + 2, D]: START, (each row of cells, NEWLINE), END
 extern "C" __global__ void __launch_bounds__(TF_DS_VISION_THREADS)
-tf_ds_vision_span(const uint16_t* rows, const uint16_t* start, const uint16_t* newline, const uint16_t* end, uint16_t* out, int32_t llm_w,
-                  int32_t llm_h, int32_t D) {
+tf_ds_vision_span(const uint16_t* __restrict__ rows, const uint16_t* __restrict__ start,
+                  const uint16_t* __restrict__ newline, const uint16_t* __restrict__ end,
+                  uint16_t* __restrict__ out, int32_t llm_w, int32_t llm_h, int32_t D) {
     const int span = llm_h * (llm_w + 1) + 2;
-    const int64_t i = (int64_t)blockIdx.x * TF_DS_VISION_THREADS + threadIdx.x;
-    if (i >= (int64_t)span * D) return;
-    const int t = (int)(i / D), c = (int)(i % D);
-    uint16_t v;
-    if (t == 0) v = start[c];
-    else if (t == span - 1) v = end[c];
-    else {
-        const int k = t - 1, row = k / (llm_w + 1), col = k % (llm_w + 1);
-        v = col == llm_w ? newline[c] : rows[((int64_t)row * llm_w + col) * D + c];
+    const int64_t tid = (int64_t)blockIdx.x * TF_DS_VISION_THREADS + threadIdx.x;
+    const int64_t stride = (int64_t)gridDim.x * TF_DS_VISION_THREADS;
+    if ((D & 7) == 0 && ((((uintptr_t)rows | (uintptr_t)start | (uintptr_t)newline | (uintptr_t)end | (uintptr_t)out) & 15u) == 0u)) {
+        const int64_t D8 = (int64_t)D >> 3;
+        const int64_t total8 = (int64_t)span * D8;
+        const uint4* r4 = reinterpret_cast<const uint4*>(rows);
+        const uint4* s4 = reinterpret_cast<const uint4*>(start);
+        const uint4* nl4 = reinterpret_cast<const uint4*>(newline);
+        const uint4* e4 = reinterpret_cast<const uint4*>(end);
+        uint4* o4 = reinterpret_cast<uint4*>(out);
+        for (int64_t i = tid; i < total8; i += stride) {
+            const int t = (int)(i / D8), c8 = (int)(i % D8);
+            uint4 v;
+            if (t == 0) v = s4[c8];
+            else if (t == span - 1) v = e4[c8];
+            else {
+                const int k = t - 1, row = k / (llm_w + 1), col = k % (llm_w + 1);
+                v = (col == llm_w) ? nl4[c8] : r4[((int64_t)row * llm_w + col) * D8 + c8];
+            }
+            o4[i] = v;
+        }
+        return;
     }
-    out[i] = v;
+    const int64_t total = (int64_t)span * D;
+    for (int64_t i = tid; i < total; i += stride) {
+        const int t = (int)(i / D), c = (int)(i % D);
+        uint16_t v;
+        if (t == 0) v = start[c];
+        else if (t == span - 1) v = end[c];
+        else {
+            const int k = t - 1, row = k / (llm_w + 1), col = k % (llm_w + 1);
+            v = col == llm_w ? newline[c] : rows[((int64_t)row * llm_w + col) * D + c];
+        }
+        out[i] = v;
+    }
 }
 
 // ============================================================================
@@ -393,7 +572,11 @@ static __device__ __forceinline__ uint16_t tf_ds_v_bf16_round_finite(float v) {
     return (uint16_t)(u >> 16u);
 }
 
-static __device__ __forceinline__ tf_ds_v_bf16x16_t tf_ds_v_frag_swz32(const uint16_t* row_base, int ks, int row_swz) {
+static __device__ __forceinline__ uint32_t tf_ds_v_dpp_xor1_u32(uint32_t v) {
+    return (uint32_t)__builtin_amdgcn_update_dpp(0, (int)v, 0x161, 0xF, 0xF, false);
+}
+
+static __device__ __forceinline__ tf_ds_v_bf16x16_t tf_ds_v_frag_swz(const uint16_t* row_base, int ks, int row_swz) {
     const uint4 lo = *reinterpret_cast<const uint4*>(row_base + (((ks * 2) ^ row_swz) << 3));
     const uint4 hi = *reinterpret_cast<const uint4*>(row_base + (((ks * 2 + 1) ^ row_swz) << 3));
     uint32_t w[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
@@ -486,9 +669,9 @@ static __device__ __forceinline__ void tf_ds_vision_linear_wmma_impl(
             tf_ds_v_bf16x16_t a_frag[4];
             tf_ds_v_bf16x16_t b_frag[2];
 #pragma unroll
-            for (int mi = 0; mi < 4; ++mi) a_frag[mi] = tf_ds_v_frag_swz32(&sX[cur][wm * 64 + mi * 16 + l16][0], ks, l16_swz);
+            for (int mi = 0; mi < 4; ++mi) a_frag[mi] = tf_ds_v_frag_swz(&sX[cur][wm * 64 + mi * 16 + l16][0], ks, l16_swz);
 #pragma unroll
-            for (int ni = 0; ni < 2; ++ni) b_frag[ni] = tf_ds_v_frag_swz32(&sW[cur][wn * 32 + ni * 16 + l16][0], ks, l16_swz);
+            for (int ni = 0; ni < 2; ++ni) b_frag[ni] = tf_ds_v_frag_swz(&sW[cur][wn * 32 + ni * 16 + l16][0], ks, l16_swz);
 #pragma unroll
             for (int mi = 0; mi < 4; ++mi)
 #pragma unroll
@@ -506,17 +689,33 @@ static __device__ __forceinline__ void tf_ds_vision_linear_wmma_impl(
     }
 
     const int l_hi = lane >> 4;
+    const bool pair_ok = ((O & 1) == 0) && ((((uintptr_t)y) & 3u) == 0u);
+    const bool even_l16 = (l16 & 1) == 0;
 #pragma unroll
     for (int ni = 0; ni < 2; ++ni) {
         const int col = bn + wn * 32 + ni * 16 + l16;
-        if (col >= O) continue;
-        const float bv = bias ? tf_ds_v_bf16_float(bias[col]) : 0.0f;
+        const bool col_ok = col < O;
+        const float bv = (bias && col_ok) ? tf_ds_v_bf16_float(bias[col]) : 0.0f;
 #pragma unroll
         for (int mi = 0; mi < 4; ++mi) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int row = bm + wm * 64 + mi * 16 + i * 2 + l_hi;
-                if (row < M) {
+                if (pair_ok) {
+                    const uint32_t b_me = col_ok ? (uint32_t)tf_ds_v_bf16_round(acc[mi][ni][i] + bv) : 0u;
+                    const uint32_t b_nb = tf_ds_v_dpp_xor1_u32(b_me);
+                    if (even_l16 && col_ok && row < M) {
+                        const int64_t idx = (int64_t)row * O + col;
+                        if constexpr (AddY) {
+                            const uint32_t y2 = *reinterpret_cast<const uint32_t*>(y + idx);
+                            const uint16_t lo = tf_ds_v_bf16_round(tf_ds_v_bf16_float((uint16_t)(y2 & 0xFFFFu)) + tf_ds_v_bf16_float((uint16_t)b_me));
+                            const uint16_t hi = tf_ds_v_bf16_round(tf_ds_v_bf16_float((uint16_t)(y2 >> 16u)) + tf_ds_v_bf16_float((uint16_t)b_nb));
+                            *reinterpret_cast<uint32_t*>(y + idx) = tf_ds_v_pack2_bf16(lo, hi);
+                        } else {
+                            *reinterpret_cast<uint32_t*>(y + idx) = b_me | (b_nb << 16u);
+                        }
+                    }
+                } else if (col_ok && row < M) {
                     const int64_t idx = (int64_t)row * O + col;
                     const float sum = acc[mi][ni][i] + bv;
                     if constexpr (AddY) {
@@ -542,19 +741,9 @@ tf_ds_vision_linear_add_wmma(const uint16_t* __restrict__ x, const uint16_t* __r
     tf_ds_vision_linear_wmma_impl<true>(x, w, bias, y, M, O, K);
 }
 
-static __device__ __forceinline__ tf_ds_v_bf16x16_t tf_ds_v_frag_swz(const uint16_t* row_base, int ks, int row_swz) {
-    const uint4 lo = *reinterpret_cast<const uint4*>(row_base + (((ks * 2) ^ row_swz) << 3));
-    const uint4 hi = *reinterpret_cast<const uint4*>(row_base + (((ks * 2 + 1) ^ row_swz) << 3));
-    uint32_t w[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
-    tf_ds_v_bf16x16_t v;
-    __builtin_memcpy(&v, w, 32);
-    return v;
-}
-
-// attention_wmma v2: bidirectional FlashAttention for ViT (HD=64, scale=0.125), 8 waves (256 threads), QT=128, KB=64.
-// <=192 VGPRs (amdgpu_waves_per_eu(8, 8), 0 spills) unlocks 4 workgroups/WGP (8 waves/SIMD, +33% occupancy),
-// 2-key packed ds_store_b32 for sVt via v_perm_b32, branchless finite bf16 rounding for P, hardware v_exp_f32 +
-// DPP row_xmask online softmax, 32 KiB XOR-swizzled LDS (0 bank conflicts).
+// attention_wmma v3: bidirectional FlashAttention for ViT (HD=64, scale=0.125), 8 waves (256 threads), QT=128, KB=64.
+// <=192 VGPRs (amdgpu_waves_per_eu(8, 8), 0 spills, 4 WGs/WGP), conflict-free sVt & sP XOR-swizzled LDS (32 KiB),
+// double-buffered global K/V fetch overlapped with PV WMMA, DPP-packed ds_store_b32 for sP and coalesced 32-bit epilogue.
 // Grid: x = (N + 127) / 128, y = heads (16); block = 256.
 extern "C" __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
 tf_ds_vision_attention_wmma(const uint16_t* __restrict__ qkv, uint16_t* __restrict__ attn, int32_t N, int32_t D) {
@@ -571,7 +760,7 @@ tf_ds_vision_attention_wmma(const uint16_t* __restrict__ qkv, uint16_t* __restri
     const int hh = (int)blockIdx.y;
     const int q0 = (int)blockIdx.x * kQT;
     const int tid = (int)threadIdx.x;
-    const int wave = tid >> 5;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
     const int lane = tid & 31;
     const int l16 = lane & 15;
     const int l_hi = lane >> 4;
@@ -612,7 +801,7 @@ tf_ds_vision_attention_wmma(const uint16_t* __restrict__ qkv, uint16_t* __restri
     }
 
     // Cooperative K/V tile loader: 256 threads load 64x64 bf16 -> 1 thread loads 2 adjacent keys (r0, r0+1) x 8 dims (uint4).
-    // 8 consecutive threads read 128B cache line (coalesced); pairing (r0, r0+1) enables 8x ds_store_b32 into sVt!
+    // 8 consecutive threads read 128B cache line (coalesced); conflict-free sVt swizzle: r_hi ^ ((d >> 3) & 7) ^ (d & 7).
     const int rp = tid >> 3;           // key-pair index: 0..31 -> rows r0 = 2*rp, r1 = 2*rp + 1
     const int r0 = rp << 1;
     const int r1 = r0 + 1;
@@ -620,7 +809,7 @@ tf_ds_vision_attention_wmma(const uint16_t* __restrict__ qkv, uint16_t* __restri
     const int load_c0 = seg << 3;
     const int r0_swz = r0 & 7;
     const int r1_swz = r1 & 7;
-    const int r_hi = r0 >> 3;          // identical for r0 and r1 since r0 is even
+    const int r_hi = wave;             // identical for r0 and r1 since r0 is even and 8 keys/wave
     const int sK_col0 = (seg ^ r0_swz) << 3;
     const int sK_col1 = (seg ^ r1_swz) << 3;
 
@@ -652,20 +841,21 @@ tf_ds_vision_attention_wmma(const uint16_t* __restrict__ qkv, uint16_t* __restri
         fetch_kv(j0);
         if (j0 > 0) tf_ds_v_lds_sync();  // previous iteration's K/V reads done before overwrite
 
-        // Stage K (swizzled row-major) and V (swizzled transposed [d][key], 8x packed ds_store_b32).
+        // Stage K (swizzled row-major) and V (conflict-free swizzled transposed [d][key], 8x packed ds_store_b32).
         *reinterpret_cast<uint4*>(&sK[r0][sK_col0]) = nk0;
         *reinterpret_cast<uint4*>(&sK[r1][sK_col1]) = nk1;
         {
             const uint32_t w0[4] = {nv0.x, nv0.y, nv0.z, nv0.w};
             const uint32_t w1[4] = {nv1.x, nv1.y, nv1.z, nv1.w};
+            const int r_hi_seg = r_hi ^ seg;
 #pragma unroll
             for (int p = 0; p < 4; ++p) {
                 const int d0 = load_c0 + p * 2;
                 const int d1 = d0 + 1;
                 const uint32_t pair0 = __builtin_amdgcn_perm(w1[p], w0[p], 0x05040100u);
                 const uint32_t pair1 = __builtin_amdgcn_perm(w1[p], w0[p], 0x07060302u);
-                *reinterpret_cast<uint32_t*>(&sVt[d0][((r_hi ^ (d0 & 7)) << 3) | r0_swz]) = pair0;
-                *reinterpret_cast<uint32_t*>(&sVt[d1][((r_hi ^ (d1 & 7)) << 3) | r0_swz]) = pair1;
+                *reinterpret_cast<uint32_t*>(&sVt[d0][((r_hi_seg ^ (d0 & 7)) << 3) | r0_swz]) = pair0;
+                *reinterpret_cast<uint32_t*>(&sVt[d1][((r_hi_seg ^ (d1 & 7)) << 3) | r0_swz]) = pair1;
             }
         }
         tf_ds_v_lds_sync();
@@ -716,9 +906,9 @@ tf_ds_vision_attention_wmma(const uint16_t* __restrict__ qkv, uint16_t* __restri
 #pragma unroll
             for (int dj = 0; dj < 4; ++dj) o[dj][i] = o[dj][i] * al;
 
-            // Store bf16(P) into this wave's swizzled LDS scratch for P.V WMMA (branchless finite rounding).
+            // Store bf16(P) into conflict-free swizzled LDS scratch (branchless; r_swz separates l_hi=0/1 bank halves).
             const int r_loc = 2 * i + l_hi;
-            const int r_swz = r_loc & 7;
+            const int r_swz = (r_loc & 7) ^ ((r_loc & 1) << 2);
             sP[wave][r_loc][(((0 + l16_hi) ^ r_swz) << 3) | col_lo] = tf_ds_v_bf16_round_finite(p0);
             sP[wave][r_loc][(((2 + l16_hi) ^ r_swz) << 3) | col_lo] = tf_ds_v_bf16_round_finite(p1);
             sP[wave][r_loc][(((4 + l16_hi) ^ r_swz) << 3) | col_lo] = tf_ds_v_bf16_round_finite(p2);
@@ -727,18 +917,22 @@ tf_ds_vision_attention_wmma(const uint16_t* __restrict__ qkv, uint16_t* __restri
         tf_ds_v_lds_wait_wave();  // intra-wave LDS completion (each wave reads only sP[wave])
 
         // 4. Output accumulate: O[16][64] += bf16(P[16][64]) . V[64][64] via 16 WMMA ops.
+        // Algebraic identity: ((d>>3)&7)^(d&7) == (dj<<1)^((l16>>3)^(l16&7)) -> ks^dj folds dj*2048 into ds_load offset!
+        const int l16_sp_swz = (l16 & 7) ^ ((l16 & 1) << 2);
+        const int l16_vt_swz = (l16 >> 3) ^ (l16 & 7);
 #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
-            const tf_ds_v_bf16x16_t pf = tf_ds_v_frag_swz(&sP[wave][l16][0], ks, l16 & 7);
+            const tf_ds_v_bf16x16_t pf = tf_ds_v_frag_swz(&sP[wave][l16][0], ks, l16_sp_swz);
 #pragma unroll
             for (int dj = 0; dj < 4; ++dj) {
                 const int d = dj * 16 + l16;
-                o[dj] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(pf, tf_ds_v_frag_swz(&sVt[d][0], ks, l16 & 7), o[dj]);
+                o[dj] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(pf, tf_ds_v_frag_swz(&sVt[d][0], ks ^ dj, l16_vt_swz), o[dj]);
             }
         }
     }
 
-    // 5. Final normalization and bf16 write-back.
+    // 5. Final normalization and coalesced 32-bit bf16 write-back via DPP xor1 (attn 4B-aligned, D even).
+    const bool even_l16 = (l16 & 1) == 0;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int qr = q0 + wave * 16 + 2 * i + l_hi;
@@ -747,7 +941,9 @@ tf_ds_vision_attention_wmma(const uint16_t* __restrict__ qkv, uint16_t* __restri
         uint16_t* dst = attn + (int64_t)qr * D + head_off;
 #pragma unroll
         for (int dj = 0; dj < 4; ++dj) {
-            dst[dj * 16 + l16] = tf_ds_v_bf16_round_finite(o[dj][i] * inv_l);
+            const uint32_t b_me = (uint32_t)tf_ds_v_bf16_round_finite(o[dj][i] * inv_l);
+            const uint32_t b_nb = tf_ds_v_dpp_xor1_u32(b_me);
+            if (even_l16) *reinterpret_cast<uint32_t*>(dst + dj * 16 + l16) = b_me | (b_nb << 16u);
         }
     }
 }

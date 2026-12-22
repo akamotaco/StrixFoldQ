@@ -75,17 +75,23 @@ __device__ __forceinline__ void tf_ds_coll_copy_stage_dual(uint8_t* tx, uint8_t*
     }
 }
 
+__device__ __forceinline__ uint32_t tf_ds_coll_slot_of(uint64_t q, uint32_t nslot) {
+    return ((nslot & (nslot - 1u)) == 0u) ? (uint32_t)(q & (uint64_t)(nslot - 1u)) : (uint32_t)(q % nslot);
+}
+
 /* stage: tx = slab transmit slots (nslot x slot_bytes), own = recv + rank * bytes (skipped when equal to send). */
 extern "C" __global__ void __launch_bounds__(256) tf_ds_coll_stage(tf_ds_coll_shared* s, const uint8_t* send,
         uint8_t* tx, uint8_t* own, uint64_t bytes, uint64_t slot_bytes, uint32_t nslot, uint32_t site,
         uint64_t deadline_ticks) {
     __shared__ uint64_t q_s;
+    __shared__ uint32_t slot_s;
     __shared__ int go;
     if (threadIdx.x == 0) {
         go = 0;
         const uint64_t q = __hip_atomic_load(&s->seq, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) + 1;
         q_s = q;
-        const uint32_t slot = (uint32_t)(q % nslot);
+        const uint32_t slot = tf_ds_coll_slot_of(q, nslot);
+        slot_s = slot;
         // the slot is free once the gather nslot earlier through it was collected
         const uint64_t start = wall_clock64();
         while (!tf_ds_coll_aborted(s)) {
@@ -98,7 +104,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_coll_stage(tf_ds_coll_sh
     __syncthreads();
     if (!go) return;
     const uint64_t q = q_s;
-    const uint32_t slot = (uint32_t)(q % nslot);
+    const uint32_t slot = slot_s;
     if (own != send) tf_ds_coll_copy_stage_dual(tx + (uint64_t)slot * slot_bytes, own, send, bytes);
     else tf_ds_coll_copy(tx + (uint64_t)slot * slot_bytes, send, bytes);
     __threadfence_system();
@@ -121,11 +127,13 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_coll_collect(tf_ds_coll_
         uint8_t* peer, uint64_t bytes, uint64_t slot_bytes, uint32_t nslot, uint64_t deadline_ticks) {
     __shared__ int go;
     __shared__ uint64_t q_s;
+    __shared__ uint32_t slot_s;
     if (threadIdx.x == 0) {
         go = 0;
         const uint64_t q = __hip_atomic_load(&s->seq, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
         q_s = q;
-        const uint32_t slot = (uint32_t)(q % nslot);
+        const uint32_t slot = tf_ds_coll_slot_of(q, nslot);
+        slot_s = slot;
         const uint64_t start = wall_clock64();
         while (!tf_ds_coll_aborted(s)) {
             const uint64_t d = __hip_atomic_load(&s->slot[slot].done, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -137,7 +145,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_coll_collect(tf_ds_coll_
     __syncthreads();
     if (!go) return;
     const uint64_t q = q_s;
-    const uint32_t slot = (uint32_t)(q % nslot);
+    const uint32_t slot = slot_s;
     tf_ds_coll_copy(peer, rx + (uint64_t)slot * slot_bytes, bytes);
     __syncthreads();
     if (threadIdx.x == 0) {

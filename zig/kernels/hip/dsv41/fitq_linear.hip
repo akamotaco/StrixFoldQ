@@ -1679,15 +1679,17 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(256, 256))
     constexpr int MaxPass = 20;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
-    const int wave = tid >> 5;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
     const int col0 = (blockIdx.x * 8 + wave) * WCols;
 
-    const int8_t* wp[WCols];
+    tf_ds_cgptr_t<uint32_t> wp[WCols];
     bool valid[WCols];
+    const int k4 = k >> 2;
+    tf_ds_cgptr_t<uint32_t> q8_g = tf_ds_gconst<uint32_t>(reinterpret_cast<uintptr_t>(q8));
 #pragma unroll
     for (int c = 0; c < WCols; ++c) {
         valid[c] = (col0 + c) < n;
-        wp[c] = valid[c] ? (q8 + static_cast<int64_t>(col0 + c) * k) : q8;
+        wp[c] = valid[c] ? (q8_g + static_cast<int64_t>(col0 + c) * k4) : q8_g;
     }
 
     const int ntiles = k >> 7;  // k / 128 (40 for 5120)
@@ -1704,10 +1706,10 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(256, 256))
         }
 
         uint32_t w_cur[WCols];
-        const int t_init = t0 << 7;
+        const int t4_init = t0 << 5;
 #pragma unroll
         for (int c = 0; c < WCols; ++c) {
-            w_cur[c] = *reinterpret_cast<const uint32_t*>(wp[c] + t_init + lane * 4);
+            w_cur[c] = wp[c][t4_init + lane];
         }
 
 #pragma clang loop unroll(disable)
@@ -1729,10 +1731,10 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(256, 256))
             if (step + 1 < ntiles) {
                 int ti_n = ti + 1;
                 if (ti_n >= ntiles) ti_n -= ntiles;
-                const int tn = ti_n << 7;
+                const int t4_next = ti_n << 5;
 #pragma unroll
                 for (int c = 0; c < WCols; ++c) {
-                    w_cur[c] = *reinterpret_cast<const uint32_t*>(wp[c] + tn + lane * 4);
+                    w_cur[c] = wp[c][t4_next + lane];
                 }
             }
 

@@ -1685,7 +1685,6 @@ pub const Model = struct {
 
     pub fn roundLogits(m: *Model, R: usize) ![]const f32 {
         const d = m.ctx.d;
-        try m.stream.synchronize();
         try gpu.copyD2H(d, std.mem.sliceAsBytes(m.logits[0 .. R * m.vocab]), m.rd.logits);
         return m.logits[0 .. R * m.vocab];
     }
@@ -1693,7 +1692,6 @@ pub const Model = struct {
     /// Row `r` of the round's logits on the host (after verify): a constrained greedy row whose argmax its grammar refused.
     pub fn roundLogitsRow(m: *Model, r: usize) ![]const f32 {
         const d = m.ctx.d;
-        try m.stream.synchronize();
         const V = m.vocab;
         try gpu.copyD2H(d, std.mem.sliceAsBytes(m.logits[r * V ..][0..V]), m.rd.logits + r * V * @sizeOf(f32));
         return m.logits[r * V ..][0..V];

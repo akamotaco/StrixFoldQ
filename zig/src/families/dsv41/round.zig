@@ -1290,7 +1290,7 @@ fn engramLand(e: *const Engine, rd: *Round, eh: *prompt.EngramHost, ah: *Ahead, 
     } else if (eh.cache) |ec| {
         const plan = &ec.decode_plans[j];
         try ec.prepare(j, tbl, eh.flat[f0..][0..m], out_w, out_s, plan);
-        if (plan.n_miss > 0) try eh.pool.gather(tbl, plan.missIds(), plan.missW(), plan.missSAlways());
+        if (plan.n_miss > 0) try eh.pool.gatherOpt(tbl, plan.missIds(), plan.missW(), plan.missS());
         ec.finish(j, tbl, out_w, out_s, plan);
     } else try eh.pool.gather(tbl, eh.flat[f0..][0..m], out_w, out_s);
     const t2 = stamp(eh);

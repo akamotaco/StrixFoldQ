@@ -397,7 +397,8 @@ pub fn rope(k: *const Kernels, s: gpu.Stream, qkv: u64, cos_t: u64, sin_t: u64, 
     a.add(@as(i32, dim));
     a.add(@as(i32, heads));
     a.add(@as(i32, head_dim));
-    try gpu.launch.launch(k.rope, .{ .grid = .{ .x = blocksFor(n * 2 * heads * (head_dim / 2), 256) }, .block = .{ .x = 256 } }, s, &a);
+    const vec4 = ((qkv | cos_t | sin_t) & 7) == 0;
+    try gpu.launch.launch(k.rope, .{ .grid = .{ .x = blocksFor(n * 2 * heads * (head_dim / 2), if (vec4) 256 * 4 else 256) }, .block = .{ .x = 256 } }, s, &a);
 }
 
 /// attn [n, 1024] = softmax(q k^T / 8) v per head, bidirectional (a block per 64 rows and head).
@@ -408,7 +409,7 @@ pub fn attention(k: *const Kernels, s: gpu.Stream, qkv: u64, attn: u64, n: usize
     a.add(attn);
     a.add(@as(i32, @intCast(n)));
     a.add(@as(i32, dim));
-    if (k.attention_wmma) |wmma| if ((qkv & 15) == 0) {
+    if (k.attention_wmma) |wmma| if (((qkv | attn) & 15) == 0) {
         try gpu.launch.launch(wmma, .{ .grid = .{ .x = blocksFor(n, 128), .y = heads }, .block = .{ .x = 256 } }, s, &a);
         return;
     };
@@ -423,7 +424,8 @@ pub fn siluMul(k: *const Kernels, s: gpu.Stream, gu: u64, mid: u64, n: usize) !v
     a.add(mid);
     a.add(@as(i32, @intCast(n)));
     a.add(@as(i32, inter));
-    try gpu.launch.launch(k.silu_mul, .{ .grid = .{ .x = blocksFor(n * inter, 256) }, .block = .{ .x = 256 } }, s, &a);
+    const vec8 = ((gu | mid) & 15) == 0;
+    try gpu.launch.launch(k.silu_mul, .{ .grid = .{ .x = blocksFor(n * inter, if (vec8) 256 * 8 else 256) }, .block = .{ .x = 256 } }, s, &a);
 }
 
 pub fn gelu(k: *const Kernels, s: gpu.Stream, v: u64, count: usize) !void {
@@ -431,7 +433,8 @@ pub fn gelu(k: *const Kernels, s: gpu.Stream, v: u64, count: usize) !void {
     var a: gpu.Args = .{};
     a.add(v);
     a.add(@as(i64, @intCast(count)));
-    try gpu.launch.launch(k.gelu, .{ .grid = .{ .x = blocksFor(count, 256) }, .block = .{ .x = 256 } }, s, &a);
+    const vec8 = (v & 15) == 0;
+    try gpu.launch.launch(k.gelu, .{ .grid = .{ .x = blocksFor(count, if (vec8) 256 * 8 else 256) }, .block = .{ .x = 256 } }, s, &a);
 }
 
 /// unf [cells, 9216] = the 3x3 unfold of h [patches, 1024] over g's grids.
@@ -446,7 +449,7 @@ pub fn unfold(k: *const Kernels, s: gpu.Stream, h: u64, unf: u64, g: picture.Gri
     a.add(@as(i32, @intCast(g.n_llm_h)));
     a.add(@as(i32, dim));
     a.add(@as(i32, merge));
-    try gpu.launch.launch(k.unfold, .{ .grid = .{ .x = blocksFor(g.n_llm_h * g.n_llm_w * unfold_dim, 256) }, .block = .{ .x = 256 } }, s, &a);
+    try gpu.launch.launch(k.unfold, .{ .grid = .{ .x = blocksFor(g.n_llm_h * g.n_llm_w * dim, 256) }, .block = .{ .x = 256 } }, s, &a);
 }
 
 pub fn add(k: *const Kernels, s: gpu.Stream, x: u64, y: u64, count: usize) !void {
@@ -455,7 +458,8 @@ pub fn add(k: *const Kernels, s: gpu.Stream, x: u64, y: u64, count: usize) !void
     a.add(x);
     a.add(y);
     a.add(@as(i64, @intCast(count)));
-    try gpu.launch.launch(k.add, .{ .grid = .{ .x = @intCast((count + 255) / 256) }, .block = .{ .x = 256 } }, s, &a);
+    const vec8 = ((x | y) & 15) == 0;
+    try gpu.launch.launch(k.add, .{ .grid = .{ .x = blocksFor(count, if (vec8) 256 * 8 else 256) }, .block = .{ .x = 256 } }, s, &a);
 }
 
 pub fn span(k: *const Kernels, s: gpu.Stream, rows: u64, start: u64, newline: u64, end: u64, out: u64, llm_w: usize, llm_h: usize) !void {
@@ -469,7 +473,8 @@ pub fn span(k: *const Kernels, s: gpu.Stream, rows: u64, start: u64, newline: u6
     a.add(@as(i32, @intCast(llm_w)));
     a.add(@as(i32, @intCast(llm_h)));
     a.add(@as(i32, model_dim));
-    try gpu.launch.launch(k.span, .{ .grid = .{ .x = @intCast((t * model_dim + 255) / 256) }, .block = .{ .x = 256 } }, s, &a);
+    const vec8 = ((rows | start | newline | end | out) & 15) == 0;
+    try gpu.launch.launch(k.span, .{ .grid = .{ .x = blocksFor(t * model_dim, if (vec8) 256 * 8 else 256) }, .block = .{ .x = 256 } }, s, &a);
 }
 
 extern "c" fn pow(x: f64, y: f64) f64;

@@ -1226,7 +1226,6 @@ pub const EngramHost = struct {
     hi: usize,
     cols_map: [engram.max_cols]u8 = undefined,
     n_cols: usize = 0,
-    hashes: []i64, // [cap][layers][cols]
     flat: []i64, // [cap * (hi - lo)]
     w: []u8, // FP8 rows
     s: []u8, // their E8M0 scales
@@ -1300,7 +1299,6 @@ pub const EngramHost = struct {
             .hi = hi,
             .cols_map = cmap,
             .n_cols = k,
-            .hashes = try gpa.alloc(i64, cap * hasher.layers * k),
             .flat = try gpa.alloc(i64, cap * k),
             .w = try gpa.alloc(u8, cap * k * t.row_w),
             .s = try gpa.alloc(u8, cap * k * t.row_s),
@@ -1354,7 +1352,7 @@ fn readEngramBatch(eh: *EngramHost, j: usize, t: engram_io.Table, ids: []const i
             if (eh.paio) |aio|
                 try aioGatherOpt(aio, t, plan.missIds(), plan.missW(), plan.missS())
             else
-                try eh.pool.gather(t, plan.missIds(), plan.missW(), plan.missSAlways());
+                try eh.pool.gatherOpt(t, plan.missIds(), plan.missW(), plan.missS());
         }
         ec.finish(j, t, out_w, out_s, plan);
         return;

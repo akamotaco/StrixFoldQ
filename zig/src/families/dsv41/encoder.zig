@@ -485,6 +485,27 @@ pub const Encoder = struct {
     /// One picture through the gate (prepared from its source first if sent so), its rows kept, its payload freed.
     /// Overlaps CPU prepare of `next_lazy` (when present) concurrently with GPU `tower.rows` of `p`.
     fn picture(e: *Encoder, j: *Job, idx: usize, p: *Pic, pf: *Prefetch, next_lazy: ?usize) !Pass {
+        // Re-check rows cache right before encoding: catches duplicate images within the same request.
+        if (p.digest) |*d| {
+            e.lock();
+            const hit = if (e.cache.cap > 0) blk: {
+                const begin = j.rows.items.len;
+                if (!e.cache.copy(d, p.want, &j.rows)) break :blk false;
+                p.range = .{ begin, j.rows.items.len };
+                p.tokens = p.want;
+                e.gpa.free(p.data);
+                p.data = &.{};
+                j.counts.cached += 1;
+                break :blk true;
+            } else false;
+            e.unlock();
+            if (hit) {
+                if (pf.take(idx)) |res| {
+                    if (res) |buf| e.gpa.free(buf) else |_| {}
+                }
+                return .go;
+            }
+        }
         const payload = if (p.lazy) blk: {
             if (pf.take(idx)) |res| break :blk try res;
             break :blk try e.prepared(p);

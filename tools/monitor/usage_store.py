@@ -28,10 +28,19 @@ def _load_tz(tz_name: str) -> dt.tzinfo:
 
 
 class UsageStore:
-    def __init__(self, db_path: str | Path = DEFAULT_DB_PATH, tz_name: str = DEFAULT_TZ) -> None:
+    def __init__(
+        self,
+        db_path: str | Path = DEFAULT_DB_PATH,
+        tz_name: str = DEFAULT_TZ,
+        commit_interval_s: float = 0.0,
+    ) -> None:
         self.db_path = Path(db_path)
         self.tz_name = tz_name or "Asia/Seoul"
         self._tz = _load_tz(self.tz_name)
+        self._commit_interval_s = max(0.0, float(commit_interval_s))
+        self._last_commit_mono = time.monotonic()
+        self._dirty = False
+        self._summary_cache: tuple[str, float, dict[str, Any]] | None = None
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
@@ -109,8 +118,18 @@ class UsageStore:
             }
             self._recent_cache: list[dict[str, Any]] | None = None
 
+    def flush(self) -> None:
+        with self._lock:
+            if self._dirty:
+                self._conn.commit()
+                self._dirty = False
+                self._last_commit_mono = time.monotonic()
+
     def close(self) -> None:
         with self._lock:
+            if self._dirty:
+                self._conn.commit()
+                self._dirty = False
             self._conn.close()
 
     def _time_keys(self, ts: float) -> tuple[str, str, str, str]:
@@ -224,7 +243,16 @@ class UsageStore:
                     energy_wh, ts,
                 ),
             )
-            self._conn.commit()
+            now_mono = time.monotonic()
+            has_activity = (d_req > 0 or d_ptok > 0 or d_gtok > 0)
+            if has_activity:
+                self._summary_cache = None
+            if self._commit_interval_s <= 0.0 or has_activity or (now_mono - self._last_commit_mono) >= self._commit_interval_s:
+                self._conn.commit()
+                self._dirty = False
+                self._last_commit_mono = now_mono
+            else:
+                self._dirty = True
 
     def record_requests(
         self,
@@ -299,6 +327,8 @@ class UsageStore:
                     str(r[0]) for r in cur.execute("SELECT req_id FROM recent_requests").fetchall()
                 }
             self._conn.commit()
+            self._dirty = False
+            self._last_commit_mono = time.monotonic()
             self._recent_cache = None
             return inserted
 
@@ -367,6 +397,61 @@ class UsageStore:
             })
         return out
 
+    def query_summary(self, max_age_s: float = 10.0) -> dict[str, Any]:
+        """Cached today / this_week / this_month / all_time summary cards (avoids 4 full SQL sums every 2s tick)."""
+        now_ts = time.time()
+        _, today_k, week_k, month_k = self._time_keys(now_ts)
+        now_mono = time.monotonic()
+        with self._lock:
+            if self._summary_cache is not None:
+                c_day, c_mono, c_val = self._summary_cache
+                if c_day == today_k and (now_mono - c_mono) < max_age_s:
+                    return c_val
+            summary = self._compute_summary_locked(today_k, week_k, month_k)
+            self._summary_cache = (today_k, now_mono, summary)
+            return summary
+
+    def _compute_summary_locked(self, today_k: str, week_k: str, month_k: str) -> dict[str, Any]:
+        def sum_where(where_sql: str, params: tuple[Any, ...]) -> dict[str, Any]:
+            r = self._conn.execute(
+                f"""
+                SELECT
+                    COALESCE(SUM(requests), 0) AS requests,
+                    COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                    COALESCE(SUM(gen_tokens), 0) AS gen_tokens,
+                    COALESCE(SUM(mtp_accepted), 0) AS mtp_accepted,
+                    COALESCE(SUM(mtp_drafted), 0) AS mtp_drafted,
+                    COALESCE(SUM(decode_seconds), 0.0) AS decode_seconds,
+                    COALESCE(SUM(prefill_seconds), 0.0) AS prefill_seconds,
+                    COALESCE(MAX(peak_decode_tps), 0.0) AS peak_decode_tps,
+                    COALESCE(SUM(energy_wh), 0.0) AS energy_wh
+                FROM hourly_usage
+                {where_sql}
+                """,
+                params,
+            ).fetchone()
+            ptok, gtok = int(r["prompt_tokens"]), int(r["gen_tokens"])
+            acc, dra = int(r["mtp_accepted"]), int(r["mtp_drafted"])
+            dec_s, pre_s = float(r["decode_seconds"]), float(r["prefill_seconds"])
+            return {
+                "requests": int(r["requests"]),
+                "prompt_tokens": ptok,
+                "gen_tokens": gtok,
+                "total_tokens": ptok + gtok,
+                "avg_decode_tps": round(gtok / dec_s, 1) if dec_s > 0 else 0.0,
+                "avg_prefill_tps": round(ptok / pre_s, 1) if pre_s > 0 else 0.0,
+                "peak_decode_tps": round(float(r["peak_decode_tps"]), 1),
+                "mtp_accept_pct": round(100.0 * acc / dra, 1) if dra > 0 else 0.0,
+                "energy_kwh": round(float(r["energy_wh"]) / 1000.0, 3),
+            }
+
+        return {
+            "today": sum_where("WHERE day_key = ?", (today_k,)),
+            "this_week": sum_where("WHERE week_key = ?", (week_k,)),
+            "this_month": sum_where("WHERE month_key = ?", (month_k,)),
+            "all_time": sum_where("", ()),
+        }
+
     def query_usage(self, granularity: str = "daily", limit: int | None = None) -> dict[str, Any]:
         g = granularity.lower().strip()
         col_map = {
@@ -401,48 +486,9 @@ class UsageStore:
                 (lim,),
             ).fetchall()
 
-            # Also compute quick today / this_week / this_month / all_time summary cards
             _, today_k, week_k, month_k = self._time_keys(time.time())
-
-            def sum_where(where_sql: str, params: tuple[Any, ...]) -> dict[str, Any]:
-                r = self._conn.execute(
-                    f"""
-                    SELECT
-                        COALESCE(SUM(requests), 0) AS requests,
-                        COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
-                        COALESCE(SUM(gen_tokens), 0) AS gen_tokens,
-                        COALESCE(SUM(mtp_accepted), 0) AS mtp_accepted,
-                        COALESCE(SUM(mtp_drafted), 0) AS mtp_drafted,
-                        COALESCE(SUM(decode_seconds), 0.0) AS decode_seconds,
-                        COALESCE(SUM(prefill_seconds), 0.0) AS prefill_seconds,
-                        COALESCE(MAX(peak_decode_tps), 0.0) AS peak_decode_tps,
-                        COALESCE(SUM(energy_wh), 0.0) AS energy_wh
-                    FROM hourly_usage
-                    {where_sql}
-                    """,
-                    params,
-                ).fetchone()
-                ptok, gtok = int(r["prompt_tokens"]), int(r["gen_tokens"])
-                acc, dra = int(r["mtp_accepted"]), int(r["mtp_drafted"])
-                dec_s, pre_s = float(r["decode_seconds"]), float(r["prefill_seconds"])
-                return {
-                    "requests": int(r["requests"]),
-                    "prompt_tokens": ptok,
-                    "gen_tokens": gtok,
-                    "total_tokens": ptok + gtok,
-                    "avg_decode_tps": round(gtok / dec_s, 1) if dec_s > 0 else 0.0,
-                    "avg_prefill_tps": round(ptok / pre_s, 1) if pre_s > 0 else 0.0,
-                    "peak_decode_tps": round(float(r["peak_decode_tps"]), 1),
-                    "mtp_accept_pct": round(100.0 * acc / dra, 1) if dra > 0 else 0.0,
-                    "energy_kwh": round(float(r["energy_wh"]) / 1000.0, 3),
-                }
-
-            summary = {
-                "today": sum_where("WHERE day_key = ?", (today_k,)),
-                "this_week": sum_where("WHERE week_key = ?", (week_k,)),
-                "this_month": sum_where("WHERE month_key = ?", (month_k,)),
-                "all_time": sum_where("", ()),
-            }
+            summary = self._compute_summary_locked(today_k, week_k, month_k)
+            self._summary_cache = (today_k, time.monotonic(), summary)
 
         formatted = self._format_rows(list(reversed(rows)))
         if g == "hourly" and lim <= 48:

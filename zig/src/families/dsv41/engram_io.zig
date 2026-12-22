@@ -319,7 +319,7 @@ pub const Pool = struct {
         t: Table,
         ids: []const i64,
         out_w: []u8,
-        out_s: []u8,
+        out_s: ?[]u8,
         next: std.atomic.Value(usize) = .init(0),
         finished: std.atomic.Value(usize) = .init(0),
         failed: std.atomic.Value(bool) = .init(false),
@@ -389,13 +389,15 @@ pub const Pool = struct {
                 const id: u64 = @intCast(raw_id);
                 if (j.t.hasRow(id)) {
                     const w = j.out_w[i * j.t.row_w ..][0..j.t.row_w];
-                    const s = j.out_s[i * j.t.row_s ..][0..j.t.row_s];
                     if (j.direct and j.t.fd_wd >= 0) {
                         readDirect(j.t.fd_wd, &bounce, w, j.t.weightOffset(id)) catch j.failed.store(true, .monotonic);
                     } else preadAll(j.t.fd_w, w, j.t.weightOffset(id)) catch j.failed.store(true, .monotonic);
-                    if (j.direct and j.t.fd_sd >= 0) {
-                        readDirect(j.t.fd_sd, &bounce, s, j.t.scaleOffset(id)) catch j.failed.store(true, .monotonic);
-                    } else preadAll(j.t.fd_s, s, j.t.scaleOffset(id)) catch j.failed.store(true, .monotonic);
+                    if (j.out_s) |os| {
+                        const s = os[i * j.t.row_s ..][0..j.t.row_s];
+                        if (j.direct and j.t.fd_sd >= 0) {
+                            readDirect(j.t.fd_sd, &bounce, s, j.t.scaleOffset(id)) catch j.failed.store(true, .monotonic);
+                        } else preadAll(j.t.fd_s, s, j.t.scaleOffset(id)) catch j.failed.store(true, .monotonic);
+                    }
                 } else j.failed.store(true, .monotonic);
             } else j.failed.store(true, .monotonic);
             if (j.finished.fetchAdd(1, .acq_rel) + 1 == j.ids.len) {
@@ -411,14 +413,20 @@ pub const Pool = struct {
         return p.run(t, ids, out_w, out_s, false);
     }
 
+    /// Rows `ids` into out_w and optionally out_s (null skips scale reads when scales are pinned in RAM).
+    pub fn gatherOpt(p: *Pool, t: Table, ids: []const i64, out_w: []u8, out_s: ?[]u8) !void {
+        return p.run(t, ids, out_w, out_s, false);
+    }
+
     /// gather through the tables' O_DIRECT descriptors (gather_rows2_direct_at), the buffered ones where there are none.
     pub fn gatherDirect(p: *Pool, t: Table, ids: []const i64, out_w: []u8, out_s: []u8) !void {
         if (t.row_w > direct_row_max or t.row_s > direct_row_max) return error.RowTooWide;
         return p.run(t, ids, out_w, out_s, true);
     }
 
-    fn run(p: *Pool, t: Table, ids: []const i64, out_w: []u8, out_s: []u8, direct: bool) !void {
-        if (out_w.len != ids.len * t.row_w or out_s.len != ids.len * t.row_s) return error.BadSize;
+    fn run(p: *Pool, t: Table, ids: []const i64, out_w: []u8, out_s: ?[]u8, direct: bool) !void {
+        if (out_w.len != ids.len * t.row_w) return error.BadSize;
+        if (out_s) |os| if (os.len != ids.len * t.row_s) return error.BadSize;
         if (ids.len == 0) return;
         var job: Job = .{ .t = t, .ids = ids, .out_w = out_w, .out_s = out_s, .direct = direct };
         p.mutex.lockUncancelable(p.io);

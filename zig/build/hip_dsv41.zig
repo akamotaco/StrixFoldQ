@@ -42,8 +42,12 @@ pub fn options(b: *std.Build) Options {
 
 /// The `gpu` module of a HIP build (zig/src/gpu/hip_facade.zig), with the two C files that read the installed headers.
 pub fn gpuModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, o: Options) *std.Build.Module {
+    return gpuModuleWithAbi(b, target, optimize, o, abiModule(b, target, optimize));
+}
+
+fn gpuModuleWithAbi(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, o: Options, abi: *std.Build.Module) *std.Build.Module {
     const m = b.createModule(.{ .root_source_file = b.path("zig/src/gpu/hip_facade.zig"), .target = target, .optimize = optimize, .link_libc = true });
-    m.addImport("dsv41_abi", abiModule(b, target, optimize));
+    m.addImport("dsv41_abi", abi);
     m.addIncludePath(.{ .cwd_relative = o.include });
     const cflags = &[_][]const u8{ "-std=c11", "-D__HIP_PLATFORM_AMD__", "-Wall", "-Werror" };
     m.addCSourceFile(.{ .file = b.path("zig/src/gpu/hip/device_arch.c"), .flags = cflags });
@@ -60,12 +64,17 @@ pub fn abiModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
 /// tf-hip-kit (CPU only: no HIP runtime, no GPU).
 pub fn kitTool(b: *std.Build) *std.Build.Step.Compile {
     const host = b.graph.host;
+    return kitToolWithAbi(b, abiModule(b, host, .ReleaseSafe));
+}
+
+fn kitToolWithAbi(b: *std.Build, abi: *std.Build.Module) *std.Build.Step.Compile {
+    const host = b.graph.host;
     return b.addExecutable(.{ .name = "tf-hip-kit", .root_module = b.createModule(.{
         .root_source_file = b.path("zig/src/gpu/kit_tool.zig"),
         .target = host,
         .optimize = .ReleaseSafe,
         .link_libc = true,
-        .imports = &.{.{ .name = "dsv41_abi", .module = abiModule(b, host, .ReleaseSafe) }},
+        .imports = &.{.{ .name = "dsv41_abi", .module = abi }},
     }) });
 }
 
@@ -86,6 +95,23 @@ pub const KitMode = struct { required: enum { registry, declared } = .registry, 
 /// built them.
 pub fn buildKit(b: *std.Build, o: Options, tool: *std.Build.Step.Compile, kit: []const u8, sources: []const [2][]const u8, mode: KitMode) std.Build.LazyPath {
     const version = hipccVersion(b, o);
+    const objects = b.allocator.alloc(std.Build.LazyPath, sources.len) catch @panic("OOM");
+    for (sources, objects) |src, *obj| {
+        obj.* = codeObject(b, o, b.fmt("zig/kernels/hip/dsv41/{s}", .{src[0]}), src[1], version);
+    }
+    return buildKitFromObjects(b, o, tool, kit, sources, objects, version, mode);
+}
+
+fn buildKitFromObjects(
+    b: *std.Build,
+    o: Options,
+    tool: *std.Build.Step.Compile,
+    kit: []const u8,
+    sources: []const [2][]const u8,
+    objects: []const std.Build.LazyPath,
+    version: std.Build.LazyPath,
+    mode: KitMode,
+) std.Build.LazyPath {
     const run = b.addRunArtifact(tool);
     run.addArgs(&.{ "scan", "--kit", kit, "--arch", o.arch, "--required", @tagName(mode.required) });
     if (mode.triton) |dir| {
@@ -102,10 +128,10 @@ pub fn buildKit(b: *std.Build, o: Options, tool: *std.Build.Step.Compile, kit: [
         run.addArg("--input");
         run.addPrefixedFileArg(b.fmt("{s}=", .{name}), b.path(b.fmt("zig/kernels/hip/dsv41/{s}", .{name})));
     }
-    for (sources) |src| {
+    for (sources, objects) |src, obj| {
         run.addArg("--input");
         run.addPrefixedFileArg(b.fmt("{s}=", .{src[0]}), b.path(b.fmt("zig/kernels/hip/dsv41/{s}", .{src[0]})));
-        run.addPrefixedFileArg(b.fmt("{s}=", .{src[0]}), codeObject(b, o, b.fmt("zig/kernels/hip/dsv41/{s}", .{src[0]}), src[1], version));
+        run.addPrefixedFileArg(b.fmt("{s}=", .{src[0]}), obj);
     }
     run.addArg("--out");
     return run.addOutputDirectoryArg(b.fmt("{s}-kit", .{kit}));
@@ -220,11 +246,9 @@ const native_sources = [_][2][]const u8{ .{ "glue.hip", "glue.hsaco" }, .{ "aux.
 /// module, the dsv41 family over them, and native/hip.zig (the engine host) as `native_engines`.
 const Engines = struct { tokenizer: *std.Build.Module, api: *std.Build.Module, engines: *std.Build.Module, dsv41: *std.Build.Module, gpu: *std.Build.Module, lanes: *std.Build.Module };
 
-fn hipEngines(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, o: Options) Engines {
+fn hipEnginesWith(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, o: Options, gpu: *std.Build.Module, lanes: *std.Build.Module) Engines {
     const tokenizer = tokenizerModule(b, target, optimize);
     const core = coreWith(b, target, optimize, tokenizer);
-    const lanes = lanesModule(b, target, optimize);
-    const gpu = gpuModule(b, target, optimize, o);
     const dsv41 = familyWith(b, target, optimize, o, gpu, lanes, core, "zig/src/families/dsv41/dsv41.zig");
     const api = b.createModule(.{ .root_source_file = b.path("zig/src/core/engine_api.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{.{ .name = "lanes", .module = lanes }} });
     const engines = b.createModule(.{
@@ -243,7 +267,18 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     const o = options(b);
     const triton_kit = b.option([]const u8, "hip-triton-kit", "w-tri's AOT Triton kit (aot.json, hsaco/) folded into the installed dsv41 kit");
     const host = b.graph.host;
-    const tool = kitTool(b);
+    // Shared translated ABI modules & HIP code objects (avoids compiling the 14 .hip files 3x and hipcc --version 5x).
+    const abi_host_rs = abiModule(b, host, .ReleaseSafe);
+    const abi_host_dbg = abiModule(b, host, .Debug);
+    const abi_target_opt = abiModule(b, target, optimize);
+    const abi_target_rs = if (optimize == std.builtin.OptimizeMode.ReleaseSafe) abi_target_opt else abiModule(b, target, .ReleaseSafe);
+    const version = hipccVersion(b, o);
+    var native_objects: [native_sources.len]std.Build.LazyPath = undefined;
+    for (native_sources, &native_objects) |src, *obj| {
+        obj.* = codeObject(b, o, b.fmt("zig/kernels/hip/dsv41/{s}", .{src[0]}), src[1], version);
+    }
+
+    const tool = kitToolWithAbi(b, abi_host_rs);
     const cpu = b.step("dsv41-cpu", "dsv41 CPU tools with no GPU module in their graph: tf-hip-kit and tf-dsv41-engram-check into zig-out/dsv41-cpu/bin");
     cpu.dependOn(&b.addInstallArtifact(tool, .{}).step);
     const cpu_family = cpuFamilyModule(b, target, optimize);
@@ -259,10 +294,15 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
         cpu.dependOn(noNvidia(b, exe));
     }
 
+    const hip_gpu_host = gpuModuleWithAbi(b, host, .Debug, o, abi_host_dbg);
+    const hip_lanes_host = lanesModule(b, host, .Debug);
+    const hip_gpu = gpuModuleWithAbi(b, target, optimize, o, abi_target_opt);
+    const hip_lanes = lanesModule(b, target, optimize);
+    const eng = hipEnginesWith(b, target, optimize, o, hip_gpu, hip_lanes);
+
     const host_test = b.step("test-dsv41-hip-host", "dsv41 HIP backend, gpu facades, kit and ABI tooling: host tests incl. a metadata cross-check against llvm-readelf (no GPU work)");
-    host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = gpuModule(b, host, .Debug, o) })).step);
+    host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = hip_gpu_host })).step);
     host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cudaGpuModule(b, host, .Debug) })).step);
-    const version = hipccVersion(b, o);
     const smoke_object = codeObject(b, o, "zig/kernels/hip/dsv41/smoke.hip", "smoke.hsaco", version);
     const echo_object = codeObject(b, o, "zig/kernels/hip/dsv41/abi_echo.hip", "abi_echo.hsaco", version);
     const xfiles = b.addWriteFiles();
@@ -281,12 +321,12 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
         .root_source_file = b.path("zig/tests/dsv41_hip/hsaco_xcheck.zig"),
         .target = host,
         .link_libc = true,
-        .imports = &.{ .{ .name = "gpu", .module = gpuModule(b, host, .Debug, o) }, .{ .name = "xcheck_objects", .module = xobjects } },
+        .imports = &.{ .{ .name = "gpu", .module = hip_gpu_host }, .{ .name = "xcheck_objects", .module = xobjects } },
     }) });
     host_test.dependOn(&b.addRunArtifact(xcheck).step);
     host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tool.root_module })).step);
     // the serve kit's native half: every registered glue/aux kernel compiled, none spilling, the manifest re-checked
-    const native_kit = buildKit(b, o, tool, "dsv41", &native_sources, .{ .required = .declared });
+    const native_kit = buildKitFromObjects(b, o, tool, "dsv41", &native_sources, &native_objects, version, .{ .required = .declared });
     const verify = b.addRunArtifact(tool);
     verify.addArg("verify");
     verify.addDirectoryArg(native_kit);
@@ -301,12 +341,10 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     const isa_lint = b.addRunArtifact(tool);
     isa_lint.addArgs(&.{ "isa-lint", "--registry" });
     isa_lint.addFileArg(b.path("zig/kernels/hip/dsv41/registry.json"));
-    const isa_version = hipccVersion(b, o);
-    for (native_sources) |src| isa_lint.addPrefixedFileArg(b.fmt("{s}=", .{src[0]}), disassembly(b, o, codeObject(b, o, b.fmt("zig/kernels/hip/dsv41/{s}", .{src[0]}), src[1], isa_version)));
+    for (native_sources, native_objects) |src, obj| isa_lint.addPrefixedFileArg(b.fmt("{s}=", .{src[0]}), disassembly(b, o, obj));
     host_test.dependOn(&isa_lint.step);
     // the family on HIP: its serving path analyzed from native.open, its files' host tests, the CPU root's tests
-    const hip_gpu_host = gpuModule(b, host, .Debug, o);
-    const hip_lanes_host = lanesModule(b, host, .Debug);
+    const host_eng = hipEnginesWith(b, host, .Debug, o, hip_gpu_host, hip_lanes_host);
     host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = familyModule(b, host, .Debug, o, hip_gpu_host, hip_lanes_host, "zig/src/families/dsv41/hip_test.zig") })).step);
     // the layer gate's own tests (its fixture reads, checks and dump around the replay cut; no GPU work)
     host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
@@ -314,20 +352,18 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
         .target = host,
         .optimize = .Debug,
         .link_libc = true,
-        .imports = &.{ .{ .name = "gpu", .module = hip_gpu_host }, .{ .name = "dsv41", .module = familyModule(b, host, .Debug, o, hip_gpu_host, hip_lanes_host, "zig/src/families/dsv41/dsv41.zig") } },
+        .imports = &.{ .{ .name = "gpu", .module = hip_gpu_host }, .{ .name = "dsv41", .module = host_eng.dsv41 } },
     }) })).step);
     host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cpuFamilyModule(b, host, .Debug) })).step);
     // the HIP engine host's own tests (native/hip.zig over the whole family graph, as the server links it)
-    host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = hipEngines(b, host, .Debug, o).engines })).step);
+    host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host_eng.engines })).step);
     // rank 1's process (tf-dsv41-lanes) for HIP: built (not run), and free of NVIDIA library names
-    const hip_gpu = gpuModule(b, target, optimize, o);
-    const hip_lanes = lanesModule(b, target, optimize);
     const rank1 = b.addExecutable(.{ .name = "tf-dsv41-lanes", .root_module = b.createModule(.{
         .root_source_file = b.path("zig/src/families/dsv41/lanes_main.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{ .{ .name = "gpu", .module = hip_gpu }, .{ .name = "dsv41", .module = familyModule(b, target, optimize, o, hip_gpu, hip_lanes, "zig/src/families/dsv41/dsv41.zig") }, .{ .name = "lanes", .module = hip_lanes } },
+        .imports = &.{ .{ .name = "gpu", .module = eng.gpu }, .{ .name = "dsv41", .module = eng.dsv41 }, .{ .name = "lanes", .module = eng.lanes } },
     }) });
     host_test.dependOn(&rank1.step);
     host_test.dependOn(noNvidia(b, rank1));
@@ -354,7 +390,7 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{ .{ .name = "gpu", .module = gpuModule(b, target, optimize, o) }, .{ .name = "smoke_kernels", .module = smoke_kernels } },
+        .imports = &.{ .{ .name = "gpu", .module = hip_gpu }, .{ .name = "smoke_kernels", .module = smoke_kernels } },
     }) });
     gpu_test.dependOn(&b.addInstallArtifact(smoke, .{ .dest_dir = .{ .override = install_test } }).step);
     const abi_test = b.addExecutable(.{ .name = "tf-dsv41-hip-abi-test", .root_module = b.createModule(.{
@@ -362,16 +398,16 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "gpu", .module = gpuModule(b, target, optimize, o) }},
+        .imports = &.{.{ .name = "gpu", .module = hip_gpu }},
     }) });
     gpu_test.dependOn(&b.addInstallArtifact(abi_test, .{ .dest_dir = .{ .override = install_test } }).step);
-    const test_kit = buildKit(b, o, tool, "test", &.{.{ "abi_echo.hip", "abi_echo.hsaco" }}, .{ .required = .declared });
+    const test_kit = buildKitFromObjects(b, o, tool, "test", &.{.{ "abi_echo.hip", "abi_echo.hsaco" }}, &.{echo_object}, version, .{ .required = .declared });
     gpu_test.dependOn(&b.addInstallDirectory(.{ .source_dir = test_kit, .install_dir = install_test, .install_subdir = "kit" }).step);
     // the glue kernels and hipBLAS through the family's launchers, against host references (ReleaseSafe: the FP64
     // reference GEMMs take seconds, not minutes)
     gpu_test.dependOn(&b.addInstallDirectory(.{ .source_dir = native_kit, .install_dir = install_test, .install_subdir = "dsv41-kit" }).step);
-    const rs_gpu = gpuModule(b, target, .ReleaseSafe, o);
-    const rs_family = familyModule(b, target, .ReleaseSafe, o, rs_gpu, lanesModule(b, target, .ReleaseSafe), "zig/src/families/dsv41/dsv41.zig");
+    const rs_gpu = if (optimize == std.builtin.OptimizeMode.ReleaseSafe) hip_gpu else gpuModuleWithAbi(b, target, .ReleaseSafe, o, abi_target_rs);
+    const rs_family = if (optimize == std.builtin.OptimizeMode.ReleaseSafe) eng.dsv41 else familyModule(b, target, .ReleaseSafe, o, rs_gpu, lanesModule(b, target, .ReleaseSafe), "zig/src/families/dsv41/dsv41.zig");
     const glue_test = b.addExecutable(.{ .name = "tf-dsv41-hip-glue-test", .root_module = b.createModule(.{
         .root_source_file = b.path("zig/tests/dsv41_hip/glue_test.zig"),
         .target = target,
@@ -393,14 +429,13 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
 
     // the serve kit: FITQ/FP8/dense/glue/aux HIP sources plus w-tri's Triton kit with -Dhip-triton-kit,
     // every kernel the registry requires for dsv41 checked when a model opens it
-    const serve_kit = buildKit(b, o, tool, "dsv41", &native_sources, .{ .triton = triton_kit });
+    const serve_kit = buildKitFromObjects(b, o, tool, "dsv41", &native_sources, &native_objects, version, .{ .triton = triton_kit });
     const kit_dir = b.fmt("native-hip/share/tensorfold/hip/{s}/dsv41", .{o.arch});
     const install_kit = b.addInstallDirectory(.{ .source_dir = serve_kit, .install_dir = .prefix, .install_subdir = kit_dir });
     b.step("dsv41-hip-kit", "The dsv41 AMD kit alone into zig-out/native-hip/share/tensorfold/hip/<arch>/dsv41 (-Dhip-triton-kit adds w-tri's Triton kit)").dependOn(&install_kit.step);
 
     // rank 0's server (tensorfold-native with the HIP engine host) and rank 1 (tf-dsv41-lanes), tf-hip-kit, the kit
     const native = b.step("native-hip", "tensorfold-native (rank 0) and tf-dsv41-lanes (rank 1) for HIP, tf-hip-kit and the dsv41 kit into zig-out/native-hip");
-    const eng = hipEngines(b, target, optimize, o);
     // the HTTP side keeps its safety checks; the engine below it runs at `optimize` (as zig/build/cuda.zig's server)
     const template = b.createModule(.{ .root_source_file = b.path("zig/src/core/template/template.zig"), .target = target, .optimize = .ReleaseSafe, .link_libc = true });
     const server = b.addExecutable(.{ .name = "tensorfold-native", .root_module = b.createModule(.{

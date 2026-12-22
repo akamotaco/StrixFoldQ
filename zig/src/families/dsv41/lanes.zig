@@ -42,7 +42,7 @@ const max_rows = round.max_rows;
 pub const window_rows = 6;
 
 /// The image rows a fill_images frame carries at most.
-pub const image_piece = 32 << 10;
+pub const image_piece = 1 << 20;
 
 /// A request's image span rows, all its pictures together.
 pub fn spanRows(images: []const lanes.stream.Image) usize {
@@ -2507,8 +2507,8 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
 /// follow's loop, with what it keeps on the GPU in `held`.
 fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, disk_mod.Disk), disk_settings: *?disk_mod.Settings) !void {
     const peer = m.peer();
-    // a frame: the ids of a full pool and 64 KiB (image rows, or a prompt's picture digests)
-    const buf = try gpa.alloc(u8, (m.pool_cap + 1) * 4 + (1 << 16));
+    // a frame: the ids of a full pool plus a full image_piece frame and header headroom
+    const buf = try gpa.alloc(u8, (m.pool_cap + 1) * 4 + image_piece + (1 << 16));
     defer gpa.free(buf);
     var seqs: [max_streams]std.ArrayList(i32) = @splat(.empty);
     defer for (&seqs) |*q| q.deinit(gpa);
@@ -3621,7 +3621,7 @@ const ImageRig = struct {
         t.m0.fan = .{};
         t.m0.fan.links[0] = .{ .fd = t.sv[0] };
         t.ln = .{ .gpa = gpa, .m = &t.m0, .peer = t.m0.fan.links[0] };
-        t.buf = try gpa.alloc(u8, 1 << 16);
+        t.buf = try gpa.alloc(u8, image_piece + (1 << 16));
         t.r1 = .{ .m = &t.m1, .disk = null, .peer = .{ .fd = t.sv[1] }, .buf = t.buf };
         t.long.images = &t.imgs;
         t.long.prompt_len = len;
@@ -3663,7 +3663,8 @@ const ImageRig = struct {
         @memset(bytes, 3);
         try t.ln.sendImages(&spans, bytes);
         try t.m0.setSpans(&spans); // (setImages without its device copy)
-        for (0..3) |_| try std.testing.expectEqual(Kind.fill_images, try t.r1.take());
+        const n_frames = (bytes.len + image_piece - 1) / image_piece;
+        for (0..n_frames) |_| try std.testing.expectEqual(Kind.fill_images, try t.r1.take());
         try std.testing.expectEqualSlices(Span, &spans, t.m1.spans.items);
         t.ln.fill = .{ .s = &t.long, .slot = 1, .base = 8 * c, .len = len, .replay = len - 128, .last_end = 4 * c, .start = 0, .keyed = false, .spans = try gpa.dupe(Span, &spans) };
     }

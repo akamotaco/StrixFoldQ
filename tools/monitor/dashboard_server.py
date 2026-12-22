@@ -790,7 +790,7 @@ class ClusterCollector:
         self.interval_s = max(1.0, interval_s)
         self.relay_url = relay_url.strip()
         self.ssh_ctrl = f"/tmp/sf-mon-ssh-{os.getuid()}-%r@%h:%p"
-        self.usage = UsageStore(db_path, tz_name=tz_name)
+        self.usage = UsageStore(db_path, tz_name=tz_name, commit_interval_s=15.0)
 
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -1304,7 +1304,7 @@ class ClusterCollector:
                 mtp_accepted=0, mtp_drafted=0, decode_seconds=0.0, prefill_seconds=0.0,
                 live_decode_tps=0.0, live_prefill_tps=0.0, total_power_w=total_pwr,
             )
-        usage_summary = self.usage.query_usage("daily", limit=1)["summary"]
+        usage_summary = self.usage.query_summary(max_age_s=10.0)
 
         hist_pt = {
             "t": round(now, 1),

@@ -1549,13 +1549,20 @@ function connectSSE() {
       state.history.push(...d.history);
       if (state.history.length > 180) state.history = state.history.slice(-180);
     }
-    renderSnapshot(d.snapshot);
+    state.latestSnap = d.snapshot;
+    if (!document.hidden) renderSnapshot(d.snapshot);
   });
   es.onerror = () => {
     $('sse-pill').className = 'pill warn';
     $('sse-pill').innerHTML = '<span class="dot"></span>재연결 중...';
   };
 }
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && !state.paused && state.latestSnap) {
+    renderSnapshot(state.latestSnap);
+  }
+});
 
 // Init tab from URL hash
 switchTab((location.hash || '#overview').replace('#', ''), false);
