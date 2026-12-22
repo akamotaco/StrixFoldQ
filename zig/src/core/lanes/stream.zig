@@ -23,19 +23,22 @@ pub const Reason = enum {
 
 pub const Mode = enum { pipe, drain, verify, exit };
 
-// the longest exact cycle the thinking loop guard looks for
+// the longest exact cycle the loop guard looks for:
+// - inside <think>: 128 repeated tokens closes </think> once so the model can write its answer
+// - outside <think> (answer/content, or non-thinking replies): 192 repeated tokens stops runaway loops cleanly
 pub const loop_max_period: usize = 64;
-pub const loop_min_run: usize = 256;
+pub const loop_min_run: usize = 128;
+pub const loop_answer_min_run: usize = 192;
 pub const loop_warm_in: usize = 64;
 
-/// Return the shortest exact cycle at the end of a combined token prefix.
-fn cycleAt(head: []const u32, tail: []const u32, n: usize) ?u32 {
-    if (n < loop_min_run + 1) return null;
+/// Return the shortest exact cycle of length 1..loop_max_period repeated for `min_run` tokens at the end of `head ++ tail`.
+fn cycleAt(head: []const u32, tail: []const u32, n: usize, min_run: usize) ?u32 {
+    if (n < min_run + 1) return null;
     for (1..loop_max_period + 1) |period| {
-        if (n < loop_min_run + period) break;
-        if (n - loop_min_run - period < loop_warm_in) break;
+        if (n < min_run + period) break;
+        if (n - min_run - period < loop_warm_in) break;
         var matches = true;
-        for (1..loop_min_run + 1) |k| {
+        for (1..min_run + 1) |k| {
             const right = n - k;
             const left = right - period;
             const right_token = if (right < head.len) head[right] else tail[right - head.len];
@@ -50,19 +53,44 @@ fn cycleAt(head: []const u32, tail: []const u32, n: usize) ?u32 {
     return null;
 }
 
-/// Return the first token index in a candidate batch that would fire the guard.
+/// Return the first token index in a candidate batch that would fire either the thinking or answer loop guard.
 pub fn loopCut(s: *const Stream, tokens: []const u32) ?usize {
-    if (!s.loop_guard or !s.think_open or s.think_end < 0 or s.loop_period != null) return null;
+    if (!s.loop_guard) return null;
+    const emitted = s.emitted();
+    var open = s.think_open;
+    var ans_start = s.answer_start;
+    const think_fired = s.loop_period != null;
+    var forcing = s.force.items.len > 0;
     for (tokens, 0..) |token, i| {
-        if (@as(i64, token) == s.think_end) return null;
-        if (cycleAt(s.emitted(), tokens, s.emitted().len + i + 1) != null) return i;
+        const total = emitted.len + i + 1;
+        if (@as(i64, token) == s.think_end) {
+            open = false;
+            ans_start = @max(ans_start, total);
+            forcing = false;
+            continue;
+        }
+        if (open) {
+            if (s.think_end >= 0 and !think_fired) {
+                if (cycleAt(emitted, tokens, total, loop_min_run) != null) return i;
+            }
+        } else if (!forcing and total > ans_start) {
+            const head = if (ans_start < emitted.len) emitted[ans_start..] else &[_]u32{};
+            const tail_skip = if (ans_start > emitted.len) ans_start - emitted.len else 0;
+            const tail = tokens[tail_skip..];
+            if (cycleAt(head, tail, total - ans_start, loop_answer_min_run) != null) return i;
+        }
     }
     return null;
 }
 
 /// Return the detected period at the end of committed tokens, or null.
 pub fn detectLoop(emitted: []const u32) ?u32 {
-    return cycleAt(emitted, &.{}, emitted.len);
+    return cycleAt(emitted, &.{}, emitted.len, loop_min_run);
+}
+
+/// Return the detected period in the visible answer phase, or null.
+pub fn detectAnswerLoop(answer: []const u32) ?u32 {
+    return cycleAt(answer, &.{}, answer.len, loop_answer_min_run);
 }
 
 /// A stop-string check over the emitted tokens (the server's StopPolicy decodes their tail).
@@ -267,6 +295,8 @@ pub const Stream = struct {
     think_hard_fired: bool = false,
     loop_guard: bool,
     loop_period: ?u32 = null,
+    answer_start: usize = 0, // emitted() index where visible answer began (after </think>, or 0 if thinking off)
+    answer_loop: bool = false, // true when answer-phase loop guard terminated the reply cleanly
     chunks: []const u32,
     reuse: Reuse = .{},
     images: []const Image = &.{},
@@ -489,12 +519,22 @@ pub const Stream = struct {
             if (s.finished) break;
             try s.context.append(gpa, t);
             landed += 1;
-            if (@as(i64, t) == s.think_end) s.think_open = false;
-            const fire = if (s.loop_guard and s.think_open and s.think_end >= 0 and s.loop_period == null) detectLoop(s.emitted()) else null;
+            if (@as(i64, t) == s.think_end) {
+                s.think_open = false;
+                s.answer_start = @max(s.answer_start, s.emitted().len);
+            }
+            const think_fire = if (s.loop_guard and s.think_open and s.think_end >= 0 and s.loop_period == null)
+                detectLoop(s.emitted())
+            else
+                null;
+            const answer_fire = if (think_fire == null and s.loop_guard and !s.think_open and s.force.items.len == 0 and s.emitted().len > s.answer_start)
+                detectAnswerLoop(s.emitted()[s.answer_start..])
+            else
+                null;
             if (s.isEos(t) or s.stopped()) {
                 s.finished = true;
                 s.reason = .stop;
-            } else if (fire) |period| {
+            } else if (think_fire) |period| {
                 s.loop_period = period;
                 if (s.emitted().len >= s.max_new) {
                     s.finished = true;
@@ -506,7 +546,14 @@ pub const Stream = struct {
                     s.think_open = false;
                     s.force.clearRetainingCapacity();
                     try s.force.appendSlice(gpa, s.think_close);
+                    s.answer_start = s.emitted().len + s.think_close.len;
                 }
+                break;
+            } else if (answer_fire) |period| {
+                if (s.loop_period == null) s.loop_period = period;
+                s.answer_loop = true;
+                s.finished = true;
+                s.reason = .stop;
                 break;
             } else if (s.emitted().len >= s.max_new) {
                 s.finished = true;
@@ -570,21 +617,44 @@ test "loop guard sees a long sentence cycle (29 tokens) and not one past the lon
     }
 }
 
-test "loop guard fires, closes thinking, and latches once" {
+test "loop guard fires, closes thinking once, and stops a subsequent answer cycle cleanly" {
     const gpa = std.testing.allocator;
     var tokens: std.ArrayList(u32) = .empty;
     defer tokens.deinit(gpa);
     for (0..loop_warm_in) |i| try tokens.append(gpa, @intCast(1000 + i));
-    for (0..257) |_| try tokens.append(gpa, 7);
-    var s = try Stream.init(gpa, .{ .id = "loop", .prompt = &.{1}, .max_new = 400, .think_close = &.{ 90, 91, 92 }, .think_end = 91, .loop_guard = true });
+    for (0..loop_min_run + 1) |_| try tokens.append(gpa, 7);
+    var s = try Stream.init(gpa, .{ .id = "loop", .prompt = &.{1}, .max_new = 1000, .think_close = &.{ 90, 91, 92 }, .think_end = 91, .loop_guard = true });
     defer s.deinit(gpa);
-    try std.testing.expectEqual(@as(usize, 321), try s.commit(gpa, tokens.items));
+    try std.testing.expectEqual(loop_warm_in + 1 + loop_min_run, try s.commit(gpa, tokens.items));
     try std.testing.expectEqual(@as(u32, 1), s.loop_period.?);
     try std.testing.expect(!s.finished and !s.think_open and s.force.items.len == 3);
     while (s.popForce()) |token| _ = try s.commit(gpa, &.{token});
     try std.testing.expect(!s.finished and s.force.items.len == 0);
     _ = try s.commit(gpa, &.{8});
-    try std.testing.expect(!s.finished and s.loop_period.? == 1);
+    try std.testing.expect(!s.finished and s.loop_period.? == 1 and !s.answer_loop);
+
+    // If the answer itself enters a period-3 loop, stop cleanly without reclosing thinking.
+    var ans: std.ArrayList(u32) = .empty;
+    defer ans.deinit(gpa);
+    for (0..loop_warm_in + loop_answer_min_run + 10) |i| try ans.append(gpa, @intCast(20 + (i % 3)));
+    _ = try s.commit(gpa, ans.items);
+    try std.testing.expect(s.finished and s.reason == .stop and s.answer_loop);
+    try std.testing.expectEqual(@as(usize, 0), s.force.items.len);
+}
+
+test "loop guard protects non-thinking replies from runaway cycles" {
+    const gpa = std.testing.allocator;
+    var s = try Stream.init(gpa, .{ .id = "plain-loop", .prompt = &.{1}, .max_new = 1000, .loop_guard = true });
+    defer s.deinit(gpa);
+    try std.testing.expect(!s.think_open);
+    var ans: std.ArrayList(u32) = .empty;
+    defer ans.deinit(gpa);
+    for (0..loop_warm_in) |i| try ans.append(gpa, @intCast(500 + i));
+    for (0..loop_answer_min_run + 20) |i| try ans.append(gpa, @intCast(30 + (i % 4)));
+    const landed = try s.commit(gpa, ans.items);
+    try std.testing.expectEqual(loop_warm_in + 4 + loop_answer_min_run, landed);
+    try std.testing.expect(s.finished and s.reason == .stop and s.answer_loop);
+    try std.testing.expectEqual(@as(?u32, 4), s.loop_period);
 }
 
 test "softWindow scales grace window and disables two-stage on tiny budgets" {

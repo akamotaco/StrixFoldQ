@@ -239,7 +239,27 @@ pub const Server = struct {
         if (srv.config.default_sampling) |d| try merge(options, cx, try fields.parseNumbers(cx, d));
         try merge(options, cx, try fields.parseNumbers(cx, f));
         const temp = number(options.get("temperature")) orelse 0;
-        if (temp <= 0) return null;
+        const rep = number(options.get("repetition_penalty")) orelse 1.0;
+        const freq = number(options.get("frequency_penalty")) orelse 0.0;
+        const pres = number(options.get("presence_penalty")) orelse 0.0;
+        const raw_win = (if (options.get("penalty_window")) |w| w.int64() else null) orelse 0;
+        const win: u32 = if (raw_win > 0) @intCast(@min(raw_win, 4096)) else 128;
+        const has_pen = rep != 1.0 or freq != 0.0 or pres != 0.0;
+        if (temp <= 0 and !has_pen) return null;
+        if (temp <= 0) {
+            return .{
+                .seed = 0,
+                .temperature = 0,
+                .top_k = 0,
+                .top_p = 1.0,
+                .min_p = 0.0,
+                .draft_temperature = 0.0,
+                .repetition_penalty = rep,
+                .frequency_penalty = freq,
+                .presence_penalty = pres,
+                .penalty_window = win,
+            };
+        }
         const seed: u64 = if (options.get("seed")) |s| seedBits(s) else api.seedFor(prompt_ids, srv.config.seed_salt +% srv.seedMix());
         const top_k: u32 = @intCast(@min(@max(0, srv.topKFor((if (options.get("top_k")) |k| k.int64() else null) orelse 0)), std.math.maxInt(u32)));
         // an engine whose sampler draws only among its best top_k tokens (DeepSeek-V4.1's: 1 to 56) refuses the rest
@@ -254,6 +274,10 @@ pub const Server = struct {
             .top_p = @floatCast(number(options.get("top_p")) orelse 1.0),
             .min_p = @floatCast(number(options.get("min_p")) orelse 0.0),
             .draft_temperature = @floatCast(number(options.get("draft_temperature")) orelse 0.0),
+            .repetition_penalty = rep,
+            .frequency_penalty = freq,
+            .presence_penalty = pres,
+            .penalty_window = win,
         };
     }
 

@@ -49,6 +49,10 @@ pub const flags = [_]Flag{
     .{ .name = "--top-k", .native = true },
     .{ .name = "--min-p", .native = true },
     .{ .name = "--draft-temperature", .native = true },
+    .{ .name = "--repetition-penalty", .native = true },
+    .{ .name = "--frequency-penalty", .native = true },
+    .{ .name = "--presence-penalty", .native = true },
+    .{ .name = "--penalty-window", .native = true },
     .{ .name = "--thinking", .kind = .store_true, .native = true },
     .{ .name = "--no-thinking", .kind = .store_true, .native = true },
     .{ .name = "--reasoning-effort", .choices = &.{ "low", "medium", "high", "xhigh" }, .native = true },
@@ -133,6 +137,10 @@ pub const Args = struct {
     top_k: ?i64 = null,
     min_p: ?f64 = null,
     draft_temperature: ?f64 = null, // the drafter's temperature as a multiple of the request's (0: its best token)
+    repetition_penalty: ?f64 = null, // multiplicative penalty in (0, 10] (1.0: off)
+    frequency_penalty: ?f64 = null, // linear count penalty in [-2, 2] (0.0: off)
+    presence_penalty: ?f64 = null, // flat presence penalty in [-2, 2] (0.0: off)
+    penalty_window: ?u32 = null, // sliding window in [0, 4096] (0: default 128)
     thinking: bool = true,
     reasoning_effort: ?[]const u8 = null,
     thinking_budget: i64 = 0,
@@ -219,6 +227,24 @@ fn draftTemperature(u: *Usage, a: Allocator, name: []const u8, v: []const u8) er
     return t;
 }
 
+fn repetitionPenalty(u: *Usage, a: Allocator, name: []const u8, v: []const u8) error{ Usage, OutOfMemory }!f64 {
+    const p = try float(u, a, name, v);
+    if (!(p > 0 and p <= 10)) return fail(u, a, "argument {s}: expected a number in (0, 10] (1.0: off): '{s}'", .{ name, v });
+    return p;
+}
+
+fn linearPenalty(u: *Usage, a: Allocator, name: []const u8, v: []const u8) error{ Usage, OutOfMemory }!f64 {
+    const p = try float(u, a, name, v);
+    if (!(p >= -2 and p <= 2)) return fail(u, a, "argument {s}: expected a number in [-2, 2] (0: off): '{s}'", .{ name, v });
+    return p;
+}
+
+fn penaltyWindow(u: *Usage, a: Allocator, name: []const u8, v: []const u8) error{ Usage, OutOfMemory }!u32 {
+    const n = try int(u, a, name, v);
+    if (n < 0 or n > 4096) return fail(u, a, "argument {s}: expected an integer from 0 to 4096 (0: default 128): '{s}'", .{ name, v });
+    return @intCast(n);
+}
+
 /// A finite GiB count from 0 (off) to below 2^34, whose bytes fit a u64.
 fn gib(u: *Usage, a: Allocator, name: []const u8, v: []const u8) error{ Usage, OutOfMemory }!f64 {
     const g = try float(u, a, name, v);
@@ -252,7 +278,7 @@ fn apply(a: Allocator, out: *Args, name: []const u8, value: ?[]const u8, u: *Usa
         const n = try int(u, a, name, v);
         if (n < 0 or n > std.math.maxInt(u32)) return fail(u, a, "argument --vision-image-memo: expected a picture count from 0 (0: off): '{s}'", .{v});
         out.vision_image_memo = @intCast(n);
-    } else if (is(name, "--max-tokens")) out.max_tokens = try int(u, a, name, v) else if (is(name, "--temperature")) out.temperature = try float(u, a, name, v) else if (is(name, "--top-p")) out.top_p = try float(u, a, name, v) else if (is(name, "--top-k")) out.top_k = try int(u, a, name, v) else if (is(name, "--min-p")) out.min_p = try float(u, a, name, v) else if (is(name, "--draft-temperature")) out.draft_temperature = try draftTemperature(u, a, name, v) else if (is(name, "--thinking")) out.thinking = true else if (is(name, "--no-thinking")) out.thinking = false else if (is(name, "--reasoning-effort")) out.reasoning_effort = v else if (is(name, "--thinking-budget")) out.thinking_budget = try int(u, a, name, v) else if (is(name, "--thinking-budget-mode")) out.thinking_budget_mode = if (std.mem.eql(u8, v, "soft")) .soft else .hard else if (is(name, "--thinking-budget-auto")) out.thinking_budget_auto = true else if (is(name, "--no-thinking-budget-auto")) out.thinking_budget_auto = false else if (is(name, "--loop-guard")) out.loop_guard = true else if (is(name, "--no-drafts")) out.no_drafts = true else if (is(name, "--keep-warm")) out.keep_warm = try int(u, a, name, v) else if (is(name, "--compact-at")) {
+    } else if (is(name, "--max-tokens")) out.max_tokens = try int(u, a, name, v) else if (is(name, "--temperature")) out.temperature = try float(u, a, name, v) else if (is(name, "--top-p")) out.top_p = try float(u, a, name, v) else if (is(name, "--top-k")) out.top_k = try int(u, a, name, v) else if (is(name, "--min-p")) out.min_p = try float(u, a, name, v) else if (is(name, "--draft-temperature")) out.draft_temperature = try draftTemperature(u, a, name, v) else if (is(name, "--repetition-penalty")) out.repetition_penalty = try repetitionPenalty(u, a, name, v) else if (is(name, "--frequency-penalty")) out.frequency_penalty = try linearPenalty(u, a, name, v) else if (is(name, "--presence-penalty")) out.presence_penalty = try linearPenalty(u, a, name, v) else if (is(name, "--penalty-window")) out.penalty_window = try penaltyWindow(u, a, name, v) else if (is(name, "--thinking")) out.thinking = true else if (is(name, "--no-thinking")) out.thinking = false else if (is(name, "--reasoning-effort")) out.reasoning_effort = v else if (is(name, "--thinking-budget")) out.thinking_budget = try int(u, a, name, v) else if (is(name, "--thinking-budget-mode")) out.thinking_budget_mode = if (std.mem.eql(u8, v, "soft")) .soft else .hard else if (is(name, "--thinking-budget-auto")) out.thinking_budget_auto = true else if (is(name, "--no-thinking-budget-auto")) out.thinking_budget_auto = false else if (is(name, "--loop-guard")) out.loop_guard = true else if (is(name, "--no-drafts")) out.no_drafts = true else if (is(name, "--keep-warm")) out.keep_warm = try int(u, a, name, v) else if (is(name, "--compact-at")) {
         if (std.mem.eql(u8, v, "auto")) out.compact_auto = true else {
             const f = try float(u, a, name, v);
             if (!(f > 0 and f <= 1)) return fail(u, a, "argument --compact-at: expected auto or a fraction in (0, 1]: '{s}'", .{v});
@@ -392,6 +418,16 @@ test "parse and capabilities share the table" {
     try std.testing.expect(!(try parse(a, &.{ "m", "--no-thinking-budget-auto" }, &u)).thinking_budget_auto);
     try std.testing.expect((try parse(a, &.{ "m", "--no-thinking-budget-auto", "--thinking-budget-auto" }, &u)).thinking_budget_auto);
     try std.testing.expect(std.mem.indexOf(u8, doc, "\"--no-thinking-budget-auto\": {}") != null);
+    const pen = try parse(a, &.{ "m", "--frequency-penalty", "0.15", "--presence-penalty=0.1", "--repetition-penalty", "1.05", "--penalty-window", "256" }, &u);
+    try std.testing.expectEqual(@as(?f64, 0.15), pen.frequency_penalty);
+    try std.testing.expectEqual(@as(?f64, 0.1), pen.presence_penalty);
+    try std.testing.expectEqual(@as(?f64, 1.05), pen.repetition_penalty);
+    try std.testing.expectEqual(@as(?u32, 256), pen.penalty_window);
+    try std.testing.expectError(error.Usage, parse(a, &.{ "m", "--frequency-penalty", "2.5" }, &u));
+    try std.testing.expectError(error.Usage, parse(a, &.{ "m", "--presence-penalty", "-2.5" }, &u));
+    try std.testing.expectError(error.Usage, parse(a, &.{ "m", "--repetition-penalty", "0" }, &u));
+    try std.testing.expectError(error.Usage, parse(a, &.{ "m", "--penalty-window", "5000" }, &u));
+    try std.testing.expect(std.mem.indexOf(u8, doc, "\"--frequency-penalty\": {}") != null);
 }
 
 test "--device and --segments: CUDA builds serve them, values checked" {

@@ -361,29 +361,42 @@ pub fn draftKey(s: ?lanes.Sampling, position: u64) draft.SampleKey {
     return .{ .seed = sm.seed, .position = position, .inv_t = inv_t };
 }
 
+fn toSampling(sm: lanes.Sampling) sampling.Sampling {
+    return .{
+        .seed = sm.seed,
+        .temperature = sm.temperature,
+        .top_k = sm.top_k,
+        .top_p = sm.top_p,
+        .min_p = sm.min_p,
+        .repetition_penalty = sm.repetition_penalty,
+        .frequency_penalty = sm.frequency_penalty,
+        .presence_penalty = sm.presence_penalty,
+        .penalty_window = sm.penalty_window,
+    };
+}
+
 /// The token a row's logits draw at absolute position `position`: greedy without sampling (or at temperature 0),
 /// else the served sampler with the stream's key.
 pub fn draw(row: []const f32, position: u64, s: ?lanes.Sampling) !u32 {
+    return drawWithRecent(row, position, s, .{});
+}
+
+/// `draw` with sliding-window repetition penalties over `recent`.
+pub fn drawWithRecent(row: []const f32, position: u64, s: ?lanes.Sampling, recent: sampling.Recent) !u32 {
     const sm = s orelse return @intCast(sampling.argmax(row));
-    if (sm.temperature <= 0) return @intCast(sampling.argmax(row));
-    const t = try sampling.sampleRow(row, position, .{ .seed = sm.seed, .temperature = sm.temperature, .top_k = sm.top_k, .top_p = sm.top_p, .min_p = sm.min_p });
+    if (sm.temperature <= 0 and !sm.hasPenalty()) return @intCast(sampling.argmax(row));
+    const t = try sampling.sampleRowWithRecent(row, position, toSampling(sm), recent);
     return @intCast(t);
 }
 
 /// Phase 9B (D1.3/D3.2): Draw one row from gathered per-rank Top-64 metadata (bit-for-bit identical to `draw`).
-fn drawFromTopk64(meta: []const u32, world: usize, R: usize, row: usize, position: u64, s: ?lanes.Sampling) !u32 {
+fn drawFromTopk64(meta: []const u32, world: usize, R: usize, row: usize, position: u64, s: ?lanes.Sampling, recent: sampling.Recent) !u32 {
     if (s) |sm| {
-        if (sm.temperature > 0) {
-            return sampling.sampleFromTopk64Meta(meta, world, R, row, position, .{
-                .seed = sm.seed,
-                .temperature = sm.temperature,
-                .top_k = sm.top_k,
-                .top_p = sm.top_p,
-                .min_p = sm.min_p,
-            });
+        if (sm.temperature > 0 or sm.hasPenalty()) {
+            return sampling.sampleFromTopk64MetaWithRecent(meta, world, R, row, position, toSampling(sm), recent);
         }
     }
-    return sampling.sampleFromTopk64Meta(meta, world, R, row, position, null);
+    return sampling.sampleFromTopk64MetaWithRecent(meta, world, R, row, position, null, .{});
 }
 
 /// --logits-dump: a prompt's logits row in DIR/<name>.f32 and its JSON in DIR/<name>.json (the top two among the
@@ -488,18 +501,29 @@ test "round_sha's line: its keys, then one digest a window row, each the sha256 
 /// `draw` among the tokens the stream's grammar allows here (a free draw where it constrains nothing): greedy takes
 /// the best allowed token, sampling the served sampler over the best top_k allowed ones.
 pub fn drawAllowed(c: *grammar.Constraint, row: []const f32, position: u64, s: ?lanes.Sampling) !u32 {
-    if (c.free()) return draw(row, position, s);
+    return drawAllowedWithRecent(c, row, position, s, .{});
+}
+
+pub fn drawAllowedWithRecent(c: *grammar.Constraint, row: []const f32, position: u64, s: ?lanes.Sampling, recent: sampling.Recent) !u32 {
+    if (c.free()) return drawWithRecent(row, position, s, recent);
     var ids: [sampling.max_candidates]u32 = undefined;
     var vals: [sampling.max_candidates]f32 = undefined;
     const sm = s orelse return greedyAllowed(c, row);
-    if (sm.temperature <= 0) return greedyAllowed(c, row);
-    if (sm.top_k == 0) return error.NeedsTopK; // as sampleRow: the nucleus path without top_k
-    const k = @min(sm.top_k, sampling.max_candidates);
-    const n = c.top(row, k, ids[0..k], vals[0..k]);
-    if (n == 0) return draw(row, position, s); // an empty row: nothing to constrain
+    const penal = sm.hasPenalty() and recent.len() > 0;
+    if (sm.temperature <= 0 and !penal) return greedyAllowed(c, row);
+    if (sm.temperature > 0 and sm.top_k == 0) return error.NeedsTopK; // as sampleRow: the nucleus path without top_k
+    const ask_k: usize = if (penal) sampling.max_candidates else @min(sm.top_k, sampling.max_candidates);
+    const n = c.top(row, ask_k, ids[0..ask_k], vals[0..ask_k]);
+    if (n == 0) return drawWithRecent(row, position, s, recent); // an empty row: nothing to constrain
     var wide: [sampling.max_candidates]i64 = undefined;
     for (wide[0..n], ids[0..n]) |*w, id| w.* = id;
-    return @intCast(sampling.chooseAmong(vals[0..n], wide[0..n], position, .{ .seed = sm.seed, .temperature = sm.temperature, .top_k = sm.top_k, .top_p = sm.top_p, .min_p = sm.min_p }));
+    const dsm = toSampling(sm);
+    if (penal) {
+        sampling.applyRecentPenalties(vals[0..n], wide[0..n], recent, dsm);
+        if (sm.temperature <= 0) return @intCast(wide[0]);
+    }
+    const k = @max(1, @min(@as(usize, sm.top_k), n));
+    return @intCast(sampling.chooseAmong(vals[0..k], wide[0..k], position, dsm));
 }
 
 fn greedyAllowed(c: *grammar.Constraint, row: []const f32) u32 {
@@ -1334,10 +1358,12 @@ pub const Lanes = struct {
         for (windows) |w| {
             const l = self.streams.getPtr(w.stream).?;
             if (l.grammar != null) need_full = true;
-            if (w.stream.sampling) |sm| if (sm.temperature > 0) {
-                greedy = false;
-                if (sm.top_k == 0 or sm.top_k + sampling.margin > sampling.max_candidates) need_full = true;
-            };
+            if (w.stream.sampling) |sm| {
+                if (sm.temperature > 0 or sm.hasPenalty()) {
+                    greedy = false;
+                    if (sm.temperature > 0 and (sm.top_k == 0 or sm.top_k + sampling.margin > sampling.max_candidates)) need_full = true;
+                }
+            }
         }
         const want_mode: round.HeadMode = if (need_full) .full else if (greedy) .argmax else .topk64;
         const head_mode: round.HeadMode = if (m.canHeadMode(want_mode)) want_mode else .full;
@@ -1393,8 +1419,14 @@ pub const Lanes = struct {
                 l.grammar_rows += w.rows();
                 l.grammar_ns += m.now() - g0;
             } else if (head_mode == .topk64) {
-                for (0..w.rows()) |r| o.sampled[r] = try drawFromTopk64(topk_meta, m.eng.world, rows.ids.len, row0 + r, w.positions[r], w.stream.sampling);
-            } else for (0..w.rows()) |r| o.sampled[r] = if (greedy) tokens[row0 + r] else try draw(logits[(row0 + r) * V ..][0..V], w.positions[r], w.stream.sampling);
+                for (0..w.rows()) |r| {
+                    const rc: sampling.Recent = .{ .emitted = w.stream.emitted(), .drafts = ids[k][1 .. 1 + r] };
+                    o.sampled[r] = try drawFromTopk64(topk_meta, m.eng.world, rows.ids.len, row0 + r, w.positions[r], w.stream.sampling, rc);
+                }
+            } else for (0..w.rows()) |r| {
+                const rc: sampling.Recent = .{ .emitted = w.stream.emitted(), .drafts = ids[k][1 .. 1 + r] };
+                o.sampled[r] = if (greedy) tokens[row0 + r] else try drawWithRecent(logits[(row0 + r) * V ..][0..V], w.positions[r], w.stream.sampling, rc);
+            }
             @memcpy(o.drafts[0..w.held], l.held[0..w.held]);
             @memcpy(o.drafts[w.held..][0..w.tokens.len], w.tokens);
             l.nheld = 0;
@@ -1431,7 +1463,8 @@ pub const Lanes = struct {
                 sampled[r] = if (free or c.allows(t)) t else greedyAllowed(c, try m.roundLogitsRow(row0 + r));
             } else {
                 const row = logits[(row0 + r) * V ..][0..V];
-                sampled[r] = if (free) try draw(row, w.positions[r], w.stream.sampling) else try drawAllowed(c, row, w.positions[r], w.stream.sampling);
+                const rc: sampling.Recent = .{ .emitted = w.stream.emitted(), .drafts = row_ids[1 .. 1 + r] };
+                sampled[r] = if (free) try drawWithRecent(row, w.positions[r], w.stream.sampling, rc) else try drawAllowedWithRecent(c, row, w.positions[r], w.stream.sampling, rc);
             }
         }
     }

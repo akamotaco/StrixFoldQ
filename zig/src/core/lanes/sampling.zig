@@ -13,6 +13,16 @@ pub const Sampling = struct {
     min_p: f64 = 0.0,
     /// Drafts drawn with the verify row's noise at temperature * this (0: the drafter's best); never changes the reply.
     draft_temperature: f64 = 0.0,
+    /// Sliding-window repetition penalties over the last `penalty_window` generated tokens (off by default).
+    repetition_penalty: f64 = 1.0,
+    frequency_penalty: f64 = 0.0,
+    presence_penalty: f64 = 0.0,
+    penalty_window: u32 = 128,
+
+    /// True when any repetition/frequency/presence penalty is active.
+    pub fn hasPenalty(s: Sampling) bool {
+        return s.repetition_penalty != 1.0 or s.frequency_penalty != 0.0 or s.presence_penalty != 0.0;
+    }
 
     /// ln(min_p), -inf when off.
     pub fn minLog(s: Sampling) f64 {

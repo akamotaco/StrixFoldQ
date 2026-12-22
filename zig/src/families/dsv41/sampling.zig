@@ -16,7 +16,113 @@ pub const Sampling = struct {
     top_k: usize = 20,
     top_p: f64 = 0.95,
     min_p: f64 = 0.0,
+    repetition_penalty: f64 = 1.0,
+    frequency_penalty: f64 = 0.0,
+    presence_penalty: f64 = 0.0,
+    penalty_window: u32 = 128,
+
+    pub fn hasPenalty(s: Sampling) bool {
+        return s.repetition_penalty != 1.0 or s.frequency_penalty != 0.0 or s.presence_penalty != 0.0;
+    }
 };
+
+/// Recent generated tokens across committed `emitted` + speculative `drafts` preceding the row being drawn.
+pub const Recent = struct {
+    emitted: []const u32 = &.{},
+    drafts: []const i32 = &.{},
+
+    pub fn len(rc: Recent) usize {
+        return rc.emitted.len + rc.drafts.len;
+    }
+};
+
+/// Apply standard repetition/frequency/presence penalties to one candidate logit given its window count.
+pub fn penalize(logit: f32, count: u32, s: Sampling) f32 {
+    if (count == 0 or std.math.isNan(logit)) return logit;
+    var v: f64 = @floatCast(logit);
+    if (s.repetition_penalty != 1.0) {
+        v = if (v > 0.0) v / s.repetition_penalty else v * s.repetition_penalty;
+    }
+    if (s.frequency_penalty != 0.0) v -= s.frequency_penalty * @as(f64, @floatFromInt(count));
+    if (s.presence_penalty != 0.0) v -= s.presence_penalty;
+    return @floatCast(v);
+}
+
+/// Apply sliding-window repetition penalties to `values[0..n]` / `ids[0..n]` (n <= 64) in O(n + window) with zero allocs,
+/// then re-sort into descending penalized logit / ascending id order. Operating over the global Top-64 guarantees
+/// 0-bit parity between full-vocab (`sampleRowWithRecent`) and per-rank Top-64 (`sampleFromTopk64MetaWithRecent`)
+/// for every possible logit distribution across any TP world size (every global Top-64 token is guaranteed to be
+/// present in its owning rank's local Top-64).
+pub fn applyRecentPenalties(values: []f32, ids: []i64, recent: Recent, s: Sampling) void {
+    const n = values.len;
+    if (n == 0 or !s.hasPenalty()) return;
+    const total = recent.len();
+    if (total == 0) return;
+    const win: usize = if (s.penalty_window == 0) 128 else @as(usize, s.penalty_window);
+    const start = total -| win;
+
+    // 128-slot open-addressed table for <= 64 candidate IDs (load factor <= 0.5, O(1) probe).
+    std.debug.assert(n <= max_candidates);
+    var slot_id: [128]u32 = @splat(std.math.maxInt(u32));
+    var slot_idx: [128]u8 = @splat(0);
+    var counts: [max_candidates]u32 = @splat(0);
+    for (ids[0..n], 0..) |raw_id, idx| {
+        if (raw_id < 0 or raw_id >= std.math.maxInt(u32)) continue;
+        const id: u32 = @intCast(raw_id);
+        var h: usize = @intCast((id *% 2654435761) >> 25);
+        while (slot_id[h] != std.math.maxInt(u32) and slot_id[h] != id) h = (h + 1) & 127;
+        if (slot_id[h] == std.math.maxInt(u32)) {
+            slot_id[h] = id;
+            slot_idx[h] = @intCast(idx);
+        }
+    }
+
+    const bump = struct {
+        inline fn add(table_id: *const [128]u32, table_idx: *const [128]u8, cnt: *[max_candidates]u32, tok: u32) void {
+            if (tok == std.math.maxInt(u32)) return;
+            var h: usize = @intCast((tok *% 2654435761) >> 25);
+            while (true) {
+                const cur = table_id[h];
+                if (cur == tok) {
+                    cnt[table_idx[h]] += 1;
+                    return;
+                }
+                if (cur == std.math.maxInt(u32)) return;
+                h = (h + 1) & 127;
+            }
+        }
+    }.add;
+
+    if (start < recent.emitted.len) {
+        for (recent.emitted[start..]) |t| bump(&slot_id, &slot_idx, &counts, t);
+    }
+    const d_start = if (start > recent.emitted.len) start - recent.emitted.len else 0;
+    for (recent.drafts[d_start..]) |t| {
+        if (t >= 0) bump(&slot_id, &slot_idx, &counts, @intCast(t));
+    }
+
+    var changed = false;
+    for (0..n) |j| {
+        if (counts[j] > 0) {
+            values[j] = penalize(values[j], counts[j], s);
+            changed = true;
+        }
+    }
+    if (!changed) return;
+
+    // Insertion sort back into lexsort order: descending penalized logit, then ascending id.
+    for (1..n) |i| {
+        const v = values[i];
+        const id = ids[i];
+        var j: usize = i;
+        while (j > 0 and before(v, id, values[j - 1], ids[j - 1])) : (j -= 1) {
+            values[j] = values[j - 1];
+            ids[j] = ids[j - 1];
+        }
+        values[j] = v;
+        ids[j] = id;
+    }
+}
 
 /// exact_sampling.MARGIN: candidates beyond top_k read from the GPU.
 pub const margin = 8;
@@ -103,10 +209,29 @@ pub fn argmax(row: []const f32) usize {
 
 /// sample_rows for one row of fp32 logits at absolute position `position`: the token.
 pub fn sampleRow(row: []const f32, position: u64, s: Sampling) !i64 {
-    if (s.temperature <= 0) return @intCast(argmax(row));
-    if (s.top_k == 0) return error.NeedsTopK; // the nucleus path (top_k off: a model setting only top_p), not ported
+    return sampleRowWithRecent(row, position, s, .{});
+}
+
+/// `sampleRow` with optional sliding-window repetition penalties over `recent`.
+pub fn sampleRowWithRecent(row: []const f32, position: u64, s: Sampling, recent: Recent) !i64 {
+    const penal = s.hasPenalty() and recent.len() > 0;
+    if (s.temperature <= 0 and !penal) return @intCast(argmax(row));
+    if (s.temperature > 0) {
+        if (s.top_k == 0) return error.NeedsTopK; // the nucleus path (top_k off: a model setting only top_p), not ported
+        if (s.top_k + margin > max_candidates) return error.TooManyCandidates;
+    }
+    if (penal) {
+        var values: [max_candidates]f32 = undefined;
+        var ids: [max_candidates]i64 = undefined;
+        const count = @min(row.len, max_candidates);
+        const width = topCandidates(row, count, &values, &ids);
+        if (width == 0) return 0;
+        applyRecentPenalties(values[0..width], ids[0..width], recent, s);
+        if (s.temperature <= 0) return ids[0];
+        const k = @max(1, @min(s.top_k, width));
+        return chooseAmong(values[0..k], ids[0..k], position, s);
+    }
     const count = @min(row.len, s.top_k + margin);
-    if (count > max_candidates) return error.TooManyCandidates;
     var values: [max_candidates]f32 = undefined;
     var ids: [max_candidates]i64 = undefined;
     const width = topCandidates(row, count, &values, &ids);
@@ -181,7 +306,13 @@ pub fn mergeArgmaxMeta(meta: []const u32, world: usize, R: usize, row: usize) u3
 /// (`[world, R, 128]` u32: 64 pairs of `(val_bits: u32, global_id: u32)` per rank/row).
 /// Bit-for-bit identical to `sampleRow` / `argmax` over the full vocabulary for all `0 < top_k <= max_candidates - margin`.
 pub fn sampleFromTopk64Meta(meta: []const u32, world: usize, R: usize, row: usize, position: u64, s: ?Sampling) !u32 {
-    if (s == null or s.?.temperature <= 0) {
+    return sampleFromTopk64MetaWithRecent(meta, world, R, row, position, s, .{});
+}
+
+/// `sampleFromTopk64Meta` with optional sliding-window repetition penalties over `recent`.
+pub fn sampleFromTopk64MetaWithRecent(meta: []const u32, world: usize, R: usize, row: usize, position: u64, s: ?Sampling, recent: Recent) !u32 {
+    const penal = if (s) |sm| (sm.hasPenalty() and recent.len() > 0) else false;
+    if ((s == null or s.?.temperature <= 0) and !penal) {
         var best_v: f32 = -std.math.inf(f32);
         var best_id: u32 = std.math.maxInt(u32);
         for (0..world) |k| {
@@ -198,14 +329,17 @@ pub fn sampleFromTopk64Meta(meta: []const u32, world: usize, R: usize, row: usiz
         return if (best_id == std.math.maxInt(u32)) 0 else best_id;
     }
     const sm = s.?;
-    if (sm.top_k == 0) return error.NeedsTopK;
-    if (sm.top_k + margin > max_candidates) return error.TooManyCandidates;
+    if (sm.temperature > 0) {
+        if (sm.top_k == 0) return error.NeedsTopK;
+        if (sm.top_k + margin > max_candidates) return error.TooManyCandidates;
+    }
     var curs: [8]usize = @splat(0);
     std.debug.assert(world >= 1 and world <= curs.len);
+    const want_merge: usize = if (penal) max_candidates else sm.top_k;
     var values: [max_candidates]f32 = undefined;
     var ids: [max_candidates]i64 = undefined;
     var width: usize = 0;
-    while (width < sm.top_k) {
+    while (width < want_merge) {
         var pick_rank: ?usize = null;
         var pick_v: f32 = undefined;
         var pick_id: i64 = undefined;
@@ -235,6 +369,10 @@ pub fn sampleFromTopk64Meta(meta: []const u32, world: usize, R: usize, row: usiz
         curs[pr] += 1;
     }
     if (width == 0) return 0;
+    if (penal) {
+        applyRecentPenalties(values[0..width], ids[0..width], recent, sm);
+        if (sm.temperature <= 0) return @intCast(ids[0]);
+    }
     const k = @max(1, @min(sm.top_k, width));
     return @intCast(chooseAmong(values[0..k], ids[0..k], position, sm));
 }
@@ -308,4 +446,72 @@ test "top candidates by value, then id" {
     try std.testing.expectEqual(@as(usize, 4), topCandidates(&row, 4, &v, &ids));
     try std.testing.expectEqualSlices(i64, &.{ 1, 3, 5, 2 }, &ids);
     try std.testing.expectEqualSlices(f32, &.{ 5, 5, 5, 3 }, &v);
+}
+
+test "sliding-window frequency, presence, and repetition penalties match full-vocab and Top-64 bit-for-bit" {
+    var full: [160]f32 = @splat(-5.0);
+    full[10] = 8.0; // "hmm"
+    full[11] = 7.4; // alternative token
+    full[120] = 7.1; // rank-1 alternative
+    full[130] = -1.0; // negative logit test
+
+    // Build 2-rank Top-64 metadata (rank 0: 0..79, rank 1: 80..159)
+    var tk_meta: [2 * 128]u32 = @splat(std.math.maxInt(u32));
+    for (0..2) |r| {
+        var vs: [max_candidates]f32 = undefined;
+        var is: [max_candidates]i64 = undefined;
+        const w = topCandidates(full[r * 80 ..][0..80], max_candidates, &vs, &is);
+        for (0..w) |j| {
+            tk_meta[r * 128 + j * 2 + 0] = @bitCast(vs[j]);
+            tk_meta[r * 128 + j * 2 + 1] = @intCast(r * 80 + @as(usize, @intCast(is[j])));
+        }
+    }
+
+    // Without penalty: token 10 wins greedy.
+    const emitted = [_]u32{ 10, 2, 3, 10, 2, 3 };
+    const drafts = [_]i32{ 10, 10 }; // 4 occurrences of 10 across emitted ++ drafts
+    const rc: Recent = .{ .emitted = &emitted, .drafts = &drafts };
+    const sm_freq: Sampling = .{ .seed = 7, .temperature = 0.0, .frequency_penalty = 0.25, .penalty_window = 16 };
+    // token 10 penalized: 8.0 - 4*0.25 = 7.0 < token 11 (7.4) -> token 11 wins!
+    try std.testing.expectEqual(@as(i64, 11), try sampleRowWithRecent(&full, 99, sm_freq, rc));
+    try std.testing.expectEqual(@as(u32, 11), try sampleFromTopk64MetaWithRecent(&tk_meta, 2, 1, 0, 99, sm_freq, rc));
+
+    // AR == MTP parity: split across emitted+drafts gives exact same result as all in emitted.
+    const flat = [_]u32{ 10, 2, 3, 10, 2, 3, 10, 10 };
+    const sm_samp: Sampling = .{ .seed = 42, .temperature = 0.6, .top_k = 20, .top_p = 0.95, .frequency_penalty = 0.2, .presence_penalty = 0.1, .repetition_penalty = 1.05, .penalty_window = 8 };
+    const got_split = try sampleFromTopk64MetaWithRecent(&tk_meta, 2, 1, 0, 123, sm_samp, rc);
+    const got_flat = try sampleFromTopk64MetaWithRecent(&tk_meta, 2, 1, 0, 123, sm_samp, .{ .emitted = &flat });
+    const got_full: u32 = @intCast(try sampleRowWithRecent(&full, 123, sm_samp, rc));
+    try std.testing.expectEqual(got_flat, got_split);
+    try std.testing.expectEqual(got_full, got_split);
+
+    // Window boundary: token 10 outside penalty_window=2 is NOT penalized, so token 10 wins again.
+    const old_emitted = [_]u32{ 10, 10, 10, 10, 5, 6 };
+    const sm_short_win: Sampling = .{ .seed = 7, .temperature = 0.0, .frequency_penalty = 0.5, .penalty_window = 2 };
+    try std.testing.expectEqual(@as(u32, 10), try sampleFromTopk64MetaWithRecent(&tk_meta, 2, 1, 0, 99, sm_short_win, .{ .emitted = &old_emitted }));
+
+    // Negative logit with repetition_penalty > 1.0 becomes MORE negative (-1.0 * 1.2 = -1.2).
+    const sm_rep: Sampling = .{ .seed = 1, .repetition_penalty = 1.2 };
+    try std.testing.expectApproxEqAbs(@as(f32, -1.2), penalize(-1.0, 1, sm_rep), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 8.0 / 1.2), penalize(8.0, 1, sm_rep), 1e-5);
+
+    // Skewed-rank parity: even when ALL top 75 tokens live on rank 0, global Top-64 matches bit-for-bit.
+    var skewed: [160]f32 = @splat(-10.0);
+    for (0..75) |i| skewed[i] = 10.0 - @as(f32, @floatFromInt(i)) * 0.1;
+    var sk_meta: [2 * 128]u32 = @splat(std.math.maxInt(u32));
+    for (0..2) |r| {
+        var vs: [max_candidates]f32 = undefined;
+        var is: [max_candidates]i64 = undefined;
+        const w = topCandidates(skewed[r * 80 ..][0..80], max_candidates, &vs, &is);
+        for (0..w) |j| {
+            sk_meta[r * 128 + j * 2 + 0] = @bitCast(vs[j]);
+            sk_meta[r * 128 + j * 2 + 1] = @intCast(r * 80 + @as(usize, @intCast(is[j])));
+        }
+    }
+    const sk_emitted = [_]u32{ 0, 0, 0, 1, 1, 2 };
+    const sk_sm: Sampling = .{ .seed = 99, .temperature = 0.7, .top_k = 56, .top_p = 0.95, .frequency_penalty = 0.4, .presence_penalty = 0.2, .penalty_window = 32 };
+    try std.testing.expectEqual(
+        @as(u32, @intCast(try sampleRowWithRecent(&skewed, 555, sk_sm, .{ .emitted = &sk_emitted }))),
+        try sampleFromTopk64MetaWithRecent(&sk_meta, 2, 1, 0, 555, sk_sm, .{ .emitted = &sk_emitted }),
+    );
 }

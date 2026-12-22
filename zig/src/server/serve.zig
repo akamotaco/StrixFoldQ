@@ -177,19 +177,31 @@ fn resolve(io: std.Io, host: []const u8, port: u16) ?std.Io.net.IpAddress {
     return std.Io.net.IpAddress.resolve(io, host, port) catch null;
 }
 
-/// The serving line's sampling: greedy, or each default as ``name value``.
+/// The serving line's sampling: greedy (plus any active penalties), or each default as ``name value``.
 fn shownSampling(a: Allocator, sampling: ?json.Value) []const u8 {
     const v = sampling orelse return "greedy";
     if (v != .object) return "greedy";
-    const t = v.get("temperature") orelse return "greedy";
-    const temp: f64 = switch (t) {
+    const temp: f64 = if (v.get("temperature")) |t| switch (t) {
         .float => |f| f,
         .int => |i| std.fmt.parseFloat(f64, i) catch 0,
         else => 0,
-    };
-    if (temp <= 0) return "greedy";
+    } else 0;
+    const valFloat = struct {
+        fn get(o: json.Value, k: []const u8, def: f64) f64 {
+            const x = o.get(k) orelse return def;
+            return switch (x) {
+                .float => |f| f,
+                .int => |i| std.fmt.parseFloat(f64, i) catch def,
+                else => def,
+            };
+        }
+    }.get;
+    const has_pen = valFloat(v, "frequency_penalty", 0.0) != 0.0 or valFloat(v, "presence_penalty", 0.0) != 0.0 or valFloat(v, "repetition_penalty", 1.0) != 1.0;
+    if (temp <= 0 and !has_pen) return "greedy";
     var parts: std.ArrayList([]const u8) = .empty;
+    if (temp <= 0) parts.append(a, "greedy") catch return "greedy";
     for (v.object.keys(), v.object.values()) |k, x| {
+        if (temp <= 0 and std.mem.eql(u8, k, "temperature")) continue;
         var buf: [40]u8 = undefined;
         const text = switch (x) {
             .float => |f| json.floatRepr(&buf, f),
@@ -216,4 +228,16 @@ test "the raise lifts a low soft limit, and a second raise does nothing" {
     try std.testing.expectEqual(@as(u64, 256), raised[0]);
     try std.testing.expectEqual(raised[1], @as(u64, @intCast((try posix.getrlimit(.NOFILE)).cur)));
     try std.testing.expect(raiseOpenFileLimit() == null);
+}
+
+test "shownSampling displays active penalties on greedy defaults too" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("greedy", shownSampling(a, null));
+    try std.testing.expectEqualStrings("greedy", shownSampling(a, (try json.parse(a, "{\"temperature\":0}")).ok));
+    try std.testing.expectEqualStrings(
+        "greedy, frequency_penalty 0.15",
+        shownSampling(a, (try json.parse(a, "{\"temperature\":0,\"frequency_penalty\":0.15}")).ok),
+    );
 }

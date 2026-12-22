@@ -426,21 +426,22 @@ test "the loop guard matches drafted and plain, reports its period, and answers 
     try std.testing.expectEqualSlices(u32, plain[0].emitted, drafted[0].emitted);
     try std.testing.expectEqual(@as(?u32, 3), drafted[0].period);
     try std.testing.expect(plain[0].finished and plain[0].reason == .stop);
-    try std.testing.expectEqualSlices(u32, &.{ 90, 91, 92, 40, 41, 42, 96 }, plain[0].emitted[329..]);
+    try std.testing.expectEqualSlices(u32, &.{ 90, 91, 92, 40, 41, 42, 96 }, plain[0].emitted[70 + 3 + sm.loop_min_run ..]);
 
     const off = try runGuard(&.{.{ .prompt = &p2, .loop_guard = false, .think_open = true }}, 5000);
     defer freeGuard(off);
     try std.testing.expect(off[0].finished and off[0].reason == .length and off[0].emitted.len == 400);
 }
 
-test "a cycle in the answer does not refire or reclose" {
+test "a cycle in the answer stops cleanly without reclosing thinking, matching drafted and plain" {
     const plain = try runGuard(&.{.{ .prompt = &p2, .drafts = false, .max_new = 800, .answer_cycles = true }}, 5000);
     defer freeGuard(plain);
     const drafted = try runGuard(&.{.{ .prompt = &p2, .max_new = 800, .answer_cycles = true }}, 5000);
     defer freeGuard(drafted);
     try std.testing.expectEqualSlices(u32, plain[0].emitted, drafted[0].emitted);
     try std.testing.expectEqual(@as(?u32, 3), plain[0].period);
-    try std.testing.expect(plain[0].finished and plain[0].reason == .length);
+    try std.testing.expect(plain[0].finished and plain[0].reason == .stop);
+    try std.testing.expect(plain[0].emitted.len < 800);
     var close_count: usize = 0;
     for (plain[0].emitted) |token| close_count += @intFromBool(token == 90);
     try std.testing.expectEqual(@as(usize, 1), close_count);

@@ -54,14 +54,14 @@ pub fn stopOptions(cx: *Cx, fields: Value) errors.Refused!Stops {
     return out;
 }
 
-const integer_fields = [_][]const u8{ "max_completion_tokens", "max_tokens", "seed", "thinking_budget", "thinking_token_budget", "thinking_budget_tokens", "top_k" };
+const integer_fields = [_][]const u8{ "max_completion_tokens", "max_tokens", "penalty_window", "seed", "thinking_budget", "thinking_token_budget", "thinking_budget_tokens", "top_k" };
 
 /// ``parse_numbers``: the body with its numeric fields as numbers, or Python's refusal.
 pub fn parseNumbers(cx: *Cx, fields: Value) errors.Refused!Value {
     try requireObject(cx, fields);
     _ = try stopOptions(cx, fields);
     const parsed = try json.copyObject(cx.a, fields.object);
-    for (integer_fields ++ [_][]const u8{ "temperature", "top_p", "min_p", "draft_temperature" }) |name| {
+    for (integer_fields ++ [_][]const u8{ "temperature", "top_p", "min_p", "draft_temperature", "repetition_penalty", "frequency_penalty", "presence_penalty" }) |name| {
         const value = fields.field(name) orelse continue;
         const integer = for (integer_fields) |f| {
             if (std.mem.eql(u8, f, name)) break true;
@@ -70,6 +70,13 @@ pub fn parseNumbers(cx: *Cx, fields: Value) errors.Refused!Value {
         const n = number orelse return cx.fail(.request, "{s} must be {s} or null", .{ name, if (integer) "an integer" else "a finite number" });
         if (std.mem.eql(u8, name, "min_p") and !(n.float >= 0 and n.float <= 1)) return cx.refuse("min_p must be between 0 and 1, or null");
         if (std.mem.eql(u8, name, "draft_temperature") and !(n.float >= 0 and n.float <= 100)) return cx.refuse("draft_temperature must be between 0 and 100, or null");
+        if (std.mem.eql(u8, name, "frequency_penalty") and !(n.float >= -2 and n.float <= 2)) return cx.refuse("frequency_penalty must be between -2 and 2, or null");
+        if (std.mem.eql(u8, name, "presence_penalty") and !(n.float >= -2 and n.float <= 2)) return cx.refuse("presence_penalty must be between -2 and 2, or null");
+        if (std.mem.eql(u8, name, "repetition_penalty") and !(n.float > 0 and n.float <= 10)) return cx.refuse("repetition_penalty must be greater than 0 and at most 10, or null");
+        if (std.mem.eql(u8, name, "penalty_window")) {
+            const w = n.int64();
+            if (w == null or w.? < 0 or w.? > 4096) return cx.refuse("penalty_window must be an integer between 0 and 4096, or null");
+        }
         const stored = if (std.mem.eql(u8, name, "top_k") and n.int[0] == '-') Value{ .int = "0" } else n;
         try parsed.put(cx.a, name, stored);
     }

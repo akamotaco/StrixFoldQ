@@ -161,7 +161,7 @@ fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value) errors.Refused!Plan {
         input.temperature = if (t == .float) t.float else std.fmt.parseFloat(f64, t.int) catch 0;
     };
     const sampling = try json.newObject(cx.a);
-    for ([_][]const u8{ "temperature", "top_p", "top_k", "min_p", "draft_temperature", "seed", "priority", "draft", "thinking_budget", "thinking_token_budget", "thinking_budget_tokens", "ignore_eos", "stop", "parallel_tool_calls", "shared_messages" } ++ grammar.fields) |k| if (body.get(k)) |v| try sampling.put(cx.a, k, v);
+    for ([_][]const u8{ "temperature", "top_p", "top_k", "min_p", "draft_temperature", "repetition_penalty", "frequency_penalty", "presence_penalty", "penalty_window", "seed", "priority", "draft", "thinking_budget", "thinking_token_budget", "thinking_budget_tokens", "ignore_eos", "stop", "parallel_tool_calls", "shared_messages" } ++ grammar.fields) |k| if (body.get(k)) |v| try sampling.put(cx.a, k, v);
     if (try fields.thinkingBudgetMode(cx, body)) |m| try sampling.put(cx.a, "thinking_budget_mode", .{ .string = m });
     if (try fields.thinkingBudgetAuto(cx, body)) |auto| try sampling.put(cx.a, "thinking_budget_auto", .{ .bool = auto });
     try grammar.refusal(cx, body);

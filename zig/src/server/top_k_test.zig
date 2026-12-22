@@ -58,6 +58,7 @@ const Engine = struct {
     needs_top_k: bool = true,
     submitted: usize = 0,
     sampling: ?api.Sampling = null,
+    loop_guard: bool = false,
 
     fn engine(e: *@This()) api.Engine {
         return .{ .ctx = e, .vtable = &.{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory } };
@@ -65,13 +66,14 @@ const Engine = struct {
 
     fn info(ctx: *anyopaque) api.Info {
         const e: *Engine = @ptrCast(@alignCast(ctx));
-        return .{ .context_window = 64, .top_k_max = e.top_k_max, .needs_top_k = e.needs_top_k };
+        return .{ .context_window = 64, .top_k_max = e.top_k_max, .needs_top_k = e.needs_top_k, .loop_guard = true };
     }
 
     fn submit(ctx: *anyopaque, id: api.Id, r: *const api.Request, sink: api.Sink) api.SubmitError!void {
         const e: *Engine = @ptrCast(@alignCast(ctx));
         e.submitted += 1;
         e.sampling = r.sampling;
+        e.loop_guard = r.loop_guard;
         sink.event(sink.ctx, id, &.{ .prefilled = 0 });
         sink.event(sink.ctx, id, &.{ .tokens = &.{ 'o', 'k' } });
         sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .stop } });
@@ -216,4 +218,73 @@ test "draft_temperature: the request's own, else the server's; never for a greed
         try std.testing.expect(seen.says("draft_temperature"));
     }
     try std.testing.expectEqual(before, e.submitted);
+}
+
+test "repetition, frequency, presence penalties and penalty_window work on greedy and sampled requests and validate bounds" {
+    var e: Engine = .{};
+    // Greedy + frequency_penalty succeeds WITHOUT requiring top_k!
+    const gp = try send(&e, user ++ ",\"temperature\":0,\"frequency_penalty\":0.15}");
+    try std.testing.expectEqual(@as(?u16, 200), gp.status);
+    try std.testing.expect(e.sampling != null);
+    try std.testing.expectEqual(@as(f64, 0), e.sampling.?.temperature);
+    try std.testing.expectEqual(@as(u32, 0), e.sampling.?.top_k);
+    try std.testing.expectEqual(@as(f64, 0.15), e.sampling.?.frequency_penalty);
+    try std.testing.expectEqual(@as(f64, 0.0), e.sampling.?.presence_penalty);
+    try std.testing.expectEqual(@as(f64, 1.0), e.sampling.?.repetition_penalty);
+    try std.testing.expectEqual(@as(u32, 128), e.sampling.?.penalty_window);
+
+    // Server defaults apply when request omits penalties; explicit 0 restores pure greedy (null).
+    const defaults = "{\"temperature\":0,\"frequency_penalty\":0.2,\"penalty_window\":256}";
+    try std.testing.expectEqual(@as(?u16, 200), (try sendWith(&e, user ++ "}", defaults)).status);
+    try std.testing.expectEqual(@as(f64, 0.2), e.sampling.?.frequency_penalty);
+    try std.testing.expectEqual(@as(u32, 256), e.sampling.?.penalty_window);
+    try std.testing.expectEqual(@as(?u16, 200), (try sendWith(&e, user ++ ",\"frequency_penalty\":0}", defaults)).status);
+    try std.testing.expectEqual(@as(?api.Sampling, null), e.sampling);
+
+    // Sampled request carries all four penalty fields.
+    const sp = try send(&e, user ++ ",\"temperature\":0.6,\"top_k\":20,\"frequency_penalty\":0.1,\"presence_penalty\":0.2,\"repetition_penalty\":1.05,\"penalty_window\":64}");
+    try std.testing.expectEqual(@as(?u16, 200), sp.status);
+    try std.testing.expectEqual(@as(f64, 0.6), e.sampling.?.temperature);
+    try std.testing.expectEqual(@as(u32, 20), e.sampling.?.top_k);
+    try std.testing.expectEqual(@as(f64, 0.1), e.sampling.?.frequency_penalty);
+    try std.testing.expectEqual(@as(f64, 0.2), e.sampling.?.presence_penalty);
+    try std.testing.expectEqual(@as(f64, 1.05), e.sampling.?.repetition_penalty);
+    try std.testing.expectEqual(@as(u32, 64), e.sampling.?.penalty_window);
+
+    // Out-of-range values return 400 without reaching the engine.
+    const before = e.submitted;
+    inline for ([_][]const u8{
+        ",\"frequency_penalty\":2.5}",
+        ",\"frequency_penalty\":-2.5}",
+        ",\"presence_penalty\":3}",
+        ",\"repetition_penalty\":0}",
+        ",\"repetition_penalty\":11}",
+        ",\"penalty_window\":-1}",
+        ",\"penalty_window\":5000}",
+    }) |tail| {
+        const seen = try send(&e, user ++ tail);
+        try std.testing.expectEqual(@as(?u16, 400), seen.status);
+    }
+    try std.testing.expectEqual(before, e.submitted);
+}
+
+test "loop_guard reaches the engine even when thinking is disabled" {
+    var e: Engine = .{};
+    var text: TestText = .{};
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var srv = try server.Server.init(std.testing.allocator, std.testing.io, e.engine(), text.text(), .{
+        .served_name = "test-model",
+        .model_ids = &.{"test-model"},
+        .enable_thinking = false,
+        .loop_guard = true,
+        .use_drafts = false,
+    }, null);
+    defer srv.deinit();
+    var conn: Conn = .{ .fd = -1, .peer = "", .buf = &.{}, .gpa = a };
+    var seen: Seen = .{};
+    openai.run(srv, a, seen.out(), .{ .conn = &conn }, true, (try json.parse(a, user ++ "}")).ok);
+    try std.testing.expectEqual(@as(?u16, 200), seen.status);
+    try std.testing.expect(e.loop_guard);
 }

@@ -3,7 +3,7 @@
 #
 # 사용법:
 #   ~/llm.sh                                                                                    (대화형 제어판 — searxng.sh 스타일)
-#   ~/llm.sh start [524k|1m|wide|16k] [--unbound] [--thermal=MODE] [--thinking|--no-thinking] [--thinking-budget=N] [--thinking-budget-mode=hard|soft|--soft-cut|--hard-cut] [--thinking-budget-auto|--no-thinking-budget-auto] [--no-cut-in] [--body-mib=N] [--image-tokens=64k|96k] [--max-pixels=128m|256m|512m]
+#   ~/llm.sh start [524k|1m|wide|16k] [--unbound] [--thermal=MODE] [--thinking|--no-thinking] [--thinking-budget=N] [--thinking-budget-mode=hard|soft|--soft-cut|--hard-cut] [--thinking-budget-auto|--no-thinking-budget-auto] [--freq-penalty=X] [--pres-penalty=X] [--rep-penalty=X] [--penalty-window=N] [--no-penalty] [--no-cut-in] [--body-mib=N] [--image-tokens=64k|96k] [--max-pixels=128m|256m|512m]
 #   ~/llm.sh start [stock|unbound] [524k|1m|wide|16k]                                           (기존 순서도 호환)
 #   ~/llm.sh stop                                                   (안전 종료)
 #   ~/llm.sh status                                                 (USB4 · 메모리 · GPU · HTTPS · 전력/팬 상태)
@@ -37,6 +37,11 @@ DEFAULT_THINKING="0"
 DEFAULT_THINKING_BUDGET="0"
 DEFAULT_THINKING_BUDGET_MODE="soft"
 DEFAULT_THINKING_BUDGET_AUTO="1"
+# 장문·추론 반복 루프 방지 기본값: 최근 128토큰 슬라이딩 윈도우 완만 frequency_penalty=0.15 + 2단계 LoopGuard(사고 128t/답변 192t)
+DEFAULT_FREQUENCY_PENALTY="0.15"
+DEFAULT_PRESENCE_PENALTY="0"
+DEFAULT_REPETITION_PENALTY="1.0"
+DEFAULT_PENALTY_WINDOW="128"
 # 비전 메모리·동시성 안전 기본값: 반복 턴 이미지 재디코딩 방지(IMAGE_MEMO=4096 ≈ 400 KiB) + 인코더 RAM 예산(1 GiB) + ViT 행 캐시(512 MiB ≈ 50장, 반복/KV미스 시 0.001초 스킵) + 이미지 프리필 슬라이스/새치기(FILL_IMAGES=1) + 요청당 이미지 토큰(96K)/픽셀(256M) 상한
 DEFAULT_IMAGE_MEMO="4096"
 DEFAULT_IMAGE_ROWS_BUDGET_MIB="1024"
@@ -194,11 +199,16 @@ upsert_conf_key() {
 }
 
 apply_cut_in_to_conf() {
-  local conf=$1 tokens=$2 body_mib=${3:-$DEFAULT_BODY_LIMIT_MIB} max_pixels=${4:-$DEFAULT_MAX_IMAGE_PIXELS} max_image_tokens=${5:-$DEFAULT_MAX_IMAGE_TOKENS} thinking=${6:-$DEFAULT_THINKING} thinking_budget=${7:-$DEFAULT_THINKING_BUDGET} thinking_budget_mode=${8:-$DEFAULT_THINKING_BUDGET_MODE} thinking_budget_auto=${9:-$DEFAULT_THINKING_BUDGET_AUTO}
+  local conf=$1 tokens=$2 body_mib=${3:-$DEFAULT_BODY_LIMIT_MIB} max_pixels=${4:-$DEFAULT_MAX_IMAGE_PIXELS} max_image_tokens=${5:-$DEFAULT_MAX_IMAGE_TOKENS} thinking=${6:-$DEFAULT_THINKING} thinking_budget=${7:-$DEFAULT_THINKING_BUDGET} thinking_budget_mode=${8:-$DEFAULT_THINKING_BUDGET_MODE} thinking_budget_auto=${9:-$DEFAULT_THINKING_BUDGET_AUTO} freq_pen=${10:-$DEFAULT_FREQUENCY_PENALTY} pres_pen=${11:-$DEFAULT_PRESENCE_PENALTY} rep_pen=${12:-$DEFAULT_REPETITION_PENALTY} pen_win=${13:-$DEFAULT_PENALTY_WINDOW}
   upsert_conf_key "$conf" "THINKING" "$thinking"
   upsert_conf_key "$conf" "THINKING_BUDGET" "$thinking_budget"
   upsert_conf_key "$conf" "THINKING_BUDGET_MODE" "$thinking_budget_mode"
   upsert_conf_key "$conf" "THINKING_BUDGET_AUTO" "$thinking_budget_auto"
+  upsert_conf_key "$conf" "LOOP_GUARD" "1"
+  upsert_conf_key "$conf" "FREQUENCY_PENALTY" "$freq_pen"
+  upsert_conf_key "$conf" "PRESENCE_PENALTY" "$pres_pen"
+  upsert_conf_key "$conf" "REPETITION_PENALTY" "$rep_pen"
+  upsert_conf_key "$conf" "PENALTY_WINDOW" "$pen_win"
   upsert_conf_key "$conf" "COLL_PROGRESS_MS" "$DEFAULT_COLL_PROGRESS_MS"
   upsert_conf_key "$conf" "HTTP_BODY_LIMIT_MIB" "$body_mib"
   upsert_conf_key "$conf" "ENGRAM_ROW_CACHE_MIB_R0" "$DEFAULT_ENGRAM_CACHE_R0"
@@ -350,6 +360,10 @@ cmd_status() {
           /^THINKING_BUDGET=/  {tbud=$2}
           /^THINKING_BUDGET_MODE=/ {tmode=$2}
           /^THINKING_BUDGET_AUTO=/ {tauto=$2}
+          /^FREQUENCY_PENALTY=/    {fpen=$2}
+          /^PRESENCE_PENALTY=/     {ppen=$2}
+          /^REPETITION_PENALTY=/   {rpen=$2}
+          /^PENALTY_WINDOW=/       {pwin=$2}
           /^FILL_SLICE_MS=/        {slice=$2}
           /^FILL_CUT_IN=/          {cutin=$2}
           /^FILL_IMAGES=/          {fimg=$2}
@@ -369,8 +383,14 @@ cmd_status() {
             ta = (tauto == "0") ? "/no-auto" : "/auto"
             if (tbud != "" && tbud != "0") th_s = th_s "(" tbud "t/" tm ta ")"
             else th_s = th_s "(" tm ta ")"
-            printf "  프로필: CONTEXT=%s | POOL=%s | PARALLEL=%s | THINKING=%s | IMG=%sT/%dMP(memo=%s,rc=%sM) | CACHE=%sG | CUT_IN=%s | BODY=%sM | ENGRAM=%s\n",
-              (ctx?ctx:"?"), (pool?pool:"?"), (par?par:"?"), th_s, (img?img:"4096"), px_m, (imemo?imemo:"0"), (irc?irc:"0"), (cache?cache:"0.5"), ci, (bmib?bmib:"32"), ec_s
+            pen_s = ""
+            if ((fpen+0) != 0) pen_s = pen_s (pen_s?",":"") "f=" fpen
+            if ((ppen+0) != 0) pen_s = pen_s (pen_s?",":"") "p=" ppen
+            if (rpen != "" && (rpen+0) != 1) pen_s = pen_s (pen_s?",":"") "r=" rpen
+            if (pen_s == "") pen_s = "OFF"
+            else pen_s = pen_s "/w" (pwin?pwin:"128")
+            printf "  프로필: CONTEXT=%s | POOL=%s | PARALLEL=%s | THINKING=%s | PEN=%s | IMG=%sT/%dMP(memo=%s,rc=%sM) | CACHE=%sG | CUT_IN=%s | BODY=%sM | ENGRAM=%s\n",
+              (ctx?ctx:"?"), (pool?pool:"?"), (par?par:"?"), th_s, pen_s, (img?img:"4096"), px_m, (imemo?imemo:"0"), (irc?irc:"0"), (cache?cache:"0.5"), ci, (bmib?bmib:"32"), ec_s
           }' "$active_conf"
       fi
     else
@@ -622,6 +642,10 @@ cmd_start() {
   local thinking_budget_val="$DEFAULT_THINKING_BUDGET"
   local thinking_budget_mode="$DEFAULT_THINKING_BUDGET_MODE"
   local thinking_budget_auto="$DEFAULT_THINKING_BUDGET_AUTO"
+  local freq_penalty="$DEFAULT_FREQUENCY_PENALTY"
+  local pres_penalty="$DEFAULT_PRESENCE_PENALTY"
+  local rep_penalty="$DEFAULT_REPETITION_PENALTY"
+  local penalty_window="$DEFAULT_PENALTY_WINDOW"
   local max_pixels_opt="256m"
   local max_image_pixels="$DEFAULT_MAX_IMAGE_PIXELS"
   local max_tokens_opt="96k"
@@ -670,13 +694,36 @@ cmd_start() {
       --hard-cut|--thinking-hard)                    thinking_budget_mode="hard" ;;
       --thinking-budget-auto|--thinking-budget-auto=1|--thinking-budget-auto=on)   thinking_budget_auto="1" ;;
       --no-thinking-budget-auto|--thinking-budget-auto=0|--thinking-budget-auto=off) thinking_budget_auto="0" ;;
+      --freq-penalty=*|--frequency-penalty=*)        freq_penalty="${arg#*=}" ;;
+      --pres-penalty=*|--presence-penalty=*)         pres_penalty="${arg#*=}" ;;
+      --rep-penalty=*|--repetition-penalty=*)        rep_penalty="${arg#*=}" ;;
+      --penalty-window=*)                            penalty_window="${arg#*=}" ;;
+      --no-penalty|--no-penalties)                   freq_penalty="0"; pres_penalty="0"; rep_penalty="1.0" ;;
       "") ;;
       *)
-        err "알 수 없는 옵션/프로필: $arg (사용 가능: [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] [--thinking|--no-thinking] [--thinking-budget=N] [--thinking-budget-mode=hard|soft|--soft-cut|--hard-cut] [--thinking-budget-auto|--no-thinking-budget-auto] [--cut-in=on|off|토큰수 | --no-cut-in] [--body-mib=32|128] [--image-tokens=64k|96k] [--max-pixels=128m|256m|512m])"
+        err "알 수 없는 옵션/프로필: $arg (사용 가능: [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] [--thinking|--no-thinking] [--thinking-budget=N] [--thinking-budget-mode=hard|soft|--soft-cut|--hard-cut] [--thinking-budget-auto|--no-thinking-budget-auto] [--freq-penalty=X] [--pres-penalty=X] [--rep-penalty=X] [--penalty-window=N] [--no-penalty] [--cut-in=on|off|토큰수 | --no-cut-in] [--body-mib=32|128] [--image-tokens=64k|96k] [--max-pixels=128m|256m|512m])"
         return 2
         ;;
     esac
   done
+
+  if ! [[ "$freq_penalty" =~ ^-?[0-9]+(\.[0-9]+)?$ ]] || ! awk -v p="$freq_penalty" 'BEGIN { exit !(p >= -2 && p <= 2) }'; then
+    err "알 수 없는 --freq-penalty 값: '${freq_penalty}' (사용 가능: -2.0 ~ 2.0, 권장: 0.15 또는 0)"
+    return 2
+  fi
+  if ! [[ "$pres_penalty" =~ ^-?[0-9]+(\.[0-9]+)?$ ]] || ! awk -v p="$pres_penalty" 'BEGIN { exit !(p >= -2 && p <= 2) }'; then
+    err "알 수 없는 --pres-penalty 값: '${pres_penalty}' (사용 가능: -2.0 ~ 2.0, 기본: 0)"
+    return 2
+  fi
+  if ! [[ "$rep_penalty" =~ ^[0-9]+(\.[0-9]+)?$ ]] || ! awk -v p="$rep_penalty" 'BEGIN { exit !(p > 0 && p <= 10) }'; then
+    err "알 수 없는 --rep-penalty 값: '${rep_penalty}' (사용 가능: (0, 10], 기본: 1.0)"
+    return 2
+  fi
+  if ! [[ "$penalty_window" =~ ^[0-9]{1,4}$ ]] || [ "$((10#$penalty_window))" -gt 4096 ]; then
+    err "알 수 없는 --penalty-window 값: '${penalty_window}' (사용 가능: 0..4096, 기본: 128)"
+    return 2
+  fi
+  penalty_window="$((10#$penalty_window))"
 
   case "$thinking_budget_opt" in
     off|none|unlimited|0|"") thinking_budget_val="0" ;;
@@ -800,6 +847,11 @@ cmd_start() {
   else
     info "Thinking 예산: 요청별 지정 · 모드=${thinking_budget_mode} · 자동 안전컷=$([ "$thinking_budget_auto" = "1" ] && echo "ON (미지정 시 max_tokens 여유 최대 2048t 확보 후 자동 컷)" || echo "OFF")"
   fi
+  local pen_desc="OFF (--freq-penalty=0.15 로 활성화 가능)"
+  if awk -v f="$freq_penalty" -v p="$pres_penalty" -v r="$rep_penalty" 'BEGIN { exit !(f != 0 || p != 0 || r != 1) }'; then
+    pen_desc="freq=${freq_penalty}, pres=${pres_penalty}, rep=${rep_penalty} (window=${penalty_window}, --no-penalty 로 비활성화 가능)"
+  fi
+  info "반복 루프 방지: LoopGuard ON (사고 128t / 답변 192t 컷) · 패널티 ${pen_desc}"
   info "HTTP 요청 본문 상한: ${body_limit_mib} MiB (--body-mib=32|128 변경 가능)"
   if [ "$profile" != "16k" ]; then
     info "이미지 상한: ${max_image_tokens} 토큰 ($((max_image_tokens / 1024))K) · $((max_image_pixels / 1048576)) Mi 픽셀 | IMAGE_MEMO=${DEFAULT_IMAGE_MEMO} | ViT 행 캐시=${DEFAULT_IMAGE_ROWS_CACHE_MIB} MiB | 인코더 RAM 예산=${DEFAULT_IMAGE_ROWS_BUDGET_MIB} MiB (--image-tokens=64k|96k --max-pixels=128m|256m|512m)"
@@ -822,7 +874,7 @@ cmd_start() {
     return 1
   fi
 
-  apply_cut_in_to_conf "$conf" "$cut_in_tokens" "$body_limit_mib" "$max_image_pixels" "$max_image_tokens" "$thinking_val" "$thinking_budget_val" "$thinking_budget_mode" "$thinking_budget_auto"
+  apply_cut_in_to_conf "$conf" "$cut_in_tokens" "$body_limit_mib" "$max_image_pixels" "$max_image_tokens" "$thinking_val" "$thinking_budget_val" "$thinking_budget_mode" "$thinking_budget_auto" "$freq_penalty" "$pres_penalty" "$rep_penalty" "$penalty_window"
 
   # 1. USB4 링크 확인 (RDMA / TCP 자동 감지 및 설정 정합)
   local tr_mode
@@ -1221,7 +1273,7 @@ case "${1:-menu}" in
   poweroff|off|shutdown) shift; exec "$CLUSTER_POWER_SCRIPT" off "$@" ;;
   reboot)  shift; exec "$CLUSTER_POWER_SCRIPT" reboot "$@" ;;
   *)
-    echo "사용법: $0 [start [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] [--thinking|--no-thinking] [--thinking-budget=N] [--thinking-budget-mode=hard|soft|--soft-cut|--hard-cut] [--thinking-budget-auto|--no-thinking-budget-auto] [--cut-in=on|off|8192|--no-cut-in] [--body-mib=32|128] [--image-tokens=64k|96k] [--max-pixels=128m|256m|512m] | stop | status | test | info | models-json [--https] [--text-only] [--ip=192.x.x.x] | ip | thermal [off|boost-140w|summer-120w|summer-140w|status] | dashboard [start|stop|restart|status] | poweroff | reboot]"
+    echo "사용법: $0 [start [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] [--thinking|--no-thinking] [--thinking-budget=N] [--thinking-budget-mode=hard|soft|--soft-cut|--hard-cut] [--thinking-budget-auto|--no-thinking-budget-auto] [--freq-penalty=X] [--pres-penalty=X] [--rep-penalty=X] [--penalty-window=N] [--no-penalty] [--cut-in=on|off|8192|--no-cut-in] [--body-mib=32|128] [--image-tokens=64k|96k] [--max-pixels=128m|256m|512m] | stop | status | test | info | models-json [--https] [--text-only] [--ip=192.x.x.x] | ip | thermal [off|boost-140w|summer-120w|summer-140w|status] | dashboard [start|stop|restart|status] | poweroff | reboot]"
     exit 2
     ;;
 esac

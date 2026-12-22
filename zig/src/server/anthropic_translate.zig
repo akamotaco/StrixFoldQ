@@ -190,7 +190,7 @@ pub fn translate(cx: *Cx, body: Value, count: bool) errors.Refused!Value {
         if (s != .bool) return cx.refuse("stream must be a boolean");
         try chat.put(a, "stream", s);
     }
-    for ([_][]const u8{ "temperature", "top_p", "top_k" }) |k| if (body.get(k)) |v| try chat.put(a, k, v);
+    for ([_][]const u8{ "temperature", "top_p", "top_k", "repetition_penalty", "frequency_penalty", "presence_penalty", "penalty_window" }) |k| if (body.get(k)) |v| try chat.put(a, k, v);
     if (body.field("thinking_budget_mode")) |v| try chat.put(a, "thinking_budget_mode", v);
     if (body.field("thinking_budget_auto")) |v| try chat.put(a, "thinking_budget_auto", v);
     if (body.field("stop_sequences")) |stops| {

@@ -76,6 +76,16 @@ serve_load() {
   REPLAY_FLOOR=${REPLAY_FLOOR:-0} HC_SIDE=${HC_SIDE:-0} HC_INLINE=${HC_INLINE:-0} ENGRAM_AIO=${ENGRAM_AIO:-0} TOP_K_MAX=${TOP_K_MAX:-0} SEED_RANDOM=${SEED_RANDOM:-0}
   ENGRAM_ROW_CACHE_MIB=${ENGRAM_ROW_CACHE_MIB:-0} ENGRAM_ROW_CACHE_MIB_R0=${ENGRAM_ROW_CACHE_MIB_R0:-} ENGRAM_ROW_CACHE_MIB_R1=${ENGRAM_ROW_CACHE_MIB_R1:-} ENGRAM_PIN_SCALES=${ENGRAM_PIN_SCALES:-0} ENGRAM_APST_KEEP=${ENGRAM_APST_KEEP:-1}
   L2_PREFETCH=${L2_PREFETCH:-0} LOOP_GUARD=${LOOP_GUARD:-1} DRAFT_TEMPERATURE=${DRAFT_TEMPERATURE:-0}
+  FREQUENCY_PENALTY=${FREQUENCY_PENALTY:-0} PRESENCE_PENALTY=${PRESENCE_PENALTY:-0} REPETITION_PENALTY=${REPETITION_PENALTY:-1.0} PENALTY_WINDOW=${PENALTY_WINDOW:-128}
+  [[ $FREQUENCY_PENALTY =~ ^-?[0-9]+(\.[0-9]+)?$ ]] && awk -v p="$FREQUENCY_PENALTY" 'BEGIN { exit !(p >= -2 && p <= 2) }' \
+    || die "FREQUENCY_PENALTY must be a number in [-2, 2] (0: off), not $FREQUENCY_PENALTY"
+  [[ $PRESENCE_PENALTY =~ ^-?[0-9]+(\.[0-9]+)?$ ]] && awk -v p="$PRESENCE_PENALTY" 'BEGIN { exit !(p >= -2 && p <= 2) }' \
+    || die "PRESENCE_PENALTY must be a number in [-2, 2] (0: off), not $PRESENCE_PENALTY"
+  [[ $REPETITION_PENALTY =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v p="$REPETITION_PENALTY" 'BEGIN { exit !(p > 0 && p <= 10) }' \
+    || die "REPETITION_PENALTY must be a number in (0, 10] (1.0: off), not $REPETITION_PENALTY"
+  [[ $PENALTY_WINDOW =~ ^[0-9]{1,4}$ ]] && [ "$((10#$PENALTY_WINDOW))" -le 4096 ] \
+    || die "PENALTY_WINDOW must be an integer 0..4096 (0 or 128: default 128), not $PENALTY_WINDOW"
+  PENALTY_WINDOW=$((10#$PENALTY_WINDOW))
   THINKING_BUDGET=${THINKING_BUDGET:-0} THINKING_BUDGET_MODE=${THINKING_BUDGET_MODE:-hard} THINKING_BUDGET_AUTO=${THINKING_BUDGET_AUTO:-1}
   [[ $THINKING_BUDGET =~ ^[0-9]{1,7}$ ]] || die "THINKING_BUDGET must be a whole number of tokens (0 or empty: unlimited), not $THINKING_BUDGET"
   THINKING_BUDGET=$((10#$THINKING_BUDGET))
@@ -334,6 +344,11 @@ serve_cmd() {
     [ "$LOOP_GUARD" = 1 ] && SERVE_CMD+=(--loop-guard)
     # (0: the flag is left out, the argv of a build without it)
     awk -v t="$DRAFT_TEMPERATURE" 'BEGIN { exit !(t > 0) }' && SERVE_CMD+=(--draft-temperature "$DRAFT_TEMPERATURE")
+    # (0 / 1.0 / 128: the flags are left out, matching defaults and builds without them)
+    awk -v p="$FREQUENCY_PENALTY" 'BEGIN { exit !(p != 0) }' && SERVE_CMD+=(--frequency-penalty "$FREQUENCY_PENALTY")
+    awk -v p="$PRESENCE_PENALTY" 'BEGIN { exit !(p != 0) }' && SERVE_CMD+=(--presence-penalty "$PRESENCE_PENALTY")
+    awk -v p="$REPETITION_PENALTY" 'BEGIN { exit !(p != 1) }' && SERVE_CMD+=(--repetition-penalty "$REPETITION_PENALTY")
+    if [ "$PENALTY_WINDOW" != 0 ] && [ "$PENALTY_WINDOW" != 128 ]; then SERVE_CMD+=(--penalty-window "$PENALTY_WINDOW"); fi
     [ "$DRAFTS" = 1 ] || SERVE_CMD+=(--no-drafts)
     # (empty: the flag is left out, the server's default)
     [ -z "$MAX_IMAGES" ] || SERVE_CMD+=(--vision-max-images "$MAX_IMAGES")

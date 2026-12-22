@@ -237,6 +237,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
         .tools_json = if (input.tools.len > 0) try json.stringify(a, .{ .array = @constCast(input.tools) }, .{ .ascii = false }) else "",
     };
     try srv.checkFeatures(cx, f, input.tools.len > 0, thinking, rendered.ids, input.tools, &request);
+    request.loop_guard = srv.config.loop_guard;
     if (thinking) {
         const budget_field = f.field("thinking_budget") orelse f.field("thinking_token_budget") orelse f.field("thinking_budget_tokens");
         const raw_budget: i64 = if (budget_field) |b| switch (b) {
@@ -250,7 +251,6 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
             (if (mv == .string and std.mem.eql(u8, mv.string, "soft")) .soft else .hard)
         else
             srv.config.thinking_budget_mode;
-        if (srv.think_close.len > 0) request.loop_guard = srv.config.loop_guard;
         if ((budget > 0 or request.loop_guard) and srv.think_close.len > 0) {
             if (budget > 0) {
                 request.think_budget = budget;
@@ -270,7 +270,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
     }
     // rendered and checked: what the request holds now is charged to the queue cap, which may refuse it (429)
     try queue_cap.charge(cx);
-    return .{ .input = input, .request = request, .prompt_len = rendered.ids.len, .received = received, .thinking = thinking, .effort = effort, .sampled = sampling != null, .drafts = drafts, .stops = stops_opt, .preparing = preparing };
+    return .{ .input = input, .request = request, .prompt_len = rendered.ids.len, .received = received, .thinking = thinking, .effort = effort, .sampled = if (sampling) |s| s.temperature > 0 else false, .drafts = drafts, .stops = stops_opt, .preparing = preparing };
 }
 
 /// A refusal made in the scratch arena, copied into the request's before that arena goes.
