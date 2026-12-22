@@ -22,19 +22,19 @@ cd ~/ai/models/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw && sha256sum -c model.fitq.s
 
 ## Verified Performance Summary
 
-Tested on **2 × Beelink GTR9 Pro** (Ryzen AI Max+ 395 / Radeon 8060S `gfx1151`, 128 GB LPDDR5X each, ROCm 10.1 / HIP 7.16, Linux 7.0 `kho=off`, Zig 0.17.0, **Latest `deploy d850bd0ac66a` / `kit b9ced5995d91`** — Audit Packs 1–4 + Vision WMMA v3 + Wave 2 `9b647dd18` & Phase 9D baseline):
+Tested on **2 × Beelink GTR9 Pro** (Ryzen AI Max+ 395 / Radeon 8060S `gfx1151`, 128 GB LPDDR5X each, ROCm 10.1 / HIP 7.16, Linux 7.0 `kho=off`, Zig 0.17.0, **Latest `deploy f177795f953a` / `kit 5e6bb598028c`** — FITQ/RDMA Audit Stages 1–3 + Tuning + Vision WMMA v3 + Wave 2 `9b647dd18` & Phase 9D baseline):
 
 | Metric | Dual USB4 TCP *(120W)* | 80G USB4-over-RDMA *(120W / `140W` Boost)* | Notes |
 | --- | ---: | ---: | --- |
-| **Code Decode (`DRAFTS=1`, `128t` / `400t`)** | **83.36 tok/s** *(400t)* | **90.44** (`128t`) / **85.30–85.96** (`400t`, `140W`: **86.60**) | `5.1–5.3 tok/round`, 0-bit `AR==MTP` SHA parity (`head_plain8` `120 VGPR`, `+20%` occ) |
-| **Pure AR Decode (`0K` → `153K`, `tg128`)** | — | **`35.39` (`0K`) → `34.09 tok/s` (`153K`)** | `28.3 → 29.3 ms/tok` (**only `-3.6%` drop at 153K**!) |
+| **Code Decode (`DRAFTS=1`, `128t` / `400t`)** | **83.36 tok/s** *(400t)* | **90.44** (`128t` short) / **62.98** (`128t` RB-tree) / **85.96** (`400t`, `140W`: **86.60**) | `5.1–5.3 tok/round`, 0-bit `AR==MTP` SHA parity (`head_plain8` `120 VGPR`, `+20%` occ) |
+| **Pure AR Decode (`0K` → `153K`, `tg128`)** | — | **`35.84` (`0K`) → `34.09 tok/s` (`153K`)** | `27.9 → 29.3 ms/tok` (sub-30 ms at 153K!) |
 | **Korean / Prose Decode (`DRAFTS=1`)** | **48.7 / 44.3 tok/s** | **50.6–54.9 / 49.2** (`140W`: **55.2 / 49.5**) | Default `THINKING=0`; per-request `reasoning_effort` auto-enables thinking |
-| **4-Stream Parallel (`4×160t`–`200t`, sum / agg)** | **115.82 / 86.54 tok/s** | **123.80 / 86.71–93.98** (`140W`: **121.22 / 93.76**) | `+2.7%` agg (`84.47 → 86.71`, `123.8 sum` on `d850bd0ac66a`) & Wave 2 `par4_160` (`93.98 agg`) |
-| **Cold Prefill (Real Code `8K`–`153K`, 120W)** | — | **`1,785` (`9.5K`) / `1,818` (`21K`) / `1,795` (`75K`) / `1,753` (`153K`)** | Non-repeating Zig/HIP corpus (`cached=0`); `2K` rep: **`1,880`**, `70K` rep: **`2,128 tok/s`** |
+| **4-Stream Parallel (`4×160t`–`200t`, sum / agg)** | **115.82 / 86.54 tok/s** | **125.51 / 89.15–93.98** (`140W`: **121.22 / 93.76**) | **`89.15 agg`** (`7.18 s`, `+5.5%` vs baseline) with **`4/4` true `B=4 == B=1` 0-bit parity** (`m<=20`) |
+| **Cold Prefill (Real Code `8K`–`153K`, 120W)** | — | **`1,785` (`9.5K`) / `1,780–1,818` (`21K`) / `1,795` (`75K`) / `1,753` (`153K`)** | Non-repeating Zig/HIP corpus (`cached=0`); chunked Engram RDMA gather (`0` host fallback) |
 | **Ultra-Long Cold Prefill (`140K` / `280K` / `510K`)** | — | **`1,928` / `1,829` / `1,694 tok/s`** *(120W)* | Full `510K`: `300.8 s`, `99.65%` KV hit, `47.34 tok/s` MTP decode |
-| **Vision WMMA v3 (`1680×1050`, 32L ViT+Aligner)** | — | **`675.0 ms/img` (`4.25×` vs scalar; `-4.9%` vs v2 `709.7 ms` @ 120W)** | `square-1302`: **`720.0 ms`** (`-5.1%`); 0-way LDS bank conflicts (`191 VGPR / 0 spill`); 3× cold TTFT **`3.85 s`** (`1.28 s/img`) |
+| **Vision WMMA v3 (`1680×1050`, 32L ViT+Aligner)** | — | **`675.0 ms/img` (`4.25×` vs scalar; `-4.9%` vs v2 `709.7 ms` @ 120W)** | `square-1302`: **`717.7 ms`** (`4.33×`); 0-way LDS bank conflicts (`191 VGPR / 0 spill`); 3× cold TTFT **`3.89 s`** (`1.30 s/img`) |
 | **Short-Request Cut-In (during `140K` prefill)** | — | **`1.45 s` TTFT** | Interrupt-driven (`<= 8192` new tokens, `0%` solo overhead, `FILL_IMAGES=1`) |
-| **Build / Kit / Reliability (`d850bd0ac66a`)** | **1-pass `hipcc` (`4.3 s` inc.)** | **`107/107` native HIP kernels `0` spills** | Full EXL3 purge (`-1,494` net LOC), `Expect: 100-continue` (`200 OK`), `doctor` `24/24` + `CmaFree` guard |
+| **Build / Kit / Footprint (`f177795f953a`)** | **1-pass `hipcc` (`4.3 s` inc.)** | **`108/108` native HIP kernels `0` spills · `-49.8 MiB/node` VRAM** | Audit S1–S3 (`-3,645` net LOC; `-5,139` total since EXL3 purge), `isa-lint: 0`, `bit_cast: 0`, `Expect: 100-continue` (`200 OK`) |
 | **Context / KV Pool / Vision Caps** | **524K–1M / 1M–2M pool / 4 streams** | *(same)* | `MAX_IMAGES=128`, `96K` image tokens (`256M` px), `IMAGE_ROWS_CACHE_MIB=512`, `sf-disk` 64 GiB |
 
 > Full context-scaling tables (`0K`–`510K`), Wave 1→Wave 2 progression, pure AR vs. MTP numbers, and TCP vs. RDMA interconnect benchmarks are in **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**.

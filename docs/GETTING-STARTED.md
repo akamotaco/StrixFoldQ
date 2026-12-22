@@ -324,7 +324,7 @@ For coding agents (`pi agent`, OpenCode, DeepSeek Harness) and recommended sampl
 The published numbers come from `qual/qual_bench.sh`, which runs the prompt set of the published two-DGX-Spark
 benchmark ([RESULTS.md](RESULTS.md#how-we-measure)). It starts its own run, so stop the server first.
 
-It needs the benchmark's prompt file, from the repository and commit that `source_lock.json` names under `recipe`:
+It needs the benchmark's prompt file from the pinned two-DGX-Spark recipe commit (`9fa230d3eb119f588e690bf9b87ce41ed902db60`):
 
 ```bash
 TF_SERVE_CONF=$HOME/tfp/run/conf/my.conf ./first_light.sh down
@@ -338,7 +338,7 @@ qual/qual_bench.sh bench '$HOME/tfp/run/conf/my.conf' first --reps 5 --prefill 2
 
 Results land in `~/tfp/qual/out/bench-first/`.
 
-Ours, from [Results](../README.md#results):
+Ours, from [Verified Performance Summary](../README.md#verified-performance-summary):
 - One chat writes 52.8 tok/s: the mean of the eight category medians, drafting on.
 - Prompt reading is 1,414 tok/s at 2,952 tokens and 1,543 tok/s at 11,594 tokens.
 
@@ -359,7 +359,7 @@ please add your numbers to [COMMUNITY-RESULTS.md](COMMUNITY-RESULTS.md).
   [DEEPSEEK-1214.md](DEEPSEEK-1214.md) and [TUNING.md](TUNING.md).
 - **`inputs_manifest.json is X, the config pins Y`:** `BUNDLE_SHA256` in your configuration isn't your bundle's hash.
   Set it to `$H` (above) on both boxes.
-- **`no verify report`:** run `verify_inputs.sh` on that box (the Inputs and Deploy steps above).
+- **`no verify report`:** confirm `model.fitq.sha256` and `inputs_manifest.json` on that box (or set `VERIFY_REPORT=0` for FITQ bundles).
 - **`is not idle` or `MemAvailable ... a rank needs`:** another engine is running on that box, or there's too little
   free memory. A rank needs `PEAK_GIB` + 8 GiB free.
 - **`the GPU lock ... was not free`:** another GPU job holds `/var/tmp/halo-gpu.lock` on that box (a benchmark, a

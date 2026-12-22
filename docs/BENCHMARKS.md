@@ -87,15 +87,18 @@ Native RDNA3.5 BF16 WMMA (`v_wmma_f32_16x16x16_bf16`) kernels (`tf_ds_vision_lin
 
 ### Audit Packs 1–4 Live 2-Node Progression (`f171073a` → `d850bd0ac`, `wide --unbound`, 120W Quiet)
 
-| Stage / Deploy Commit | `Expect: 100-continue` | `Code 128t` MTP / AR | `Par4 160t` (agg / sum) | Cold Prefill `21.1K` | Vision `3× 1680×1050` Cold TTFT | 0-bit SHA (`AR==MTP`) |
+| Stage / Deploy Commit | `Expect: 100-continue` | `Code 128t` MTP / AR | `Par4 160t` (agg / sum) | Cold Prefill `21.1K` | Vision `3× 1680×1050` Cold TTFT | 0-bit SHA (`AR==MTP` / `B4==B1`) |
 | --- | :---: | ---: | ---: | ---: | ---: | :---: |
-| Stage 0 Baseline (`f171073a2856`) | FAIL (`100`, rc=28) | `62.08` / `35.47` | `84.47` / `120.8` (`7.58 s`) | `1,809.0 tok/s` | `3.886 s` (`1.30 s/img`) | Baseline |
-| Pack 1 P0 Safety (`46cb512a8`) | **PASS (`200`)** | `61.73` / `35.42` | `86.76` / `123.9` | `1,817.9 tok/s` | `3.815 s` (`1.27 s/img`) | **100% match** |
-| Pack 2 P1 Parity (`71094098ec8b`) | **PASS (`200`)** | `61.94` / `35.38` | `86.83` / `121.8` (`7.37 s`) | `1,813.8 tok/s` | `3.954 s` (`1.32 s/img`) | **100% match** |
-| Pack 3 Perf (`c8178daccd92`) | **PASS (`200`)** | `61.28` / `35.43` | `85.40` / `121.6` (`7.49 s`) | `1,812.8 tok/s` | `3.851 s` (`1.28 s/img`) | **100% match** |
-| **Pack 4 Final (`d850bd0ac66a`)** | **PASS (`200`)** | **`61.41` / `35.39`** | **`86.71` / `123.8` (`7.38 s`, +2.7%)** | **`1,817.7 tok/s`** | **`3.852 s` (`1.28 s/img`)** | **100% match** |
+| Stage 0 Baseline (`f171073a2856`) | FAIL (`100`, rc=28) | `62.08` / `35.47` | `84.47` / `120.8` (`7.58 s`) | `1,809.0 tok/s` | `3.886 s` (`1.30 s/img`) | Baseline (`2/4` B4==B1) |
+| Pack 1 P0 Safety (`46cb512a8`) | **PASS (`200`)** | `61.73` / `35.42` | `86.76` / `123.9` | `1,817.9 tok/s` | `3.815 s` (`1.27 s/img`) | `AR==MTP` 100% |
+| Pack 2 P1 Parity (`71094098ec8b`) | **PASS (`200`)** | `61.94` / `35.38` | `86.83` / `121.8` (`7.37 s`) | `1,813.8 tok/s` | `3.954 s` (`1.32 s/img`) | `AR==MTP` 100% |
+| Pack 3 Perf (`c8178daccd92`) | **PASS (`200`)** | `61.28` / `35.43` | `85.40` / `121.6` (`7.49 s`) | `1,812.8 tok/s` | `3.851 s` (`1.28 s/img`) | `AR==MTP` 100% |
+| Pack 4 (`d850bd0ac66a`) | **PASS (`200`)** | `61.41` / `35.39` | `86.71` / `123.8` (`7.38 s`) | `1,817.7 tok/s` | `3.852 s` (`1.28 s/img`) | `AR==MTP` 100% |
+| FITQ/RDMA Tuning (`d5c3aa00c212`) | **PASS (`200`)** | `63.27` / `36.10` | `88.38` / `126.8` (`7.24 s`) | `1,770.4 tok/s` | `3.928 s` (`1.31 s/img`) | `AR==MTP` 100% |
+| **FITQ/RDMA Audit S1–S3 (`f177795f953a`)** | **PASS (`200`)** | **`62.98` / `35.84`** | **`89.15` / `125.5` (`7.18 s`, +5.5%)** | **`1,779.7 tok/s`** | **`3.895 s` (`1.30 s/img`)** | **`AR==MTP` 100% & `B4==B1` `4/4` 100%** |
 
-- **1-Pass Build & Zero-Spill Kit (`d850bd0ac66a` / `kit b9ced5995d91`)**: `107/107` native HIP kernels at **0 scratch spills**, `tf_ds_fitq_head_plain8` reduced `130 → 120 VGPR` (`+20%` wave occupancy while preserving all `80` `v_dual_fmac_f32`), incremental `hipcc` rebuild **`~20 s → 4.3 s`**, full EXL3 purge (`-1,494` net LOC).
+- **FITQ/RDMA Audit & Codebase Deduplication (`f177795f953a` / `kit 5e6bb598028c`)**: **`108/108`** native HIP kernels at **`0` scratch spills** (`isa-lint: 0`, `bit_cast: 0`, `fitq.moe.rot_in_route 62 → 61 VGPR`), **`-3,645` net LOC** removed (EXL3/world4/ring2d/dead-kernel purge + HIP/Zig/Relay/Monitor/Shell deduplication), **`-49.8 MiB/node`** (`~100 MiB` cluster-wide) Arena VRAM saved (`4,676.8 → 4,624.6 MiB` on rank 1), chunked Phase-1 Engram RDMA gather (`0` host fallback), and **`m <= 20` decode path** restoring **4/4 `100%` true `B=4 == B=1` 0-bit batch invariance** while hitting **`89.15 agg tok/s`** on `Par4 160t`.
+- **1-Pass Build & Zero-Spill Kit (`d850bd0ac66a` → `f177795f953a`)**: `tf_ds_fitq_head_plain8` at `120 VGPR` (`+20%` wave occupancy, all `80` `v_dual_fmac_f32` preserved), incremental `hipcc` rebuild **`~20 s → 4.3 s`**, ViT WMMA v3 `square-1302` **`717.7 ms` (`4.33×` vs scalar)**, `fhd-1680×1050` **`675.0 ms` (`4.25×`)**.
 
 ### Live 2-Node Cluster E2E (`wide --unbound`, `1680×1050` PNG, `THINKING=0`)
 
