@@ -335,6 +335,10 @@ pub const Chunk = struct {
     }
 
     pub fn init(e: *const Engine, a: *Arena, cap: usize, tokens: usize) !Chunk {
+        return initWithFitq(e, a, cap, tokens, null);
+    }
+
+    pub fn initWithFitq(e: *const Engine, a: *Arena, cap: usize, tokens: usize, shared_fitq: ?fitq_experts.Scratch) !Chunk {
         const c = e.c;
         const d = c.hidden;
         const hc = c.hc;
@@ -462,38 +466,7 @@ pub const Chunk = struct {
             ch.kv = try a.take(cap * en * 2);
             break;
         }
-        var has_fitq = false;
-        var fex_proto: weights.FitqExperts = undefined;
-        for (e.w.layers) |lay| {
-            if (lay.fitq_experts) |fex| {
-                if (!has_fitq) fex_proto = fex;
-                has_fitq = true;
-            }
-        }
-        ch.fitq = null;
-        if (has_fitq) {
-            const fsz = fitq_experts.Scratch.sizes(cap, c.top_k, fex_proto.d, fex_proto.inter, fex_proto.e_local);
-            var fsc: fitq_experts.Scratch = .{
-                .cap = cap,
-                .top_k = c.top_k,
-                .e_local = fex_proto.e_local,
-                .act_i8 = 0,
-                .act_scale = 0,
-                .act_sum = 0,
-                .mid = 0,
-                .down_out = 0,
-                .rows_token = 0,
-                .rows_expert = 0,
-                .slot_to_pos = 0,
-                .groups = 0,
-                .bounds = 0,
-                .counters = 0,
-            };
-            inline for (.{ "act_i8", "act_scale", "act_sum", "mid", "down_out", "rows_token", "rows_expert", "slot_to_pos", "groups", "bounds", "counters" }, 0..) |f, j| {
-                @field(fsc, f) = try a.take(fsz[j]);
-            }
-            ch.fitq = fsc;
-        }
+        ch.fitq = if (shared_fitq) |fsc| fsc else try allocFitqScratch(e, a, cap);
         var has_fitq_lin = e.w.head.fitq != null;
         if (!has_fitq_lin) {
             for (e.w.layers) |lay| {
@@ -529,6 +502,41 @@ pub const Chunk = struct {
         return ch;
     }
 };
+
+/// Allocates one FITQ routed-expert scratch sized for `cap` rows (or null if no layer has FITQ experts).
+pub fn allocFitqScratch(e: *const Engine, a: *Arena, cap: usize) !?fitq_experts.Scratch {
+    var has_fitq = false;
+    var fex_proto: weights.FitqExperts = undefined;
+    for (e.w.layers) |lay| {
+        if (lay.fitq_experts) |fex| {
+            fex_proto = fex;
+            has_fitq = true;
+            break;
+        }
+    }
+    if (!has_fitq) return null;
+    const fsz = fitq_experts.Scratch.sizes(cap, e.c.top_k, fex_proto.d, fex_proto.inter, fex_proto.e_local);
+    var fsc: fitq_experts.Scratch = .{
+        .cap = cap,
+        .top_k = e.c.top_k,
+        .e_local = fex_proto.e_local,
+        .act_i8 = 0,
+        .act_scale = 0,
+        .act_sum = 0,
+        .mid = 0,
+        .down_out = 0,
+        .rows_token = 0,
+        .rows_expert = 0,
+        .slot_to_pos = 0,
+        .groups = 0,
+        .bounds = 0,
+        .counters = 0,
+    };
+    inline for (.{ "act_i8", "act_scale", "act_sum", "mid", "down_out", "rows_token", "rows_expert", "slot_to_pos", "groups", "bounds", "counters" }, 0..) |f, j| {
+        @field(fsc, f) = try a.take(fsz[j]);
+    }
+    return fsc;
+}
 
 /// Host bytes to the device in the stream's order (the stream is non-blocking: the legacy stream's synchronous copies
 /// would not wait for its kernels). Pageable host memory is staged before the call returns: by CUDA itself, or on HIP

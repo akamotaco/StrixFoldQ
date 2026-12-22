@@ -558,8 +558,14 @@ pub const Model = struct {
         }
         const caps = chunkCaps(m.split_min); // (the handshake's chunk_caps)
         // a chunk's compressed keys are its stream's (to the context); the caches hold every stream's extent (the pool)
-        m.ch = try prompt.Chunk.init(&m.eng, &m.arena, caps[0], m.context_cap);
-        if (caps[1] > 0) m.ch2 = try prompt.Chunk.init(&m.eng, &m.arena, caps[1], m.context_cap);
+        // When split prefill is active, hs[0] and hs[1] run sequentially on one stream so they share ONE FITQ scratch (-161 MiB VRAM).
+        if (caps[1] > 0) {
+            const shared_fitq = try prompt.allocFitqScratch(&m.eng, &m.arena, @max(caps[0], caps[1]));
+            m.ch = try prompt.Chunk.initWithFitq(&m.eng, &m.arena, caps[0], m.context_cap, shared_fitq);
+            m.ch2 = try prompt.Chunk.initWithFitq(&m.eng, &m.arena, caps[1], m.context_cap, shared_fitq);
+        } else {
+            m.ch = try prompt.Chunk.init(&m.eng, &m.arena, caps[0], m.context_cap);
+        }
         m.caches = try prompt.Caches.init(&m.eng, &m.arena, o.pool, m.streams);
         m.blas = try blas.Blas.open(m.stream, m.ch.blas_ws);
         errdefer m.blas.close();

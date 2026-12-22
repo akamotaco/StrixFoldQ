@@ -16,6 +16,7 @@ pub const max_slots = tcp_proxy.max_slots;
 pub const Error = nic.Error;
 const StageK = gpu.Kernel("coll.stage", tcp_proxy.params.Stage);
 const CollectK = gpu.Kernel("coll.collect", tcp_proxy.params.Collect);
+const AllGatherK = gpu.Kernel("coll.allgather", tcp_proxy.params.AllGather);
 
 /// The same slab, kernels, generation protocol and fault contract as tcp_proxy; graph capture is unchanged.
 pub const RdmaProxy = struct {
@@ -38,6 +39,7 @@ pub const RdmaProxy = struct {
     progress_ns: u64,
     stage: StageK,
     collect: CollectK,
+    allgather: ?AllGatherK = null,
     proxy_cpu: i32,
     thread: ?std.Thread = null,
     stop: std.atomic.Value(u32) = .init(0),
@@ -110,7 +112,32 @@ pub const RdmaProxy = struct {
 
     fn allGather(ptr: *anyopaque, stream: gpu.Stream, site: coll.Site, send: u64, recv: u64, bytes: usize) coll.Error!void {
         const t: *RdmaProxy = @ptrCast(@alignCast(ptr));
+        if (t.status()) |e| return e;
         if (t.begun != null) return t.misuse("an all-gather while a begun gather is pending");
+        if (bytes == 0) return;
+        if (t.allgather) |ag| if (bytes <= nic.capacity(t.slot_bytes) and bytes <= tcp_proxy.fused_allgather_max_bytes) {
+            const site_word = (@as(u32, @intFromEnum(site.phase)) << 16) | site.layer;
+            const peer: u64 = 1 - t.rank;
+            const gx: u32 = @min(tcp_proxy.TcpProxy.blocks(bytes), 16);
+            const cfg: gpu.Config = .{ .grid = .{ .x = gx, .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
+            ag.launch(stream, cfg, .{
+                .s = t.dev,
+                .send = send,
+                .tx = t.dev + t.tx_off,
+                .own = recv + @as(u64, t.rank) * bytes,
+                .rx = t.dev + t.rx_off,
+                .peer = recv + peer * bytes,
+                .bytes = bytes,
+                .slot_bytes = t.slot_bytes,
+                .nslot = t.nslot,
+                .site = site_word,
+                .deadline = t.deadline_ticks,
+            }) catch {
+                t.poison(5);
+                return error.CollectiveFailed;
+            };
+            return;
+        };
         try gatherBegin(ptr, stream, site, send, recv, bytes);
         return gatherEnd(ptr, stream);
     }
@@ -225,6 +252,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     errdefer host.coll_().vtable.close(host);
     const stage = try StageK.bind(kit, &.{});
     const collect = try CollectK.bind(kit, &.{});
+    const allgather: ?AllGatherK = AllGatherK.bind(kit, &.{}) catch null;
     const caps = try ctx.caps();
     const tx_off: u64 = 4096;
     const rx_off: u64 = tx_off + nslot * slot_bytes;
@@ -253,6 +281,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
         .progress_ns = @max(se.settings.opt.progress_ns, se.settings.opt.arrival_ns),
         .stage = stage,
         .collect = collect,
+        .allgather = allgather,
         .proxy_cpu = proxy_cpu,
     };
     t.nic = try Nic.open(&t.verbs, dev_name, gid_index, slab.bytes[tx_off..][0 .. nslot * slot_bytes], slab.bytes[rx_off..][0 .. nslot * slot_bytes]);

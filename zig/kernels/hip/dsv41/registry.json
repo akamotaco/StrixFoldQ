@@ -122,7 +122,8 @@
    "kit": "dsv41",
    "kernels": [
     {"id": "coll.stage", "symbol": "tf_ds_coll_stage", "block": [256, 1, 1], "numerics": "exact"},
-    {"id": "coll.collect", "symbol": "tf_ds_coll_collect", "block": [256, 1, 1], "numerics": "exact"}
+    {"id": "coll.collect", "symbol": "tf_ds_coll_collect", "block": [256, 1, 1], "numerics": "exact"},
+    {"id": "coll.allgather", "symbol": "tf_ds_coll_allgather", "block": [256, 1, 1], "numerics": "exact"}
    ]
   },
   {
@@ -198,6 +199,7 @@
    "kit": "dsv41",
    "kernels": [
     {"id": "fitq.moe.rot_in", "symbol": "tf_ds_fitq_rot_quant_in_bf16", "block": [640, 1, 1], "numerics": "fitq_a8_rot1024"},
+    {"id": "fitq.moe.rot_in_route", "symbol": "tf_ds_fitq_rot_quant_in_route_bf16", "block": [640, 1, 1], "numerics": "fitq_a8_rot1024"},
     {"id": "fitq.moe.rot_mid", "symbol": "tf_ds_fitq_rot_quant_mid_f32", "block": [288, 1, 1], "numerics": "fitq_a8_rot128"},
     {"id": "fitq.moe.dec_route", "symbol": "tf_ds_fitq_decode_route", "block": [512, 1, 1], "numerics": "exact"},
     {"id": "fitq.moe.pre_route", "symbol": "tf_ds_fitq_prefill_route", "block": [512, 1, 1], "numerics": "exact"},

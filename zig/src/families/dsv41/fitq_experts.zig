@@ -52,6 +52,7 @@ pub const Args = extern struct {
 
 pub const Kernels = struct {
     rot_quant_in: gpu.Function,
+    rot_quant_in_route: ?gpu.Function = null,
     rot_quant_mid: gpu.Function,
     decode_route: gpu.Function,
     prefill_route: gpu.Function,
@@ -169,8 +170,12 @@ pub fn decode(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, sc: Scr
     if (rows > sc.cap or top_k > sc.top_k or ex.d != 5120 or (ex.inter != 1152 and ex.inter != 2304) or ex.e_local > 512 or (ldo & 3) != 0) return error.UnsupportedShape;
     const args = makeArgs(ex, sc, x, ldx, pick, wts, pick_stride, out, ldo, rows, top_k, 8, limit);
     const slots: u32 = @intCast(rows * top_k);
-    try launchOne(k.rot_quant_in, s, @intCast(rows), 1, 640, args);
-    try launchOne(k.decode_route, s, 1, 1, 512, args);
+    if (k.rot_quant_in_route) |f| {
+        try launchOne(f, s, @intCast(rows + 1), 1, 640, args);
+    } else {
+        try launchOne(k.rot_quant_in, s, @intCast(rows), 1, 640, args);
+        try launchOne(k.decode_route, s, 1, 1, 512, args);
+    }
     try launchOne(k.gateup_dec_ks4, s, ex.inter / 128, slots, 512, args);
     try launchOne(k.rot_quant_mid, s, slots, 1, 288, args);
     try launchOne(k.down_dec, s, ex.d / 128, slots, 512, args);

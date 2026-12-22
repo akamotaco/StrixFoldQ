@@ -61,6 +61,7 @@ comptime {
 pub const params = struct {
     pub const Stage = extern struct { s: u64, send: u64, tx: u64, own: u64, bytes: u64, slot_bytes: u64, nslot: u32, site: u32, deadline: u64 };
     pub const Collect = extern struct { s: u64, rx: u64, peer: u64, bytes: u64, slot_bytes: u64, nslot: u32, deadline: u64 };
+    pub const AllGather = extern struct { s: u64, send: u64, tx: u64, own: u64, rx: u64, peer: u64, bytes: u64, slot_bytes: u64, nslot: u32, site: u32, deadline: u64 };
 };
 
 /// An idle proxy thread spins for `idle_spin_ns`, then sleeps `idle_sleep_ns` per check, past `idle_deep_ns` longer.
@@ -83,6 +84,9 @@ pub fn idleWait(idle_since: *u64) void {
 
 const StageK = gpu.Kernel("coll.stage", params.Stage);
 const CollectK = gpu.Kernel("coll.collect", params.Collect);
+const AllGatherK = gpu.Kernel("coll.allgather", params.AllGather);
+/// Upper byte bound for fused single-launch `coll.allgather` (grid capped at <= 16 co-resident WGs).
+pub const fused_allgather_max_bytes: usize = 2 * 1024 * 1024;
 
 /// The proxy's loop on a slab, GPU-free (the host test drives it with threads standing in for the kernels): wait for
 /// slot q's ready, exchange its transmit half with the peer into its receive half, publish done, next q. A gather of
@@ -302,6 +306,7 @@ pub const TcpProxy = struct {
     deadline_ticks: u64,
     stage: StageK,
     collect: CollectK,
+    allgather: ?AllGatherK = null,
     proxy_cpu: i32,
     thread: ?std.Thread = null,
     /// split gathers (TF_COLL_PROXY_STRIPE_KIB > 0 with a second cable): the second cable's wire and thread
@@ -401,7 +406,32 @@ pub const TcpProxy = struct {
 
     fn allGather(ptr: *anyopaque, stream: gpu.Stream, site: coll.Site, send: u64, recv: u64, bytes: usize) coll.Error!void {
         const t: *TcpProxy = @ptrCast(@alignCast(ptr));
+        if (t.status()) |e| return e;
         if (t.begun != null) return t.misuse("an all-gather while a begun gather is pending");
+        if (bytes == 0) return;
+        if (t.allgather) |ag| if (bytes <= t.slot_bytes and bytes <= fused_allgather_max_bytes) {
+            const site_word = (@as(u32, @intFromEnum(site.phase)) << 16) | site.layer;
+            const peer: u64 = 1 - t.rank;
+            const gx: u32 = @min(blocks(bytes), 16);
+            const cfg: gpu.Config = .{ .grid = .{ .x = gx, .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
+            ag.launch(stream, cfg, .{
+                .s = t.dev,
+                .send = send,
+                .tx = t.dev + t.tx_off,
+                .own = recv + @as(u64, t.rank) * bytes,
+                .rx = t.dev + t.rx_off,
+                .peer = recv + peer * bytes,
+                .bytes = bytes,
+                .slot_bytes = t.slot_bytes,
+                .nslot = t.nslot,
+                .site = site_word,
+                .deadline = t.deadline_ticks,
+            }) catch {
+                t.poison(5);
+                return error.CollectiveFailed;
+            };
+            return;
+        };
         try gatherBegin(ptr, stream, site, send, recv, bytes);
         return gatherEnd(ptr, stream);
     }
@@ -522,6 +552,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     errdefer host.coll_().vtable.close(host);
     const stage = try StageK.bind(kit, &.{});
     const collect = try CollectK.bind(kit, &.{});
+    const allgather: ?AllGatherK = AllGatherK.bind(kit, &.{}) catch null;
     const caps = try ctx.caps();
     const tx_off: u64 = 4096;
     const rx_off: u64 = tx_off + nslot * slot_bytes;
@@ -546,6 +577,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
         .deadline_ticks = deadlineTicks(caps.wall_clock_hz, se.settings.gpu_wait_ns),
         .stage = stage,
         .collect = collect,
+        .allgather = allgather,
         .proxy_cpu = proxy_cpu,
         .w2 = w2,
         .stripe_min = if (w2 != null) stripe_kib << 10 else std.math.maxInt(u64),

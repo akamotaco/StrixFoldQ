@@ -173,6 +173,7 @@ pub fn fitqExperts(kit: *const gpu.Kit) !?fitq_experts.Kernels {
     const rot_in = try optional(kit, "fitq.moe.rot_in", p) orelse return null;
     return .{
         .rot_quant_in = rot_in,
+        .rot_quant_in_route = try optional(kit, "fitq.moe.rot_in_route", p),
         .rot_quant_mid = try bind(kit, "fitq.moe.rot_mid", p),
         .decode_route = try bind(kit, "fitq.moe.dec_route", p),
         .prefill_route = try bind(kit, "fitq.moe.pre_route", p),
