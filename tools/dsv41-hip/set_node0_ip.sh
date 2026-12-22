@@ -20,12 +20,17 @@ STATE_DIR="${HOME}/.config/strixfold"
 NODE0_IP_FILE="${STATE_DIR}/node0_ip"
 NODE0_LAN_LAST_FILE="${STATE_DIR}/node0_lan_last"
 KEY_FILE="${STATE_DIR}/api_key"
-TLS_DIR="/home/ubuntu/ai/serving/tls"
-CA_CERT="/home/ubuntu/ai/serving/ca.crt"
+TLS_DIR="${HOME}/ai/serving/tls"
+CA_CERT="${HOME}/ai/serving/ca.crt"
 PI_MODELS_FILES=(
-  "/home/ubuntu/ai/serving/pi-agent/models.json"
+  "${HOME}/ai/serving/pi-agent/models.json"
   "${HOME}/.pi/agent/models.json"
 )
+TLS_TMPDIR=""
+cleanup_tmp() {
+  [ -n "$TLS_TMPDIR" ] && rm -rf "$TLS_TMPDIR" || true
+}
+trap cleanup_tmp EXIT
 
 mkdir -p "$STATE_DIR"
 
@@ -46,7 +51,7 @@ valid_ipv4() {
   local IFS=.
   local -a o=($ip)
   for n in "${o[@]}"; do
-    [ "$n" -ge 0 ] && [ "$n" -le 255 ] || return 1
+    [[ "$n" =~ ^(0|[1-9][0-9]{0,2})$ ]] && [ "$n" -le 255 ] || return 1
   done
   return 0
 }
@@ -173,12 +178,25 @@ update_pi_models() {
   for mf in "${PI_MODELS_FILES[@]}"; do
     [ -f "$mf" ] || continue
     python3 - "$mf" "$new_ip" <<'PY'
-import re, sys
+import json, os, re, sys
 path, new_ip = sys.argv[1], sys.argv[2]
-txt = open(path, "r", encoding="utf-8").read()
-updated = re.sub(r'(https?://)([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)(:(?:8080|8443))', rf'\g<1>{new_ip}\g<3>', txt)
-if updated != txt:
-    open(path, "w", encoding="utf-8").write(updated)
+data = json.load(open(path, "r", encoding="utf-8"))
+changed = False
+for pname, prov in data.get("providers", {}).items():
+    if not pname.startswith("strixfold"):
+        continue
+    url = prov.get("baseUrl")
+    if isinstance(url, str):
+        updated = re.sub(r'(https?://)([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)(:(?:8080|8443))', rf'\g<1>{new_ip}\g<3>', url)
+        if updated != url:
+            prov["baseUrl"] = updated
+            changed = True
+if changed:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, path)
 PY
     ok "pi models 갱신: ${mf} → ${new_ip}"
   done
@@ -192,7 +210,7 @@ ensure_tls_san() {
   }
   local cur_sans
   cur_sans=$(openssl x509 -in "${TLS_DIR}/server.crt" -noout -ext subjectAltName 2>/dev/null || true)
-  if echo "$cur_sans" | grep -q "IP Address:${new_ip}"; then
+  if echo "$cur_sans" | grep -qE "IP Address:${new_ip//./\\.}(,|[[:space:]]|$)"; then
     ok "TLS server.crt SAN에 ${new_ip} 이미 포함됨"
     return 0
   fi
@@ -215,7 +233,7 @@ PY
 )
   local tmpdir
   tmpdir=$(mktemp -d)
-  trap 'rm -rf "$tmpdir"' RETURN
+  TLS_TMPDIR="$tmpdir"
   cat > "${tmpdir}/ext.cnf" <<EOF
 basicConstraints=CA:FALSE
 keyUsage=digitalSignature,keyEncipherment
@@ -230,6 +248,8 @@ EOF
   cp -f "${tmpdir}/server.crt" "${TLS_DIR}/server.crt"
   scp -q "${TLS_DIR}/server.crt" "${SSH_HOST_ALIAS}:~/tfp/tls/server.crt"
   ssh "$SSH_HOST_ALIAS" "systemctl --user restart strixfold-https-proxy.service"
+  rm -rf "$tmpdir"
+  TLS_TMPDIR=""
   ok "node0 TLS server.crt SAN 보강 및 프록시 재시작 완료 (LLM 서버 무중단)"
   info "포함된 SAN: ${san_list}"
 }

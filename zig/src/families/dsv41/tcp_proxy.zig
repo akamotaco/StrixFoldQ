@@ -14,7 +14,7 @@
 //! wait at once; a device wait past its deadline (TF_COLL_GPU_WAIT_S) sets the abort word itself and the proxy then
 //! fails the collective. The host raises the word as 1 and the device as 2, neither over the other, so the proxy can tell (and
 //! log, one line) which side gave up, also mid-exchange; a failed exchange, and one past TF_COLL_GPU_WARN_S, too.
-//! Settings (environment, both ranks, in the handshake): TF_COLL_SLOTS (8), TF_COLL_SLOT_MIB (4.25: a 16-row head
+//! Settings (environment, both ranks, in the handshake): TF_COLL_SLOTS (8), TF_COLL_SLOT_KIB (4352: a 16-row head
 //! gather fits), TF_COLL_PROXY_CPU (6), TF_COLL_PROXY_STRIPE_KIB (0: every slot gather on the first cable; N: with
 //! TF_TP_STRIPE, a slot gather of at least N KiB is split, its second half moved over the second cable by a second
 //! proxy thread on TF_COLL_PROXY_CPU2, default 7), plus tcp_coll.zig's.
@@ -143,6 +143,8 @@ pub const Core = struct {
             if (second) |s| {
                 while (s.done.load(.acquire) != q) {
                     if (@atomicLoad(u32, &k.shared.abort, .acquire) != 0) {
+                        const sc = s.failed_code.load(.acquire);
+                        if (sc != 0) return sc;
                         deviceGaveUp(k.shared, k.rank, q, k.nslot, "waiting for the second cable's half of gather");
                         return k.fail(2);
                     }
@@ -232,6 +234,8 @@ pub const Second = struct {
     site: u32 = 0,
     /// the last gather whose second half has crossed both ways
     done: std.atomic.Value(u64) = .init(0),
+    /// wire failure code recorded before raising abort so Core propagates the exact reason instead of Timeout
+    failed_code: std.atomic.Value(u32) = .init(0),
     /// for the log lines (Core's)
     rank: u32 = 0,
     warn_ns: u64 = 0,
@@ -250,9 +254,13 @@ pub const Second = struct {
         while (s.stop.load(.acquire) == 0) {
             const q = s.todo.load(.acquire);
             if (q == last) {
-                if (@atomicLoad(u32, &s.shared.abort, .acquire) != 0) {
-                    deviceGaveUp(s.shared, s.rank, last + 1, s.nslot, "(second cable) idle before gather");
-                    return s.fail(2);
+                const ab = @atomicLoad(u32, &s.shared.abort, .acquire);
+                if (ab != 0) {
+                    if (ab == 2) {
+                        deviceGaveUp(s.shared, s.rank, last + 1, s.nslot, "(second cable) idle before gather");
+                        return s.fail(2);
+                    }
+                    return 0;
                 }
                 idleWait(&idle_since);
                 continue;
@@ -272,6 +280,7 @@ pub const Second = struct {
     }
 
     fn fail(s: *Second, code: u32) u32 {
+        s.failed_code.store(code, .release);
         raiseAbort(s.shared);
         return code;
     }
@@ -309,7 +318,7 @@ pub const TcpProxy = struct {
     /// the gather begun by gatherBegin: staged into a slot (collected at the end), or tcp_host's when it is larger
     begun: ?Begun = null,
 
-    const Begun = struct { host: bool, recv: u64, bytes: usize };
+    const Begun = struct { host: bool, recv: u64, bytes: usize, stream: gpu.Stream };
     const vtable: coll.Coll.VTable = .{ .all_gather = allGather, .abort = abort, .close = close, .gather_begin = gatherBegin, .gather_end = gatherEnd, .check = check, .counts = counts };
 
     /// (read after the stream synchronized: the proxy threads' wire counts are then settled)
@@ -349,7 +358,7 @@ pub const TcpProxy = struct {
     }
 
     pub fn pin(cpu_: i32) void {
-        if (cpu_ < 0) return;
+        if (cpu_ < 0 or cpu_ >= @as(i32, @intCast(@bitSizeOf(std.os.linux.cpu_set_t)))) return;
         var set: std.os.linux.cpu_set_t = @splat(0);
         const cpu: usize = @intCast(cpu_);
         set[cpu / @bitSizeOf(usize)] |= @as(usize, 1) << @intCast(cpu % @bitSizeOf(usize));
@@ -412,15 +421,15 @@ pub const TcpProxy = struct {
         if (bytes > t.slot_bytes) {
             const capturing = stream.capturing() catch return error.CollectiveFailed;
             if (capturing) {
-                std.log.err("collectives: a {d}-byte gather inside a graph exceeds the {d}-byte slots (TF_COLL_SLOT_MIB)", .{ bytes, t.slot_bytes });
+                std.log.err("collectives: a {d}-byte gather inside a graph exceeds the {d}-byte slots (TF_COLL_SLOT_KIB)", .{ bytes, t.slot_bytes });
                 t.poison(5);
                 return error.CollectiveFailed;
             }
             try t.host.coll_().vtable.gather_begin.?(t.host, stream, site, send, recv, bytes);
-            t.begun = .{ .host = true, .recv = recv, .bytes = bytes };
+            t.begun = .{ .host = true, .recv = recv, .bytes = bytes, .stream = stream };
             return;
         }
-        t.begun = .{ .host = false, .recv = recv, .bytes = bytes };
+        t.begun = .{ .host = false, .recv = recv, .bytes = bytes, .stream = stream };
         if (bytes == 0) return;
         const site_word = (@as(u32, @intFromEnum(site.phase)) << 16) | site.layer;
         const cfg: gpu.Config = .{ .grid = .{ .x = blocks(bytes), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
@@ -435,6 +444,7 @@ pub const TcpProxy = struct {
         const t: *TcpProxy = @ptrCast(@alignCast(ptr));
         const b = t.begun orelse return t.misuse("a gather ended that was never begun");
         t.begun = null;
+        if (b.stream.handle != stream.handle) return t.misuse("a gather ended on a different stream from its begin");
         if (b.host) return t.host.coll_().vtable.gather_end.?(t.host, stream);
         if (t.status()) |e| return e;
         if (b.bytes == 0) return;
@@ -480,6 +490,11 @@ pub fn envU(name: [:0]const u8, default: u64) !u64 {
     return std.fmt.parseInt(u64, std.mem.span(v), 10) catch error.BadSetting;
 }
 
+pub fn envI(name: [:0]const u8, default: i32) !i32 {
+    const v = c.getenv(name) orelse return default;
+    return std.fmt.parseInt(i32, std.mem.span(v), 10) catch error.BadSetting;
+}
+
 pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *const gpu.Kit, fan: *const Fan, id: *const coll.Identity) anyerror!coll.Coll {
     _ = io;
     const d = ctx.d;
@@ -487,8 +502,9 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     if (nslot < 2 or nslot > max_slots) return error.BadSetting;
     const slot_kib = try envU("TF_COLL_SLOT_KIB", 4352); // 4.25 MiB: a 16-row head gather (4,136,960 B) fits
     const slot_bytes = std.mem.alignForward(u64, slot_kib << 10, 4096);
-    const proxy_cpu: i32 = @intCast(try envU("TF_COLL_PROXY_CPU", 6));
-    const proxy_cpu2: i32 = @intCast(try envU("TF_COLL_PROXY_CPU2", 7));
+    if (slot_bytes == 0) return error.BadSetting;
+    const proxy_cpu: i32 = try envI("TF_COLL_PROXY_CPU", 6);
+    const proxy_cpu2: i32 = try envI("TF_COLL_PROXY_CPU2", 7);
     const stripe_kib = try envU("TF_COLL_PROXY_STRIPE_KIB", 0);
     var extra_buf: [128]u8 = undefined;
     const extra = try std.fmt.bufPrint(&extra_buf, "kind=proxy slots={d} slot_kib={d} proxy_stripe_kib={d}", .{ nslot, slot_kib, stripe_kib });

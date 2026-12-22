@@ -85,9 +85,21 @@ pub const ScalePin = struct {
         for (req_spans) |sp| {
             if (sp.hi <= sp.lo) continue;
             if (!t.hasRow(sp.lo) or !t.hasRow(sp.hi - 1)) return .{};
-            // Verify the requested span is contiguous in the underlying scale file.
+            // Verify every row in [sp.lo, sp.hi) belongs to one contiguous span in the underlying scale file.
+            if (t.n_spans > 0) {
+                var covered = false;
+                for (t.spans[0..t.n_spans]) |ts| {
+                    if (sp.lo >= ts.row_lo and sp.hi <= ts.row_hi) {
+                        covered = true;
+                        break;
+                    }
+                }
+                if (!covered) return error.BadEngramTable;
+            }
             const count: usize = @intCast(sp.hi - sp.lo);
-            if (t.scaleOffset(sp.hi - 1) - t.scaleOffset(sp.lo) != @as(u64, count - 1) * t.row_s) return error.BadEngramTable;
+            const off_lo = t.scaleOffset(sp.lo);
+            const off_hi = t.scaleOffset(sp.hi - 1);
+            if (off_hi < off_lo or off_hi - off_lo != @as(u64, count - 1) * t.row_s) return error.BadEngramTable;
             out_spans[n_out] = .{ .row_lo = sp.lo, .row_hi = sp.hi, .data_off = total_rows * t.row_s };
             n_out += 1;
             total_rows += count;

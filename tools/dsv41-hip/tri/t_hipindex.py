@@ -26,11 +26,11 @@ RT = 8                                                  # rows per workgroup
 
 
 class IndexArgs(ctypes.Structure):
-    _fields_ = [(n, ctypes.c_uint64) for n in "q k ks w vis out tmax".split()] + \
-               [(n, ctypes.c_int32) for n in "rows n nt flags".split()]
+    _fields_ = [(n, ctypes.c_uint64) for n in "q k ks w vis out tmax pool".split()] + \
+               [(n, ctypes.c_int32) for n in "rows n nt flags pool_ms cb".split()]
 
 
-assert ctypes.sizeof(IndexArgs) == 72
+assert ctypes.sizeof(IndexArgs) == 88
 
 
 def splits_for(rows, nt, target=240):

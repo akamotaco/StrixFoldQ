@@ -40,6 +40,7 @@ pub fn identityText(a: std.mem.Allocator, parts: Parts) ![]u8 {
     try w(&out, a, "snap_bytes={d}", .{parts.snap_bytes});
     try w(&out, a, "block_tokens={d}", .{block_tokens});
     try w(&out, a, "planes={s}", .{parts.planes});
+    if (!std.mem.eql(u8, parts.override_file, "none")) try w(&out, a, "weight_override={s}", .{parts.override_file});
     return out.toOwnedSlice(a);
 }
 
@@ -83,6 +84,7 @@ pub const Parts = struct {
     window: usize,
     snap_bytes: usize,
     planes: []const u8,
+    override_file: []const u8 = "none",
 };
 
 /// A served start's launch identity (serve_lib.sh): without the deployed commit and bundle hash no state is trusted.
@@ -121,6 +123,34 @@ fn listing(a: std.mem.Allocator, io: std.Io, dir: []const u8) ![]const u8 {
     return out.toOwnedSlice(a);
 }
 
+/// Fast per-rank fingerprint for a large sidecar file (TF_DS_WEIGHT_OVERRIDE): basename + byte size + SHA-256 of its
+/// first 64 KiB (header + tensor index) and last 4 KiB, avoiding a multi-hundred-MiB read at every startup.
+fn overrideFingerprint(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 {
+    var f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return "missing";
+    defer f.close(io);
+    const st = f.stat(io) catch return "missing";
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    var size_le: [8]u8 = undefined;
+    std.mem.writeInt(u64, &size_le, st.size, .little);
+    h.update(&size_le);
+    var head: [65536]u8 = undefined;
+    const head_n: usize = @intCast(@min(st.size, head.len));
+    if (head_n > 0) {
+        const got = f.readPositionalAll(io, head[0..head_n], 0) catch return "missing";
+        h.update(head[0..got]);
+    }
+    if (st.size > head.len) {
+        var tail: [4096]u8 = undefined;
+        const tail_n: usize = @intCast(@min(st.size - head.len, tail.len));
+        const got = f.readPositionalAll(io, tail[0..tail_n], st.size - tail_n) catch return "missing";
+        h.update(tail[0..got]);
+    }
+    var dg: [32]u8 = undefined;
+    h.final(&dg);
+    const hex = std.fmt.bytesToHex(dg, .lower);
+    return std.fmt.allocPrint(a, "{s}:{d}:{s}", .{ std.fs.path.basename(path), st.size, hex[0..16] });
+}
+
 /// This rank's identity parts (arena `a`): identityText names its directory, seedText seeds the prompt chain.
 pub fn identity(a: std.mem.Allocator, m: *const Model, planes: []const Plane) !Parts {
     const deploy = launchValue("TF_DS_DEPLOY") orelse return error.NoLaunchIdentity;
@@ -157,5 +187,6 @@ pub fn identity(a: std.mem.Allocator, m: *const Model, planes: []const Plane) !P
         .window = m.cfg.window,
         .snap_bytes = m.snapBytes(),
         .planes = pl.items,
+        .override_file = if (m.override_path) |p| try overrideFingerprint(a, m.io, p) else "none",
     };
 }

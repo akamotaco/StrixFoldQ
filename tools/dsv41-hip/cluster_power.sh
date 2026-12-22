@@ -105,11 +105,15 @@ else
     info "[DRY-RUN] node0 미도달로 종료"
     exit 0
   fi
-  read -r -p "node1만 단독으로 ${LABEL} 진행할까요? [y/N]: " yn1 || exit 0
-  case "${yn1:-}" in
-    y|Y|yes|YES) ;;
-    *) info "취소했습니다."; exit 0 ;;
-  esac
+  if [ "$ASSUME_YES" -eq 1 ]; then
+    warn "-y 옵션이 지정되어 node1만 단독으로 ${LABEL} 진행합니다."
+  else
+    read -r -p "node1만 단독으로 ${LABEL} 진행할까요? [y/N]: " yn1 || exit 0
+    case "${yn1:-}" in
+      y|Y|yes|YES) ;;
+      *) info "취소했습니다."; exit 0 ;;
+    esac
+  fi
 fi
 
 # 2) 양쪽 노드 sudo 사전 검증 (실제 종료 전 100% 확인)
@@ -159,9 +163,9 @@ fi
 
 # 3) 실행 중인 LLM 서버 안전 종료 (sf-disk 캐시 플러시 & GPU 락 해제)
 LLM_RUNNING=0
-if pgrep -f 'tf-dsv41-lanes' >/dev/null 2>&1; then
+if pgrep -x 'tf-dsv41-lanes' >/dev/null 2>&1; then
   LLM_RUNNING=1
-elif [ "$NODE0_OK" -eq 1 ] && ssh -o BatchMode=yes -o ConnectTimeout=3 "$NODE0_SSH" "pgrep -f 'tensorfold-native serve' >/dev/null 2>&1" 2>/dev/null; then
+elif [ "$NODE0_OK" -eq 1 ] && ssh -o BatchMode=yes -o ConnectTimeout=3 "$NODE0_SSH" "pgrep -x 'tensorfold-nati' >/dev/null 2>&1" 2>/dev/null; then
   LLM_RUNNING=1
 fi
 
@@ -190,9 +194,15 @@ if [ "$NODE0_OK" -eq 1 ]; then
   info "node0 디스크 sync 및 ${LABEL} 예약 중 (2초 후 실행)..."
   remote_cmd="sync; systemd-run --on-active=2s --unit=strixfold-cluster-${ACTION} /usr/bin/systemctl ${ACTION} >/dev/null 2>&1 || (nohup bash -c 'sleep 2; /usr/bin/systemctl ${ACTION}' >/dev/null 2>&1 &)"
   if [ "$NEED_PW0" -eq 1 ]; then
-    printf '%s\n' "$PW0" | ssh -o BatchMode=yes -o ConnectTimeout=8 "$NODE0_SSH" "sudo -S bash -c $(printf '%q' "$remote_cmd")" 2>/dev/null
+    if ! printf '%s\n' "$PW0" | ssh -o BatchMode=yes -o ConnectTimeout=8 "$NODE0_SSH" "sudo -S bash -c $(printf '%q' "$remote_cmd")" 2>/dev/null; then
+      err "node0 ${LABEL} 예약 실패 — 한쪽만 꺼지는 반쪽 종료를 막기 위해 node1 전원을 유지하고 중단합니다."
+      exit 1
+    fi
   else
-    ssh -o BatchMode=yes -o ConnectTimeout=8 "$NODE0_SSH" "sudo -n bash -c $(printf '%q' "$remote_cmd")"
+    if ! ssh -o BatchMode=yes -o ConnectTimeout=8 "$NODE0_SSH" "sudo -n bash -c $(printf '%q' "$remote_cmd")"; then
+      err "node0 ${LABEL} 예약 실패 — 한쪽만 꺼지는 반쪽 종료를 막기 위해 node1 전원을 유지하고 중단합니다."
+      exit 1
+    fi
   fi
   ok "node0 ${LABEL} 예약 완료 (2초 후)"
 fi

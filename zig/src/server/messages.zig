@@ -346,8 +346,14 @@ pub fn normalizeImages(cx: *Cx, messages: ?Value, late_system: []const u8, needs
                     try text.appendSlice(cx.a, try escape(cx, t.string, im.placeholder));
                 }
                 item = try withField(cx, obj, "content", .{ .string = text.items });
-            } else if (content == null or content.? == .null) {
-                item = try withField(cx, obj, "content", .{ .string = "" });
+            } else if (content == null) {
+                const empty = if (dialect == .deepseek_v41 and std.mem.eql(u8, role.?.string, "latest_reminder")) "None" else "";
+                item = try withField(cx, obj, "content", .{ .string = empty });
+            } else if (content.? == .null) {
+                if (dialect == .deepseek_v41 and std.mem.eql(u8, role.?.string, "user"))
+                    return cx.refuse("a user message's content must be text or a list of parts, not null");
+                const empty = if (dialect == .deepseek_v41 and (std.mem.eql(u8, role.?.string, "latest_reminder") or std.mem.eql(u8, role.?.string, "tool"))) "None" else "";
+                item = try withField(cx, obj, "content", .{ .string = empty });
             } else if (content.? != .string) {
                 return cx.refuse("message content must be text or an array of text parts");
             }

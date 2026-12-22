@@ -261,6 +261,7 @@ pub const Round = struct {
         const nb_max = bucketFor(context_cap, context_cap); // (a stream reaches context_cap positions at most)
         var rd: Round = undefined;
         rd.r = 0;
+        rd.head_mode = .full;
         // the profile's clocks off until Model.useClock (rd starts undefined: a field default does not apply)
         rd.launches = @splat(0);
         rd.launch_mark = 0;
@@ -456,7 +457,7 @@ pub const Round = struct {
         rd.pf_out = false;
     }
 
-    pub const max_clocks = 512;
+    pub const max_clocks = 1024;
     pub const clock_start = 250; // the forward's start
     pub const clock_wait = 251; // before a stretch: the GPU waiting on the host since the last clock
     pub const clock_tail = 252; // after a stretch: its work past its last phase
@@ -1010,6 +1011,11 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
     // the round's Engram reads, every layer's at once (AIO): hashed and submitted once the first stretch is issued
     // (its GPU time covers the reads), landed on the host before each Engram layer's stretch
     var ah: Ahead = .{};
+    errdefer if (ah.aio) if (eh) |h| if (h.aio) |aio| {
+        for (0..2) |j| if (ah.submitted[j] and !ah.waited[j] and ah.ids[j] != 0) {
+            aio.wait(ah.ids[j]) catch {};
+        };
+    };
     var ahead = e.c.engram_layers.slice().len == 0;
     // the stretches: cut before each Engram layer (TF_DS_ENGRAM_SPLIT on), its rows read on the host before it
     var li: usize = 0;
@@ -1192,6 +1198,7 @@ fn mixSink(sink: tri_hc.Sink) ?tri_hc.Sink {
 const Ahead = struct {
     ids: [2]u64 = .{ 0, 0 },
     submitted: [2]bool = .{ false, false },
+    waited: [2]bool = .{ false, false },
     using_cache: [2]bool = .{ false, false },
     aio: bool = false,
     R: usize = 0,
@@ -1273,6 +1280,7 @@ fn engramLand(e: *const Engine, rd: *Round, eh: *prompt.EngramHost, ah: *Ahead, 
     const t1 = stamp(eh);
     if (ah.aio) {
         if (!ah.submitted[j]) try submitEngramLayer(e, eh, ah, j);
+        ah.waited[j] = true;
         try eh.aio.?.wait(ah.ids[j]);
         if (ah.using_cache[j]) eh.cache.?.finish(j, tbl, out_w, out_s, &eh.cache.?.decode_plans[j]);
         // Start next Engram layer's AIO right now (overlaps 13 layers of Stretch 1).

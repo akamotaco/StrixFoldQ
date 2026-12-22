@@ -123,7 +123,7 @@ fn wantFp8WmmaDec(x: u64) bool {
 pub fn gemv(k: *const Kernels, s: gpu.Stream, l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows: usize, accumulate: bool) !void {
     if (l.dense == 0) return error.NotDense;
     if (rows == 0) return;
-    if (l.k % 128 != 0 or l.dense % 16 != 0 or ldx < l.k or ldy < l.n) return error.UnsupportedShape;
+    if (l.k == 0 or l.n == 0 or l.k % 128 != 0 or l.dense % 16 != 0 or ldx < l.k or ldy < l.n) return error.UnsupportedShape;
     if (l.fp8_scales != 0) {
         if (ldx % 8 != 0) return error.UnsupportedShape;
         var a: gpu.Args = .{};
@@ -150,6 +150,7 @@ pub fn gemv(k: *const Kernels, s: gpu.Stream, l: weights.Linear, x: u64, ldx: us
         const f = k.fp8_gemv orelse return error.MissingKernel;
         return gpu.launch.launch(f, .{ .grid = .{ .x = @intCast((l.n + block_cols_w1 - 1) / block_cols_w1) }, .block = .{ .x = 256 } }, s, &a);
     }
+    if (x % 16 != 0 or ldx % 8 != 0) return error.UnsupportedShape;
     var a: gpu.Args = .{};
     a.add(l.dense);
     a.add(x);
@@ -167,7 +168,7 @@ pub fn gemv(k: *const Kernels, s: gpu.Stream, l: weights.Linear, x: u64, ldx: us
 pub fn gemvBf16(k: *const Kernels, s: gpu.Stream, l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows: usize) !void {
     if (l.dense == 0) return error.NotDense;
     if (rows == 0) return;
-    if (l.k % 128 != 0 or l.dense % 16 != 0 or ldx < l.k or ldy < l.n) return error.UnsupportedShape;
+    if (l.k == 0 or l.n == 0 or l.k % 128 != 0 or l.dense % 16 != 0 or ldx < l.k or ldy < l.n) return error.UnsupportedShape;
     if (l.fp8_scales != 0) {
         if (ldx % 8 != 0) return error.UnsupportedShape;
         var a: gpu.Args = .{};
@@ -193,6 +194,7 @@ pub fn gemvBf16(k: *const Kernels, s: gpu.Stream, l: weights.Linear, x: u64, ldx
         const f = k.fp8_gemv_bf16 orelse return error.MissingKernel;
         return gpu.launch.launch(f, .{ .grid = .{ .x = @intCast((l.n + block_cols_w1 - 1) / block_cols_w1) }, .block = .{ .x = 256 } }, s, &a);
     }
+    if (x % 16 != 0 or ldx % 8 != 0) return error.UnsupportedShape;
     var a: gpu.Args = .{};
     a.add(l.dense);
     a.add(x);
@@ -210,7 +212,7 @@ pub fn gemvBf16(k: *const Kernels, s: gpu.Stream, l: weights.Linear, x: u64, ldx
 pub fn sharedSwiglu(k: *const Kernels, s: gpu.Stream, w1: weights.Linear, w3: weights.Linear, x: u64, ldx: usize, h: u64, ldh: usize, rows: usize, limit: f32) !void {
     if (w1.dense == 0 or w3.dense == 0 or w1.fp8_scales == 0 or w3.fp8_scales == 0) return error.NotDense;
     if (rows == 0) return;
-    if (w1.k != w3.k or w1.n != w3.n or w1.k % 128 != 0 or w1.dense % 16 != 0 or w3.dense % 16 != 0 or ldx < w1.k or ldh < w1.n or ldx % 8 != 0) return error.UnsupportedShape;
+    if (w1.k == 0 or w1.n == 0 or w1.k != w3.k or w1.n != w3.n or w1.k % 128 != 0 or w1.dense % 16 != 0 or w3.dense % 16 != 0 or ldx < w1.k or ldh < w1.n or ldx % 8 != 0) return error.UnsupportedShape;
     var a: gpu.Args = .{};
     a.add(w1.dense);
     a.add(w1.fp8_scales);
@@ -242,6 +244,7 @@ pub fn sharedSwiglu(k: *const Kernels, s: gpu.Stream, w1: weights.Linear, w3: we
 pub fn gemmOut(dk: ?*const Kernels, s: gpu.Stream, b: *const blas.Blas, l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows: usize, accumulate: bool, out_bf16: bool) !void {
     if (l.dense == 0) return error.NotDense;
     if (rows == 0) return;
+    if (l.k == 0 or l.n == 0 or ldx < l.k or ldy < l.n) return error.UnsupportedShape;
     if (comptime gpu.backend == .hip) {
         if (l.fp8_scales != 0) {
             if (l.k % 32 != 0 or ldx % 8 != 0 or l.dense % 16 != 0 or x % 16 != 0) return error.UnsupportedShape;

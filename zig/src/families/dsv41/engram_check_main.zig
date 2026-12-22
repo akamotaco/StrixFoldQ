@@ -45,7 +45,23 @@ pub fn main(init: std.process.Init) !u8 {
     while (it.next()) |kv| {
         const t = kv.value_ptr.*;
         const ids = try a.alloc(i64, rows);
-        for (ids) |*x| x.* = prng.random().intRangeLessThan(i64, 0, @intCast(t.rows));
+        if (t.n_spans > 0) {
+            var total_valid: u64 = 0;
+            for (t.spans[0..t.n_spans]) |sp| total_valid += sp.row_hi - sp.row_lo;
+            for (ids) |*x| {
+                var pick = prng.random().intRangeLessThan(u64, 0, total_valid);
+                for (t.spans[0..t.n_spans]) |sp| {
+                    const span_len = sp.row_hi - sp.row_lo;
+                    if (pick < span_len) {
+                        x.* = @intCast(sp.row_lo + pick);
+                        break;
+                    }
+                    pick -= span_len;
+                }
+            }
+        } else {
+            for (ids) |*x| x.* = prng.random().intRangeLessThan(i64, @intCast(t.row_base), @intCast(t.rows));
+        }
         const want_w = try a.alloc(u8, rows * t.row_w);
         const want_s = try a.alloc(u8, rows * t.row_s);
         const got_w = try a.alloc(u8, rows * t.row_w);

@@ -10,7 +10,6 @@ then verifies exact byte-for-byte parity across boundary and random rows before 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 import os
@@ -81,18 +80,19 @@ def stream_copy_spans(
     row_bytes: int,
     dst_path: pathlib.Path,
     label: str,
-) -> tuple[list[int], str]:
-    """Copy one or more row spans sequentially into `dst_path`, 4K-aligning each span's start offset; return (base_offs, sha256)."""
+) -> list[int]:
+    """Copy one or more row spans sequentially into `dst_path`, 4K-aligning each span's start offset; return base_offs."""
     chunk = 16 * 1024 * 1024
     align = 4096
-    h = hashlib.sha256()
     tmp_path = dst_path.with_suffix(dst_path.suffix + ".tmp")
     t0 = time.monotonic()
     total_len = sum((hi - lo) * row_bytes for lo, hi in spans)
     in_fd = os.open(src_path, os.O_RDONLY)
-    out_fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    out_fd = -1
     base_offs: list[int] = []
+    ok = False
     try:
+        out_fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
         out_pos = 0
         copied_total = 0
         adv_out = 0
@@ -124,7 +124,6 @@ def stream_copy_spans(
                     if n <= 0:
                         raise OSError(f"Short write to {tmp_path}")
                     written += n
-                h.update(data)
                 copied += len(data)
                 copied_total += len(data)
                 out_pos += len(data)
@@ -142,13 +141,20 @@ def stream_copy_spans(
             os.posix_fadvise(in_fd, adv_in, src_off + length - adv_in, os.POSIX_FADV_DONTNEED)
         os.fdatasync(out_fd)
         os.posix_fadvise(out_fd, adv_out, out_pos - adv_out, os.POSIX_FADV_DONTNEED)
+        ok = True
     finally:
         os.close(in_fd)
-        os.close(out_fd)
+        if out_fd >= 0:
+            os.close(out_fd)
+        if not ok:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
     os.replace(tmp_path, dst_path)
     dt = time.monotonic() - t0
-    print(f"  [{label}] DONE {total_len/(1<<30):.3f} GiB in {dt:.1f}s ({(total_len/(1<<30))/max(0.001,dt):.2f} GiB/s) sha256={h.hexdigest()[:16]}", flush=True)
-    return base_offs, h.hexdigest()
+    print(f"  [{label}] DONE {total_len/(1<<30):.3f} GiB in {dt:.1f}s ({(total_len/(1<<30))/max(0.001,dt):.2f} GiB/s)", flush=True)
+    return base_offs
 
 
 def verify_spans(
@@ -189,7 +195,7 @@ def main() -> None:
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
-    edir = pathlib.Path(args.engram_dir)
+    edir = pathlib.Path(args.engram_dir).resolve()
     manifest_path = edir / "engram_fitq.json"
     backup_path = edir / "engram_fitq.json.orig_model_fitq"
     src_manifest = json.loads((backup_path if backup_path.exists() else manifest_path).read_text())
@@ -241,8 +247,8 @@ def main() -> None:
         row_w, row_s = int(meta["row_w"]), int(meta["row_s"])
         dst_w = edir / f"layer{layer_id}_{suffix}_u8.bin"
         dst_s = edir / f"layer{layer_id}_{suffix}_scale.bin"
-        bw_offs, _ = stream_copy_spans(meta["path_w"], int(meta["base_w"]), spans, row_w, dst_w, f"L{layer_id} weights")
-        bs_offs, _ = stream_copy_spans(meta["path_s"], int(meta["base_s"]), spans, row_s, dst_s, f"L{layer_id} scales")
+        bw_offs = stream_copy_spans(meta["path_w"], int(meta["base_w"]), spans, row_w, dst_w, f"L{layer_id} weights")
+        bs_offs = stream_copy_spans(meta["path_s"], int(meta["base_s"]), spans, row_s, dst_s, f"L{layer_id} scales")
         verify_spans(meta["path_w"], int(meta["base_w"]), dst_w, spans, bw_offs, row_w)
         verify_spans(meta["path_s"], int(meta["base_s"]), dst_s, spans, bs_offs, row_s)
         print(f"  [L{layer_id}] byte-for-byte parity verified across {len(spans)} span(s) OK", flush=True)
@@ -253,7 +259,7 @@ def main() -> None:
             "path_s": str(dst_s),
             "base_s": 0,
             "row_s": row_s,
-            "rows": total_rows,
+            "rows": total_rows if args.interleave else spans[0][1],
         }
         if args.interleave:
             entry["spans"] = [

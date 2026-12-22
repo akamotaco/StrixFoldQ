@@ -191,7 +191,7 @@ pub fn linearPreRotatedRope(
     if (rows == 0) return;
     const f = k.dec_t4_bf16_rope orelse return error.MissingKernel;
     const fl = l.fitq orelse return error.NotFitqLinear;
-    if (fl.kind != .t4 or rows > 16 or rows > sc.cap or l.k == 0 or l.k > 4096 or l.k % 16 != 0 or l.n == 0 or l.n % 512 != 0 or fl.rot_out != 128 or rd == 0 or rd > 128 or (rd & 7) != 0) {
+    if (fl.kind != .t4 or rows > 16 or rows > sc.cap or l.k == 0 or l.k > 4096 or l.k % 16 != 0 or l.n == 0 or l.n % 512 != 0 or ldy < l.n or ldy % 4 != 0 or fl.rot_out != 128 or rd == 0 or rd > 128 or (rd & 7) != 0) {
         return error.UnsupportedShape;
     }
     var a: gpu.Args = .{};
@@ -265,7 +265,7 @@ pub fn linearPreRotated(
 ) !void {
     if (rows == 0) return;
     const fl = l.fitq orelse return error.NotFitqLinear;
-    if (fl.kind != .t4 or rows > sc.cap or l.k == 0 or l.k > 4096 or l.k % 16 != 0 or l.n == 0 or l.n % 128 != 0 or fl.rot_out != 128 or (out_bf16 and accumulate)) {
+    if (fl.kind != .t4 or rows > sc.cap or l.k == 0 or l.k > 4096 or l.k % 16 != 0 or l.n == 0 or l.n % 128 != 0 or ldy < l.n or (out_bf16 and ldy % 4 != 0) or fl.rot_out != 128 or (out_bf16 and accumulate)) {
         return error.UnsupportedShape;
     }
     try launchT4(k, s, l, fl, sc, y, ldy, rows, out_bf16, accumulate);
@@ -322,7 +322,7 @@ pub fn linear(
             }
         },
         .t4 => {
-            if (rows > sc.cap or l.k == 0 or l.k > 4096 or l.k % 16 != 0 or l.n == 0 or l.n % 128 != 0 or fl.rot_out != 128 or (out_bf16 and accumulate)) {
+            if (rows > sc.cap or l.k == 0 or l.k > 4096 or l.k % 16 != 0 or fl.rot_in == 0 or l.k % fl.rot_in != 0 or l.n == 0 or l.n % 128 != 0 or ldx < l.k or ldy < l.n or (out_bf16 and ldy % 4 != 0) or fl.rot_out != 128 or (out_bf16 and accumulate)) {
                 return error.UnsupportedShape;
             }
             if (fl.rot_in == 128) {
@@ -415,11 +415,11 @@ fn launchWoaT4(
     }
 }
 
-fn validateWoa(ws: []const weights.Linear, sc: Scratch, rows: usize) !weights.FitqLinear {
+fn validateWoa(ws: []const weights.Linear, sc: Scratch, rows: usize, ldy: usize) !weights.FitqLinear {
     if (ws.len > 4 or rows > sc.cap) return error.UnsupportedShape;
     const fl0 = ws[0].fitq orelse return error.NotFitqLinear;
     const n_group = ws[0].n;
-    if (fl0.kind != .t4 or ws[0].k != 4096 or fl0.rot_in != 1024 or fl0.rot_out != 128 or n_group == 0 or n_group % 128 != 0) {
+    if (fl0.kind != .t4 or ws[0].k != 4096 or fl0.rot_in != 1024 or fl0.rot_out != 128 or n_group == 0 or n_group % 128 != 0 or ldy < ws.len * n_group or ldy % 4 != 0) {
         return error.UnsupportedShape;
     }
     for (ws[1..]) |w| {
@@ -453,7 +453,7 @@ pub fn woaFromAttnParts(
     if (rows == 0 or ws.len == 0) return;
     const f = k.attn_merge_rope_rot1024 orelse return error.MissingKernel;
     if (ws.len != 4 or splits == 0 or splits > 8 or rd == 0 or rd > 512 or (rd & 7) != 0) return error.UnsupportedShape;
-    const fl0 = try validateWoa(ws, sc, rows);
+    const fl0 = try validateWoa(ws, sc, rows, ldy);
     var a: gpu.Args = .{};
     a.add(AttnRot1024Args{
         .pm = pm, .pl = pl, .po = po, .sink = sink, .cos_t = cos_t, .sin_t = sin_t, .pos = pos,
@@ -483,7 +483,7 @@ pub fn woaInvRope(
     if (rows == 0 or ws.len == 0) return;
     const f = k.rot_q_1024_rope orelse return error.MissingKernel;
     if (rd == 0 or rd > 512 or (rd & 7) != 0) return error.UnsupportedShape;
-    const fl0 = try validateWoa(ws, sc, rows);
+    const fl0 = try validateWoa(ws, sc, rows, ldy);
     {
         var a: gpu.Args = .{};
         a.add(x);
@@ -516,7 +516,7 @@ pub fn woa(
     rows: usize,
 ) !void {
     if (rows == 0 or ws.len == 0) return;
-    const fl0 = try validateWoa(ws, sc, rows);
+    const fl0 = try validateWoa(ws, sc, rows, ldy);
     // Single multi-group rotation + A8 quantization launch for all groups
     {
         var a: gpu.Args = .{};

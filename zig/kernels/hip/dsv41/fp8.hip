@@ -865,6 +865,7 @@ static __device__ __forceinline__ void tf_ds_q4_decode4(uint32_t packed16, float
 
 static __device__ __forceinline__ uint32_t tf_ds_q4_bf16_rne(float f) {
     const uint32_t u = __float_as_uint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (u >> 16u) | 0x40u;
     return (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
 }
 

@@ -173,8 +173,12 @@ struct JsonCursor {
                        ((*p == '+' || *p == '-') && p > s && (p[-1] == 'e' || p[-1] == 'E')))) {
       ++p;
     }
+    if (p == s || (p == s + 1 && *s == '-')) throw std::runtime_error("JSON: expected number");
     std::string tmp(s, static_cast<size_t>(p - s));
-    return std::strtod(tmp.c_str(), nullptr);
+    char* ep = nullptr;
+    double val = std::strtod(tmp.c_str(), &ep);
+    if (ep != tmp.c_str() + tmp.size()) throw std::runtime_error("JSON: invalid number");
+    return val;
   }
   void SkipVal() {
     SkipWs();
@@ -207,10 +211,13 @@ struct JsonCursor {
         return;
       }
     } else if (c == 't') {
+      if (end - p < 4 || std::memcmp(p, "true", 4) != 0) throw std::runtime_error("JSON: expected true");
       p += 4;
     } else if (c == 'f') {
+      if (end - p < 5 || std::memcmp(p, "false", 5) != 0) throw std::runtime_error("JSON: expected false");
       p += 5;
     } else if (c == 'n') {
+      if (end - p < 4 || std::memcmp(p, "null", 4) != 0) throw std::runtime_error("JSON: expected null");
       p += 4;
     } else {
       (void)ReadDouble();
@@ -381,14 +388,19 @@ struct RankCacheWriter {
 
   int fd = -1;
   uint64_t pos = 0;
+  std::string final_path_;
+  std::string tmp_path_;
+  bool committed_ = false;
   std::vector<Row> rows;
 
-  explicit RankCacheWriter(const std::string& path) {
-    fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) throw std::runtime_error("cannot create rank cache: " + path);
+  explicit RankCacheWriter(const std::string& path)
+      : final_path_(path), tmp_path_(path + ".tmp") {
+    fd = ::open(tmp_path_.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) throw std::runtime_error("cannot create rank cache: " + tmp_path_);
   }
   ~RankCacheWriter() {
     if (fd >= 0) ::close(fd);
+    if (!committed_ && !tmp_path_.empty()) ::unlink(tmp_path_.c_str());
   }
 
   void WriteEntry(const std::string& key, const std::string& dtype,
@@ -427,9 +439,13 @@ struct RankCacheWriter {
     WriteAll(fd, idx.data(), idx.size());
     WriteAll(fd, &index_at, 8);
     WriteAll(fd, "TFDSRK01", 8);
-    ::fsync(fd);
+    if (::fsync(fd) != 0) throw std::runtime_error("fsync failed: " + tmp_path_);
     ::close(fd);
     fd = -1;
+    if (::rename(tmp_path_.c_str(), final_path_.c_str()) != 0) {
+      throw std::runtime_error("rename failed: " + tmp_path_ + " -> " + final_path_);
+    }
+    committed_ = true;
   }
 };
 
@@ -1707,6 +1723,10 @@ int main(int argc, char** argv) {
     }
     if (out_path.empty()) {
       std::cerr << "--out is required\n";
+      return 2;
+    }
+    if (world != 2 || rank >= world) {
+      std::cerr << "--world must be 2 and --rank must be 0 or 1\n";
       return 2;
     }
     BuildRankCache(fx, rank, world, out_path, threads, include_dspark);

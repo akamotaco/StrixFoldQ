@@ -236,7 +236,8 @@ const Loader = struct {
     }
 
     /// The entry's bytes, valid until the next entry() (a view into the span until endSpan).
-    /// When a sidecar override holds `key`, its bytes replace the base cache entry transparently.
+    /// When a sidecar override holds `key` (whole tensor) or `<key>|patch_ids` + `<key>|patch_data` (sparse slices),
+    /// its bytes replace/patch the base cache entry transparently.
     fn entry(L: *Loader, key: []const u8) ![]u8 {
         if (L.overrideCache()) |ov| {
             if (ov.index.get(key)) |oe| {
@@ -250,10 +251,47 @@ const Loader = struct {
                 return L.host.items;
             }
         }
-        if (L.spanned(key)) |bytes| return bytes;
-        try L.host.resize(L.gpa, try L.src.size(key));
-        try L.src.read(key, L.host.items);
-        return L.host.items;
+        var out: []u8 = undefined;
+        var from_span = false;
+        if (L.spanned(key)) |bytes| {
+            out = bytes;
+            from_span = true;
+        } else {
+            try L.host.resize(L.gpa, try L.src.size(key));
+            try L.src.read(key, L.host.items);
+            out = L.host.items;
+        }
+        if (L.overrideCache()) |ov| {
+            var ikb: [320]u8 = undefined;
+            var dkb: [320]u8 = undefined;
+            const ik = std.fmt.bufPrint(&ikb, "{s}|patch_ids", .{key}) catch return error.NameTooLong;
+            const dk = std.fmt.bufPrint(&dkb, "{s}|patch_data", .{key}) catch return error.NameTooLong;
+            if (ov.index.get(ik)) |ie| {
+                const de = ov.index.get(dk) orelse return error.BadRankCache;
+                if (ie.dtype != .i32 or de.dtype != .u8 or de.rank != 2) return error.UnexpectedTensor;
+                const count = ie.numel();
+                if (de.shape[0] != count) return error.BadSize;
+                const stride: u64 = de.shape[1];
+                if (from_span) {
+                    try L.host.resize(L.gpa, out.len);
+                    @memcpy(L.host.items, out);
+                    out = L.host.items;
+                }
+                try L.aux.resize(L.gpa, @intCast(ie.bytes));
+                if (try ov.file.readPositionalAll(ov.io, L.aux.items, ie.offset) != ie.bytes) return error.ShortRead;
+                for (0..count) |m| {
+                    const id_i32 = std.mem.readInt(i32, L.aux.items[4 * m ..][0..4], .little);
+                    if (id_i32 < 0) return error.BadRankCache;
+                    const dst_off: u64 = @as(u64, @intCast(id_i32)) * stride;
+                    if (dst_off + stride > out.len) return error.BadSize;
+                    if (try ov.file.readPositionalAll(ov.io, out[@intCast(dst_off)..][0..@intCast(stride)], de.offset + @as(u64, m) * stride) != stride) return error.ShortRead;
+                }
+                L.override_patches += count;
+                L.override_keys_used += 2;
+                L.override_bytes += de.bytes;
+            }
+        }
+        return out;
     }
 
     /// The entry's bytes in the span, when it lies inside it.
@@ -622,6 +660,7 @@ const Loader = struct {
             const name = try std.fmt.bufPrint(&nb, "{s}.attn.attn_sink", .{p});
             const all = try L.entry(try plan.plainKey(&kb, name, .f32));
             const hs = s.headSpan(c);
+            if ((hs[0] + hs[1]) * 4 > all.len) return error.BadSize;
             lay.sink = try L.upload(name, all[hs[0] * 4 ..][0 .. hs[1] * 4]);
         }
         const ga = s.woAGroups(c);

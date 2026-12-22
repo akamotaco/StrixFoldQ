@@ -31,7 +31,7 @@ fn tokenize(srv: *Server, cx: *Cx, body: Value) errors.Refused!Value {
         const generation = try flag(cx, body, "add_generation_prompt", true);
         var images: messages.Images = .{ .placeholder = if (srv.info.vision) |v| v.placeholder else "", .max = srv.config.max_images };
         const take: ?*messages.Images = if (srv.info.vision != null) &images else null;
-        const msgs = try messages.normalizeImages(cx, body.get("messages"), "system", srv.needs_user_after_tool, srv.dialect, take);
+        const msgs = try messages.normalizeImages(cx, body.get("messages"), srv.late_system, srv.needs_user_after_tool, srv.dialect, take);
         const tools = tool_specs.active(cx, body.get("tools"), body.get("tool_choice")) catch |e| switch (e) {
             error.Refused => return cx.refuse(cx.message), // a ValueError here is a RequestError
             else => |x| return x,

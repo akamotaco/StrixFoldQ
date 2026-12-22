@@ -128,6 +128,7 @@ pub const Server = struct {
     pub fn init(gpa: Allocator, io: std.Io, engine: api.Engine, text: model_text.Text, config: Config, keys: ?*auth.Store) !*Server {
         const srv = try gpa.create(Server);
         srv.* = .{ .gpa = gpa, .io = io, .engine = engine, .info = engine.info(), .text = text, .config = config, .keys = keys, .metrics = .{ .gpa = gpa }, .store = .{ .gpa = gpa }, .arena = .init(gpa) };
+        errdefer srv.deinit();
         if (config.keep_warm_s > 0) if (engine.keepaliveTarget()) |target| {
             srv.keepalive = api.keepalive.Keepalive.start(gpa, io, target, @as(i64, config.keep_warm_s) * std.time.ns_per_s) catch |e| blk: {
                 log.line("idle keepalive off: {s}", .{@errorName(e)});
@@ -161,7 +162,7 @@ pub const Server = struct {
         srv.late_system = try lateSystem(a, text);
         srv.needs_user_after_tool = needsUserAfterTool(text.templateSource());
         srv.dialect = messages_mod.dialectOf(text.templateSource());
-        if (text.tokenId("</think>")) |end| {
+        if (text.tokenId(srv.markers.close)) |end| {
             const lead = try text.encode(a, "\n", false);
             const trail = try text.encode(a, "\n\n", false);
             srv.think_close = try std.mem.concat(a, u32, &.{ lead, &.{end}, trail });
@@ -179,6 +180,7 @@ pub const Server = struct {
     pub fn deinit(srv: *Server) void {
         if (srv.keepalive) |k| k.stop(); // before the engine's queue goes away
         if (srv.memo) |m| m.deinit();
+        srv.metrics.deinit();
         srv.arena.deinit();
         srv.store.deinit();
         srv.gpa.destroy(srv);

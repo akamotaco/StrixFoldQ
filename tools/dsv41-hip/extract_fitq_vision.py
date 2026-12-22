@@ -118,10 +118,10 @@ def main():
         os.makedirs(args.vision_out, exist_ok=True)
         for fn in ("vision.safetensors", "model.safetensors.index.json", "SHA256SUMS"):
             p = os.path.join(args.vision_out, fn)
-            if os.path.lexists(p):
-                if not args.overwrite:
-                    sys.exit(f"refusing to overwrite {p} (pass --overwrite)")
-                os.unlink(p)
+            if os.path.lexists(p) and not args.overwrite:
+                sys.exit(f"refusing to overwrite {p} (pass --overwrite)")
+        if os.path.lexists(args.bias_out) and not args.overwrite:
+            sys.exit(f"refusing to overwrite {args.bias_out} (pass --overwrite)")
 
         hdr, off = {}, 0
         for k in vis_names:
@@ -143,33 +143,38 @@ def main():
         whole = hashlib.sha256()
         digests = {}
         exact_cnt = int8_cnt = 0
-        with open(tmp, "wb") as dst:
-            for piece in (struct.pack("<Q", len(js)), js):
-                dst.write(piece)
-                whole.update(piece)
-            for k in vis_names:
-                rec = tensors[k]
-                kind = rec["kind"]
-                if kind == "exact" and rec.get("dtype") == "BF16":
-                    raw = read_part(f, data_base, rec, "data")
-                    bf = torch.frombuffer(bytearray(raw), dtype=torch.bfloat16)
-                    if not torch.isfinite(bf).all() or bf.abs().max().item() > 1e4:
-                        sys.exit(f"{k}: suspicious exact BF16 values (max_abs={bf.abs().max().item()})")
-                    exact_cnt += 1
-                elif kind == "int8row":
-                    raw = decode_int8row_to_bf16_bytes(f, data_base, rec, k)
-                    int8_cnt += 1
-                else:
-                    sys.exit(f"unsupported vision tensor kind for {k}: {rec}")
-                expect_n = 2 * numel(SHAPES[k])
-                if len(raw) != expect_n:
-                    sys.exit(f"{k}: decoded {len(raw)} bytes, expected {expect_n}")
-                digests[k] = hashlib.sha256(raw).hexdigest()
-                dst.write(raw)
-                whole.update(raw)
-            dst.flush()
-            os.fsync(dst.fileno())
-        os.rename(tmp, vis_path)
+        try:
+            with open(tmp, "wb") as dst:
+                for piece in (struct.pack("<Q", len(js)), js):
+                    dst.write(piece)
+                    whole.update(piece)
+                for k in vis_names:
+                    rec = tensors[k]
+                    kind = rec["kind"]
+                    if kind == "exact" and rec.get("dtype") == "BF16":
+                        raw = read_part(f, data_base, rec, "data")
+                        bf = torch.frombuffer(bytearray(raw), dtype=torch.bfloat16)
+                        if not torch.isfinite(bf).all() or bf.abs().max().item() > 1e4:
+                            sys.exit(f"{k}: suspicious exact BF16 values (max_abs={bf.abs().max().item()})")
+                        exact_cnt += 1
+                    elif kind == "int8row":
+                        raw = decode_int8row_to_bf16_bytes(f, data_base, rec, k)
+                        int8_cnt += 1
+                    else:
+                        sys.exit(f"unsupported vision tensor kind for {k}: {rec}")
+                    expect_n = 2 * numel(SHAPES[k])
+                    if len(raw) != expect_n:
+                        sys.exit(f"{k}: decoded {len(raw)} bytes, expected {expect_n}")
+                    digests[k] = hashlib.sha256(raw).hexdigest()
+                    dst.write(raw)
+                    whole.update(raw)
+                dst.flush()
+                os.fsync(dst.fileno())
+            os.replace(tmp, vis_path)
+        except BaseException:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+            raise
 
         total_id = identity(digests)
         index = {
@@ -177,14 +182,24 @@ def main():
             "weight_map": {k: "vision.safetensors" for k in vis_names},
         }
         index_bytes = (json.dumps(index, indent=1, sort_keys=True) + "\n").encode()
-        with open(os.path.join(args.vision_out, "model.safetensors.index.json"), "wb") as out_f:
+        idx_path = os.path.join(args.vision_out, "model.safetensors.index.json")
+        idx_tmp = idx_path + ".part"
+        with open(idx_tmp, "wb") as out_f:
             out_f.write(index_bytes)
+            out_f.flush()
+            os.fsync(out_f.fileno())
+        os.replace(idx_tmp, idx_path)
         sums = (
             f"{whole.hexdigest()}  vision.safetensors\n"
             f"{hashlib.sha256(index_bytes).hexdigest()}  model.safetensors.index.json\n"
         )
-        with open(os.path.join(args.vision_out, "SHA256SUMS"), "w") as out_f:
+        sums_path = os.path.join(args.vision_out, "SHA256SUMS")
+        sums_tmp = sums_path + ".part"
+        with open(sums_tmp, "w") as out_f:
             out_f.write(sums)
+            out_f.flush()
+            os.fsync(out_f.fileno())
+        os.replace(sums_tmp, sums_path)
 
         # ---- 2. gate_bias_vl.safetensors (43 exact F32 tensors) ----
         bvl_names = sorted(k for k in tensors if k.endswith(".ffn.gate.bias_vl"))
@@ -212,8 +227,17 @@ def main():
         b_js += b" " * (-len(b_js) % 8)
         b_blob = struct.pack("<Q", len(b_js)) + b_js + b"".join(b_data)
         os.makedirs(os.path.dirname(os.path.abspath(args.bias_out)), exist_ok=True)
-        with open(args.bias_out, "wb") as out_f:
-            out_f.write(b_blob)
+        bias_tmp = args.bias_out + ".part"
+        try:
+            with open(bias_tmp, "wb") as out_f:
+                out_f.write(b_blob)
+                out_f.flush()
+                os.fsync(out_f.fileno())
+            os.replace(bias_tmp, args.bias_out)
+        except BaseException:
+            if os.path.lexists(bias_tmp):
+                os.unlink(bias_tmp)
+            raise
         bias_sha = hashlib.sha256(b_blob).hexdigest()
 
         print(json.dumps({

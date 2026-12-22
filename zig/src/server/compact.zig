@@ -166,6 +166,9 @@ fn rebuild(srv: *Server, cx: *Cx, input: chat.Input, gone: anytype, at: CompactA
         const built = try assemble(a, srv, msgs, note, split_text, include_split, tail, marker);
         var next = input;
         next.messages = .{ .array = built };
+        if (input.images.len > 0) if (srv.info.vision) |v| {
+            next.images = try filterImages(a, msgs, input.images, v.placeholder, prefix, tail, marker);
+        };
         if (chat.prepare(srv, cx, next, gone)) |prepared| {
             stored.storeMem(srv, a, msgs, tail, note);
             return .{
@@ -292,6 +295,35 @@ fn assemble(a: Allocator, srv: *Server, msgs: []const Value, note: []const u8, s
         try out.append(a, m);
     }
     if (out.items.len == 0) try out.append(a, try msg(a, "user", ""));
+    return out.items;
+}
+
+fn countPlaceholders(m: Value, placeholder: []const u8) usize {
+    if (placeholder.len == 0 or m != .object) return 0;
+    const c = m.get("content") orelse return 0;
+    if (c != .string) return 0;
+    var n: usize = 0;
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, c.string, from, placeholder)) |at| {
+        n += 1;
+        from = at + placeholder.len;
+    }
+    return n;
+}
+
+/// Drops images whose owning messages were compacted away, keeping the exact prompt-order subset for `assemble`.
+fn filterImages(a: Allocator, msgs: []const Value, images: []const []const u8, placeholder: []const u8, prefix: usize, tail: usize, marker: ?usize) ![]const []const u8 {
+    var total: usize = 0;
+    for (msgs) |m| total += countPlaceholders(m, placeholder);
+    if (total != images.len) return images;
+    var out: std.ArrayList([]const u8) = .empty;
+    var off: usize = 0;
+    for (msgs, 0..) |m, i| {
+        const c = countPlaceholders(m, placeholder);
+        const kept = (i < prefix or i >= tail) and (marker == null or i != marker.?);
+        if (kept and c > 0) try out.appendSlice(a, images[off..][0..c]);
+        off += c;
+    }
     return out.items;
 }
 

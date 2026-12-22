@@ -190,9 +190,10 @@ pub const Rule = struct {
     pub fn budgets(r: *Rule, whos: []Who, probe: Probe, out: []i64) !void {
         if (r.node_probabilities) {
             for (whos, out) |*w, *o| {
-                const inner = try r.headDepth(w, null, probe);
+                const base_d: i64 = if (w.finished) 0 else @min(@as(i64, r.most_drafts), @max(1, w.draft_room - 1));
                 const granted: i64 = if (w.granted) |g| g else r.most_drafts;
-                o.* = try r.headDepth(w, @min(inner, granted + r.k.draft_slack), probe);
+                const d = @min(base_d, granted + r.k.draft_slack);
+                o.* = if (w.forced) 0 else if (d != 0 and probe.copy(probe.ptr, w)) 1 else d;
             }
             return;
         }

@@ -186,12 +186,14 @@ pub fn translate(cx: *Cx, body: Value, count: bool) errors.Refused!Value {
         _ = positiveInt(body.get("max_tokens")) orelse return cx.refuse("max_tokens must be a positive integer");
         try chat.put(a, "max_tokens", body.get("max_tokens").?);
     } else try chat.put(a, "max_tokens", .{ .int = "1" });
-    if (body.get("stream")) |s| {
+    if (body.field("stream")) |s| {
         if (s != .bool) return cx.refuse("stream must be a boolean");
         try chat.put(a, "stream", s);
     }
     for ([_][]const u8{ "temperature", "top_p", "top_k" }) |k| if (body.get(k)) |v| try chat.put(a, k, v);
-    if (body.get("stop_sequences")) |stops| {
+    if (body.field("thinking_budget_mode")) |v| try chat.put(a, "thinking_budget_mode", v);
+    if (body.field("thinking_budget_auto")) |v| try chat.put(a, "thinking_budget_auto", v);
+    if (body.field("stop_sequences")) |stops| {
         const ok = stops == .array and for (stops.array) |s| {
             if (s != .string or s.string.len == 0) break false;
         } else true;
@@ -210,7 +212,7 @@ pub fn translate(cx: *Cx, body: Value, count: bool) errors.Refused!Value {
         const fine = (v == .array and v.array.len == 0) or (v == .string and std.mem.eql(u8, v.string, "auto"));
         if (!fine) return cx.fail(.request, "{s} is not supported by this server", .{name});
     };
-    const tools = body.get("tools") orelse Value{ .array = &.{} };
+    const tools = body.field("tools") orelse Value{ .array = &.{} };
     if (tools != .array) return cx.refuse("tools must be an array");
     var translated: std.ArrayList(Value) = .empty;
     for (tools.array) |tool| {
@@ -288,6 +290,8 @@ pub fn translate(cx: *Cx, body: Value, count: bool) errors.Refused!Value {
         const limit = if (body.get("max_tokens")) |m| m.int64() orelse std.math.maxInt(i64) else 0;
         if (budget == null or (!count and budget.? >= limit)) return cx.refuse("thinking.budget_tokens must be positive and less than max_tokens");
         try chat.put(a, "thinking_budget", thinking.get("budget_tokens").?);
+        // Anthropic already enforces budget_tokens < max_tokens; preserve the caller's exact budget unless they opted into auto clamping.
+        if (body.field("thinking_budget_auto") == null) try chat.put(a, "thinking_budget_auto", .{ .bool = false });
     }
     return .{ .object = chat };
 }

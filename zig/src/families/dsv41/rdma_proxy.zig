@@ -199,7 +199,11 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     }
     const slot_kib = try tcp_proxy.envU("TF_COLL_SLOT_KIB", 4352); // 4.25 MiB: a 16-row head gather (4,136,960 B) plus the trailer fits
     const slot_bytes = std.mem.alignForward(u64, slot_kib << 10, 4096);
-    const proxy_cpu: i32 = @intCast(try tcp_proxy.envU("TF_COLL_PROXY_CPU", 6));
+    if (slot_bytes <= nic.trailer_bytes) {
+        std.log.err("collectives: TF_COLL_SLOT_KIB={d}: kind=rdma needs a positive slot larger than the {d}-byte trailer", .{ slot_kib, nic.trailer_bytes });
+        return error.BadSetting;
+    }
+    const proxy_cpu: i32 = try tcp_proxy.envI("TF_COLL_PROXY_CPU", 6);
     const stripe_kib = try tcp_proxy.envU("TF_COLL_PROXY_STRIPE_KIB", 0);
     if (stripe_kib != 0) {
         std.log.err("collectives: TF_COLL_PROXY_STRIPE_KIB={d}: kind=rdma moves every slot gather over one QP (a second thread breaks the one-sequence rule)", .{stripe_kib});
@@ -246,7 +250,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
         .nslot = nslot,
         .slot_bytes = slot_bytes,
         .deadline_ticks = tcp_proxy.deadlineTicks(caps.wall_clock_hz, se.settings.gpu_wait_ns),
-        .progress_ns = se.settings.opt.progress_ns,
+        .progress_ns = @max(se.settings.opt.progress_ns, se.settings.opt.arrival_ns),
         .stage = stage,
         .collect = collect,
         .proxy_cpu = proxy_cpu,

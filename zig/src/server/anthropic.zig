@@ -55,7 +55,7 @@ fn countTokens(srv: *Server, cx: *Cx, chat: Value) errors.Refused!usize {
     // image blocks count as their spans, as the messages route renders them (an engine without vision refuses them)
     var images: messages_mod.Images = .{ .placeholder = if (srv.info.vision) |v| v.placeholder else "", .max = srv.config.max_images };
     const take: ?*messages_mod.Images = if (srv.info.vision != null) &images else null;
-    const msgs = try messages_mod.normalizeImages(cx, chat.get("messages"), "system", srv.needs_user_after_tool, srv.dialect, take);
+    const msgs = try messages_mod.normalizeImages(cx, chat.get("messages"), srv.late_system, srv.needs_user_after_tool, srv.dialect, take);
     const ids_ = (if (images.list.items.len > 0)
         (try prompt.renderImages(srv, cx, msgs, tools, on, srv.effortFor(thinking.effort), true, images.list.items)).ids
     else prompt.renderIds(srv, cx, msgs, tools, on, srv.effortFor(thinking.effort), true)) catch |e| switch (e) {

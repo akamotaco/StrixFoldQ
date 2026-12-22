@@ -252,6 +252,8 @@ pub const Model = struct {
     kit_dir: []const u8 = "",
     engram_dir: ?[]const u8 = null,
     token_map: ?[]const u8 = null,
+    override_id: []const u8 = "",
+    override_path: ?[]const u8 = null,
     rdma_rings: ?Rings2d = null,
 
     /// Loads rank o.rank's weights from the lane's rank cache, links the ranks (rank 0 listens on o.port), opens the
@@ -272,6 +274,8 @@ pub const Model = struct {
         m.fk = null;
         m.fql = null;
         m.edit_id = ""; // (m.* is undefined: field defaults do not apply)
+        m.override_id = "";
+        m.override_path = null;
         if (std.c.getenv("TF_DS_REPLAY_FLOOR")) |v| prompt.replay_floor = std.mem.eql(u8, std.mem.span(v), "1"); // every rank alike
         m.spans = .empty;
         m.img_buf = null;
@@ -326,7 +330,7 @@ pub const Model = struct {
         // TF_DS_HC_INLINE, before identity builds the plan text that carries it: the value the rounds run with
         _ = try resolveHcInline();
         m.phase_timer = o.phase_timer;
-        m.image_rows = o.image_rows;
+        m.image_rows = if (o.modalities == .text_image) o.image_rows else 0;
         m.window_dir = if (std.c.getenv("TF_DS_WINDOW_LOGITS")) |v| std.mem.span(v) else null;
         m.window_l = null;
         m.window_g = null;
@@ -379,7 +383,9 @@ pub const Model = struct {
             const ov_path = std.mem.span(v);
             ov_file = try std.Io.Dir.cwd().openFile(io, ov_path, .{});
             ov_ix = try rank_cache.openFile(gpa, io, ov_file.?);
-            std.log.info("dsv41: rank {d} opened weight override {s} ({d} entries)", .{ o.rank, ov_path, ov_ix.?.entries.count() });
+            m.override_path = try a.dupe(u8, ov_path);
+            m.override_id = try normalizeOverrideId(a, ov_path, o.rank);
+            std.log.info("dsv41: rank {d} opened weight override {s} ({d} entries, id {s})", .{ o.rank, ov_path, ov_ix.?.entries.count(), m.override_id });
         };
         const ov_cache: ?weights.OverrideCache = if (ov_file != null and ov_ix != null)
             .{ .file = ov_file.?, .index = &ov_ix.?, .io = io }
@@ -470,7 +476,10 @@ pub const Model = struct {
         // a checkpoint with dense projections or FITQ experts needs dense.hip / fitq_moe.hip kernels
         for (m.w.layers) |lay| {
             const any_dense = lay.wq_a.dense != 0 or lay.wq_b.dense != 0 or lay.wkv.dense != 0 or lay.wo_a[0].dense != 0 or lay.wo_b.dense != 0 or (lay.shared != null and (lay.shared.?.w1.dense != 0 or lay.shared.?.w2.dense != 0));
-            const any_bf16_dense = lay.wq_a.dense != 0 or lay.wq_b.dense != 0 or lay.wkv.dense != 0 or lay.wo_a[0].dense != 0;
+            const any_bf16_dense = (lay.wq_a.dense != 0 and lay.wq_a.fp8_scales == 0) or
+                (lay.wq_b.dense != 0 and lay.wq_b.fp8_scales == 0) or
+                (lay.wkv.dense != 0 and lay.wkv.fp8_scales == 0) or
+                (lay.wo_a[0].dense != 0 and lay.wo_a[0].fp8_scales == 0);
             const any_fp8 = lay.wq_a.fp8_scales != 0 or lay.wq_b.fp8_scales != 0 or lay.wkv.fp8_scales != 0 or lay.wo_a[0].fp8_scales != 0 or lay.wo_b.fp8_scales != 0 or (lay.idx_wq_b != null and lay.idx_wq_b.?.fp8_scales != 0) or (lay.engram_wkv != null and lay.engram_wkv.?.fp8_scales != 0) or (lay.shared != null and (lay.shared.?.w1.fp8_scales != 0 or lay.shared.?.w2.fp8_scales != 0));
             if (any_dense and m.dk == null) {
                 std.log.err("layer {d} has a dense projection and the kit has no dense.gemv / dense.swiglu", .{lay.idx});
@@ -586,11 +595,17 @@ pub const Model = struct {
             try gpu.fill8Async(d, m.stream.handle, r.*, 0, m.streams * m.eng.ringBytes());
         }
         m.rd = try round.Round.init(&m.eng, &m.arena, a, m.context_cap); // buckets to the context
+        errdefer {
+            m.rd.dropSide(&m.eng);
+            m.rd.dropPrefetch();
+            m.rd.sink.fork.deinit();
+        }
         m.amax = try m.arena.take(round.max_rows * 4);
         if (o.graphs) {
             m.graphs = round.Graphs.init(gpa);
             if (std.c.getenv("TF_DS_GRAPHS_EAGER")) |v| m.graphs.?.eager_every = std.fmt.parseInt(u64, std.mem.span(v), 10) catch return error.BadSetting;
         }
+        errdefer if (m.graphs) |*g| g.deinit();
         if (o.side) try m.rd.useSide(&m.eng);
         if (o.prefetch) try m.rd.usePrefetch(&m.eng);
         if (o.drafts) {
@@ -612,6 +627,7 @@ pub const Model = struct {
                 m.dr.?.graphs = &m.pgraphs.?;
             }
         }
+        errdefer if (m.pgraphs) |*g| g.deinit();
         try m.stream.synchronize();
         try ctx.synchronize(); // the setup's legacy-stream copies too
         if (gpu.backend == .hip) {
@@ -648,6 +664,10 @@ pub const Model = struct {
                 m.eh.?.paio = m.paio;
             }
         } else if (c.engram_layers.slice().len > 0) return error.NoEngramTables;
+        errdefer if (m.tables) |*t| t.close();
+        errdefer if (m.epool) |p| p.deinit(gpa);
+        errdefer if (m.aio) |x| x.deinit();
+        errdefer if (m.paio) |x| x.deinit();
 
         // a vision checkpoint's image routing bias (without it a prompt with images is refused; text runs as ever)
         if (gpu.features.vision and c.vision and o.modalities == .text_image) {
@@ -657,6 +677,7 @@ pub const Model = struct {
             // HIP: a request's image rows at most (Options.image_rows), at open: an image prompt allocates nothing
             if (gpu.backend == .hip) m.img_buf = try gpu.DeviceBuffer.alloc(m.ctx.d, m.image_rows * c.hidden * 2);
         }
+        errdefer if (m.img_buf) |*b| b.free();
 
         // OPT-6: swap middle K-third of engram_wkv in-place across ranks BEFORE engramPeerLoad so both ranks
         // own 4× 2-gram + 4× 3-gram + 4× 4-gram heads with zero checkpoint edits and zero extra VRAM.
@@ -702,14 +723,18 @@ pub const Model = struct {
             }
             if (gpu.backend == .hip and (pin_scales or cache_bytes > 0)) {
                 if (hostMemInfo(io)) |hm| {
-                    var res_gib: u64 = 6;
+                    var res_gib: f64 = 6.0;
                     if (std.c.getenv("TENSORFOLD_MEMORY_RESERVE_GIB")) |rv| {
-                        const s = std.mem.span(rv);
-                        if (s.len > 0) res_gib = std.fmt.parseInt(u64, s, 10) catch 6;
+                        const s = std.mem.trim(u8, std.mem.span(rv), " \t\r\n");
+                        if (s.len > 0) {
+                            const parsed = std.fmt.parseFloat(f64, s) catch 6.0;
+                            if (std.math.isFinite(parsed) and parsed >= 0) res_gib = parsed;
+                        }
                     }
                     // On rank 0 with text_image, reserve 1.5 GiB for the ViT vision tower loaded after Model.open.
                     const vit_margin: u64 = if (o.rank == 0 and o.modalities == .text_image) (1536 << 20) else 0;
-                    const floor = (res_gib << 30) + vit_margin;
+                    const res_bytes: u64 = @intFromFloat(@round(res_gib * @as(f64, 1 << 30)));
+                    const floor = res_bytes +| vit_margin;
                     const headroom: usize = @intCast(hm.nonCma() -| floor);
                     if (pin_scales and pin_bytes > headroom) {
                         std.log.warn("dsv41: rank {d} disabling ENGRAM_PIN_SCALES ({d:.0} MiB > {d:.0} MiB headroom above reserve)", .{ o.rank, @as(f64, @floatFromInt(pin_bytes)) / (1 << 20), @as(f64, @floatFromInt(headroom)) / (1 << 20) });
@@ -751,6 +776,7 @@ pub const Model = struct {
                 post_nc,
             });
         }
+        errdefer if (m.engram_cache) |x| x.deinit();
         m.host_pos = try a.alloc(i64, chunk_rows);
         m.ids64 = try a.alloc(i64, chunk_rows);
         m.vocab = sp.world * m.w.head.n;
@@ -865,11 +891,34 @@ pub const Model = struct {
             .strict = strict,
             .disk = o.disk,
             .edit = m.edit_id,
+            .override = m.override_id,
             .hc_inline = tri_hc.inline_mix,
             .engram_shard = m.engram_shard,
             .image_rows = o.image_rows,
         });
         return id;
+    }
+
+    /// Rank-neutral identifier for TF_DS_WEIGHT_OVERRIDE (replaces `rank<N>` in basename with `rankX` so rank 0 and
+    /// rank 1 agree in the handshake and sf-disk seed while isolating overridden runs from stock runs).
+    pub fn normalizeOverrideId(a: std.mem.Allocator, path: []const u8, rank: u32) ![]u8 {
+        const base = std.fs.path.basename(path);
+        var needle_buf: [24]u8 = undefined;
+        const needle = try std.fmt.bufPrint(&needle_buf, "rank{d}", .{rank});
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        var i: usize = 0;
+        while (i < base.len) {
+            if (std.mem.startsWith(u8, base[i..], needle)) {
+                try out.appendSlice(a, "rankX");
+                i += needle.len;
+            } else {
+                const ch = base[i];
+                try out.append(a, if (std.ascii.isWhitespace(ch)) '_' else ch);
+                i += 1;
+            }
+        }
+        return out.toOwnedSlice(a);
     }
 
     /// TF_DS_HC_INLINE into tri_hc.inline_mix, before identity puts it in the plan text: the one value the rounds run.
@@ -896,6 +945,7 @@ pub const Model = struct {
         strict: bool,
         disk: bool, // sf-disk: " disk=1" at the end, only when on (the text is the stock one when off)
         edit: []const u8 = "", // TF_DS_EDIT's file by its hash: " edit=<16 hex>" at the end, only when set
+        override: []const u8 = "", // TF_DS_WEIGHT_OVERRIDE (rank-neutral basename): " override=<id>", only when set
         hc_inline: bool = false, // TF_DS_HC_INLINE (tri_hc.inline_mix): " hc_inline=1" after edit=, only when on
         engram_shard: engram.Shard = .contiguous, // TF_DS_ENGRAM_SHARD: " engram_shard=interleaved" only when interleaved
         image_rows: usize = image_rows_default, // " image_tokens=N" last, only when not the default
@@ -907,10 +957,11 @@ pub const Model = struct {
         const ctx = if (p.context != 0 and p.context != p.pool) try std.fmt.bufPrint(&cb, " context={d}", .{p.context}) else "";
         var ib: [32]u8 = undefined;
         const img = if (p.image_rows != image_rows_default) try std.fmt.bufPrint(&ib, " image_tokens={d}", .{p.image_rows}) else "";
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}", .{
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
             kv_format,      p.strict, if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
+            if (p.override.len > 0) " override=" else "", p.override,
             if (p.hc_inline) " hc_inline=1" else "",
             if (p.engram_shard == .interleaved) " engram_shard=interleaved" else "",
             img,

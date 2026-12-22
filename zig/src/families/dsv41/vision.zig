@@ -148,10 +148,23 @@ pub const Vision = struct {
         var x: [6]usize = undefined;
         for (&x, 0..) |*f, i| f.* = std.mem.readInt(u32, payload[i * 4 ..][0..4], .little);
         const g: picture.Grid = .{ .best_h = x[0], .best_w = x[1], .n_vit_h = x[2], .n_vit_w = x[3], .n_llm_h = x[4], .n_llm_w = x[5] };
-        const n = g.patches();
-        if (payload.len != header_bytes + n * vit.patch_in * 2 or g.spanTokens() > (if (hip) v.cfg.max_tokens else max_span)) return error.BadImagePayload;
-        const body: []align(2) const u8 = @alignCast(payload[header_bytes..]);
-        const patches = std.mem.bytesAsSlice(u16, body);
+        const n = std.math.mul(usize, g.n_vit_h, g.n_vit_w) catch return error.BadImagePayload;
+        const patch_bytes = std.math.mul(usize, n, vit.patch_in * 2) catch return error.BadImagePayload;
+        const expect_len = std.math.add(usize, header_bytes, patch_bytes) catch return error.BadImagePayload;
+        const llm_cells = std.math.mul(usize, g.n_llm_h, std.math.add(usize, g.n_llm_w, 1) catch return error.BadImagePayload) catch return error.BadImagePayload;
+        const span_tok = std.math.add(usize, llm_cells, 2) catch return error.BadImagePayload;
+        if (payload.len != expect_len or span_tok > (if (hip) v.cfg.max_tokens else max_span)) return error.BadImagePayload;
+        const raw_body = payload[header_bytes..];
+        var aligned_copy: ?[]u16 = null;
+        defer if (aligned_copy) |buf| gpa.free(buf);
+        const patches: []const u16 = if (@intFromPtr(raw_body.ptr) % @alignOf(u16) == 0)
+            std.mem.bytesAsSlice(u16, @as([]align(2) const u8, @alignCast(raw_body)))
+        else blk: {
+            const buf = try gpa.alloc(u16, raw_body.len / 2);
+            aligned_copy = buf;
+            @memcpy(std.mem.sliceAsBytes(buf), raw_body);
+            break :blk buf;
+        };
         const Paced = struct {
             v: *Vision,
             pace: encoder.Pace,

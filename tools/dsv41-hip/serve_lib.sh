@@ -107,6 +107,11 @@ serve_load() {
   # the switch acts only on drafted TP2 shared rounds that can hold that many streams; elsewhere it is off
   if [ "$DRAFTS" != 1 ] || [ "$WORLD" != 2 ] || [ "$DRAFT_BYPASS_AT" -gt "$STREAMS" ]; then DRAFT_BYPASS_AT=0; fi
   for v in REPLAY_FLOOR HC_SIDE HC_INLINE ENGRAM_AIO ENGRAM_PIN_SCALES ENGRAM_APST_KEEP SEED_RANDOM L2_PREFETCH LOOP_GUARD; do case ${!v} in 0|1) ;; *) die "$v must be 0 or 1, not ${!v}";; esac; done
+  ENGRAM_SHARD=${ENGRAM_SHARD:-contiguous}
+  case $ENGRAM_SHARD in contiguous|interleaved) ;; *) die "ENGRAM_SHARD must be contiguous or interleaved, not $ENGRAM_SHARD";; esac
+  [ -z "${HTTP_BODY_LIMIT_MIB:-}" ] ||
+    { [[ $HTTP_BODY_LIMIT_MIB =~ ^[1-9][0-9]{0,3}$ ]] && [ "$((10#$HTTP_BODY_LIMIT_MIB))" -ge 1 ] && [ "$((10#$HTTP_BODY_LIMIT_MIB))" -le 1024 ]; } ||
+    die "HTTP_BODY_LIMIT_MIB must be 1..1024 MiB (empty: default), not $HTTP_BODY_LIMIT_MIB"
   [[ $ENGRAM_ROW_CACHE_MIB =~ ^[0-9]{1,5}$ ]] || die "ENGRAM_ROW_CACHE_MIB must be a whole number of MiB (0: off), not $ENGRAM_ROW_CACHE_MIB"
   [ -z "$ENGRAM_ROW_CACHE_MIB_R0" ] || [[ $ENGRAM_ROW_CACHE_MIB_R0 =~ ^[0-9]{1,5}$ ]] || die "ENGRAM_ROW_CACHE_MIB_R0 must be a whole number of MiB, not $ENGRAM_ROW_CACHE_MIB_R0"
   [ -z "$ENGRAM_ROW_CACHE_MIB_R1" ] || [[ $ENGRAM_ROW_CACHE_MIB_R1 =~ ^[0-9]{1,5}$ ]] || die "ENGRAM_ROW_CACHE_MIB_R1 must be a whole number of MiB, not $ENGRAM_ROW_CACHE_MIB_R1"
@@ -202,6 +207,7 @@ serve_rdma_check() {
   [ "$need" -ge 256 ] || need=256
   [ -n "${!dv:-}" ] && args+=(--dev "${!dv}")
   [ -n "$RDMA_IFNAME" ] && args+=(--ifname "$RDMA_IFNAME")
+  [ "$SPAWN_UNIT" = 1 ] && args+=(--memlock-source unit)
   python3 "$SERVE_TOOLS/rdma_check.py" "${args[@]}" --gid "$RDMA_GID" --memlock-mib "$need" >&2 ||
     die "rank $RANK: the rdma check failed on $(hostname) (rdma_check.py above)"
 }
@@ -440,7 +446,7 @@ serve_pid() { [ -f "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null && cat "$1"; retu
 serve_stop() {
   local pid; pid=$(serve_pid "$1")
   [ -n "$pid" ] || { echo "$2: not running"; return 0; }
-  kill -TERM "$pid"
+  kill -TERM "$pid" 2>/dev/null || true
   local i
   for i in $(seq 1 "$STOP_TIMEOUT_S"); do kill -0 "$pid" 2>/dev/null || { echo "$2: stopped ($pid)"; return 0; }; sleep 1; done
   kill -KILL "$pid" 2>/dev/null || true
@@ -481,4 +487,4 @@ serve_lock_hold() {
   die "the GPU lock on $(hostname) was not free within ${wait}s"
 }
 
-serve_lock_release() { local pid; pid=$(serve_pid "$1/lock.pid"); [ -n "$pid" ] && kill "$pid"; rm -f "$1/lock.pid"; return 0; }
+serve_lock_release() { local pid; pid=$(serve_pid "$1/lock.pid"); [ -n "$pid" ] && kill "$pid" 2>/dev/null || true; rm -f "$1/lock.pid"; return 0; }

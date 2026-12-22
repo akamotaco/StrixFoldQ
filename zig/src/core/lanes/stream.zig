@@ -179,7 +179,7 @@ pub fn resolveThinkBudget(budget: u32, max_tokens: u32, close_len: usize, auto: 
         if (cap == 0) return budget;
         return if (budget == 0) cap else @min(budget, cap);
     }
-    if (budget > 0 and budget >= max_tokens and max_tokens > close +| 1) {
+    if (budget > 0 and max_tokens > close +| 1 and budget > max_tokens - (close + 1)) {
         return max_tokens - (close + 1);
     }
     return budget;

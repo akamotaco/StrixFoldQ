@@ -1071,6 +1071,7 @@ pub const Lanes = struct {
         }
         // the pictures (spans, digests): rank 1 keys its disk states as rank 0 does (its sequence holds -1 there)
         try self.beginPass(slot, base, seq.items, if (keyed) s.cache_spans else &.{});
+        errdefer if (self.held == null) self.send(.fill_end) catch |err| ended(err);
         try m.fillBegin(slot, base);
         const replay = len -| m.cfg.window;
         var start: usize = 0;
@@ -2422,6 +2423,7 @@ pub const PrefillProgress = struct {
     tokens_per_second: f64 = 0,
 };
 
+var prefill_seq_atom: std.atomic.Value(u32) = .init(0);
 var prefill_done_atom: std.atomic.Value(u32) = .init(0);
 var prefill_total_atom: std.atomic.Value(u32) = .init(0);
 var prefill_cached_atom: std.atomic.Value(u32) = .init(0);
@@ -2433,33 +2435,54 @@ fn publishPrefillProgress(f: Fill) void {
     setPrefillProgress(f.start, f.len, f.cached, rate);
 }
 
+fn writePrefillProgress(done: u32, total: u32, cached: u32, r10: u32) void {
+    const s = prefill_seq_atom.load(.monotonic);
+    prefill_seq_atom.store(s +% 1, .release);
+    prefill_done_atom.store(done, .monotonic);
+    prefill_cached_atom.store(cached, .monotonic);
+    prefill_rate_x10_atom.store(r10, .monotonic);
+    prefill_total_atom.store(total, .monotonic);
+    prefill_seq_atom.store(s +% 2, .release);
+}
+
 fn setPrefillProgress(done: usize, total: usize, cached: usize, rate_tps: f64) void {
     const r10: u32 = if (rate_tps > 0 and rate_tps < 1e8) @intFromFloat(@round(rate_tps * 10.0)) else 0;
-    prefill_done_atom.store(@intCast(@min(done, std.math.maxInt(u32))), .monotonic);
-    prefill_cached_atom.store(@intCast(@min(cached, std.math.maxInt(u32))), .monotonic);
-    prefill_rate_x10_atom.store(r10, .monotonic);
-    prefill_total_atom.store(@intCast(@min(total, std.math.maxInt(u32))), .release);
+    writePrefillProgress(
+        @intCast(@min(done, std.math.maxInt(u32))),
+        @intCast(@min(total, std.math.maxInt(u32))),
+        @intCast(@min(cached, std.math.maxInt(u32))),
+        r10,
+    );
 }
 
 fn clearPrefillProgress() void {
-    prefill_total_atom.store(0, .release);
-    prefill_done_atom.store(0, .monotonic);
-    prefill_cached_atom.store(0, .monotonic);
-    prefill_rate_x10_atom.store(0, .monotonic);
+    writePrefillProgress(0, 0, 0, 0);
 }
 
 pub fn prefillProgress() PrefillProgress {
-    const total = prefill_total_atom.load(.acquire);
-    if (total == 0) return .{};
-    const done = @min(prefill_done_atom.load(.monotonic), total);
-    const cached = @min(prefill_cached_atom.load(.monotonic), total);
-    const r10 = prefill_rate_x10_atom.load(.monotonic);
-    return .{
-        .done = done,
-        .total = total,
-        .cached = cached,
-        .tokens_per_second = @as(f64, @floatFromInt(r10)) / 10.0,
-    };
+    var tries: usize = 0;
+    while (tries < 64) : (tries += 1) {
+        const s1 = prefill_seq_atom.load(.acquire);
+        if ((s1 & 1) != 0) {
+            std.atomic.spinLoopHint();
+            continue;
+        }
+        const total = prefill_total_atom.load(.monotonic);
+        const done = prefill_done_atom.load(.monotonic);
+        const cached = prefill_cached_atom.load(.monotonic);
+        const r10 = prefill_rate_x10_atom.load(.monotonic);
+        const s2 = prefill_seq_atom.load(.acquire);
+        if (s1 == s2) {
+            if (total == 0) return .{};
+            return .{
+                .done = @min(done, total),
+                .total = total,
+                .cached = @min(cached, total),
+                .tokens_per_second = @as(f64, @floatFromInt(r10)) / 10.0,
+            };
+        }
+    }
+    return .{};
 }
 
 fn exitSoon() void {

@@ -62,8 +62,8 @@ CONF_DIR="${HOME}/tfp/run/conf"
 FIRST_LIGHT="${HOME}/tfp/deploy/current/tools/dsv41-hip/first_light.sh"
 KEY_FILE="${STATE_DIR}/api_key"
 ACTIVE_FILE="${STATE_DIR}/active_conf"
-CA_CERT="/home/ubuntu/ai/serving/ca.crt"
-PI_MODELS="/home/ubuntu/ai/serving/pi-agent/models.json"
+CA_CERT="${HOME}/ai/serving/ca.crt"
+PI_MODELS="${HOME}/ai/serving/pi-agent/models.json"
 
 CONF_UNBOUND="${CONF_DIR}/fitq1214-dspark-524k-1mcache-vision-unbound.conf"
 CONF_STOCK="${CONF_DIR}/fitq1214-dspark-524k-1mcache-vision.conf"
@@ -202,40 +202,36 @@ apply_transport_to_conf() {
     read -r dev0 dev1 <<< "$pair"
     dev0="${dev0:-usb4_rdma0}"
     dev1="${dev1:-usb4_rdma0}"
-    sed -i \
-      -e "s|^RANK0_HOST=.*|RANK0_HOST=${NODE0_SSH}|" \
-      -e 's|^MASTER_IP=.*|MASTER_IP=10.42.0.1|' \
-      -e 's|^TRANSPORT=.*|TRANSPORT=rdma|' \
-      -e "s|^RDMA_DEV0=.*|RDMA_DEV0=${dev0}|" \
-      -e "s|^RDMA_DEV1=.*|RDMA_DEV1=${dev1}|" \
-      -e 's|^RDMA_GID=.*|RDMA_GID=1|' \
-      -e 's|^TP_STRIPE=.*|TP_STRIPE=|' \
-      -e 's|^COLL_KIND=.*|COLL_KIND=rdma|' \
-      -e 's|^COLL_PROXY_CPU=.*|COLL_PROXY_CPU=15|' \
-      -e 's|^ENGINE_CPUS=.*|ENGINE_CPUS=0-14,16-30|' \
-      -e 's|^COLL_SLOT_KIB=.*|COLL_SLOT_KIB=41024|' \
-      -e 's|^COLL_PROXY_STRIPE_KIB=.*|COLL_PROXY_STRIPE_KIB=0|' \
-      -e 's|^ROUND_MS=.*|ROUND_MS=30.1,37.4,42.3,47.1,51.6,53.9,58.1,62.3,66.4,70.5,74.3,77.9,81.4,84.8,88.1,91.4|' \
-      -e 's|^DRAFT_MS=.*|DRAFT_MS=5.4|' \
-      "$conf"
+    upsert_conf_key "$conf" "RANK0_HOST" "${NODE0_SSH}"
+    upsert_conf_key "$conf" "MASTER_IP" "10.42.0.1"
+    upsert_conf_key "$conf" "TRANSPORT" "rdma"
+    upsert_conf_key "$conf" "RDMA_DEV0" "${dev0}"
+    upsert_conf_key "$conf" "RDMA_DEV1" "${dev1}"
+    upsert_conf_key "$conf" "RDMA_GID" "1"
+    upsert_conf_key "$conf" "TP_STRIPE" ""
+    upsert_conf_key "$conf" "COLL_KIND" "rdma"
+    upsert_conf_key "$conf" "COLL_PROXY_CPU" "15"
+    upsert_conf_key "$conf" "ENGINE_CPUS" "0-14,16-30"
+    upsert_conf_key "$conf" "COLL_SLOT_KIB" "41024"
+    upsert_conf_key "$conf" "COLL_PROXY_STRIPE_KIB" "0"
+    upsert_conf_key "$conf" "ROUND_MS" "30.1,37.4,42.3,47.1,51.6,53.9,58.1,62.3,66.4,70.5,74.3,77.9,81.4,84.8,88.1,91.4"
+    upsert_conf_key "$conf" "DRAFT_MS" "5.4"
   else
-    sed -i \
-      -e 's|^RANK0_HOST=.*|RANK0_HOST=node0|' \
-      -e 's|^MASTER_IP=.*|MASTER_IP=10.40.0.1|' \
-      -e 's|^TRANSPORT=.*|TRANSPORT=tcp|' \
-      -e 's|^RDMA_DEV0=.*|RDMA_DEV0=|' \
-      -e 's|^RDMA_DEV1=.*|RDMA_DEV1=|' \
-      -e 's|^RDMA_GID=.*|RDMA_GID=3|' \
-      -e 's|^TP_STRIPE=.*|TP_STRIPE=10.40.1.1|' \
-      -e 's|^COLL_KIND=.*|COLL_KIND=proxy|' \
-      -e 's|^COLL_PROXY_CPU=.*|COLL_PROXY_CPU=6|' \
-      -e 's|^COLL_PROXY_CPU2=.*|COLL_PROXY_CPU2=7|' \
-      -e 's|^ENGINE_CPUS=.*|ENGINE_CPUS=0-5,8-21,24-31|' \
-      -e 's|^COLL_SLOT_KIB=.*|COLL_SLOT_KIB=4352|' \
-      -e 's|^COLL_PROXY_STRIPE_KIB=.*|COLL_PROXY_STRIPE_KIB=16|' \
-      -e 's|^ROUND_MS=.*|ROUND_MS=30.0,37.9,42.4,47.8,52.3,56.6,60.6,64.6,68.6,72.6,76.5,80.2,83.8,87.3,90.8,94.2|' \
-      -e 's|^DRAFT_MS=.*|DRAFT_MS=5.4|' \
-      "$conf"
+    upsert_conf_key "$conf" "RANK0_HOST" "node0"
+    upsert_conf_key "$conf" "MASTER_IP" "10.40.0.1"
+    upsert_conf_key "$conf" "TRANSPORT" "tcp"
+    upsert_conf_key "$conf" "RDMA_DEV0" ""
+    upsert_conf_key "$conf" "RDMA_DEV1" ""
+    upsert_conf_key "$conf" "RDMA_GID" "3"
+    upsert_conf_key "$conf" "TP_STRIPE" "10.40.1.1"
+    upsert_conf_key "$conf" "COLL_KIND" "proxy"
+    upsert_conf_key "$conf" "COLL_PROXY_CPU" "6"
+    upsert_conf_key "$conf" "COLL_PROXY_CPU2" "7"
+    upsert_conf_key "$conf" "ENGINE_CPUS" "0-5,8-21,24-31"
+    upsert_conf_key "$conf" "COLL_SLOT_KIB" "4352"
+    upsert_conf_key "$conf" "COLL_PROXY_STRIPE_KIB" "16"
+    upsert_conf_key "$conf" "ROUND_MS" "30.0,37.9,42.4,47.8,52.3,56.6,60.6,64.6,68.6,72.6,76.5,80.2,83.8,87.3,90.8,94.2"
+    upsert_conf_key "$conf" "DRAFT_MS" "5.4"
   fi
 }
 
@@ -258,17 +254,17 @@ apply_cut_in_to_conf() {
   upsert_conf_key "$conf" "HTTP_BODY_LIMIT_MIB" "$body_mib"
   upsert_conf_key "$conf" "ENGRAM_ROW_CACHE_MIB_R0" "$DEFAULT_ENGRAM_CACHE_R0"
   upsert_conf_key "$conf" "ENGRAM_ROW_CACHE_MIB_R1" "$DEFAULT_ENGRAM_CACHE_R1"
-  upsert_conf_key "$conf" "IMAGE_MEMO" "$DEFAULT_IMAGE_MEMO"
-  upsert_conf_key "$conf" "IMAGE_ROWS_BUDGET_MIB" "$DEFAULT_IMAGE_ROWS_BUDGET_MIB"
   if grep -q '^MODALITIES=text_image' "$conf" 2>/dev/null; then
+    upsert_conf_key "$conf" "IMAGE_MEMO" "$DEFAULT_IMAGE_MEMO"
+    upsert_conf_key "$conf" "IMAGE_ROWS_BUDGET_MIB" "$DEFAULT_IMAGE_ROWS_BUDGET_MIB"
     upsert_conf_key "$conf" "IMAGE_ROWS_CACHE_MIB" "$DEFAULT_IMAGE_ROWS_CACHE_MIB"
     upsert_conf_key "$conf" "MAX_IMAGE_TOKENS" "$max_image_tokens"
     upsert_conf_key "$conf" "FILL_IMAGES" "$DEFAULT_FILL_IMAGES"
-  fi
-  if [ "${max_pixels:-0}" -gt 0 ] 2>/dev/null; then
-    upsert_conf_key "$conf" "MAX_IMAGE_PIXELS" "$max_pixels"
-  else
-    upsert_conf_key "$conf" "MAX_IMAGE_PIXELS" ""
+    if [ "${max_pixels:-0}" -gt 0 ] 2>/dev/null; then
+      upsert_conf_key "$conf" "MAX_IMAGE_PIXELS" "$max_pixels"
+    else
+      upsert_conf_key "$conf" "MAX_IMAGE_PIXELS" ""
+    fi
   fi
   if [ "${tokens:-0}" -gt 0 ] 2>/dev/null; then
     upsert_conf_key "$conf" "FILL_SLICE_MS" "$DEFAULT_CUT_IN_SLICE_MS"
@@ -337,8 +333,7 @@ cmd_status() {
   echo "============================================================"
 
   # Batch ALL node0 status probes into a SINGLE SSH round-trip (saves ~1–2s vs 10 separate SSH calls)
-  local r0_raw
-  if ! r0_raw=$(ssh -n -o BatchMode=yes -o ConnectTimeout=4 "$NODE0_SSH" '
+  local probe_cmd='
     p0=$(pgrep -x tensorfold-nati 2>/dev/null | tr "\n" " ")
     prx=$(systemctl --user is-active strixfold-https-proxy.service 2>/dev/null || echo inactive)
     iommu=$(grep -qw amd_iommu=off /proc/cmdline && echo off || echo on)
@@ -365,9 +360,11 @@ cmd_status() {
     done
     printf "P0=%s\nPRX=%s\nIOMMU=%s\nH2H=%s\nMEM=%s\nGTT=%s\nUSB=%d|%d|%s\nTMODE=%s\nTSTAT=%s\nRDMA=%s\n" \
       "$p0" "$prx" "$iommu" "$h2h" "$mem" "${gtt:-0.00}" "$cnt" "$ok40" "${us% }" "$tmode" "$tstat" "$rdma"
-  ' 2>/dev/null); then
-    if ! wait_node0; then exit 1; fi
-    r0_raw=""
+  '
+  local r0_raw
+  if ! r0_raw=$(ssh -n -o BatchMode=yes -o ConnectTimeout=4 "$NODE0_SSH" "$probe_cmd" 2>/dev/null); then
+    if ! wait_node0; then return 1; fi
+    r0_raw=$(ssh -n -o BatchMode=yes -o ConnectTimeout=4 "$NODE0_SSH" "$probe_cmd" 2>/dev/null) || r0_raw=""
   fi
 
   local r_p0="" r_prx="inactive" r_iommu="?" r_h2h="0" r_mem="0.00|0.00" r_gtt="0.00" r_usb="0|0|" r_tmode="?" r_tstat="" r_rdma=""
@@ -622,44 +619,40 @@ build_profile_conf() {
   cp -f "$base_conf" "$out_conf"
   case "$profile" in
     524k)
-      sed -i \
-        -e 's|^CONTEXT=.*|CONTEXT=524288|' \
-        -e 's|^POOL=.*|POOL=1048576|' \
-        -e 's|^MAX_IMAGES=.*|MAX_IMAGES=128|' \
-        -e 's|^MAX_IMAGE_TOKENS=.*|MAX_IMAGE_TOKENS=98304|' \
-        -e 's|^PROMPT_CACHE_GIB=.*|PROMPT_CACHE_GIB=0.5|' \
-        -e 's|^MEMORY_LIMIT_GB=.*|MEMORY_LIMIT_GB=111|' \
-        -e 's|^MEMORY_RESERVE_GIB=.*|MEMORY_RESERVE_GIB=7|' \
-        -e 's|^PEAK_GIB=.*|PEAK_GIB=108|' \
-        "$out_conf"
+      upsert_conf_key "$out_conf" "CONTEXT" "524288"
+      upsert_conf_key "$out_conf" "POOL" "1048576"
+      upsert_conf_key "$out_conf" "MAX_IMAGES" "128"
+      upsert_conf_key "$out_conf" "MAX_IMAGE_TOKENS" "98304"
+      upsert_conf_key "$out_conf" "PROMPT_CACHE_GIB" "0.5"
+      upsert_conf_key "$out_conf" "MEMORY_LIMIT_GB" "111"
+      upsert_conf_key "$out_conf" "MEMORY_RESERVE_GIB" "7"
+      upsert_conf_key "$out_conf" "PEAK_GIB" "108"
       ;;
     1m)
-      sed -i \
-        -e 's|^CONTEXT=.*|CONTEXT=1046528|' \
-        -e 's|^POOL=.*|POOL=2097152|' \
-        -e 's|^MAX_IMAGES=.*|MAX_IMAGES=128|' \
-        -e 's|^MAX_IMAGE_TOKENS=.*|MAX_IMAGE_TOKENS=98304|' \
-        -e 's|^PROMPT_CACHE_GIB=.*|PROMPT_CACHE_GIB=0.5|' \
-        -e 's|^MEMORY_LIMIT_GB=.*|MEMORY_LIMIT_GB=113|' \
-        -e 's|^MEMORY_RESERVE_GIB=.*|MEMORY_RESERVE_GIB=6|' \
-        -e 's|^PEAK_GIB=.*|PEAK_GIB=109|' \
-        "$out_conf"
+      upsert_conf_key "$out_conf" "CONTEXT" "1046528"
+      upsert_conf_key "$out_conf" "POOL" "2097152"
+      upsert_conf_key "$out_conf" "MAX_IMAGES" "128"
+      upsert_conf_key "$out_conf" "MAX_IMAGE_TOKENS" "98304"
+      upsert_conf_key "$out_conf" "PROMPT_CACHE_GIB" "0.5"
+      upsert_conf_key "$out_conf" "MEMORY_LIMIT_GB" "113"
+      upsert_conf_key "$out_conf" "MEMORY_RESERVE_GIB" "6"
+      upsert_conf_key "$out_conf" "PEAK_GIB" "109"
       ;;
     wide)
-      sed -i \
-        -e 's|^CONTEXT=.*|CONTEXT=524288|' \
-        -e 's|^POOL=.*|POOL=2097152|' \
-        -e 's|^MAX_IMAGES=.*|MAX_IMAGES=128|' \
-        -e 's|^MAX_IMAGE_TOKENS=.*|MAX_IMAGE_TOKENS=98304|' \
-        -e 's|^PROMPT_CACHE_GIB=.*|PROMPT_CACHE_GIB=1.0|' \
-        -e 's|^MEMORY_LIMIT_GB=.*|MEMORY_LIMIT_GB=113|' \
-        -e 's|^MEMORY_RESERVE_GIB=.*|MEMORY_RESERVE_GIB=6|' \
-        -e 's|^PEAK_GIB=.*|PEAK_GIB=109|' \
-        "$out_conf"
+      upsert_conf_key "$out_conf" "CONTEXT" "524288"
+      upsert_conf_key "$out_conf" "POOL" "2097152"
+      upsert_conf_key "$out_conf" "MAX_IMAGES" "128"
+      upsert_conf_key "$out_conf" "MAX_IMAGE_TOKENS" "98304"
+      upsert_conf_key "$out_conf" "PROMPT_CACHE_GIB" "1.0"
+      upsert_conf_key "$out_conf" "MEMORY_LIMIT_GB" "113"
+      upsert_conf_key "$out_conf" "MEMORY_RESERVE_GIB" "6"
+      upsert_conf_key "$out_conf" "PEAK_GIB" "109"
+      ;;
+    16k)
       ;;
     *)
-      err "알 수 없는 프로필: $profile (사용 가능: 524k | 1m | wide)"
-      exit 2
+      err "알 수 없는 프로필: $profile (사용 가능: 524k | 1m | wide | 16k)"
+      return 2
       ;;
   esac
 }
@@ -836,7 +829,11 @@ cmd_start() {
   fi
 
   if [ "$profile" = "16k" ]; then
-    conf=$([ "$variant" = "unbound" ] && echo "$CONF_UNBOUND_16K" || echo "$CONF_STOCK_16K")
+    local src_16k
+    src_16k=$([ "$variant" = "unbound" ] && echo "$CONF_UNBOUND_16K" || echo "$CONF_STOCK_16K")
+    [ -f "$src_16k" ] || { err "기본 설정 파일이 없습니다: $src_16k"; return 1; }
+    conf="${CONF_DIR}/fitq1214-dspark-16k-active${suffix}.conf"
+    build_profile_conf "$src_16k" "16k" "$conf" || return 1
     desc="${v_label} · 16K 빠른 테스트 (텍스트 전용)"
     pi_ctx=16384
   else
@@ -844,19 +841,20 @@ cmd_start() {
     local img_k="$((max_image_tokens / 1024))K"
     case "$profile" in
       524k)
-        conf="$base_conf"
+        conf="${CONF_DIR}/fitq1214-dspark-524k-active${suffix}.conf"
+        build_profile_conf "$base_conf" "524k" "$conf" || return 1
         desc="${v_label} · 524K 기본 (524K / 1M 풀 / 4동시성 / 이미지 128장·${img_k} / 캐시 0.5G)"
         pi_ctx=524288
         ;;
       1m)
         conf="${CONF_DIR}/fitq1214-dspark-1m-2mcache-vision${suffix}.conf"
-        build_profile_conf "$base_conf" "1m" "$conf"
+        build_profile_conf "$base_conf" "1m" "$conf" || return 1
         desc="${v_label} · 1M 풀스펙 (1M / 2M 풀 / 4동시성 / 이미지 128장·${img_k} / 캐시 0.5G)"
         pi_ctx=1046528
         ;;
       wide)
         conf="${CONF_DIR}/fitq1214-dspark-wide-2mcache-vision${suffix}.conf"
-        build_profile_conf "$base_conf" "wide" "$conf"
+        build_profile_conf "$base_conf" "wide" "$conf" || return 1
         desc="${v_label} · 넓게 4세션 (524K / 2M 풀 / 3~4명 최적화 / 이미지 128장·${img_k} / 캐시 1.0G)"
         pi_ctx=524288
         ;;
@@ -908,21 +906,21 @@ cmd_start() {
   if [ "$tr_mode" = "rdma" ]; then
     if ! ping -c1 -W2 10.42.0.1 >/dev/null 2>&1; then
       err "RDMA 제어망 10GbE (10.42.0.1) 응답 없음! 노드 간 직결 이더넷 케이블을 확인하세요."
-      exit 1
+      return 1
     fi
     local pair dev0 dev1
     pair=$(find_rdma_pair)
     read -r dev0 dev1 <<< "$pair"
     if [ -z "$dev0" ] || [ -z "$dev1" ]; then
       err "양 노드에서 usb4_rdma* 페어를 찾을 수 없습니다! USB4 케이블 및 thunderbolt_ibverbs 모듈을 확인하세요."
-      exit 1
+      return 1
     fi
     apply_transport_to_conf "$conf" "rdma"
     ok "USB4-over-RDMA 정상 (제어망 10.42.0.1, 페어 node0=${dev0} <-> node1=${dev1})"
   elif [ "$tr_mode" = "tcp" ]; then
     if ! ping -c1 -W2 10.40.0.1 >/dev/null 2>&1; then
       err "thunderbolt0 (10.40.0.1) 응답 없음! USB4 케이블 연결 및 'sudo gtr9-usb4-h2h apply'를 확인하세요."
-      exit 1
+      return 1
     fi
     if ! ping -c1 -W2 10.40.1.1 >/dev/null 2>&1; then
       warn "thunderbolt1 (10.40.1.1) 미응답 — 단일 링크 상태일 수 있습니다 (케이블 확인 권장)."
@@ -932,7 +930,7 @@ cmd_start() {
     apply_transport_to_conf "$conf" "tcp"
   else
     err "USB4 RDMA(usb4_rdma*)와 TCP(thunderbolt0) 모두 감지되지 않았습니다! 케이블 및 드라이버를 확인하세요."
-    exit 1
+    return 1
   fi
   show_usb4_speeds
 
@@ -950,7 +948,7 @@ cmd_start() {
   echo "  node0 실가용: ${m0} GiB | node1 실가용: ${m1} GiB"
   if [ "$m0" -lt 114 ] || [ "$m1" -lt 114 ]; then
     err "실가용 메모리가 부족합니다 (최소 114 GiB 이상 필요). 다른 메모리 점유 프로세스를 종료하세요."
-    exit 1
+    return 1
   fi
   ok "메모리 여유 충분 (OOM 안전)"
 
@@ -973,17 +971,24 @@ cmd_start() {
   info "2노드 클러스터 기동 중... (가중치 로딩 약 90~110초 소요, 잠시만 기다려 주세요)"
   sync_pi_models_context "$pi_ctx"
   echo "$conf" > "$ACTIVE_FILE"
-  TF_SERVE_CONF="$conf" "$FIRST_LIGHT" up
+  if ! TF_SERVE_CONF="$conf" "$FIRST_LIGHT" up; then
+    err "클러스터 기동에 실패했습니다. ACTIVE 상태와 전력/팬 설정을 복원합니다."
+    rm -f "$ACTIVE_FILE"
+    if [ -x "$THERMAL_CTL_SCRIPT" ] && [ "$thermal_mode" != "off" ]; then
+      "$THERMAL_CTL_SCRIPT" off --if-installed || true
+    fi
+    return 1
+  fi
 
-  # 6. HTTPS + API Key 자동 검증
+  # 7. HTTPS + API Key 자동 검증 (정확한 model ID 일치 확인)
   local api_key
   api_key=$(cat "$KEY_FILE")
   local models_out
-  models_out=$(curl -sS --cacert "$CA_CERT" -H "Authorization: Bearer ${api_key}" "${HTTPS_BASE}/v1/models")
-  if echo "$models_out" | grep -q "$model_id"; then
+  models_out=$(curl -sS --max-time 10 --cacert "$CA_CERT" -H "Authorization: Bearer ${api_key}" "${HTTPS_BASE}/v1/models" || true)
+  if python3 -c 'import json,sys; d=json.loads(sys.argv[1]); ids=[m.get("id") for m in d.get("data",[])]; sys.exit(0 if sys.argv[2] in ids else 1)' "$models_out" "$model_id" 2>/dev/null; then
     ok "HTTPS + API Key 검증 성공! (활성 모델: ${model_id})"
   else
-    warn "HTTPS /v1/models 응답 확인 필요: $models_out"
+    warn "HTTPS /v1/models 응답 확인 필요 (기대: ${model_id}): $models_out"
   fi
   echo ""
   cmd_info
@@ -1006,32 +1011,32 @@ cmd_stop() {
 }
 
 cmd_test() {
-  [ -f "$KEY_FILE" ] || { err "API 키 파일 없음: $KEY_FILE"; exit 1; }
+  [ -f "$KEY_FILE" ] || { err "API 키 파일 없음: $KEY_FILE"; return 1; }
   local api_key
   api_key=$(cat "$KEY_FILE")
 
   info "1) 무인증 요청 차단 확인 (401 기대)..."
   local code_unauth
-  code_unauth=$(curl -sS --cacert "$CA_CERT" -o /dev/null -w "%{http_code}" "${HTTPS_BASE}/v1/models")
+  code_unauth=$(curl -sS --max-time 10 --cacert "$CA_CERT" -o /dev/null -w "%{http_code}" "${HTTPS_BASE}/v1/models" || echo "000")
   if [ "$code_unauth" = "401" ]; then
     ok "무인증 차단 정상 (HTTP 401)"
   else
     err "무인증 차단 실패! HTTP ${code_unauth}"
-    exit 1
+    return 1
   fi
 
   info "2) 인증 후 /v1/models 조회..."
   local mjson model_id
-  mjson=$(curl -sS --cacert "$CA_CERT" -H "Authorization: Bearer ${api_key}" "${HTTPS_BASE}/v1/models")
+  mjson=$(curl -sS --max-time 10 --cacert "$CA_CERT" -H "Authorization: Bearer ${api_key}" "${HTTPS_BASE}/v1/models" || true)
   model_id=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["data"][0]["id"])' "$mjson" 2>/dev/null || true)
   if [ -z "$model_id" ]; then
     err "모델 목록 조회 실패 (서버가 켜져 있는지 확인하세요): $mjson"
-    exit 1
+    return 1
   fi
   ok "활성 모델 확인: ${model_id}"
 
   info "3) HTTPS 스트리밍 채팅 응답 테스트..."
-  curl -sS -N --cacert "$CA_CERT" \
+  curl -sS -N --max-time 60 --cacert "$CA_CERT" \
     -H "Authorization: Bearer ${api_key}" \
     -H "Content-Type: application/json" \
     -d "{\"model\":\"${model_id}\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":512,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"Say hello in Korean in one short sentence.\"}]}" \
@@ -1181,32 +1186,52 @@ menu_start_profile() {
   esac
 
   echo ""
-  echo "  요청당 누적 이미지 픽셀 상한 (이미지 96K 토큰 · IMAGE_MEMO=${DEFAULT_IMAGE_MEMO} · 인코더 예산 ${DEFAULT_IMAGE_ROWS_BUDGET_MIB}MiB 자동 적용):"
-  echo "    1) 256M 픽셀 — 96K 토큰 권장 (~100~150장 FHD)         [기본]"
-  echo "    2) 128M 픽셀 — 절약 안전 (~64~84장 FHD)"
-  echo "    3) 512M 픽셀 — 최대 확장 (초다수 이미지 요청용)"
+  echo "  기본 Thinking (미지정 요청 기본값 — 요청에서 reasoning_effort 지정 시 자동 추론):"
+  echo "    1) OFF — 기본 즉시 응답 (에이전트/일반 채팅 권장)       [기본]"
+  echo "    2) ON  — 모든 요청 기본 추론 활성 (soft 컷 + 자동 안전컷)"
+  echo "    3) ON  — 기본 추론 + 4096t 예산 (soft 컷)"
   echo "    0) 취소 (메뉴로 돌아가기)"
-  local pchoice px_arg
-  read -r -p "  이미지 픽셀 상한 선택 [1-3, 기본 1(256M)]: " pchoice || return 0
-  pchoice="${pchoice:-1}"
-  case "$pchoice" in
-    1|256|256m) px_arg="256m" ;;
-    2|128|128m) px_arg="128m" ;;
-    3|512|512m) px_arg="512m" ;;
-    0|q|c) return 0 ;;
-    *) warn "잘못된 선택입니다: $pchoice"; return 0 ;;
+  local thchoice th_args=("--no-thinking")
+  read -r -p "  Thinking 선택 [1-3, 기본 1(OFF)]: " thchoice || return 0
+  thchoice="${thchoice:-1}"
+  case "$thchoice" in
+    1|off|n|N) th_args=("--no-thinking") ;;
+    2|on|y|Y)  th_args=("--thinking" "--thinking-budget=0" "--soft-cut") ;;
+    3|4096)    th_args=("--thinking" "--thinking-budget=4096" "--soft-cut") ;;
+    0|q|c)     return 0 ;;
+    *) warn "잘못된 선택입니다: $thchoice"; return 0 ;;
   esac
+
+  local img_tok_arg="96k" px_arg="256m"
+  if [ "$prof" != "16k" ]; then
+    echo ""
+    echo "  요청당 이미지 토큰 / 픽셀 상한 (IMAGE_MEMO=${DEFAULT_IMAGE_MEMO} · 인코더 예산 ${DEFAULT_IMAGE_ROWS_BUDGET_MIB}MiB 자동 적용):"
+    echo "    1) 96K 토큰 / 256M 픽셀 (~100~150장 FHD)             [기본]"
+    echo "    2) 64K 토큰 / 128M 픽셀 (절약 안전 ~64~84장 FHD)"
+    echo "    3) 96K 토큰 / 512M 픽셀 (초다수 고해상도 이미지용)"
+    echo "    0) 취소 (메뉴로 돌아가기)"
+    local pchoice
+    read -r -p "  이미지 상한 선택 [1-3, 기본 1(96K/256M)]: " pchoice || return 0
+    pchoice="${pchoice:-1}"
+    case "$pchoice" in
+      1|256|256m|96k) img_tok_arg="96k"; px_arg="256m" ;;
+      2|128|128m|64k) img_tok_arg="64k"; px_arg="128m" ;;
+      3|512|512m)     img_tok_arg="96k"; px_arg="512m" ;;
+      0|q|c) return 0 ;;
+      *) warn "잘못된 선택입니다: $pchoice"; return 0 ;;
+    esac
+  fi
 
   if check_running; then
     local yn
-    read -r -p "  이미 실행 중입니다. 기존 서버를 중지하고 새 설정(${variant}/${prof}/thermal=${tmode}/cut-in=${cut_in_arg}/body=${body_arg}MiB/px=${px_arg})으로 전환할까요? [y/N]: " yn || return 0
+    read -r -p "  이미 실행 중입니다. 기존 서버를 중지하고 새 설정(${variant}/${prof}/thermal=${tmode}/cut-in=${cut_in_arg}/body=${body_arg}MiB/img=${img_tok_arg}·${px_arg})으로 전환할까요? [y/N]: " yn || return 0
     case "$yn" in
       y|Y|yes|YES) cmd_stop || return 0 ;;
       *) info "전환을 취소했습니다."; return 0 ;;
     esac
   fi
 
-  cmd_start "$prof" "--${variant}" "--thermal=${tmode}" "--cut-in=${cut_in_arg}" "--body-mib=${body_arg}" "--max-pixels=${px_arg}" || true
+  cmd_start "$prof" "--${variant}" "--thermal=${tmode}" "--cut-in=${cut_in_arg}" "--body-mib=${body_arg}" "--image-tokens=${img_tok_arg}" "--max-pixels=${px_arg}" "${th_args[@]}" || true
 }
 
 interactive_menu() {

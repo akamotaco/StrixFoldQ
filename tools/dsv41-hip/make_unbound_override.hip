@@ -18,6 +18,7 @@
 #include <fitq_common/reference_impl.hpp>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -456,7 +457,8 @@ __global__ void decode_t3_and_resid_kernel(
   int tiles_r = N >> 4, tiles_k = K >> 4, c0 = tc << 4;
   __shared__ uint16_t s_sym[64];
   __shared__ float s_R[8][16];
-  if (tid < k_basis * 16) s_R[tid >> 4][tid & 15] = 0.0f;
+  if (k_basis > 8) return;
+  for (int i = tid; i < k_basis * 16; i += blockDim.x) s_R[i >> 4][i & 15] = 0.0f;
   __syncthreads();
   for (int tr = 0; tr < tiles_r; ++tr) {
     const uint32_t* ow = streams + (size_t)(tr * tiles_k + tc) * 24;
@@ -481,7 +483,7 @@ __global__ void decode_t3_and_resid_kernel(
     }
     __syncthreads();
   }
-  if (tid < k_basis * 16) R_out[(size_t)(tid>>4)*K + c0 + (tid&15)] = s_R[tid>>4][tid&15];
+  for (int i = tid; i < k_basis * 16; i += blockDim.x) R_out[(size_t)(i >> 4) * K + c0 + (i & 15)] = s_R[i >> 4][i & 15];
 }
 
 __global__ void dual_update_tilecol_kernel(
@@ -609,7 +611,11 @@ static void PreadAll(int fd, void* dst, size_t nbytes, uint64_t off) {
   size_t done = 0;
   while (done < nbytes) {
     ssize_t r = pread(fd, p + done, nbytes - done, (off_t)(off + done));
-    if (r <= 0) throw std::runtime_error("pread failed");
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      throw std::runtime_error(std::string("pread failed: ") + std::strerror(errno));
+    }
+    if (r == 0) throw std::runtime_error("unexpected EOF in pread");
     done += (size_t)r;
   }
 }
@@ -619,7 +625,11 @@ static void WriteAll(int fd, const void* src, size_t nbytes) {
   size_t done = 0;
   while (done < nbytes) {
     ssize_t w = write(fd, p + done, nbytes - done);
-    if (w <= 0) throw std::runtime_error("write failed");
+    if (w < 0) {
+      if (errno == EINTR) continue;
+      throw std::runtime_error(std::string("write failed: ") + std::strerror(errno));
+    }
+    if (w == 0) throw std::runtime_error("short zero write");
     done += (size_t)w;
   }
 }
@@ -677,8 +687,19 @@ struct RankCacheReader {
 struct RankCacheWriter {
   int fd = -1;
   uint64_t pos = 0;
+  std::string path_;
+  bool committed_ = false;
   std::vector<CacheEntry> rows;
+  ~RankCacheWriter() {
+    if (fd >= 0) {
+      ::close(fd);
+      fd = -1;
+    }
+    if (!committed_ && !path_.empty()) ::unlink(path_.c_str());
+  }
   void open(const std::string& path) {
+    path_ = path;
+    committed_ = false;
     fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) throw std::runtime_error("failed creating output: " + path);
   }
@@ -689,7 +710,7 @@ struct RankCacheWriter {
     pos += bytes;
     rows.push_back(std::move(e));
   }
-  void finish() {
+  void finish(const std::string& final_path) {
     std::ostringstream os;
     os << "[";
     for (size_t i = 0; i < rows.size(); ++i) {
@@ -710,9 +731,11 @@ struct RankCacheWriter {
     memcpy(tail, &idx_off, 8);
     memcpy(tail + 8, "TFDSRK01", 8);
     WriteAll(fd, tail, 16);
-    fsync(fd);
+    if (fsync(fd) != 0) throw std::runtime_error("fsync failed");
     ::close(fd);
     fd = -1;
+    if (rename(path_.c_str(), final_path.c_str()) != 0) throw std::runtime_error("rename failed");
+    committed_ = true;
   }
 };
 
@@ -1107,6 +1130,8 @@ int main(int argc, char** argv) {
       if (do_wob_s2) {
         auto U = ov.getFloat(lp + ".wob_U");  // [5120, 32]
         auto V = ov.getFloat(lp + ".wob_V");  // [32, 8192]
+        if (U.size() != (size_t)N * 32 || V.size() != (size_t)32 * 8192)
+          throw std::runtime_error(lp + ".wob_U/V unexpected size");
         double d2n2 = 0.0;
         for (uint32_t r = 0; r < N; ++r) {
           const float* ur = U.data() + (size_t)r * 32;
@@ -1134,6 +1159,7 @@ int main(int argc, char** argv) {
       if (do_wob_s2) { B_comb.insert(B_comb.end(), Q2_rot.begin(), Q2_rot.end()); k_in += k2; }
       int k_all = 0;
       std::vector<float> Ball_rot = OrthonormalizeRows(B_comb, k_in, N, k_all);
+      if (k_all > 40) throw std::runtime_error(lp + " wo_b k_all exceeds GPU workspace limit (40)");
 
       HIP_CHECK(hipMemcpy(ws.d_Wt, Wt_rot.data(), (size_t)N * K_wob * 4, hipMemcpyHostToDevice));
       HIP_CHECK(hipMemcpy(ws.d_su, s_su.data(), N * 4, hipMemcpyHostToDevice));
@@ -1201,6 +1227,8 @@ int main(int argc, char** argv) {
       if (do_sh_s2) {
         auto U = ov.getFloat(lp + ".sh_U");  // [5120, 32]
         auto V = ov.getFloat(lp + ".sh_V");  // [32, 2304]
+        if (U.size() != (size_t)N * 32 || V.size() != (size_t)32 * 2304)
+          throw std::runtime_error(lp + ".sh_U/V unexpected size");
         double d2n2 = 0.0;
         for (uint32_t r = 0; r < N; ++r) {
           const float* ur = U.data() + (size_t)r * 32;
@@ -1240,6 +1268,7 @@ int main(int argc, char** argv) {
       if (do_sh_s2) { B_comb.insert(B_comb.end(), Q2.begin(), Q2.end()); k_in += k2; }
       int k_all = 0;
       std::vector<float> Ball = OrthonormalizeRows(B_comb, k_in, N, k_all);
+      if (k_all > 40) throw std::runtime_error(lp + " sh_w2 k_all exceeds GPU workspace limit (40)");
 
       HIP_CHECK(hipMemcpy(ws.d_Wt, Wt.data(), (size_t)N * K_sh * 4, hipMemcpyHostToDevice));
       HIP_CHECK(hipMemcpy(ws.d_fp8_s, new_scales.data(), new_scales.size(), hipMemcpyHostToDevice));
@@ -1381,8 +1410,7 @@ int main(int argc, char** argv) {
     fflush(stdout);
   }
 
-  out.finish();
-  if (rename(tmp_out.c_str(), out_path.c_str()) != 0) throw std::runtime_error("rename failed");
+  out.finish(out_path);
   ws.freeAll();
   rc.close();
 

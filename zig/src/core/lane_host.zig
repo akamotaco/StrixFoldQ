@@ -356,7 +356,9 @@ pub const LaneHost = struct {
         defer h.unlock();
         const pass_id = if (h.filling != null) h.passes else h.passes + 1;
         if (h.firstCutInIndex(pass_id) != null) return true;
-        h.cut_in_signal.store(false, .release);
+        if (h.admitted.items.len < h.info_.lanes and !h.waitsForRoom()) {
+            h.cut_in_signal.store(false, .release);
+        }
         return false;
     }
 
@@ -433,6 +435,7 @@ pub const LaneHost = struct {
                 if (h.filling == job) h.filling = null; // its paused pass: the backend frees what it placed
                 found = h.admitted.orderedRemove(i);
                 admitted = true;
+                if (h.info_.fill_cut_in > 0 and h.queued.items.len > 0) h.cut_in_signal.store(true, .release);
                 break;
             };
             h.unlock();
@@ -487,6 +490,7 @@ pub const LaneHost = struct {
         const active = h.core.activeCount();
         if (active > 0 and active >= n and std.Io.Clock.awake.now(h.io).toNanoseconds() < h.full_retry) return true;
         h.full_wait = null;
+        if (h.info_.fill_cut_in > 0 and h.queued.items.len > 0) h.cut_in_signal.store(true, .release);
         return false;
     }
 
@@ -497,7 +501,9 @@ pub const LaneHost = struct {
         while (true) {
             h.lock();
             const at = h.firstCutInIndex(h.passes) orelse {
-                h.cut_in_signal.store(false, .release);
+                if (h.admitted.items.len < h.info_.lanes and !h.waitsForRoom()) {
+                    h.cut_in_signal.store(false, .release);
+                }
                 return h.unlock();
             };
             const job = h.queued.items[at];
@@ -877,6 +883,7 @@ pub const LaneHost = struct {
         h.lock();
         var jobs = h.admitted;
         h.admitted = .empty;
+        if (h.info_.fill_cut_in > 0 and h.queued.items.len > 0) h.cut_in_signal.store(true, .release);
         h.unlock();
         defer jobs.deinit(h.gpa);
         for (jobs.items) |job| {

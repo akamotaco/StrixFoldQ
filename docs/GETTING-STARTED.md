@@ -284,7 +284,7 @@ This repository is **FITQ-only** and uses the standalone FITQ 1.0 (`t3`, 3.0 bpw
 Follow [DEEPSEEK-1214.md](DEEPSEEK-1214.md) step-by-step to:
 1. Download and verify `AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw`.
 2. Convert `model.fitq` into TP2 `rank0`/`rank1` caches and `engram_fitq.json` with `tools/dsv41-hip/prepare_fitq_inputs.cpp`.
-3. Generate `dsv41_token_map.json` (`tools/dsv41-zig/inputs/make_token_map.py`) and 524K/1M RoPE tables (`tools/dsv41-zig/kit/make_rope.py`).
+3. Generate `dsv41_token_map.json` (`tools/dsv41-zig/inputs/make_token_map.py`) and prepare the 524K/1M RoPE tables in `ds-kit`.
 4. Extract Vision weights (`tools/dsv41-hip/extract_fitq_vision.py`) if using `MODALITIES=text_image`.
 5. Sync `rank0` to `node0` and deploy both nodes with `tools/dsv41-hip/deploy_rank0.sh`.
 

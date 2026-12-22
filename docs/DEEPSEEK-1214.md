@@ -34,7 +34,9 @@ Expected SHA-256:
 
 ```bash
 # Build the Triton AOT kit once (if ~/tfp/tri/kit/gfx1151 does not exist yet)
-tools/dsv41-hip/tri/build_kit.sh
+(cd tools/dsv41-hip/tri && ~/venvs/triton/bin/python aot_build.py \
+    ../../../zig/src/families/dsv41/fixtures/launches.json ~/tfp/tri/kit/gfx1151 \
+    --extra ../../../zig/src/families/dsv41/fixtures/derived_launches.json --jobs 8)
 
 # Build native HIP binaries + FITQ/FP8/dense/glue/aux + Triton kit
 tools/dsv41-hip/zig_build.sh native-hip -Dhip-triton-kit=$HOME/tfp/tri/kit/gfx1151 -Doptimize=ReleaseFast
@@ -47,21 +49,17 @@ tools/dsv41-hip/zig_build.sh native-hip -Dhip-triton-kit=$HOME/tfp/tri/kit/gfx11
 Compile [`tools/dsv41-hip/prepare_fitq_inputs.cpp`](../tools/dsv41-hip/prepare_fitq_inputs.cpp) and convert `model.fitq` into `rank0` and `rank1` bundles (`~100.4 GiB` per rank, Pure TP=2 `t3` MoE + `t4` attention + `plain8` head + native FP8 DSpark):
 
 ```bash
-g++ -O3 -std=c++20 -pthread tools/dsv41-hip/prepare_fitq_inputs.cpp -o /tmp/prepare_fitq_inputs
+g++ -O3 -std=c++20 -pthread -I~/ai/gufo_win/include tools/dsv41-hip/prepare_fitq_inputs.cpp -o /tmp/prepare_fitq_inputs
 
 BUNDLE=~/models/tf-port/fitq-1214
 MODEL=~/ai/models/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw
 
-# Generate rank0 + rank1 caches and Engram manifest
-/tmp/prepare_fitq_inputs "$MODEL" "$BUNDLE"
+# Generate rank0 + rank1 caches (one rank per invocation)
+/tmp/prepare_fitq_inputs --model "$MODEL/model.fitq" --rank 0 --world 2 --out "$BUNDLE/rank0/rank-cache/rank0of2-fitq1214.bin"
+/tmp/prepare_fitq_inputs --model "$MODEL/model.fitq" --rank 1 --world 2 --out "$BUNDLE/rank1/rank-cache/rank1of2-fitq1214.bin"
 ```
 
-Generate the token map and 524K / 1M RoPE tables:
-
-```bash
-python3 tools/dsv41-zig/inputs/make_token_map.py "$MODEL" "$BUNDLE/dsv41_token_map.json"
-python3 tools/dsv41-zig/kit/make_rope.py "$MODEL" "$BUNDLE/ds-kit" 524352
-```
+Generate the token map and 524K / 1M RoPE tables (`tools/dsv41-zig/inputs/make_token_map.py`, and precomputed `rope-{plain,compressed}-{cos,sin}.f32` tables in `$BUNDLE/ds-kit`):
 
 > Use `524352` rows for `CONTEXT=524288`, or `1048640` rows for `CONTEXT=1048576` (`CONTEXT <= rows - 49`).
 
@@ -73,9 +71,9 @@ Extract the HIP ViT tower (`vision/`) and routing bias tensor (`ds-kit/vision/ga
 
 ```bash
 python3 tools/dsv41-hip/extract_fitq_vision.py \
-    --fitq "$MODEL/model.fitq" \
-    --out-vision "$BUNDLE/vision" \
-    --out-bias "$BUNDLE/ds-kit/vision/gate_bias_vl.safetensors"
+    --model "$MODEL/model.fitq" \
+    --vision-out "$BUNDLE/vision" \
+    --bias-out "$BUNDLE/ds-kit/vision/gate_bias_vl.safetensors"
 ```
 
 Note the printed SHA-256 of `gate_bias_vl.safetensors` for `VISION_BIAS_SHA256` in your `.conf`. Install Pillow on `node0` (`sudo apt install python3-pil`) so JPEG/WebP/BMP uploads decode alongside PNG.
@@ -112,7 +110,8 @@ DRAFTS=1
 PREFILL_SPLIT=256
 MODALITIES=text_image
 MAX_IMAGES=128
-MAX_IMAGE_TOKENS=65536
+MAX_IMAGE_TOKENS=98304
+THINKING=0
 MEMORY_LIMIT_GB=111
 MEMORY_RESERVE_GIB=7
 PEAK_GIB=108

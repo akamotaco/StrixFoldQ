@@ -137,14 +137,25 @@ pub const Tables = struct {
                     if (by_path.get(p_str)) |o| {
                         opened[idx] = o;
                     } else {
-                        const pz = try std.fs.path.joinZ(a, &.{p_str});
-                        const fd = std.c.open(pz, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+                        var pz = if (std.fs.path.isAbsolute(p_str))
+                            try std.fs.path.joinZ(a, &.{p_str})
+                        else
+                            try std.fs.path.joinZ(a, &.{ dir, p_str });
+                        var fd = std.c.open(pz, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+                        if (fd < 0 and !std.fs.path.isAbsolute(p_str)) {
+                            pz = try std.fs.path.joinZ(a, &.{p_str});
+                            fd = std.c.open(pz, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+                        }
                         if (fd < 0) return error.FileNotFound;
-                        try t.fds.append(gpa, fd);
+                        {
+                            errdefer _ = std.c.close(fd);
+                            try t.fds.append(gpa, fd);
+                        }
                         var dfd: std.c.fd_t = -1;
                         var df = dio.File.open(pz) catch null;
                         if (df) |*f| {
                             if (f.direct) {
+                                errdefer f.close();
                                 try t.fds.append(gpa, f.fd);
                                 dfd = f.fd;
                             } else f.close();
@@ -201,12 +212,16 @@ pub const Tables = struct {
                 if (opened == null) {
                     const fd = std.c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
                     if (fd < 0) return error.FileNotFound;
-                    try t.fds.append(gpa, fd);
+                    {
+                        errdefer _ = std.c.close(fd);
+                        try t.fds.append(gpa, fd);
+                    }
                     opened = fd;
                     // and through O_DIRECT where the file system allows it
                     var df = dio.File.open(path) catch null;
                     if (df) |*f| {
                         if (f.direct) {
+                            errdefer f.close();
                             try t.fds.append(gpa, f.fd);
                             direct = f.fd;
                         } else f.close();
@@ -369,17 +384,19 @@ pub const Pool = struct {
         while (true) {
             const i = j.next.fetchAdd(1, .monotonic);
             if (i >= j.ids.len) return;
-            const id: u64 = @intCast(j.ids[i]);
-            const ok = j.t.hasRow(id);
-            if (ok) {
-                const w = j.out_w[i * j.t.row_w ..][0..j.t.row_w];
-                const s = j.out_s[i * j.t.row_s ..][0..j.t.row_s];
-                if (j.direct and j.t.fd_wd >= 0) {
-                    readDirect(j.t.fd_wd, &bounce, w, j.t.weightOffset(id)) catch j.failed.store(true, .monotonic);
-                } else preadAll(j.t.fd_w, w, j.t.weightOffset(id)) catch j.failed.store(true, .monotonic);
-                if (j.direct and j.t.fd_sd >= 0) {
-                    readDirect(j.t.fd_sd, &bounce, s, j.t.scaleOffset(id)) catch j.failed.store(true, .monotonic);
-                } else preadAll(j.t.fd_s, s, j.t.scaleOffset(id)) catch j.failed.store(true, .monotonic);
+            const raw_id = j.ids[i];
+            if (raw_id >= 0) {
+                const id: u64 = @intCast(raw_id);
+                if (j.t.hasRow(id)) {
+                    const w = j.out_w[i * j.t.row_w ..][0..j.t.row_w];
+                    const s = j.out_s[i * j.t.row_s ..][0..j.t.row_s];
+                    if (j.direct and j.t.fd_wd >= 0) {
+                        readDirect(j.t.fd_wd, &bounce, w, j.t.weightOffset(id)) catch j.failed.store(true, .monotonic);
+                    } else preadAll(j.t.fd_w, w, j.t.weightOffset(id)) catch j.failed.store(true, .monotonic);
+                    if (j.direct and j.t.fd_sd >= 0) {
+                        readDirect(j.t.fd_sd, &bounce, s, j.t.scaleOffset(id)) catch j.failed.store(true, .monotonic);
+                    } else preadAll(j.t.fd_s, s, j.t.scaleOffset(id)) catch j.failed.store(true, .monotonic);
+                } else j.failed.store(true, .monotonic);
             } else j.failed.store(true, .monotonic);
             if (j.finished.fetchAdd(1, .acq_rel) + 1 == j.ids.len) {
                 p.mutex.lockUncancelable(p.io);

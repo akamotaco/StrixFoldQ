@@ -59,8 +59,9 @@ pub fn read(io: std.Io) ?MemInfo {
     defer file.close(io);
     var rbuf: [4096]u8 = undefined;
     var r = file.readerStreaming(io, &rbuf);
-    var text: [8192]u8 = undefined;
+    var text: [16384]u8 = undefined;
     const n = r.interface.readSliceShort(&text) catch return null;
+    if (n == text.len) return null; // truncated: CmaFree near EOF could be lost
     return parse(text[0..n]);
 }
 

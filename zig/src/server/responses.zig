@@ -65,6 +65,7 @@ pub const Store = struct {
     pub fn put(s: *Store, io: std.Io, cx: *Cx, response: Value, added: []const Value) !void {
         const e = try s.gpa.create(Entry);
         e.arena = .init(s.gpa);
+        errdefer free(s.gpa, e);
         const a = e.arena.allocator();
         e.response = try json.deepCopy(a, response);
         e.id = e.response.get("id").?.string;
@@ -170,7 +171,7 @@ pub fn post(srv: *Server, conn: *Conn, a: Allocator) void {
             .ok => |v| v,
             .err => return refuse(conn, a, "the request body is not JSON", 400, null),
         };
-        const r = translate_mod.translate(&cx, body, History{ .srv = srv }) catch return refuse(conn, a, cx.message, 400, null);
+        const r = translate_mod.translate(&cx, body, History{ .srv = srv }) catch return refuse(conn, a, cx.message, cx.status(), null);
         break :blk .{ r, body };
     };
     const t = request[0];

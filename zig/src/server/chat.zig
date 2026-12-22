@@ -202,15 +202,22 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
         if (input.max_tokens != null and limit > room) return cx.fail(.context_length, "{s} {d} tokens, but the rendered prompt has {d} tokens and requests {d} reply tokens, which exceeds the context window. Reduce the prompt to at most {d} prompt tokens or request at most {d} reply tokens, including chat template and thinking tokens.", .{ errors.context_limit, window, n, limit, @max(0, window - limit), room });
         limit = @min(limit, room);
     }
-    const system_len: usize = if (input.prompt != null) 0 else prompt_mod.systemPrefixLen(srv, &scx, input.messages, input.tools, rendered.ids, thinking, effort);
+    var probe_cx: Cx = .{ .a = scratch.allocator() };
+    const system_len: usize = if (input.prompt != null) 0 else prompt_mod.systemPrefixLen(srv, &probe_cx, input.messages, input.tools, rendered.ids, thinking, effort);
+    const inImageSpan = struct {
+        fn check(imgs: []const api.Image, cut: u32) bool {
+            for (imgs) |im| if (cut > im.at and cut < im.at + im.tokens) return true;
+            return false;
+        }
+    }.check;
     var shared: std.ArrayList(u32) = .empty;
     if (system_len > 0) for ([_]i64{ @as(i64, @intCast(system_len)) - 2048, @as(i64, @intCast(system_len)) - 512, @intCast(system_len) }) |cut| {
-        if (cut >= 512) try shared.append(a, @intCast(cut));
+        if (cut >= 512 and !inImageSpan(rendered.images, @intCast(cut))) try shared.append(a, @intCast(cut));
     };
     // the client's own shared prefix (`shared_messages`: k): the end of its first k messages, kept as a shared cut
     if (f.get("shared_messages")) |v| if (v.int64()) |k| if (k > 0 and input.prompt == null) {
-        const cut = prompt_mod.messagesPrefixLen(srv, &scx, input.messages, @intCast(k), input.tools, rendered.ids, thinking, effort);
-        if (cut > 0) try shared.append(a, @intCast(cut));
+        const cut = prompt_mod.messagesPrefixLen(srv, &probe_cx, input.messages, @intCast(k), input.tools, rendered.ids, thinking, effort);
+        if (cut > 0 and !inImageSpan(rendered.images, @intCast(cut))) try shared.append(a, @intCast(cut));
     };
     const sampling = try srv.resolveSampling(cx, f, input.temperature, rendered.ids);
     const draft_field = f.get("draft");
@@ -231,17 +238,15 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
     };
     try srv.checkFeatures(cx, f, input.tools.len > 0, thinking, rendered.ids, input.tools, &request);
     if (thinking) {
-        const budget_field = blk: {
-            if (f.get("thinking_budget")) |b| if (b.truthy()) break :blk b;
-            if (f.get("thinking_token_budget")) |b| if (b.truthy()) break :blk b;
-            if (f.get("thinking_budget_tokens")) |b| if (b.truthy()) break :blk b;
-            break :blk null;
-        };
-        const raw_budget: i64 = if (budget_field) |b| b.int64() orelse 0 else srv.config.thinking_budget;
+        const budget_field = f.field("thinking_budget") orelse f.field("thinking_token_budget") orelse f.field("thinking_budget_tokens");
+        const raw_budget: i64 = if (budget_field) |b| switch (b) {
+            .int => |t| b.int64() orelse (if (t.len > 0 and t[0] == '-') @as(i64, 0) else std.math.maxInt(u32)),
+            else => 0,
+        } else srv.config.thinking_budget;
         const explicit_budget: u32 = if (raw_budget > 0) @intCast(@min(raw_budget, std.math.maxInt(u32))) else 0;
-        const auto: bool = if (f.get("thinking_budget_auto")) |av| (if (av == .bool) av.bool else srv.config.thinking_budget_auto) else srv.config.thinking_budget_auto;
+        const auto: bool = if (f.field("thinking_budget_auto")) |av| (if (av == .bool) av.bool else srv.config.thinking_budget_auto) else srv.config.thinking_budget_auto;
         const budget: u32 = if (srv.think_close.len > 0) api.resolveThinkBudget(explicit_budget, request.max_tokens, srv.think_close.len, auto) else 0;
-        const mode: api.ThinkBudgetMode = if (f.get("thinking_budget_mode")) |mv|
+        const mode: api.ThinkBudgetMode = if (f.field("thinking_budget_mode")) |mv|
             (if (mv == .string and std.mem.eql(u8, mv.string, "soft")) .soft else .hard)
         else
             srv.config.thinking_budget_mode;
@@ -660,8 +665,9 @@ const Generation = struct {
             try loop_field.put(a, "period", try json.intValue(a, period));
             try runtime.put(a, "loop", .{ .object = loop_field });
         }
-        if (m.stats.think_soft_cut) {
-            try runtime.put(a, "thinking_budget_cut", .{ .string = if (m.stats.think_hard_cut) "soft+hard" else "soft" });
+        if (m.stats.think_soft_cut or m.stats.think_hard_cut) {
+            const cut_label: []const u8 = if (m.stats.think_soft_cut and m.stats.think_hard_cut) "soft+hard" else if (m.stats.think_soft_cut) "soft" else "hard";
+            try runtime.put(a, "thinking_budget_cut", .{ .string = cut_label });
         }
         const s = m.stats;
         const spec = try json.newObject(a);

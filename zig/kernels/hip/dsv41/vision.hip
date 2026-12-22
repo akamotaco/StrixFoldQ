@@ -388,6 +388,7 @@ static __device__ __forceinline__ float tf_ds_v_dpp_half_sum(float v) {
 
 static __device__ __forceinline__ uint16_t tf_ds_v_bf16_round_finite(float v) {
     uint32_t u = __float_as_uint(v);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t)((u >> 16u) | 0x40u);
     u += 0x7FFFu + ((u >> 16u) & 1u);
     return (uint16_t)(u >> 16u);
 }
@@ -700,7 +701,7 @@ tf_ds_vision_attention_wmma(const uint16_t* __restrict__ qkv, uint16_t* __restri
             float mb = fmaxf(fmaxf(sv0, sv1), fmaxf(sv2, sv3));
             mb = tf_ds_v_dpp_half_max(mb);
             const float mn = fmaxf(m[i], mb);
-            const float al = (j0 == 0) ? 0.0f : tf_ds_v_exp2_hw(m[i] - mn);
+            const float al = (j0 == 0 || m[i] == -__builtin_inff()) ? 0.0f : tf_ds_v_exp2_hw(m[i] - mn);
             m[i] = mn;
 
             const float p0 = v0 ? tf_ds_v_exp2_hw(sv0 - mn) : 0.0f;

@@ -1092,7 +1092,7 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ds_aux_pool_pick(const flo
     }
     for (int j = threadIdx.x; j < k; j += blockDim.x) {
         const int64_t c = idx[(int64_t)r * k + j];
-        const bool ok = bmax[(int64_t)r * bs + c] > ninf;
+        const bool ok = (c >= 0 && c < nb) && (bmax[(int64_t)r * bs + c] > ninf);
         if (mask != nullptr && ok) mask[(int64_t)r * ms + c] = 1;
         if (cblk != nullptr) cblk[(int64_t)r * k + j] = ok ? (int)c : -1;
     }

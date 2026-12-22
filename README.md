@@ -56,7 +56,10 @@ Full copy-paste walkthroughs: [`docs/GETTING-STARTED.md`](docs/GETTING-STARTED.m
 3. **Clone, Build & Prepare FITQ Inputs (`node1`)**:
    ```bash
    git clone https://github.com/akamotaco/StrixFold.git ~/ai/StrixFold && cd ~/ai/StrixFold
-   tools/dsv41-hip/tri/build_kit.sh
+   # Build Triton AOT kit once (if ~/tfp/tri/kit/gfx1151 does not exist yet):
+   (cd tools/dsv41-hip/tri && ~/venvs/triton/bin/python aot_build.py \
+     ../../../zig/src/families/dsv41/fixtures/launches.json ~/tfp/tri/kit/gfx1151 \
+     --extra ../../../zig/src/families/dsv41/fixtures/derived_launches.json --jobs 8)
    tools/dsv41-hip/zig_build.sh native-hip -Dhip-triton-kit=$HOME/tfp/tri/kit/gfx1151 -Doptimize=ReleaseFast
    ```
    Download `model.fitq`, convert to TP2 `rank0`/`rank1` caches (`prepare_fitq_inputs.cpp`), extract Vision (`extract_fitq_vision.py`), optionally build the Unbound v2 sidecar ([`docs/UNCENSORED.md`](docs/UNCENSORED.md)), sync to `node0`, and deploy (`deploy_rank0.sh`).

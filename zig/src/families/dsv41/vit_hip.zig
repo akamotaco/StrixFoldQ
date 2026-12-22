@@ -248,16 +248,18 @@ pub const Tower = struct {
     /// The workspace for the largest picture up front (n patches, l aligner rows), so serving allocates nothing.
     pub fn reserve(tw: *Tower, n: usize, l: usize) !void {
         if (tw.work != null and n <= tw.work_n and l <= tw.work_l) return;
-        const need = Work.plan(0, n, l).bytes;
+        const nn = @max(tw.work_n, n);
+        const nl = @max(tw.work_l, l);
+        const need = Work.plan(0, nn, nl).bytes;
         if (tw.work) |*w| w.free();
         tw.work = null;
         tw.work = try gpu.DeviceBuffer.alloc(tw.d, need);
-        tw.work_n = n;
-        tw.work_l = l;
+        tw.work_n = nn;
+        tw.work_l = nl;
         tw.cos_h = 0;
         tw.cos_w = 0;
-        try tw.cos.ensureTotalCapacity(tw.gpa, n * 32);
-        try tw.sin.ensureTotalCapacity(tw.gpa, n * 32);
+        try tw.cos.ensureTotalCapacity(tw.gpa, nn * 32);
+        try tw.sin.ensureTotalCapacity(tw.gpa, nn * 32);
     }
 
     /// The device bytes the tower holds: its weights and its workspace.
@@ -330,6 +332,7 @@ pub const Tower = struct {
 
 /// y [m, o] bf16 = bf16(x [m, kk] . w [o, kk]^T (+ bias)), bias 0: none (a 128 x 128 output tile a block).
 pub fn linear(k: *const Kernels, s: gpu.Stream, x: u64, w: u64, bias: u64, y: u64, m: usize, o: usize, kk: usize) !void {
+    if (m == 0 or o == 0) return;
     var a: gpu.Args = .{};
     a.add(x);
     a.add(w);
@@ -338,7 +341,7 @@ pub fn linear(k: *const Kernels, s: gpu.Stream, x: u64, w: u64, bias: u64, y: u6
     a.add(@as(i32, @intCast(m)));
     a.add(@as(i32, @intCast(o)));
     a.add(@as(i32, @intCast(kk)));
-    if (k.linear_wmma) |wmma| if (kk > 0 and (kk & 31) == 0) {
+    if (k.linear_wmma) |wmma| if (kk > 0 and (kk & 31) == 0 and (x & 15) == 0 and (w & 15) == 0) {
         const tiles: u32 = @intCast(((m + 127) / 128) * ((o + 127) / 128));
         if (tiles > 0) try gpu.launch.launch(wmma, .{ .grid = .{ .x = tiles }, .block = .{ .x = 256 } }, s, &a);
         return;
@@ -348,7 +351,8 @@ pub fn linear(k: *const Kernels, s: gpu.Stream, x: u64, w: u64, bias: u64, y: u6
 
 /// y [m, o] bf16 += bf16(x [m, kk] . w [o, kk]^T (+ bias)), fused when linear_add_wmma is bound.
 pub fn linearAdd(k: *const Kernels, s: gpu.Stream, x: u64, w: u64, bias: u64, y: u64, tmp: u64, m: usize, o: usize, kk: usize) !void {
-    if (k.linear_add_wmma) |wmma| if (kk > 0 and (kk & 31) == 0) {
+    if (m == 0 or o == 0) return;
+    if (k.linear_add_wmma) |wmma| if (kk > 0 and (kk & 31) == 0 and (x & 15) == 0 and (w & 15) == 0) {
         var a: gpu.Args = .{};
         a.add(x);
         a.add(w);
@@ -367,6 +371,7 @@ pub fn linearAdd(k: *const Kernels, s: gpu.Stream, x: u64, w: u64, bias: u64, y:
 
 /// out [rows, 1024] = RMSNorm(x) * w (eps 1e-6), one wave a row.
 pub fn rmsNorm(k: *const Kernels, s: gpu.Stream, x: u64, w: u64, out: u64, rows: usize) !void {
+    if (rows == 0) return;
     var a: gpu.Args = .{};
     a.add(x);
     a.add(w);
@@ -383,6 +388,7 @@ fn blocksFor(count: usize, per: usize) u32 {
 
 /// q and k of qkv [n, 3072] rotated in place by the picture's tables (cos, sin fp32 [n, 32]).
 pub fn rope(k: *const Kernels, s: gpu.Stream, qkv: u64, cos_t: u64, sin_t: u64, n: usize) !void {
+    if (n == 0) return;
     var a: gpu.Args = .{};
     a.add(qkv);
     a.add(cos_t);
@@ -396,20 +402,22 @@ pub fn rope(k: *const Kernels, s: gpu.Stream, qkv: u64, cos_t: u64, sin_t: u64, 
 
 /// attn [n, 1024] = softmax(q k^T / 8) v per head, bidirectional (a block per 64 rows and head).
 pub fn attention(k: *const Kernels, s: gpu.Stream, qkv: u64, attn: u64, n: usize) !void {
+    if (n == 0) return;
     var a: gpu.Args = .{};
     a.add(qkv);
     a.add(attn);
     a.add(@as(i32, @intCast(n)));
     a.add(@as(i32, dim));
-    if (k.attention_wmma) |wmma| {
+    if (k.attention_wmma) |wmma| if ((qkv & 15) == 0) {
         try gpu.launch.launch(wmma, .{ .grid = .{ .x = blocksFor(n, 128), .y = heads }, .block = .{ .x = 256 } }, s, &a);
         return;
-    }
+    };
     try gpu.launch.launch(k.attention, .{ .grid = .{ .x = blocksFor(n, 64), .y = heads }, .block = .{ .x = 256 } }, s, &a);
 }
 
 /// mid [n, 2816] = silu(gate) * up of gu [n, 5632].
 pub fn siluMul(k: *const Kernels, s: gpu.Stream, gu: u64, mid: u64, n: usize) !void {
+    if (n == 0) return;
     var a: gpu.Args = .{};
     a.add(gu);
     a.add(mid);
@@ -419,6 +427,7 @@ pub fn siluMul(k: *const Kernels, s: gpu.Stream, gu: u64, mid: u64, n: usize) !v
 }
 
 pub fn gelu(k: *const Kernels, s: gpu.Stream, v: u64, count: usize) !void {
+    if (count == 0) return;
     var a: gpu.Args = .{};
     a.add(v);
     a.add(@as(i64, @intCast(count)));
@@ -427,6 +436,7 @@ pub fn gelu(k: *const Kernels, s: gpu.Stream, v: u64, count: usize) !void {
 
 /// unf [cells, 9216] = the 3x3 unfold of h [patches, 1024] over g's grids.
 pub fn unfold(k: *const Kernels, s: gpu.Stream, h: u64, unf: u64, g: picture.Grid) !void {
+    if (g.n_llm_h == 0 or g.n_llm_w == 0) return;
     var a: gpu.Args = .{};
     a.add(h);
     a.add(unf);
@@ -440,6 +450,7 @@ pub fn unfold(k: *const Kernels, s: gpu.Stream, h: u64, unf: u64, g: picture.Gri
 }
 
 pub fn add(k: *const Kernels, s: gpu.Stream, x: u64, y: u64, count: usize) !void {
+    if (count == 0) return;
     var a: gpu.Args = .{};
     a.add(x);
     a.add(y);

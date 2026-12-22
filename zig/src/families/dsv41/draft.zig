@@ -262,6 +262,11 @@ pub const Drafter = struct {
         return @min(@as(usize, max_rows), s_cap * block);
     }
 
+    /// Even row stride for `dr.rows` (each i64 row starts 16-byte aligned even when `stream_cap * block` is odd).
+    fn rowStride(r: usize) usize {
+        return (r + 1) & ~@as(usize, 1);
+    }
+
     /// Same as init, sizing pass buffers to at most `stream_cap` concurrent streams (saves ~195 MiB GTT at streams=4).
     pub fn initMax(e: *const Engine, a: *prompt.Arena, sp: plan.Split, stream_cap: usize) !Drafter {
         const c = e.c;
@@ -284,7 +289,7 @@ pub const Drafter = struct {
         dr.streams = 0;
         dr.steps = 0;
         dr.graphs = null;
-        dr.rows = try a.take(6 * R * 8);
+        dr.rows = try a.take(6 * rowStride(R) * 8);
         dr.bidx = try a.take(R * pick_pad * 8);
         dr.wlo = try a.take(8);
         try prompt.fill(e, dr.wlo, 0, 8);
@@ -400,7 +405,7 @@ pub const Drafter = struct {
     }
 
     fn row(dr: *const Drafter, i: usize) u64 {
-        return dr.rows + i * dr.max_r * 8;
+        return dr.rows + i * rowStride(dr.max_r) * 8;
     }
 
     /// Drafter.absorb into slot `slot`'s view: the target's taps rows of positions start .. start + n - 1 (bf16
@@ -495,6 +500,7 @@ pub const Drafter = struct {
         } else false;
         if (race) try prompt.upload(e, dr.keys, keys.?.ptr, N * @sizeOf(SampleKey));
         // _body's index rows: ids [token, noise ...], positions q0 + j, window positions q0 - 1, ring bases
+        const RS = rowStride(MR);
         var hv: [6 * max_rows]i64 = @splat(0);
         var hb: [max_rows * pick_pad]i64 = @splat(-1);
         const bw: usize = if (R > tri.decode_rows) pick_pad else n; // the pick list's columns
@@ -502,16 +508,16 @@ pub const Drafter = struct {
             if (slots[i] < 0 or slots[i] >= pool.slots) return error.BadSlot;
             for (0..n) |j| {
                 const r = i * n + j;
-                hv[0 * MR + r] = if (j == 0) tokens[i] else dr.noise;
-                hv[1 * MR + r] = q0[i] + @as(i64, @intCast(j));
-                hv[2 * MR + r] = q0[i] - 1;
-                hv[3 * MR + r] = slots[i] * @as(i64, @intCast(pool.ring));
-                hv[4 * MR + r] = 0;
-                hv[5 * MR + r] = -1;
+                hv[0 * RS + r] = if (j == 0) tokens[i] else dr.noise;
+                hv[1 * RS + r] = q0[i] + @as(i64, @intCast(j));
+                hv[2 * RS + r] = q0[i] - 1;
+                hv[3 * RS + r] = slots[i] * @as(i64, @intCast(pool.ring));
+                hv[4 * RS + r] = 0;
+                hv[5 * RS + r] = -1;
                 for (0..n) |k| hb[r * bw + k] = @intCast(i * n + k);
             }
         }
-        try prompt.upload(e, dr.rows, &hv, 6 * MR * 8);
+        try prompt.upload(e, dr.rows, &hv, 6 * RS * 8);
         try prompt.upload(e, dr.bidx, &hb, R * bw * 8);
         // the Markov loop's out [N, steps + 1]: each stream's last token first
         const ts = steps + 1;
