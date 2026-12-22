@@ -390,7 +390,7 @@ pub const LaneHost = struct {
         h.gpa.free(job.marks);
         job.freeKey();
         const s = &job.stream;
-        const stats: Stats = if (job.started) .{ .rounds = s.rounds, .drafted = s.drafted, .accepted = s.accepted, .min_rows = s.min_rows, .loop_period = s.loop_period, .prefill_seconds = if (job.prefilled) |done| @as(f64, @floatFromInt(@as(i64, @intCast(@max(0, done - job.began))))) / 1e9 else null, .telemetry_json = s.telemetry_buf[0..s.telemetry_len] } else .{};
+        const stats: Stats = if (job.started) .{ .rounds = s.rounds, .drafted = s.drafted, .accepted = s.accepted, .min_rows = s.min_rows, .loop_period = s.loop_period, .think_soft_cut = s.think_soft_fired, .think_hard_cut = s.think_hard_fired, .prefill_seconds = if (job.prefilled) |done| @as(f64, @floatFromInt(@as(i64, @intCast(@max(0, done - job.began))))) / 1e9 else null, .telemetry_json = s.telemetry_buf[0..s.telemetry_len] } else .{};
         emit(job, .{ .finished = .{ .reason = reason, .stats = stats, .message = message } });
         if (job.started) {
             s.deinit(h.gpa);
@@ -576,6 +576,10 @@ pub const LaneHost = struct {
             .pause_check = if (!cut and h.info_.fill_slice_ns > 0 and h.info_.fill_cut_in > 0) .{ .ptr = h, .check = shouldPauseCutIn } else null,
             .think_budget = r.think_budget,
             .think_close = r.think_close,
+            .think_soft_at = r.think_soft_at,
+            .think_soft_deadline = r.think_soft_deadline,
+            .think_soft_cue = r.think_soft_cue,
+            .think_soft_breaks = r.think_soft_breaks,
             .think_end = if (r.think_end) |t| t else -1,
             .loop_guard = r.loop_guard,
             .chunks = r.chunks,
@@ -676,7 +680,7 @@ pub const LaneHost = struct {
     fn loneFits(h: *LaneHost, job: *Job) bool {
         const r = job.request;
         const lone = h.lone orelse return false;
-        if ((r.sampling != null and !lone.sampled) or !r.drafts or r.think_budget > 0 or r.loop_guard or r.call != null or r.structure != null) return false;
+        if ((r.sampling != null and !lone.sampled) or !r.drafts or r.think_budget > 0 or r.think_soft_at > 0 or r.loop_guard or r.call != null or r.structure != null) return false;
         h.lock();
         defer h.unlock();
         return h.admitted.items.len == 1 and h.queued.items.len == 0 and h.cancels.items.len == 0 and h.core.activeCount() == 0;

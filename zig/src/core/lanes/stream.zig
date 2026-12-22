@@ -158,6 +158,60 @@ pub const Encode = struct {
 /// Called on the encoder's thread once a request's rows are ready, with none of its own locks held.
 pub const Wake = struct { ctx: *anyopaque, call: *const fn (ctx: *anyopaque) void };
 
+pub const ThinkAction = enum { soft, close };
+pub const ThinkCut = struct { index: usize, action: ThinkAction };
+pub const SoftWindow = struct { at: u32 = 0, deadline: u32 = 0 };
+
+/// Minimum `max_tokens` for automatic thinking-budget reservation when no explicit budget is given.
+/// Keeps tiny test/probe caps (`< 256`, e.g. golden tests at 64) untouched.
+pub const auto_min_max_tokens: u32 = 256;
+/// Maximum answer tokens reserved at the tail of `max_tokens` by the automatic thinking-budget guard.
+pub const auto_max_reserve: u32 = 2048;
+
+/// Resolve the effective thinking budget from an explicit `budget` (0: unset), the reply's `max_tokens`,
+/// `close_len`, and whether `auto` (answer-room reservation & clamping) is enabled.
+pub fn resolveThinkBudget(budget: u32, max_tokens: u32, close_len: usize, auto: bool) u32 {
+    if (!auto) return budget;
+    const close: u32 = @intCast(@min(close_len, std.math.maxInt(u32)));
+    if (max_tokens >= auto_min_max_tokens) {
+        const reserve = @min(max_tokens / 4, auto_max_reserve);
+        const cap = max_tokens -| reserve;
+        if (cap == 0) return budget;
+        return if (budget == 0) cap else @min(budget, cap);
+    }
+    if (budget > 0 and budget >= max_tokens and max_tokens > close +| 1) {
+        return max_tokens - (close + 1);
+    }
+    return budget;
+}
+
+/// Compute the 1-based reply token window `[at, deadline]` where soft-cut looks for a line break to inject its
+/// wrap-up cue inside `<think>`. Returns `{0, 0}` when `budget` is too small for two-stage wrap-up before hard-cut.
+pub fn softWindow(budget: u32, cue_len: usize) SoftWindow {
+    if (budget == 0 or cue_len == 0) return .{};
+    const cue: u32 = @intCast(@min(cue_len, std.math.maxInt(u32)));
+    if (budget <= cue +| 16) return .{};
+    const eighth = budget / 8;
+    const half = budget / 2;
+    const grace = @min(half, @min(@as(u32, 128), @max(eighth, cue +| 24)));
+    const at = budget -| grace;
+    const latest = budget -| (cue +| 8);
+    if (at < 1 or at +| cue >= budget) return .{};
+    const deadline = @max(at, @min(at +| 32, latest));
+    return .{ .at = at, .deadline = deadline };
+}
+
+/// 1-based reply token position where soft-cut starts looking for a clean line break (0: disabled).
+pub fn softAt(budget: u32, cue_len: usize) u32 {
+    return softWindow(budget, cue_len).at;
+}
+
+fn isSoftBreak(breaks: []const u64, tok: u32) bool {
+    const word = tok >> 6;
+    if (word >= breaks.len) return false;
+    return (breaks[word] & (@as(u64, 1) << @intCast(tok & 63))) != 0;
+}
+
 pub const Spec = struct {
     id: []const u8,
     prompt: []const u32,
@@ -171,6 +225,10 @@ pub const Spec = struct {
     pause_check: ?PauseCheck = null,
     think_budget: u32 = 0,
     think_close: []const u32 = &.{},
+    think_soft_at: u32 = 0,
+    think_soft_deadline: u32 = 0,
+    think_soft_cue: []const u32 = &.{},
+    think_soft_breaks: []const u64 = &.{},
     think_end: i64 = -1,
     think_open: ?bool = null, // null: open when a budget is set (the server's rule)
     loop_guard: bool = false,
@@ -195,8 +253,15 @@ pub const Stream = struct {
     pause_check: ?PauseCheck,
     think_budget: u32,
     think_close: []const u32,
+    think_soft_at: u32,
+    think_soft_deadline: u32,
+    think_soft_cue: []const u32,
+    think_soft_breaks: []const u64,
     think_end: i64,
     think_open: bool,
+    think_soft_done: bool = false,
+    think_soft_fired: bool = false,
+    think_hard_fired: bool = false,
     loop_guard: bool,
     loop_period: ?u32 = null,
     chunks: []const u32,
@@ -256,8 +321,12 @@ pub const Stream = struct {
             .pause_check = spec.pause_check,
             .think_budget = spec.think_budget,
             .think_close = spec.think_close,
+            .think_soft_at = spec.think_soft_at,
+            .think_soft_deadline = spec.think_soft_deadline,
+            .think_soft_cue = spec.think_soft_cue,
+            .think_soft_breaks = spec.think_soft_breaks,
             .think_end = spec.think_end,
-            .think_open = spec.think_open orelse (spec.think_budget > 0 or (spec.loop_guard and spec.think_end >= 0)),
+            .think_open = spec.think_open orelse (spec.think_budget > 0 or spec.think_soft_at > 0 or (spec.loop_guard and spec.think_end >= 0)),
             .loop_guard = spec.loop_guard,
             .chunks = spec.chunks,
             .reuse = spec.reuse,
@@ -326,6 +395,10 @@ pub const Stream = struct {
         return s.think_open and s.think_budget > 0 and s.think_close.len > 0;
     }
 
+    fn softActive(s: *const Stream) bool {
+        return s.think_open and !s.think_soft_done and s.think_soft_at > 0 and s.think_soft_cue.len > 0;
+    }
+
     /// The index the thinking budget replaces with `think_close[0]`, or null if the block closed first.
     pub fn thinkCut(s: *const Stream, tokens: anytype) ?usize {
         if (!s.budgetActive()) return null;
@@ -337,22 +410,67 @@ pub const Stream = struct {
         return null;
     }
 
+    /// The first thinking-budget action in `tokens`: soft wrap-up cue or hard close (null if closed first).
+    pub fn thinkAction(s: *const Stream, tokens: anytype) ?ThinkCut {
+        const soft = s.softActive();
+        const hard = s.budgetActive();
+        if (!soft and !hard) return null;
+        const done = s.emitted().len;
+        const deadline = @max(s.think_soft_at, s.think_soft_deadline);
+        for (tokens, 0..) |t, i| {
+            const pos = done + i + 1;
+            if (hard and pos >= s.think_budget) return .{ .index = i, .action = .close };
+            if (soft and pos >= s.think_soft_at) {
+                if (pos >= deadline or s.think_soft_breaks.len == 0) return .{ .index = i, .action = .soft };
+                const prev: ?u32 = if (i > 0) tokens[i - 1] else if (done > 0) s.emitted()[done - 1] else null;
+                if (prev) |p| if (isSoftBreak(s.think_soft_breaks, p)) return .{ .index = i, .action = .soft };
+            }
+            if (@as(i64, t) == s.think_end) return null;
+        }
+        return null;
+    }
+
     /// Python `think_cut([-1]) == 0`: the next position is the budget's cut.
     pub fn cutsNext(s: *const Stream) bool {
         return s.budgetActive() and s.emitted().len + 1 >= s.think_budget;
     }
 
+    /// The next position is the soft-cut wrap-up cue's trigger (matching `thinkAction` on the pipelined path).
+    pub fn softsNext(s: *const Stream) bool {
+        if (!s.softActive()) return false;
+        const done = s.emitted().len;
+        const pos = done + 1;
+        if (pos < s.think_soft_at) return false;
+        const deadline = @max(s.think_soft_at, s.think_soft_deadline);
+        if (pos >= deadline or s.think_soft_breaks.len == 0) return true;
+        return done > 0 and isSoftBreak(s.think_soft_breaks, s.emitted()[done - 1]);
+    }
+
     /// Begin the thinking budget's close: its first token now, the rest forced after it.
     pub fn startClose(s: *Stream, gpa: Allocator) !u32 {
         s.think_open = false;
+        s.think_hard_fired = true;
         s.force.clearRetainingCapacity();
         try s.force.appendSlice(gpa, s.think_close[1..]);
         return s.think_close[0];
     }
 
-    /// Tokens a round may commit before the length limit or the thinking budget's cut.
+    /// Begin the thinking budget's soft wrap-up cue: its first token now, the rest forced after it while keeping `<think>` open.
+    pub fn startSoft(s: *Stream, gpa: Allocator) !u32 {
+        s.think_soft_done = true;
+        s.think_soft_fired = true;
+        s.force.clearRetainingCapacity();
+        try s.force.appendSlice(gpa, s.think_soft_cue[1..]);
+        return s.think_soft_cue[0];
+    }
+
+    /// Tokens a round may commit before the length limit or the thinking budget's next cut.
     pub fn draftRoom(s: *const Stream) i64 {
         var room = s.budgetLeft();
+        if (s.softActive()) {
+            const target = @max(s.think_soft_at, s.think_soft_deadline);
+            room = @min(room, @as(i64, target) - @as(i64, @intCast(s.emitted().len)));
+        }
         if (s.budgetActive()) room = @min(room, @as(i64, s.think_budget) - @as(i64, @intCast(s.emitted().len)));
         return room;
     }
@@ -464,4 +582,101 @@ test "loop guard fires, closes thinking, and latches once" {
     try std.testing.expect(!s.finished and s.force.items.len == 0);
     _ = try s.commit(gpa, &.{8});
     try std.testing.expect(!s.finished and s.loop_period.? == 1);
+}
+
+test "softWindow scales grace window and disables two-stage on tiny budgets" {
+    try std.testing.expectEqual(@as(u32, 0), softAt(0, 16));
+    try std.testing.expectEqual(@as(u32, 0), softAt(100, 0));
+    try std.testing.expectEqual(@as(u32, 0), softAt(32, 16));
+    try std.testing.expectEqual(@as(u32, 32), softAt(64, 16));
+    try std.testing.expectEqual(@as(u32, 88), softAt(128, 16));
+    try std.testing.expectEqual(@as(u32, 216), softAt(256, 16));
+    try std.testing.expectEqual(@as(u32, 448), softAt(512, 16));
+    try std.testing.expectEqual(@as(u32, 896), softAt(1024, 16));
+    try std.testing.expectEqual(@as(u32, 1920), softAt(2048, 16));
+    try std.testing.expectEqual(@as(u32, 3968), softAt(4096, 16));
+    const w1024 = softWindow(1024, 16);
+    try std.testing.expectEqual(@as(u32, 896), w1024.at);
+    try std.testing.expectEqual(@as(u32, 928), w1024.deadline);
+}
+
+test "thinkAction snaps to a line break within [soft_at, soft_deadline]" {
+    const gpa = std.testing.allocator;
+    // Mark token id 10 as a newline break token.
+    const breaks = [_]u64{@as(u64, 1) << 10};
+    var s = try Stream.init(gpa, .{
+        .id = "snap",
+        .prompt = &.{1},
+        .max_new = 40,
+        .think_budget = 20,
+        .think_close = &.{ 90, 91, 92 },
+        .think_soft_at = 4,
+        .think_soft_deadline = 10,
+        .think_soft_cue = &.{ 80, 81 },
+        .think_soft_breaks = &breaks,
+        .think_end = 91,
+    });
+    defer s.deinit(gpa);
+    // Token 10 appears at index 4 (pos 5), so soft cue fires RIGHT AFTER it at index 5 (pos 6).
+    const hit = s.thinkAction(&[_]u32{ 1, 2, 3, 4, 10, 6, 7 }).?;
+    try std.testing.expectEqual(@as(usize, 5), hit.index);
+    try std.testing.expectEqual(ThinkAction.soft, hit.action);
+    // Without any break token, it fires at deadline (pos 10 -> index 9).
+    const fall = s.thinkAction(&[_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12 }).?;
+    try std.testing.expectEqual(@as(usize, 9), fall.index);
+    try std.testing.expectEqual(ThinkAction.soft, fall.action);
+}
+
+test "resolveThinkBudget reserves answer room for 32K/64K and clamps oversized budgets" {
+    // Auto disabled returns explicit budget unchanged (including 0).
+    try std.testing.expectEqual(@as(u32, 0), resolveThinkBudget(0, 65536, 3, false));
+    try std.testing.expectEqual(@as(u32, 8192), resolveThinkBudget(8192, 4096, 3, false));
+    // Tiny max_tokens (< 256) with unset budget stays 0 (golden-test safe).
+    try std.testing.expectEqual(@as(u32, 0), resolveThinkBudget(0, 64, 3, true));
+    try std.testing.expectEqual(@as(u32, 32), resolveThinkBudget(32, 64, 3, true));
+    try std.testing.expectEqual(@as(u32, 60), resolveThinkBudget(100, 64, 3, true));
+    // Unset budget on realistic max_tokens auto-reserves min(max_tokens/4, 2048).
+    try std.testing.expectEqual(@as(u32, 192), resolveThinkBudget(0, 256, 3, true));
+    try std.testing.expectEqual(@as(u32, 384), resolveThinkBudget(0, 512, 3, true));
+    try std.testing.expectEqual(@as(u32, 768), resolveThinkBudget(0, 1024, 3, true));
+    try std.testing.expectEqual(@as(u32, 3072), resolveThinkBudget(0, 4096, 3, true));
+    try std.testing.expectEqual(@as(u32, 30720), resolveThinkBudget(0, 32768, 3, true));
+    try std.testing.expectEqual(@as(u32, 63488), resolveThinkBudget(0, 65536, 3, true));
+    // Explicit budget below cap is respected; above cap is clamped to leave answer room.
+    try std.testing.expectEqual(@as(u32, 16384), resolveThinkBudget(16384, 65536, 3, true));
+    try std.testing.expectEqual(@as(u32, 3072), resolveThinkBudget(8192, 4096, 3, true));
+    try std.testing.expectEqual(@as(u32, 30720), resolveThinkBudget(32768, 32768, 3, true));
+}
+
+test "thinkAction triggers soft cue once, then hard fallback if still open" {
+    const gpa = std.testing.allocator;
+    var s = try Stream.init(gpa, .{
+        .id = "soft",
+        .prompt = &.{1},
+        .max_new = 40,
+        .think_budget = 10,
+        .think_close = &.{ 90, 91, 92 },
+        .think_soft_at = 5,
+        .think_soft_cue = &.{ 80, 81 },
+        .think_end = 91,
+    });
+    defer s.deinit(gpa);
+    try std.testing.expectEqual(@as(i64, 5), s.draftRoom());
+    const a1 = s.thinkAction(&[_]u32{ 10, 11, 12, 13, 14, 15 }).?;
+    try std.testing.expectEqual(@as(usize, 4), a1.index);
+    try std.testing.expectEqual(ThinkAction.soft, a1.action);
+    // Closing before soft_at suppresses both soft and hard cuts.
+    try std.testing.expect(s.thinkAction(&[_]u32{ 10, 91, 12, 13, 14, 15 }) == null);
+    // Start soft cue at position 5: think_open stays true, force gets cue[1..], draftRoom shifts to hard budget.
+    _ = try s.commit(gpa, &.{ 10, 11, 12, 13 });
+    const first = try s.startSoft(gpa);
+    try std.testing.expectEqual(@as(u32, 80), first);
+    _ = try s.commit(gpa, &.{first});
+    try std.testing.expect(s.think_open and s.think_soft_done and s.think_soft_fired and !s.think_hard_fired);
+    try std.testing.expectEqual(@as(?u32, 81), s.popForce());
+    _ = try s.commit(gpa, &.{81});
+    try std.testing.expectEqual(@as(i64, 4), s.draftRoom()); // 10 - 6 = 4
+    const a2 = s.thinkAction(&[_]u32{ 20, 21, 22, 23, 24 }).?;
+    try std.testing.expectEqual(@as(usize, 3), a2.index);
+    try std.testing.expectEqual(ThinkAction.close, a2.action);
 }

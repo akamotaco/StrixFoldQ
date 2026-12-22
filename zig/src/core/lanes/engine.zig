@@ -411,19 +411,23 @@ pub const Engine = struct {
                 }
             }
         }
-        const budget_cut = s.thinkCut(committed.items);
+        const think_cut = s.thinkAction(committed.items);
         const loop_cut = sm.loopCut(s, committed.items);
-        const loop_wins = if (loop_cut) |c| budget_cut == null or c < budget_cut.? else false;
+        const loop_wins = if (loop_cut) |c| think_cut == null or c < think_cut.?.index or (c == think_cut.?.index and think_cut.?.action == .soft) else false;
         var cut: ?usize = null;
         if (loop_wins) {
             cut = loop_cut;
             path = path[0 .. loop_cut.? + 1];
             committed.shrinkRetainingCapacity(loop_cut.? + 1);
-        } else if (budget_cut) |c| {
-            cut = c;
-            path = path[0 .. c + 1];
-            committed.shrinkRetainingCapacity(c);
-            try committed.append(a, try s.startClose(e.gpa));
+        } else if (think_cut) |tc| {
+            cut = tc.index;
+            path = path[0 .. tc.index + 1];
+            committed.shrinkRetainingCapacity(tc.index);
+            const first = switch (tc.action) {
+                .close => try s.startClose(e.gpa),
+                .soft => try s.startSoft(e.gpa),
+            };
+            try committed.append(a, first);
         }
         s.rounds += 1;
         const landed = try s.commit(e.gpa, committed.items);
@@ -599,8 +603,9 @@ pub const Engine = struct {
 
     /// The thinking budget's or a forced fix's token at the next position instead of the draw.
     fn forcedNext(e: *Engine, s: *Stream) !?u32 {
-        if (s.popForce()) |t| return t;
         if (s.cutsNext()) return try s.startClose(e.gpa);
+        if (s.popForce()) |t| return t;
+        if (s.softsNext()) return try s.startSoft(e.gpa);
         return null;
     }
 

@@ -114,6 +114,8 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         .enable_thinking = args.thinking,
         .reasoning_effort = args.reasoning_effort,
         .thinking_budget = args.thinking_budget,
+        .thinking_budget_mode = args.thinking_budget_mode,
+        .thinking_budget_auto = args.thinking_budget_auto,
         .loop_guard = args.loop_guard,
         .keep_warm_s = args.keep_warm,
         .sse_keepalive_ms = std.math.mul(u32, keepalive_s, 1000) catch std.math.maxInt(u32),

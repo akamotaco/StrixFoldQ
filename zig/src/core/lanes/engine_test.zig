@@ -15,6 +15,10 @@ const Case = struct {
     sampling: ?Sampling = null,
     drafts: bool = true,
     think_budget: u32 = 0,
+    think_soft_at: u32 = 0,
+    think_soft_deadline: u32 = 0,
+    think_soft_cue: []const u32 = &.{},
+    think_soft_breaks: []const u64 = &.{},
 };
 
 fn model() !Config {
@@ -59,7 +63,7 @@ fn runWithGeometry(cases: []const Case, bypass: ?u32, served: bool) ![][]u32 {
     defer gpa.free(proposers);
     for (cases, streams, proposers) |c, *s, *p| {
         p.* = try SuffixLookup.init(gpa, .{ .min_match = 4 });
-        s.* = try sm.Stream.init(gpa, .{ .id = "s", .prompt = c.prompt, .max_new = c.max_new, .eos = &.{96}, .sampling = c.sampling, .drafts = c.drafts, .proposer = p.proposer(), .think_budget = c.think_budget, .think_close = &.{ 90, 91, 92 }, .think_end = 91 });
+        s.* = try sm.Stream.init(gpa, .{ .id = "s", .prompt = c.prompt, .max_new = c.max_new, .eos = &.{96}, .sampling = c.sampling, .drafts = c.drafts, .proposer = p.proposer(), .think_budget = c.think_budget, .think_close = &.{ 90, 91, 92 }, .think_soft_at = c.think_soft_at, .think_soft_deadline = c.think_soft_deadline, .think_soft_cue = c.think_soft_cue, .think_soft_breaks = c.think_soft_breaks, .think_end = 91 });
     }
     defer for (streams, proposers) |*s, *p| {
         s.deinit(gpa);
@@ -335,6 +339,83 @@ test "the thinking budget's forced close is the same drafted, plain and shared" 
     try std.testing.expectEqualSlices(u32, plain[0], drafted[0]);
     try std.testing.expectEqualSlices(u32, plain[0], shared[0]);
     try std.testing.expectEqual(@as(u32, 90), drafted[0][8]);
+}
+
+test "soft-cut cue plus hard-cut fallback is identical drafted, plain and shared" {
+    const cue = [_]u32{ 80, 81, 82, 83 };
+    const drafted = try run(&.{.{ .prompt = &p2, .max_new = 40, .think_budget = 18, .think_soft_at = 7, .think_soft_cue = &cue }});
+    defer free(drafted);
+    const plain = try run(&.{.{ .prompt = &p2, .max_new = 40, .drafts = false, .think_budget = 18, .think_soft_at = 7, .think_soft_cue = &cue }});
+    defer free(plain);
+    const shared = try run(&.{ .{ .prompt = &p2, .max_new = 40, .think_budget = 18, .think_soft_at = 7, .think_soft_cue = &cue }, .{ .prompt = &p1, .drafts = false } });
+    defer free(shared);
+    try std.testing.expectEqualSlices(u32, plain[0], drafted[0]);
+    try std.testing.expectEqualSlices(u32, plain[0], shared[0]);
+    // Soft cue starts at 1-based position 7 (index 6..10), hard fallback closes at 1-based position 18 (index 17..20).
+    try std.testing.expectEqualSlices(u32, &cue, drafted[0][6..10]);
+    try std.testing.expectEqualSlices(u32, &.{ 90, 91, 92 }, drafted[0][17..20]);
+
+    // Line-break snapping inside [soft_at, soft_deadline] must also be 0-bit identical across drafted, plain and shared.
+    const break_tok = drafted[0][5]; // token emitted before index 6 -> mark a token emitted at index 7 in plain run without soft
+    _ = break_tok;
+    const base = try run(&.{.{ .prompt = &p2, .max_new = 40, .drafts = false }});
+    defer free(base);
+    const snap_tok = base[0][7]; // 1-based pos 8 -> cue should snap right after it at index 8 (1-based pos 9)
+    var breaks: [2]u64 = .{ 0, 0 };
+    breaks[snap_tok >> 6] |= @as(u64, 1) << @intCast(snap_tok & 63);
+    const snap_d = try run(&.{.{ .prompt = &p2, .max_new = 40, .think_budget = 24, .think_soft_at = 6, .think_soft_deadline = 14, .think_soft_cue = &cue, .think_soft_breaks = &breaks }});
+    defer free(snap_d);
+    const snap_p = try run(&.{.{ .prompt = &p2, .max_new = 40, .drafts = false, .think_budget = 24, .think_soft_at = 6, .think_soft_deadline = 14, .think_soft_cue = &cue, .think_soft_breaks = &breaks }});
+    defer free(snap_p);
+    const snap_s = try run(&.{ .{ .prompt = &p2, .max_new = 40, .think_budget = 24, .think_soft_at = 6, .think_soft_deadline = 14, .think_soft_cue = &cue, .think_soft_breaks = &breaks }, .{ .prompt = &p1, .drafts = false } });
+    defer free(snap_s);
+    try std.testing.expectEqualSlices(u32, snap_p[0], snap_d[0]);
+    try std.testing.expectEqualSlices(u32, snap_p[0], snap_s[0]);
+    // Ensure cue snapped cleanly right after snap_tok (if snap_tok also appeared at index 5/6, it fires right after that occurrence).
+    const cue_at = std.mem.indexOf(u32, snap_d[0], &cue).?;
+    try std.testing.expect(cue_at >= 5 and cue_at <= 8);
+    try std.testing.expectEqual(snap_tok, snap_d[0][cue_at - 1]);
+}
+
+test "soft-cut skips hard fallback when the model closes </think> during the grace window" {
+    const cue = [_]u32{ 80, 81 };
+    const Run = struct {
+        fn go(drafts: bool, think_end: i64, soft_at: u32) !struct { tokens: []u32, soft: bool, hard: bool } {
+            var cfg = try model();
+            defer cfg.deinit(gpa);
+            var target: fake.Fake = .{ .gpa = gpa };
+            defer target.deinit();
+            var clock: fake.FixedClock = .{};
+            var engine = Engine.init(gpa, &cfg, target.backend(), clock.clock());
+            defer engine.deinit();
+            var p = try SuffixLookup.init(gpa, .{ .min_match = 4 });
+            defer p.deinit();
+            var s = try sm.Stream.init(gpa, .{ .id = "s", .prompt = &p2, .max_new = 24, .eos = &.{96}, .drafts = drafts, .proposer = p.proposer(), .think_budget = 18, .think_close = &.{ 90, 91, 92 }, .think_soft_at = soft_at, .think_soft_cue = &cue, .think_end = think_end });
+            defer s.deinit(gpa);
+            try engine.addStream(&s);
+            while (engine.activeCount() > 0) try engine.step();
+            return .{ .tokens = try gpa.dupe(u32, s.emitted()), .soft = s.think_soft_fired, .hard = s.think_hard_fired };
+        }
+    };
+    // After soft cue {80, 81} at index 5..6, fake.Fake organically emits token 41 at index 9 before budget 18.
+    const drafted = try Run.go(true, 41, 6);
+    defer gpa.free(drafted.tokens);
+    const plain = try Run.go(false, 41, 6);
+    defer gpa.free(plain.tokens);
+    try std.testing.expectEqualSlices(u32, plain.tokens, drafted.tokens);
+    try std.testing.expect(drafted.soft and !drafted.hard);
+    try std.testing.expectEqualSlices(u32, &cue, drafted.tokens[5..7]);
+    try std.testing.expectEqual(@as(u32, 41), drafted.tokens[9]);
+    try std.testing.expect(drafted.tokens[17] != 90);
+
+    // If the model closes </think> BEFORE soft_at (token at index 0 is think_end), neither soft nor hard fires.
+    const early_end: i64 = @intCast(drafted.tokens[0]);
+    const early_d = try Run.go(true, early_end, 6);
+    defer gpa.free(early_d.tokens);
+    const early_p = try Run.go(false, early_end, 6);
+    defer gpa.free(early_p.tokens);
+    try std.testing.expectEqualSlices(u32, early_p.tokens, early_d.tokens);
+    try std.testing.expect(!early_d.soft and !early_d.hard);
 }
 
 test "the loop guard matches drafted and plain, reports its period, and answers after close" {

@@ -54,7 +54,7 @@ pub fn stopOptions(cx: *Cx, fields: Value) errors.Refused!Stops {
     return out;
 }
 
-const integer_fields = [_][]const u8{ "max_completion_tokens", "max_tokens", "seed", "thinking_budget", "top_k" };
+const integer_fields = [_][]const u8{ "max_completion_tokens", "max_tokens", "seed", "thinking_budget", "thinking_token_budget", "thinking_budget_tokens", "top_k" };
 
 /// ``parse_numbers``: the body with its numeric fields as numbers, or Python's refusal.
 pub fn parseNumbers(cx: *Cx, fields: Value) errors.Refused!Value {
@@ -278,6 +278,20 @@ pub fn effortLevels(a: Allocator, template: []const u8) Allocator.Error![]const 
         }
     }
     return found.items;
+}
+
+/// ``thinking_budget_mode``: "hard", "soft", or null/absent.
+pub fn thinkingBudgetMode(cx: *Cx, body: Value) errors.Refused!?[]const u8 {
+    const raw = body.field("thinking_budget_mode") orelse return null;
+    if (raw == .string and (std.mem.eql(u8, raw.string, "hard") or std.mem.eql(u8, raw.string, "soft"))) return raw.string;
+    return cx.refuse("thinking_budget_mode must be hard or soft, or null");
+}
+
+/// ``thinking_budget_auto``: boolean, or null/absent.
+pub fn thinkingBudgetAuto(cx: *Cx, body: Value) errors.Refused!?bool {
+    const raw = body.field("thinking_budget_auto") orelse return null;
+    if (raw == .bool) return raw.bool;
+    return cx.refuse("thinking_budget_auto must be a boolean or null");
 }
 
 /// ``probability_options``: n must be 1, and logprobs are refused (no engine reports them yet).

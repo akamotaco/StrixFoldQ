@@ -44,6 +44,8 @@ pub const Config = struct {
     enable_thinking: bool = true,
     reasoning_effort: ?[]const u8 = null,
     thinking_budget: i64 = 0,
+    thinking_budget_mode: api.ThinkBudgetMode = .hard,
+    thinking_budget_auto: bool = true,
     loop_guard: bool = false,
     /// Seconds the idle keepalive runs after the last request ends (0: off).
     keep_warm_s: i64 = 900,
@@ -86,6 +88,8 @@ pub const Server = struct {
     effort_values: []const api.Effort = &.{},
     eos: []const u32 = &.{},
     think_close: []const u32 = &.{},
+    think_soft_cue: []const u32 = &.{},
+    think_soft_breaks: []const u64 = &.{},
     think_close_end: ?u32 = null,
     metrics: metrics.Metrics,
     store: responses.Store,
@@ -100,6 +104,25 @@ pub const Server = struct {
     /// Config.image_memo > 0 and an encoder that prepares from source (Vision.source_prepare); null: the payload path.
     memo: ?*image_memo.Memo = null,
     arena: std.heap.ArenaAllocator,
+
+    pub const default_soft_cue = "\nTime is up. I will stop thinking here and present the final answer now.";
+
+    /// Bitset over `0..vocabSize()` of tokens whose decoded text ends with `'\n'` (for clean soft-cut line-break snapping).
+    fn buildSoftBreaks(a: Allocator, gpa: Allocator, text: model_text.Text) Allocator.Error![]const u64 {
+        const vocab = text.vocabSize();
+        if (vocab == 0) return &.{};
+        const words = try a.alloc(u64, (@as(usize, vocab) + 63) / 64);
+        @memset(words, 0);
+        var scratch: std.heap.ArenaAllocator = .init(gpa);
+        defer scratch.deinit();
+        var id: u32 = 0;
+        while (id < vocab) : (id += 1) {
+            if (id & 4095 == 0) _ = scratch.reset(.retain_capacity);
+            const s = try text.decode(scratch.allocator(), &.{id});
+            if (s.len > 0 and s[s.len - 1] == '\n') words[id >> 6] |= @as(u64, 1) << @intCast(id & 63);
+        }
+        return words;
+    }
 
     /// Reads what the template and tokenizer decide once: late system role, think markers, efforts, the forced close.
     pub fn init(gpa: Allocator, io: std.Io, engine: api.Engine, text: model_text.Text, config: Config, keys: ?*auth.Store) !*Server {
@@ -143,6 +166,8 @@ pub const Server = struct {
             const trail = try text.encode(a, "\n\n", false);
             srv.think_close = try std.mem.concat(a, u32, &.{ lead, &.{end}, trail });
             srv.think_close_end = end;
+            srv.think_soft_cue = try text.encode(a, default_soft_cue, false);
+            srv.think_soft_breaks = try buildSoftBreaks(a, gpa, text);
         }
         if (srv.info.prefill_step > 0) {
             srv.chunks = try chunk_plan.markers(srv, a, srv.info.prefill_step);

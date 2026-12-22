@@ -44,6 +44,14 @@ pub const Structure = lanes.grammar.Structure;
 /// Structured output's compiler and machine, for the server's checks before any header (lanes/grammar).
 pub const grammar = lanes.grammar;
 
+/// How `thinking_budget` ends an open think block: hard close at budget, or soft wrap-up cue before hard fallback.
+pub const ThinkBudgetMode = enum { hard, soft };
+
+/// 1-based reply token window `[at, deadline]` where soft-cut snaps to a line break to inject its wrap-up cue.
+pub const thinkSoftWindow = lanes.stream.softWindow;
+pub const thinkSoftAt = lanes.stream.softAt;
+pub const resolveThinkBudget = lanes.stream.resolveThinkBudget;
+
 /// A reply to decode. The request and every slice in it stay valid until its ``finished`` event.
 pub const Request = struct {
     prompt: []const u32,
@@ -66,6 +74,11 @@ pub const Request = struct {
     /// Most reply tokens inside a think block before the engine writes ``think_close`` (0: no limit).
     think_budget: u32 = 0,
     think_close: []const u32 = &.{},
+    /// Reply token window `[think_soft_at, think_soft_deadline]` where soft-cut snaps to a line break in `think_soft_breaks` and injects `think_soft_cue` inside `<think>` (0: off).
+    think_soft_at: u32 = 0,
+    think_soft_deadline: u32 = 0,
+    think_soft_cue: []const u32 = &.{},
+    think_soft_breaks: []const u64 = &.{},
     think_end: ?u32 = null,
     /// The offered tools as JSON text, for drafters that propose a call's structure; empty: no tools.
     tools_json: []const u8 = "",
@@ -89,6 +102,9 @@ pub const Stats = struct {
     prefill_raised: []const bool = &.{},
     /// The loop period that ended or interrupted the think block, if any.
     loop_period: ?u32 = null,
+    /// Whether the thinking budget's soft wrap-up cue or hard close fired on this reply.
+    think_soft_cut: bool = false,
+    think_hard_cut: bool = false,
     /// Prompt prefill duration measured by the engine host, in seconds.
     prefill_seconds: ?f64 = null,
     /// The drafter's own counters as a JSON object, or empty.

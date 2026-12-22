@@ -76,6 +76,11 @@ serve_load() {
   REPLAY_FLOOR=${REPLAY_FLOOR:-0} HC_SIDE=${HC_SIDE:-0} HC_INLINE=${HC_INLINE:-0} ENGRAM_AIO=${ENGRAM_AIO:-0} TOP_K_MAX=${TOP_K_MAX:-0} SEED_RANDOM=${SEED_RANDOM:-0}
   ENGRAM_ROW_CACHE_MIB=${ENGRAM_ROW_CACHE_MIB:-0} ENGRAM_ROW_CACHE_MIB_R0=${ENGRAM_ROW_CACHE_MIB_R0:-} ENGRAM_ROW_CACHE_MIB_R1=${ENGRAM_ROW_CACHE_MIB_R1:-} ENGRAM_PIN_SCALES=${ENGRAM_PIN_SCALES:-0} ENGRAM_APST_KEEP=${ENGRAM_APST_KEEP:-1}
   L2_PREFETCH=${L2_PREFETCH:-0} LOOP_GUARD=${LOOP_GUARD:-1} DRAFT_TEMPERATURE=${DRAFT_TEMPERATURE:-0}
+  THINKING_BUDGET=${THINKING_BUDGET:-0} THINKING_BUDGET_MODE=${THINKING_BUDGET_MODE:-hard} THINKING_BUDGET_AUTO=${THINKING_BUDGET_AUTO:-1}
+  [[ $THINKING_BUDGET =~ ^[0-9]{1,7}$ ]] || die "THINKING_BUDGET must be a whole number of tokens (0 or empty: unlimited), not $THINKING_BUDGET"
+  THINKING_BUDGET=$((10#$THINKING_BUDGET))
+  case $THINKING_BUDGET_MODE in hard|soft) ;; *) die "THINKING_BUDGET_MODE must be hard or soft, not $THINKING_BUDGET_MODE";; esac
+  case $THINKING_BUDGET_AUTO in 0|1) ;; *) die "THINKING_BUDGET_AUTO must be 0 or 1, not $THINKING_BUDGET_AUTO";; esac
   [[ $DRAFT_TEMPERATURE =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v t="$DRAFT_TEMPERATURE" 'BEGIN { exit !(t <= 100) }' \
     || die "DRAFT_TEMPERATURE must be a number from 0 (off) to 100, not $DRAFT_TEMPERATURE"
   DRAFT_BYPASS_AT=${DRAFT_BYPASS_AT:-0}
@@ -332,6 +337,10 @@ serve_cmd() {
       --context "$CONTEXT" --parallel "$PARALLEL" --max-tokens "$MAX_TOKENS" --temperature "$TEMPERATURE"
       --prompt-cache-gib "$PROMPT_CACHE_GIB" --no-update-check)
     [ "$THINKING" = 1 ] && SERVE_CMD+=(--thinking) || SERVE_CMD+=(--no-thinking)
+    # (0 / hard / auto=1: the flags are left out, matching defaults and builds without them)
+    [ "$THINKING_BUDGET" = 0 ] || SERVE_CMD+=(--thinking-budget "$THINKING_BUDGET")
+    [ "$THINKING_BUDGET_MODE" = hard ] || SERVE_CMD+=(--thinking-budget-mode "$THINKING_BUDGET_MODE")
+    [ "$THINKING_BUDGET_AUTO" = 1 ] || SERVE_CMD+=(--no-thinking-budget-auto)
     [ "$LOOP_GUARD" = 1 ] && SERVE_CMD+=(--loop-guard)
     # (0: the flag is left out, the argv of a build without it)
     awk -v t="$DRAFT_TEMPERATURE" 'BEGIN { exit !(t > 0) }' && SERVE_CMD+=(--draft-temperature "$DRAFT_TEMPERATURE")

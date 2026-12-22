@@ -3,7 +3,7 @@
 #
 # 사용법:
 #   ~/llm.sh                                                                                    (대화형 제어판 — searxng.sh 스타일)
-#   ~/llm.sh start [524k|1m|wide|16k] [--unbound] [--thermal=MODE] [--thinking|--no-thinking] [--no-cut-in] [--body-mib=N] [--image-tokens=64k|96k] [--max-pixels=128m|256m|512m]
+#   ~/llm.sh start [524k|1m|wide|16k] [--unbound] [--thermal=MODE] [--thinking|--no-thinking] [--thinking-budget=N] [--thinking-budget-mode=hard|soft|--soft-cut|--hard-cut] [--thinking-budget-auto|--no-thinking-budget-auto] [--no-cut-in] [--body-mib=N] [--image-tokens=64k|96k] [--max-pixels=128m|256m|512m]
 #   ~/llm.sh start [stock|unbound] [524k|1m|wide|16k]                                           (기존 순서도 호환)
 #   ~/llm.sh stop                                                   (안전 종료)
 #   ~/llm.sh status                                                 (USB4 · 메모리 · GPU · HTTPS · 전력/팬 상태)
@@ -32,6 +32,9 @@ DEFAULT_CUT_IN_SLICE_MS="1000"
 DEFAULT_COLL_PROGRESS_MS="10000"
 DEFAULT_BODY_LIMIT_MIB="128"
 DEFAULT_THINKING="0"
+DEFAULT_THINKING_BUDGET="0"
+DEFAULT_THINKING_BUDGET_MODE="soft"
+DEFAULT_THINKING_BUDGET_AUTO="1"
 # 비전 메모리·동시성 안전 기본값: 반복 턴 이미지 재디코딩 방지(IMAGE_MEMO=4096 ≈ 400 KiB) + 인코더 RAM 예산(1 GiB) + ViT 행 캐시(512 MiB ≈ 50장, 반복/KV미스 시 0.001초 스킵) + 이미지 프리필 슬라이스/새치기(FILL_IMAGES=1) + 요청당 이미지 토큰(96K)/픽셀(256M) 상한
 DEFAULT_IMAGE_MEMO="4096"
 DEFAULT_IMAGE_ROWS_BUDGET_MIB="1024"
@@ -246,8 +249,11 @@ upsert_conf_key() {
 }
 
 apply_cut_in_to_conf() {
-  local conf=$1 tokens=$2 body_mib=${3:-$DEFAULT_BODY_LIMIT_MIB} max_pixels=${4:-$DEFAULT_MAX_IMAGE_PIXELS} max_image_tokens=${5:-$DEFAULT_MAX_IMAGE_TOKENS} thinking=${6:-$DEFAULT_THINKING}
+  local conf=$1 tokens=$2 body_mib=${3:-$DEFAULT_BODY_LIMIT_MIB} max_pixels=${4:-$DEFAULT_MAX_IMAGE_PIXELS} max_image_tokens=${5:-$DEFAULT_MAX_IMAGE_TOKENS} thinking=${6:-$DEFAULT_THINKING} thinking_budget=${7:-$DEFAULT_THINKING_BUDGET} thinking_budget_mode=${8:-$DEFAULT_THINKING_BUDGET_MODE} thinking_budget_auto=${9:-$DEFAULT_THINKING_BUDGET_AUTO}
   upsert_conf_key "$conf" "THINKING" "$thinking"
+  upsert_conf_key "$conf" "THINKING_BUDGET" "$thinking_budget"
+  upsert_conf_key "$conf" "THINKING_BUDGET_MODE" "$thinking_budget_mode"
+  upsert_conf_key "$conf" "THINKING_BUDGET_AUTO" "$thinking_budget_auto"
   upsert_conf_key "$conf" "COLL_PROGRESS_MS" "$DEFAULT_COLL_PROGRESS_MS"
   upsert_conf_key "$conf" "HTTP_BODY_LIMIT_MIB" "$body_mib"
   upsert_conf_key "$conf" "ENGRAM_ROW_CACHE_MIB_R0" "$DEFAULT_ENGRAM_CACHE_R0"
@@ -395,6 +401,9 @@ cmd_status() {
           /^PROMPT_CACHE_GIB=/ {cache=$2}
           /^PARALLEL=/         {par=$2}
           /^THINKING=/         {think=$2}
+          /^THINKING_BUDGET=/  {tbud=$2}
+          /^THINKING_BUDGET_MODE=/ {tmode=$2}
+          /^THINKING_BUDGET_AUTO=/ {tauto=$2}
           /^FILL_SLICE_MS=/        {slice=$2}
           /^FILL_CUT_IN=/          {cutin=$2}
           /^FILL_IMAGES=/          {fimg=$2}
@@ -409,8 +418,13 @@ cmd_status() {
             r1 = (ecr1 != "" ? ecr1 : (ec != "" ? ec : "0"))
             ec_s = (r0 == r1) ? (r0 "MiB") : (r0 "/" r1 "MiB")
             px_m = (imgpx != "" && imgpx != "0") ? int(imgpx / 1048576) : 128
+            th_s = (think!=""?think:"0")
+            tm = (tmode?tmode:"hard")
+            ta = (tauto == "0") ? "/no-auto" : "/auto"
+            if (tbud != "" && tbud != "0") th_s = th_s "(" tbud "t/" tm ta ")"
+            else th_s = th_s "(" tm ta ")"
             printf "  프로필: CONTEXT=%s | POOL=%s | PARALLEL=%s | THINKING=%s | IMG=%sT/%dMP(memo=%s,rc=%sM) | CACHE=%sG | CUT_IN=%s | BODY=%sM | ENGRAM=%s\n",
-              (ctx?ctx:"?"), (pool?pool:"?"), (par?par:"?"), (think!=""?think:"0"), (img?img:"4096"), px_m, (imemo?imemo:"0"), (irc?irc:"0"), (cache?cache:"0.5"), ci, (bmib?bmib:"32"), ec_s
+              (ctx?ctx:"?"), (pool?pool:"?"), (par?par:"?"), th_s, (img?img:"4096"), px_m, (imemo?imemo:"0"), (irc?irc:"0"), (cache?cache:"0.5"), ci, (bmib?bmib:"32"), ec_s
           }' "$active_conf"
       fi
     else
@@ -692,6 +706,10 @@ cmd_start() {
   local cut_in_tokens="$DEFAULT_CUT_IN_TOKENS"
   local body_limit_mib="$DEFAULT_BODY_LIMIT_MIB"
   local thinking_val="$DEFAULT_THINKING"
+  local thinking_budget_opt="$DEFAULT_THINKING_BUDGET"
+  local thinking_budget_val="$DEFAULT_THINKING_BUDGET"
+  local thinking_budget_mode="$DEFAULT_THINKING_BUDGET_MODE"
+  local thinking_budget_auto="$DEFAULT_THINKING_BUDGET_AUTO"
   local max_pixels_opt="256m"
   local max_image_pixels="$DEFAULT_MAX_IMAGE_PIXELS"
   local max_tokens_opt="96k"
@@ -734,13 +752,38 @@ cmd_start() {
       --image-tokens-96k)           max_tokens_opt="96k" ;;
       --thinking|--thinking=on|--thinking=1)         thinking_val="1" ;;
       --no-thinking|--thinking=off|--thinking=0)     thinking_val="0" ;;
+      --thinking-budget=*)                           thinking_budget_opt="${arg#--thinking-budget=}" ;;
+      --thinking-budget-mode=*)                      thinking_budget_mode="${arg#--thinking-budget-mode=}" ;;
+      --soft-cut|--thinking-soft)                    thinking_budget_mode="soft" ;;
+      --hard-cut|--thinking-hard)                    thinking_budget_mode="hard" ;;
+      --thinking-budget-auto|--thinking-budget-auto=1|--thinking-budget-auto=on)   thinking_budget_auto="1" ;;
+      --no-thinking-budget-auto|--thinking-budget-auto=0|--thinking-budget-auto=off) thinking_budget_auto="0" ;;
       "") ;;
       *)
-        err "알 수 없는 옵션/프로필: $arg (사용 가능: [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] [--thinking|--no-thinking] [--cut-in=on|off|토큰수 | --no-cut-in] [--body-mib=32|128] [--image-tokens=64k|96k] [--max-pixels=128m|256m|512m])"
+        err "알 수 없는 옵션/프로필: $arg (사용 가능: [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] [--thinking|--no-thinking] [--thinking-budget=N] [--thinking-budget-mode=hard|soft|--soft-cut|--hard-cut] [--thinking-budget-auto|--no-thinking-budget-auto] [--cut-in=on|off|토큰수 | --no-cut-in] [--body-mib=32|128] [--image-tokens=64k|96k] [--max-pixels=128m|256m|512m])"
         return 2
         ;;
     esac
   done
+
+  case "$thinking_budget_opt" in
+    off|none|unlimited|0|"") thinking_budget_val="0" ;;
+    *)
+      if [[ "$thinking_budget_opt" =~ ^[0-9]{1,7}$ ]]; then
+        thinking_budget_val="$((10#$thinking_budget_opt))"
+      else
+        err "알 수 없는 --thinking-budget 값: '${thinking_budget_opt}' (사용 가능: 0|off 또는 양의 정수 토큰수, 예: 1024)"
+        return 2
+      fi
+      ;;
+  esac
+  case "$thinking_budget_mode" in
+    hard|soft) ;;
+    *)
+      err "알 수 없는 --thinking-budget-mode 값: '${thinking_budget_mode}' (사용 가능: hard | soft)"
+      return 2
+      ;;
+  esac
 
   if ! max_image_pixels=$(parse_max_pixels "$max_pixels_opt"); then
     err "알 수 없는 --max-pixels 값: '${max_pixels_opt}' (사용 가능: 128m | 256m | 512m | 1048576..4294967296)"
@@ -835,6 +878,11 @@ cmd_start() {
     info "짧은 요청 새치기: OFF (새치기 비활성화)"
   fi
   info "기본 Thinking: $([ "$thinking_val" = "1" ] && echo "ON (미지정 요청도 추론 활성)" || echo "OFF (미지정 요청은 바로 응답 · 요청에서 reasoning_effort 지정 시 자동 추론)")"
+  if [ "$thinking_budget_val" -gt 0 ]; then
+    info "Thinking 예산: ${thinking_budget_val} 토큰 · 모드=${thinking_budget_mode} · 자동 안전컷=$([ "$thinking_budget_auto" = "1" ] && echo "ON (max_tokens 여유 자동 확보)" || echo "OFF")"
+  else
+    info "Thinking 예산: 요청별 지정 · 모드=${thinking_budget_mode} · 자동 안전컷=$([ "$thinking_budget_auto" = "1" ] && echo "ON (미지정 시 max_tokens 여유 최대 2048t 확보 후 자동 컷)" || echo "OFF")"
+  fi
   info "HTTP 요청 본문 상한: ${body_limit_mib} MiB (--body-mib=32|128 변경 가능)"
   info "이미지 상한: ${max_image_tokens} 토큰 ($((max_image_tokens / 1024))K) · $((max_image_pixels / 1048576)) Mi 픽셀 | IMAGE_MEMO=${DEFAULT_IMAGE_MEMO} | ViT 행 캐시=${DEFAULT_IMAGE_ROWS_CACHE_MIB} MiB | 인코더 RAM 예산=${DEFAULT_IMAGE_ROWS_BUDGET_MIB} MiB (--image-tokens=64k|96k --max-pixels=128m|256m|512m)"
   wait_node0 || return 1
@@ -855,7 +903,7 @@ cmd_start() {
     return 1
   fi
 
-  apply_cut_in_to_conf "$conf" "$cut_in_tokens" "$body_limit_mib" "$max_image_pixels" "$max_image_tokens" "$thinking_val"
+  apply_cut_in_to_conf "$conf" "$cut_in_tokens" "$body_limit_mib" "$max_image_pixels" "$max_image_tokens" "$thinking_val" "$thinking_budget_val" "$thinking_budget_mode" "$thinking_budget_auto"
 
   # 1. USB4 링크 확인 (RDMA / TCP 자동 감지 및 설정 정합)
   local tr_mode
@@ -1224,7 +1272,7 @@ case "${1:-menu}" in
   poweroff|off|shutdown) shift; exec "$CLUSTER_POWER_SCRIPT" off "$@" ;;
   reboot)  shift; exec "$CLUSTER_POWER_SCRIPT" reboot "$@" ;;
   *)
-    echo "사용법: $0 [start [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] [--thinking|--no-thinking] [--cut-in=on|off|8192|--no-cut-in] [--body-mib=32|128] [--image-tokens=64k|96k] [--max-pixels=128m|256m|512m] | stop | status | test | info | models-json [--https] [--text-only] [--ip=192.x.x.x] | ip | thermal [off|boost-140w|summer-120w|summer-140w|status] | dashboard [start|stop|restart|status] | poweroff | reboot]"
+    echo "사용법: $0 [start [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] [--thinking|--no-thinking] [--thinking-budget=N] [--thinking-budget-mode=hard|soft|--soft-cut|--hard-cut] [--thinking-budget-auto|--no-thinking-budget-auto] [--cut-in=on|off|8192|--no-cut-in] [--body-mib=32|128] [--image-tokens=64k|96k] [--max-pixels=128m|256m|512m] | stop | status | test | info | models-json [--https] [--text-only] [--ip=192.x.x.x] | ip | thermal [off|boost-140w|summer-120w|summer-140w|status] | dashboard [start|stop|restart|status] | poweroff | reboot]"
     exit 2
     ;;
 esac

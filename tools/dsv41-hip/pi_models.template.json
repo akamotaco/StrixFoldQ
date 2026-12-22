@@ -27,7 +27,8 @@
             "supportsReasoningEffort": true,
             "supportsUsageInStreaming": true,
             "maxTokensField": "max_tokens",
-            "thinkingFormat": "deepseek"
+            "thinkingFormat": "deepseek",
+            "thinkingTokenBudgetField": "thinking_budget"
           },
           "thinkingLevelMap": {
             "minimal": null,

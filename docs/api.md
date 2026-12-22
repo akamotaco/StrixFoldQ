@@ -92,7 +92,9 @@ For decisions, `chat_template_kwargs` may be omitted, null, or an object contain
 | `ignore_eos` | Disable model end-of-sequence stopping; the reply limit still applies | Both |
 | `stop` | Stop at a string or any string in a list; omit the matched text from the response | Both |
 | `reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max` | Both |
-| `thinking_budget` | Token-count limit inside reasoning | Both |
+| `thinking_budget`, `thinking_token_budget`, `thinking_budget_tokens` | Token-count limit inside reasoning (`thinking_token_budget` for vLLM and `thinking_budget_tokens` for llama.cpp are accepted as aliases when `thinking_budget` is absent) | Both |
+| `thinking_budget_mode` | `"hard"` (default) or `"soft"` (line-break snapped wrap-up cue before hard-cut fallback); absent or null takes `--thinking-budget-mode` | Native |
+| `thinking_budget_auto` | Boolean (default true, or `--no-thinking-budget-auto`): auto-reserves `min(max_tokens / 4, 2048)` answer tokens when `max_tokens >= 256` so unset or oversized thinking budgets close before `max_tokens` | Native |
 | `priority` | `background` yields to foreground requests | Both |
 | `shared_messages` | Chat completions: an integer k; the end of the request's first k `messages` (system and developer messages count) is kept as a shared prompt-cache cut. Anything but an integer from 1 to one less than the message count is ignored, not refused; a prefix under 512 tokens adds nothing. See [Keeping the prompt cache](#keeping-the-prompt-cache) | Native |
 
@@ -231,11 +233,19 @@ A tool call written before the think block closes is the reply's tool call when 
 on both backends; the reasoning stops where the call starts, and streamed reasoning never carries the call's markup.
 A call only mentioned while thinking, with the block closed after it, stays reasoning.
 
-`thinking_budget` (the request's; absent or 0 takes `--thinking-budget`) replaces the reply's budget-th token,
-while it is still thinking, with a newline, the closing think marker and a blank line, then continues the answer.
-The cut depends on token count, so serial and drafted decoding use the same cut. A model that closes the block
-earlier is left alone. The MLX engine forces the close inside its rounds; CUDA stops the engine at the cut and
-decodes on from the reply, as for a required tool call.
+`thinking_budget` (or aliases `thinking_token_budget` / `thinking_budget_tokens`; absent or 0 takes `--thinking-budget`)
+caps an open think block by token count. With `thinking_budget_auto` on (the default; `--no-thinking-budget-auto` or
+`thinking_budget_auto: false` disables it), any thinking reply with `max_tokens >= 256` automatically reserves
+`min(max_tokens / 4, 2048)` answer tokens at the tail of `max_tokens` (e.g. 32K -> 30,720, 64K -> 63,488) both when no
+budget is set and when an explicit budget would exceed that cap. With `thinking_budget_mode: "hard"` (the default, or
+`--thinking-budget-mode hard`), the budget-th reply token is replaced with a newline, the closing think marker and a
+blank line, then the answer continues. With `thinking_budget_mode: "soft"` (or `--thinking-budget-mode soft`), the
+engine snaps to a line break before the budget (leaving a grace window of up to 128 tokens) and injects a short wrap-up
+cue inside the open think block so the model concludes and closes `</think>` naturally, falling back to the hard close
+at the budget token if it is still thinking.
+Both cuts depend only on token count, so serial, drafted and concurrent decoding produce identical tokens. A model that
+closes the block earlier is left alone. The MLX engine forces the close inside its rounds; CUDA stops the engine at the
+cut and decodes on from the reply, as for a required tool call.
 
 The native `--loop-guard` flag is off by default in the binary; the served pair turns it on (serve.conf's
 `LOOP_GUARD=1`, the default). It watches only an open think block. It closes a repeated exact cycle of at most 64 tokens
@@ -414,7 +424,7 @@ same handler and engine path. A response has that chat completion's prompt and t
   `reasoning.summary` is accepted, but no summary is written.
 - `text.format` takes `json_schema` or `json_object` through the structured-output path, with drafts.
 - `stream`, `store` (default true) and `metadata` (up to 16 string pairs). The chat extensions `draft`,
-  `thinking_budget`, `stop`, `ignore_eos`, `chat_template_kwargs` and `priority` pass through.
+  `thinking_budget`, `thinking_token_budget`, `thinking_budget_tokens`, `thinking_budget_mode`, `thinking_budget_auto`, `stop`, `ignore_eos`, `chat_template_kwargs` and `priority` pass through.
 
 `output` holds a `reasoning` item (its text as `reasoning_text` content, with an empty `summary`), a `message` with
 `output_text`, and `function_call` items (`call_id`, `name` and JSON `arguments`). A reply cut by the token limit has

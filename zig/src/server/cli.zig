@@ -53,6 +53,9 @@ pub const flags = [_]Flag{
     .{ .name = "--no-thinking", .kind = .store_true, .native = true },
     .{ .name = "--reasoning-effort", .choices = &.{ "low", "medium", "high", "xhigh" }, .native = true },
     .{ .name = "--thinking-budget", .native = true },
+    .{ .name = "--thinking-budget-mode", .choices = &.{ "hard", "soft" }, .native = true },
+    .{ .name = "--thinking-budget-auto", .kind = .store_true, .native = true },
+    .{ .name = "--no-thinking-budget-auto", .kind = .store_true, .native = true },
     .{ .name = "--loop-guard", .kind = .store_true, .native = true },
     .{ .name = "--no-drafts", .kind = .store_true, .native = true },
     .{ .name = "--keep-warm", .native = true },
@@ -130,6 +133,8 @@ pub const Args = struct {
     thinking: bool = true,
     reasoning_effort: ?[]const u8 = null,
     thinking_budget: i64 = 0,
+    thinking_budget_mode: api.ThinkBudgetMode = .hard,
+    thinking_budget_auto: bool = true,
     loop_guard: bool = false,
     no_drafts: bool = false,
     keep_warm: i64 = 900, // seconds the idle keepalive runs after the last request ends (0: off)
@@ -244,7 +249,7 @@ fn apply(a: Allocator, out: *Args, name: []const u8, value: ?[]const u8, u: *Usa
         const n = try int(u, a, name, v);
         if (n < 0 or n > std.math.maxInt(u32)) return fail(u, a, "argument --vision-image-memo: expected a picture count from 0 (0: off): '{s}'", .{v});
         out.vision_image_memo = @intCast(n);
-    } else if (is(name, "--max-tokens")) out.max_tokens = try int(u, a, name, v) else if (is(name, "--temperature")) out.temperature = try float(u, a, name, v) else if (is(name, "--top-p")) out.top_p = try float(u, a, name, v) else if (is(name, "--top-k")) out.top_k = try int(u, a, name, v) else if (is(name, "--min-p")) out.min_p = try float(u, a, name, v) else if (is(name, "--draft-temperature")) out.draft_temperature = try draftTemperature(u, a, name, v) else if (is(name, "--thinking")) out.thinking = true else if (is(name, "--no-thinking")) out.thinking = false else if (is(name, "--reasoning-effort")) out.reasoning_effort = v else if (is(name, "--thinking-budget")) out.thinking_budget = try int(u, a, name, v) else if (is(name, "--loop-guard")) out.loop_guard = true else if (is(name, "--no-drafts")) out.no_drafts = true else if (is(name, "--keep-warm")) out.keep_warm = try int(u, a, name, v) else if (is(name, "--compact-at")) {
+    } else if (is(name, "--max-tokens")) out.max_tokens = try int(u, a, name, v) else if (is(name, "--temperature")) out.temperature = try float(u, a, name, v) else if (is(name, "--top-p")) out.top_p = try float(u, a, name, v) else if (is(name, "--top-k")) out.top_k = try int(u, a, name, v) else if (is(name, "--min-p")) out.min_p = try float(u, a, name, v) else if (is(name, "--draft-temperature")) out.draft_temperature = try draftTemperature(u, a, name, v) else if (is(name, "--thinking")) out.thinking = true else if (is(name, "--no-thinking")) out.thinking = false else if (is(name, "--reasoning-effort")) out.reasoning_effort = v else if (is(name, "--thinking-budget")) out.thinking_budget = try int(u, a, name, v) else if (is(name, "--thinking-budget-mode")) out.thinking_budget_mode = if (std.mem.eql(u8, v, "soft")) .soft else .hard else if (is(name, "--thinking-budget-auto")) out.thinking_budget_auto = true else if (is(name, "--no-thinking-budget-auto")) out.thinking_budget_auto = false else if (is(name, "--loop-guard")) out.loop_guard = true else if (is(name, "--no-drafts")) out.no_drafts = true else if (is(name, "--keep-warm")) out.keep_warm = try int(u, a, name, v) else if (is(name, "--compact-at")) {
         if (std.mem.eql(u8, v, "auto")) out.compact_auto = true else {
             const f = try float(u, a, name, v);
             if (!(f > 0 and f <= 1)) return fail(u, a, "argument --compact-at: expected auto or a fraction in (0, 1]: '{s}'", .{v});
@@ -365,6 +370,15 @@ test "parse and capabilities share the table" {
     try std.testing.expectEqual(@as(u32, 65536), (try parse(a, &.{ "m", "--vision-image-memo=65536" }, &u)).vision_image_memo);
     for ([_][]const u8{ "-1", "x", "4294967296" }) |bad| try std.testing.expectError(error.Usage, parse(a, &.{ "m", "--vision-image-memo", bad }, &u));
     try std.testing.expect(std.mem.indexOf(u8, doc, "\"--vision-image-memo\": {}") != null);
+    try std.testing.expectEqual(api.ThinkBudgetMode.hard, on.thinking_budget_mode);
+    try std.testing.expectEqual(api.ThinkBudgetMode.soft, (try parse(a, &.{ "m", "--thinking-budget", "1024", "--thinking-budget-mode", "soft" }, &u)).thinking_budget_mode);
+    try std.testing.expectEqual(api.ThinkBudgetMode.hard, (try parse(a, &.{ "m", "--thinking-budget-mode=hard" }, &u)).thinking_budget_mode);
+    try std.testing.expectError(error.Usage, parse(a, &.{ "m", "--thinking-budget-mode", "gentle" }, &u));
+    try std.testing.expect(std.mem.indexOf(u8, doc, "\"--thinking-budget-mode\": {\"values\": [\"hard\", \"soft\"]}") != null);
+    try std.testing.expect(on.thinking_budget_auto);
+    try std.testing.expect(!(try parse(a, &.{ "m", "--no-thinking-budget-auto" }, &u)).thinking_budget_auto);
+    try std.testing.expect((try parse(a, &.{ "m", "--no-thinking-budget-auto", "--thinking-budget-auto" }, &u)).thinking_budget_auto);
+    try std.testing.expect(std.mem.indexOf(u8, doc, "\"--no-thinking-budget-auto\": {}") != null);
 }
 
 test "--device and --segments: CUDA builds serve them, values checked" {
