@@ -200,7 +200,6 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []
         .token_map = getenv("TF_DS_TOKEN_MAP"),
         // the verbs ring is CUDA's; on HIP TF_RDMA_DEVICES names rdma_proxy's devices, which reads it itself
         .rdma_devices = if (gpu.features.verbs_rdma) nonEmpty(getenv("TF_RDMA_DEVICES")) else null,
-        .rdma_kernels = getenv("TF_DS_RDMA_KERNELS"),
         .graphs = if (getenv("TF_DS_GRAPHS")) |v| !std.mem.eql(u8, v, "0") else false,
         .side = if (getenv("TF_DS_HC_SIDE")) |v| !std.mem.eql(u8, v, "0") else false,
         .prefetch = if (getenv("TF_DS_L2_PREFETCH")) |v| !std.mem.eql(u8, v, "0") else false,
@@ -348,7 +347,6 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.NeedsTopK => "sampling with top_k off (the nucleus over the whole vocabulary) is not ported yet: send top_k from 1 to 56, or temperature 0",
         error.TooManyCandidates => "top_k above 56 is beyond this engine's sampler (top_k + 8 candidates, at most 64): send top_k from 1 to 56",
         error.NoMaster, error.BadMaster => "set TF_TP_MASTER to rank 0's fabric address (rank 1: tf-dsv41-lanes MODEL CACHE 1 2 MASTER PORT KIT; ranks 1-3 of four: ... G 4 ...)",
-        error.NoRdmaKernels => "TF_RDMA_DEVICES at world 4 needs TF_DS_RDMA_KERNELS (rdma_gather.cu's fatbin) in a build without the kernel images",
         error.NoRankCache => "set TF_DS_RANK_CACHE to the lane's per-rank weight files",
         error.NoKit => "set TF_DS_KIT to the kernel kit (cubins/, the RoPE tables, engram.json)",
         error.NoFreeSlot => "this engine serves TF_DS_STREAMS streams at once (default 4): --parallel at most that",

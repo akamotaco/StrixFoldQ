@@ -20,7 +20,6 @@ const engram_cache = @import("engram_cache.zig");
 const dense = @import("dense.zig");
 const fitq_experts = @import("fitq_experts.zig");
 const fitq_linear = @import("fitq_linear.zig");
-const edit_mod = @import("edit.zig");
 const ops_mod = @import("ops.zig");
 const exact = @import("exact.zig");
 const blas = @import("blas.zig");
@@ -123,7 +122,6 @@ pub const Options = struct {
     drafts: bool = true, // load the DSpark drafter
     rdma_devices: ?[]const u8 = null, // the decode gathers over RDMA on these devices (comma separated), else NCCL: TP2's
     // ring (rdma.zig), or at world 4 the 2D split's decode-size exchanges over its rings (ring2d.zig)
-    rdma_kernels: ?[]const u8 = null, // world 4: the rings' kernels' image (rdma_gather.cu's fatbin; null: the embedded one)
     graphs: bool = false, // the rounds' stretches as CUDA graphs (round.Graphs)
     side: bool = false, // the mixes' side work on a stream of its own (round.Round.useSide)
     prefetch: bool = false, // the paced L2 prefetch (round.Round.usePrefetch)
@@ -172,7 +170,6 @@ pub const Model = struct {
     dk: ?dense.Kernels = null, // HIP: dense.hip's kernels, when the kit has them (Engine.dk)
     fk: ?fitq_experts.Kernels = null, // HIP: fitq_moe.hip's kernels, when the kit has them (Engine.fk)
     fql: ?fitq_linear.Kernels = null, // HIP: fitq_linear.hip's kernels, when the kit has them (Engine.fql)
-    edit_id: []const u8 = "", // TF_DS_EDIT's file (edit.zig): its SHA-256's first 16 hex characters, "" when none
     rdma_mod: ?gpu.Module = null, // the RDMA kernels (TP2's ring or world 4's rings)
     ring: ?*prompt.Ring = null,
     set: gpu.aot.Set,
@@ -273,7 +270,6 @@ pub const Model = struct {
         m.dk = null;
         m.fk = null;
         m.fql = null;
-        m.edit_id = ""; // (m.* is undefined: field defaults do not apply)
         m.override_id = "";
         m.override_path = null;
         if (std.c.getenv("TF_DS_REPLAY_FLOOR")) |v| prompt.replay_floor = std.mem.eql(u8, std.mem.span(v), "1"); // every rank alike
@@ -365,15 +361,6 @@ pub const Model = struct {
         m.cache_file = try m.cache_dir.openFile(io, cache_name, .{});
         errdefer m.cache_file.close(io);
         const sp = try fan_mod.split(o.rank, o.world);
-        // TF_DS_EDIT: an edit of blocks' wo_b and shared w2 outputs (edit.zig), loaded with the weights; not on 2D
-        var edits: ?edit_mod.File = null;
-        defer if (edits) |*x| x.close(io);
-        if (std.c.getenv("TF_DS_EDIT")) |v| if (std.mem.span(v).len > 0) {
-            if (sp.pair != null) return error.NotPortedYet;
-            edits = try edit_mod.File.open(gpa, io, std.mem.span(v));
-            try edits.?.check(c.layers, c.hidden);
-            m.edit_id = try a.dupe(u8, edits.?.sha256[0..16]);
-        };
         // TF_DS_WEIGHT_OVERRIDE: sidecar TFDSRK01 file overriding individual tensors or sparse expert slices in-place on GPU
         var ov_file: ?std.Io.File = null;
         defer if (ov_file) |*f| f.close(io);
@@ -391,7 +378,7 @@ pub const Model = struct {
             .{ .file = ov_file.?, .index = &ov_ix.?, .io = io }
         else
             null;
-        m.w = try weights.load(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io, .override = ov_cache } }, c.*, sp, o.drafts, if (edits) |*x| x else null);
+        m.w = try weights.load(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io, .override = ov_cache } }, c.*, sp, o.drafts);
         errdefer m.w.deinit();
         if (o.drafts and m.w.dspark == null) return error.NoDrafter;
         if (gpu.backend == .hip) {
@@ -538,17 +525,6 @@ pub const Model = struct {
             std.log.err("head is FITQ and the kit has no fitq.lin.* kernels", .{});
             return error.MissingKernel;
         }
-        // an edited projection (TF_DS_EDIT) needs dense.hip's edit too (a kit built before it has none)
-        var n_edits: usize = 0;
-        for (m.w.layers) |lay| {
-            const edited = lay.wo_b_edit != null or (if (lay.shared) |sh| sh.edit != null else false);
-            n_edits += @as(usize, @intFromBool(lay.wo_b_edit != null)) + @intFromBool(if (lay.shared) |sh| sh.edit != null else false);
-            if (edited and (m.dk == null or m.dk.?.edit == null)) {
-                std.log.err("layer {d} is edited (TF_DS_EDIT) and the kit has no dense.edit", .{lay.idx});
-                return error.MissingKernel;
-            }
-        }
-        if (m.edit_id.len > 0) std.log.info("dsv41: TF_DS_EDIT {s}: {d} projections edited", .{ m.edit_id, n_edits });
 
         // the RoPE tables (the served build's bits: torch CPU pow and polar) for every position a stream reaches
         const half = c.rope_dim / 2;
@@ -890,7 +866,6 @@ pub const Model = struct {
             .conf = launchId("TF_DS_CONF"),
             .strict = strict,
             .disk = o.disk,
-            .edit = m.edit_id,
             .override = m.override_id,
             .hc_inline = tri_hc.inline_mix,
             .engram_shard = m.engram_shard,
@@ -944,9 +919,8 @@ pub const Model = struct {
         conf: []const u8,
         strict: bool,
         disk: bool, // sf-disk: " disk=1" at the end, only when on (the text is the stock one when off)
-        edit: []const u8 = "", // TF_DS_EDIT's file by its hash: " edit=<16 hex>" at the end, only when set
         override: []const u8 = "", // TF_DS_WEIGHT_OVERRIDE (rank-neutral basename): " override=<id>", only when set
-        hc_inline: bool = false, // TF_DS_HC_INLINE (tri_hc.inline_mix): " hc_inline=1" after edit=, only when on
+        hc_inline: bool = false, // TF_DS_HC_INLINE (tri_hc.inline_mix): " hc_inline=1", only when on
         engram_shard: engram.Shard = .contiguous, // TF_DS_ENGRAM_SHARD: " engram_shard=interleaved" only when interleaved
         image_rows: usize = image_rows_default, // " image_tokens=N" last, only when not the default
     };
@@ -957,10 +931,10 @@ pub const Model = struct {
         const ctx = if (p.context != 0 and p.context != p.pool) try std.fmt.bufPrint(&cb, " context={d}", .{p.context}) else "";
         var ib: [32]u8 = undefined;
         const img = if (p.image_rows != image_rows_default) try std.fmt.bufPrint(&ib, " image_tokens={d}", .{p.image_rows}) else "";
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
-            kv_format,      p.strict, if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
+            kv_format,      p.strict, if (p.disk) " disk=1" else "",
             if (p.override.len > 0) " override=" else "", p.override,
             if (p.hc_inline) " hc_inline=1" else "",
             if (p.engram_shard == .interleaved) " engram_shard=interleaved" else "",
@@ -1767,18 +1741,18 @@ test "the handshake's plan text is the stock one with sf-disk off, and says disk
     p.context = 4096;
     const split = try Model.planText(&buf, p);
     try std.testing.expect(std.mem.indexOf(u8, split, "pool=8192 context=4096 streams=1 ") != null);
-    // an edited launch names its edit file's hash after disk=1, so peers and sf-disk tell it from the unedited pack
+    // a weight override names its rank-neutral id after disk=1, so peers and sf-disk isolate it from stock
     p.context = 0;
     p.disk = true;
-    p.edit = "0123456789abcdef";
-    try std.testing.expectEqualStrings(stock ++ " disk=1 edit=0123456789abcdef", try Model.planText(&buf, p));
+    p.override = "unbound-v2";
+    try std.testing.expectEqualStrings(stock ++ " disk=1 override=unbound-v2", try Model.planText(&buf, p));
     // a cap other than the default comes last, so peers that reserved different image rows refuse each other at start
     p.image_rows = image_rows_default;
-    try std.testing.expectEqualStrings(stock ++ " disk=1 edit=0123456789abcdef", try Model.planText(&buf, p));
+    try std.testing.expectEqualStrings(stock ++ " disk=1 override=unbound-v2", try Model.planText(&buf, p));
     p.image_rows = 32768;
-    try std.testing.expectEqualStrings(stock ++ " disk=1 edit=0123456789abcdef image_tokens=32768", try Model.planText(&buf, p));
+    try std.testing.expectEqualStrings(stock ++ " disk=1 override=unbound-v2 image_tokens=32768", try Model.planText(&buf, p));
     p.disk = false;
-    p.edit = "";
+    p.override = "";
     try std.testing.expectEqualStrings(stock ++ " image_tokens=32768", try Model.planText(&buf, p));
     try std.testing.expect(!@hasField(Options, "disk") or (Options{ .model_dir = "", .cache_dir = "", .kit_dir = "", .rank = 0, .world = 2, .master = .{ 0, 0, 0, 0 }, .port = 0 }).disk == false);
 }

@@ -41,6 +41,8 @@ EXTRA_OPTIONS = {
     "_index_score_rows": {"num_warps": 2},
 }
 ARCH = "gfx1151"
+# Legacy EXL3-only Triton kernels skipped when rebuilding from historical launches.json.
+SKIP_KERNELS = frozenset({"_gemm", "_rmsnorm_rot", "_q_kv_norm", "_sparse_attn_merge_rot", "_sparse_attn_merge_rot2"})
 
 
 def const_value(v):
@@ -168,7 +170,8 @@ def main():
         for fn, cases in json.loads(Path(e).read_text()).items():
             launches.setdefault(fn, []).extend(cases)
     only = set(filter(None, a.only.split(",")))
-    jobs = [(fn, i, c) for fn, cases in sorted(launches.items()) if not only or fn in only
+    jobs = [(fn, i, c) for fn, cases in sorted(launches.items())
+            if fn not in SKIP_KERNELS and (not only or fn in only)
             for i, c in enumerate(cases)]
     Path(a.out).mkdir(parents=True, exist_ok=True)
     results = []

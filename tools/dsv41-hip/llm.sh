@@ -97,24 +97,6 @@ wait_node0() {
   return 0
 }
 
-check_mem_host() {
-  local label=$1 cmd=$2
-  local line avail cma noncma
-  line=$(eval "$cmd")
-  read -r avail cma <<< "$line"
-  noncma=$((avail - cma))
-  if [ "$noncma" -lt 0 ]; then noncma=0; fi
-  local avail_g cma_g noncma_g
-  avail_g=$(awk "BEGIN{printf \"%.2f\", $avail/1048576}")
-  cma_g=$(awk "BEGIN{printf \"%.2f\", $cma/1048576}")
-  noncma_g=$(awk "BEGIN{printf \"%.2f\", $noncma/1048576}")
-  echo "  ${label}: 실가용 ${noncma_g} GiB (MemAvailable ${avail_g} GiB, CmaFree ${cma_g} GiB)"
-  if [ "$cma" -gt 524288 ]; then
-    warn "${label}에서 CmaFree=${cma_g} GiB 감지! (kho=off 미적용 가능성)"
-  fi
-  echo "$noncma"
-}
-
 check_running() {
   local p1 p0
   p1=$(pgrep -x 'tf-dsv41-lanes' 2>/dev/null || true)

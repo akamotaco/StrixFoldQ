@@ -20,16 +20,8 @@ fn cb(name: []const u8, v: bool) aot.Const {
     return aot.ci(name, @intFromBool(v));
 }
 
-/// kernels._pow2: n is a power of two.
-fn isPow2(n: usize) bool {
-    return n > 0 and n & (n - 1) == 0;
-}
-
 /// sparse_attn's compressed keys: none, bf16 rows [N, HD], or a packed FP4 pair (codes u8 [N, HD/2], scales u8 [N, HD/16]).
 pub const Comp = union(enum) { none, bf16: u64, fp4: struct { codes: u64, scales: u64 } };
-
-/// sparse_attn's rot = (cos, sin, rope dim, wo_a's suh concatenated, its rotated rows' buffer, heads a slice).
-pub const Rot = struct { cos: u64, sin: u64, rd: usize, suh: u64, xh: u64, gh: usize };
 
 /// A split call's partials (rows <= decode_rows; Python allocates them): pm, pl fp32 [R * H * 8], po fp32 [R * H * 8 * HD].
 pub const Parts = struct { pm: u64, pl: u64, po: u64 };
@@ -63,7 +55,6 @@ pub const Attn = struct {
     cbase: ?u64 = null,
     /// a pool's ring size (0: none, wsrc's rows)
     ring_rows: usize = 0,
-    rot: ?Rot = null,
     /// unused by prompt chunks (rows > decode_rows): one split writes out directly
     parts: Parts = .{ .pm = 0, .pl = 0, .po = 0 },
     /// a small prompt chunk run as a large one (one split, out directly: the prompt chunks' variant)
@@ -129,18 +120,7 @@ pub fn sparseAttn(t: Tri, a: Attn) !void {
     });
     if (final or a.skip_merge) return;
     const merged = [_]aot.Arg{ p("PM", "*fp32", pp.pm), p("PL", "*fp32", pp.pl), p("PO", "*fp32", pp.po), p("SINK", "*fp32", a.sink), p("OUT", "*bf16", a.out) };
-    if (a.rot) |r| {
-        // switch "merge_reg" (on in the served build): the head's row kept in registers when HD is a power of two
-        const merge: []const u8 = if (isPow2(a.hd)) "_sparse_attn_merge_rot2" else "_sparse_attn_merge_rot";
-        // L2 discard enabled in the served build: the merge drops the split outputs it read from L2
-        const discard = a.hd % 32 == 0 and isPow2(sp * (a.hd / 32));
-        const args = merged ++ [_]aot.Arg{ p("COS", "*fp32", r.cos), p("SIN", "*fp32", r.sin), p("POS", "*i64", a.pos), p("SUH", "*fp16", r.suh), p("XH", "*fp16", r.xh), aot.int("rows", @intCast(a.rows)) };
-        try t.run(merge, .{ u(a.rows), u(a.h), 1 }, &args, &.{
-            ci("H", a.h), ci("HD", a.hd), ci("HB", hb), ci("SPLITS", sp), ci("RD", r.rd), ci("GH", r.gh), cb("DISCARD", discard), t.pdlConst(),
-        });
-    } else {
-        try t.run("_sparse_attn_merge", .{ u(a.rows), u(groups), 1 }, &merged, &.{ ci("H", a.h), ci("HD", a.hd), ci("HB", hb), ci("SPLITS", sp), t.pdlConst() });
-    }
+    try t.run("_sparse_attn_merge", .{ u(a.rows), u(groups), 1 }, &merged, &.{ ci("H", a.h), ci("HD", a.hd), ci("HB", hb), ci("SPLITS", sp), t.pdlConst() });
 }
 
 /// fp4_store: model.store_rows(cache, rows, x, block, e4m3) of a packed cache (codes, scales); x [n, d] bf16, row stride xs.
@@ -202,7 +182,7 @@ test "sparse_attn's split keys and prompt chunks launch as recorded" {
 }
 
 /// sparse_attn's arguments for a recorded merge: the merge's from the case, the split pass's own (not recorded) fixed.
-fn mergeArgs(c: Case, rot: ?Rot) Attn {
+fn mergeArgs(c: Case) Attn {
     return .{
         .q = 0x7e00_0000_0000,
         .out = c.ptr("OUT"),
@@ -218,7 +198,6 @@ fn mergeArgs(c: Case, rot: ?Rot) Attn {
         .scale = 0.044194173,
         .window = 128,
         .ring_rows = 144,
-        .rot = rot,
         .parts = .{ .pm = c.ptr("PM"), .pl = c.ptr("PL"), .po = c.ptr("PO") },
     };
 }
@@ -226,13 +205,7 @@ fn mergeArgs(c: Case, rot: ?Rot) Attn {
 test "sparse_attn's merges launch as recorded" {
     try tri.conform("_sparse_attn_merge", struct {
         fn call(t: Tri, c: Case) !void {
-            try sparseAttn(t, mergeArgs(c, null));
-        }
-    }.call);
-    try tri.conform("_sparse_attn_merge_rot2", struct {
-        fn call(t: Tri, c: Case) !void {
-            const rot: Rot = .{ .cos = c.ptr("COS"), .sin = c.ptr("SIN"), .rd = @intCast(c.constInt("RD")), .suh = c.ptr("SUH"), .xh = c.ptr("XH"), .gh = @intCast(c.constInt("GH")) };
-            try sparseAttn(t, mergeArgs(c, rot));
+            try sparseAttn(t, mergeArgs(c));
         }
     }.call);
 }

@@ -126,7 +126,7 @@ Then do the rest of [GETTING-STARTED, Serve](GETTING-STARTED.md#serve) on node1:
 read (never as a `systemd-run` unit of its own). It takes a few minutes and is up when its probe answers "Paris". Then, in a **new**
 command, run the doctor on both boxes: StrixFold is set up when both say `Engine` ok and node0 says `Server` ok.
 If `up` fails it takes everything down by itself: show your user its output, read
-[BUILD_AND_RUN.md, Debugging](../tools/dsv41-hip/BUILD_AND_RUN.md#7-debugging), and don't start it again and again.
+[GETTING-STARTED.md §6](GETTING-STARTED.md#6-if-something-goes-wrong), and don't start it again and again.
 
 `note` lines need nothing from you unless their `fix` says to do something first, but show them to your user once.
 

@@ -124,8 +124,6 @@ pub fn main(init: std.process.Init) !u8 {
             o.engram_dir = val;
         } else if (std.mem.eql(u8, key, "--token-map")) {
             o.token_map = val;
-        } else if (std.mem.eql(u8, key, "--rdma-kernels")) {
-            o.rdma_kernels = val;
         } else if (std.mem.eql(u8, key, "--vision-bias")) {
             o.vision_bias = val;
         } else if (std.mem.eql(u8, key, "--modalities")) {

@@ -1,19 +1,15 @@
 # w-tri: the dsv41 auxiliary kernels for gfx1151
 
-Owner: w-tri. These are the DeepSeek-V4.1 family's non-EXL3 kernels: mHC, norms and RoPE, the window KV and the FP4 caches, the router, the indexer and top-k, sparse attention, Engram, the DSpark taps and the Markov steps.
+Owner: w-tri. These are the DeepSeek-V4.1 family's Triton & native HIP auxiliary kernels: mHC, norms and RoPE, the window KV and the FP4 caches, the router, the indexer and top-k, sparse attention, Engram, the DSpark taps and the Markov steps.
 
-## The Triton kernels (39 entry kernels + w-exl3's `_gemm`; the 204 recorded launches and 76 derived ones, 202 variants)
+## The Triton kernels (FITQ-only; legacy EXL3 `_gemm` / `_rmsnorm_rot` / `_q_kv_norm` / `_sparse_attn_merge_rot*` skipped)
 
-1. `fetch_upstream.sh` extracts the pinned sources from this repository's history into `$TRI_WORK/upstream` (default `~/tfp/tri`) and checks them against `SHA256SUMS`:
-   - `kernels.py`, `markov.py` and `prefill.py` at 222a9c0b;
-   - the recorded launches at strix-port-base.
-2. `make_port.py UPSTREAM tri_kernels.py` copies every `@triton.jit` body verbatim. It replaces only the NVIDIA-only constructs, each by name and an exact number of times:
-   - PDL `gdc_wait` / `gdc_launch_dependents` become no-ops. The `PDL` constexpr stays a variant key.
-   - PTX `prefetch.global.L2` / `discard.global.L2` become no-ops.
-   - The `float8e4nv` conversions become integer RNE code.
-   One edit is a correctness fix rather than a port: the router score (`_route_row`, `_route_parts`) becomes `_sqrt_softplus`. Upstream's `sqrt(log(1 + exp(lg)))` in fp32 scored 0 below lg = -16.6, so such an expert was picked by its bias alone. `_sqrt_softplus` uses F.softplus's formula with a Cody-Waite exp (`_exp_rr`; `tl.exp` here is `exp2(fl(x log2 e))`, about |x| u32 off) and `libdevice.log1p`, a correctly rounded sqrt, and `exp(lg / 2)` below -16. It is within 4 u32 over [-100, 30] (numerics.json router.noaux_tc), checked by `t_route.py t_score_grid`.
-   `tri_kernels.py` is the generated, committed result.
-2b. `variants.py` writes `zig/src/families/dsv41/fixtures/derived_launches.json`: the launches the engine makes that the recording lacks. The prompt GEMM `_gemm` gets one variant per (K, N, OUT dtype, o_stride) of every linear the prompt path sends through it, read from the bundle's per-rank shapes (`inventory.json`) and the call sites' output types. The decode and verify window kernels (`_sparse_attn_merge_rot2`, `_rowmm_parts`, `_rowmm2r`, `_hc_mix_part`) get every R from 1 to 16 rows for each recorded configuration, by the Zig wrappers' rules. The indexer's launches (`_index_score`, `_score_keys`, `_index_score_cand`, `_topk_sel`, `_topk_finish`, `_gather_tiles`) get every context the engine serves up to the pool limit (1,048,527 positions, `--pool-max`; a ratio-2 layer of a 1M round scans 524,263 keys): the rounds' context buckets (powers of two from 1,024, or the pool's own size) and every prompt chunk's compressed-key count, each int argument by its Triton specialization (1, a multiple of 16, other). Only variants the recording does not already compile are written. `tri.zig`'s conformance tests replay the derived launches through the wrappers as they do the recording, so each one must be exactly what the engine's wrapper asks for. Rerun it when the weights' shapes or those wrappers change.
+1. `tri_kernels.py` holds the ported `@triton.jit` bodies for AMD gfx1151:
+   - PDL `gdc_wait` / `gdc_launch_dependents` are no-ops. The `PDL` constexpr stays a variant key.
+   - PTX `prefetch.global.L2` / `discard.global.L2` are no-ops.
+   - The `float8e4nv` conversions are integer RNE code.
+   - The router score (`_route_row`, `_route_parts`) uses `_sqrt_softplus` with Cody-Waite exp (`_exp_rr`) and `libdevice.log1p`, checked by `t_route.py t_score_grid`.
+2. `variants.py` writes `zig/src/families/dsv41/fixtures/derived_launches.json`: the launches the engine makes that the recording lacks. The decode and verify window kernels (`_rowmm_parts`, `_rowmm2r`, `_hc_mix_part`) get every R from 1 to 16 rows for each recorded configuration, by the Zig wrappers' rules. The indexer's launches (`_index_score`, `_score_keys`, `_index_score_cand`, `_topk_sel`, `_topk_finish`, `_gather_tiles`) get every context the engine serves up to the pool limit (1,048,527 positions, `--pool-max`; a ratio-2 layer of a 1M round scans 524,263 keys): the rounds' context buckets (powers of two from 1,024, or the pool's own size) and every prompt chunk's compressed-key count, each int argument by its Triton specialization (1, a multiple of 16, other). Only variants the recording does not already compile are written. `tri.zig`'s conformance tests replay the derived launches through the wrappers as they do the recording, so each one must be exactly what the engine's wrapper asks for. Rerun it when the weights' shapes or those wrappers change.
 3. `aot_build.py LAUNCHES OUT --extra .../fixtures/derived_launches.json --jobs 8` compiles each recorded and derived launch with Triton (the pinned AMD build: `aot.json`'s `triton` record) into `OUT/hsaco/<sha256>.hsaco`. It writes `OUT/aot.json` in the CUDA kit's KernelJson fields plus `arch`, `warp_size`, `block`, `file`, `options` and `isa_stats`; the toolchain record holds both inputs' hashes. `tf-hip-kit scan --triton OUT` imports it into a kit manifest. Run it under the house limits:
    `systemd-run --user --scope -p CPUQuota=800% -p MemoryHigh=12G -p MemoryMax=16G taskset -c 8-15,24-31 nice -n 10 ~/venvs/triton/bin/python aot_build.py ...`
 
@@ -31,7 +27,6 @@ Toolchain: `triton==3.8.0+git675c5987.rocm10.1.0a20260822` (cp313), the wheel fr
 
 `run_tests.sh [t_*.py ...]`. The test programs:
 - `t_basic`, `t_hc`, `t_route`, `t_index`, `t_attn` and `t_markov` cover every recorded variant, and the derived ones (`common.launches()`).
-- `t_gemm` covers every `_gemm` variant under numerics.json exl3.linear's acceptance (hard and probabilistic bounds, nrmse).
 - `t_cover` (no GPU work) checks that every recorded and derived launch has its own variant in the kit by the strict-mode rule; `aot_build.py` skips a variant that fails to compile.
 - `t_real` runs on checkpoint tensors.
 - `t_native` covers the aux object (`TRI_AUX_HSACO`) and hipBLAS.

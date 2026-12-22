@@ -201,7 +201,6 @@ pub const Round = struct {
     sh_g: u64 = 0,
     sh_u: u64 = 0,
     sh_h: u64 = 0,
-    sh_y: u64 = 0, // an edited shared down's rows before their edit (fp32 [R, D]; zero when no block is edited)
     pm: u64, // fp32 [R, D]
     gm: u64, // fp32 [world, R, D]
     // Engram
@@ -335,7 +334,6 @@ pub const Round = struct {
         rd.sh_g = 0;
         rd.sh_u = 0;
         rd.sh_h = 0;
-        rd.sh_y = 0;
         for (w.layers) |lay| {
             const sh = lay.shared orelse continue;
             rd.sh_g = try a.take(R * sh.w1.n * 4);
@@ -343,11 +341,6 @@ pub const Round = struct {
             rd.sh_h = try a.take(R * sh.w1.n * 2);
             break;
         }
-        // an edited down's rows before their edit (prompt.SharedBufs.y)
-        for (w.layers) |lay| if (lay.shared) |sh| if (sh.edit != null) {
-            rd.sh_y = try a.take(R * d * 4);
-            break;
-        };
         rd.e_in = 0;
         rd.ek = 0;
         rd.ekg = 0;
@@ -775,7 +768,6 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         .wbase = rd.g(.wbase),
         .cbase = cbase,
         .ring_rows = ring_rows,
-        .rot = null,
         .parts = .{ .pm = rd.pm_, .pl = rd.pl_, .po = rd.po_ },
         .skip_merge = fused_woa,
     });
@@ -807,8 +799,6 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     } else if (lay.wo_b.dense != 0) {
         try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, lay.wo_b, rd.u, uw, rd.attnOut(e), c.hidden, R, false);
     } else return error.UnsupportedProjection;
-    // an edited wo_b (edit.zig): this rank's partial rows edited in place, before the gather sums them
-    if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, rd.attnOut(e), c.hidden, rd.attnOut(e), c.hidden, c.hidden, R, false);
     // the prefetch behind wo_b: the ffn mix's weights, the router, the shared expert's weights
     const sh_g = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w1) else [2]u64{ 0, 0 };
     const sh_u = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w3) else [2]u64{ 0, 0 };
@@ -829,7 +819,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
     const fk = e.fk orelse return error.NoFitqKernels;
     const fsc = ch.fitq orelse return error.NoFitqScratch;
     try fitq_experts.decode(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit);
-    if (lay.shared) |sh| try prompt.sharedExpert(e, ch, sh, rd.x, R, .{ .g = rd.sh_g, .u = rd.sh_u, .h = rd.sh_h, .y = rd.sh_y }, rd.moeOut(e), true);
+    if (lay.shared) |sh| try prompt.sharedExpert(e, ch, sh, rd.x, R, .{ .g = rd.sh_g, .u = rd.sh_u, .h = rd.sh_h }, rd.moeOut(e), true);
     // the prefetch behind the experts: the next layer's attention mix and input linears (an Engram layer: the first
     // 4 MiB of its wkv), after the last layer the head
     if (li + 1 < e.w.layers.len) {

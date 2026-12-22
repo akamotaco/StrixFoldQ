@@ -5,10 +5,10 @@
    "always": [
     "tri._embed_init", "tri._hc_partial", "tri._hc_finish", "tri._hc_finish_s", "tri._hc_sinkhorn",
     "tri._hc_mix_part", "tri._hc_mix_pf", "tri._hc_post", "tri._hc_post_only", "tri._collapse", "tri._collapse_norm",
-    "tri._rmsnorm", "tri._rmsnorm_rot", "tri._q_kv_norm", "tri._kv_norm_rope", "tri._rope_heads", "tri._rowmm2",
+    "tri._rmsnorm", "tri._kv_norm_rope", "tri._rope_heads", "tri._rowmm2",
     "tri._rowmm2r", "tri._rowmm_parts", "tri._route", "tri._route_parts", "tri._index_score",
     "tri._index_score_rows", "tri._index_score_cand", "tri._score_keys", "tri._gather_tiles", "tri._topk_sel",
-    "tri._topk_finish", "tri._sparse_attn_part", "tri._sparse_attn_merge", "tri._sparse_attn_merge_rot2",
+    "tri._topk_finish", "tri._sparse_attn_part", "tri._sparse_attn_merge",
     "tri._fp4_store", "tri._fp4qd_p2",
     "aux.sparse_attn", "aux.index_rows", "aux.hc_mix_pf"
    ],
@@ -162,8 +162,7 @@
     {"id": "dense.gemv_bf16", "symbol": "tf_ds_dense_gemv_bf16", "block": [256, 1, 1], "numerics": "dense_bf16_gemv_row_invariant"},
     {"id": "dense.gemm_wmma_128_f32", "symbol": "tf_ds_dense_gemm_wmma_128_f32", "block": [256, 1, 1], "numerics": "dense_wmma_bf16_f32"},
     {"id": "dense.gemm_wmma_64_f32", "symbol": "tf_ds_dense_gemm_wmma_64_f32", "block": [128, 1, 1], "numerics": "dense_wmma_bf16_f32"},
-    {"id": "dense.swiglu", "symbol": "tf_ds_dense_swiglu", "block": [256, 1, 1], "numerics": "swiglu_bf16"},
-    {"id": "dense.edit", "symbol": "tf_ds_dense_edit", "block": [256, 1, 1], "numerics": "rank1_edit_fp32_row_invariant"}
+    {"id": "dense.swiglu", "symbol": "tf_ds_dense_swiglu", "block": [256, 1, 1], "numerics": "swiglu_bf16"}
    ]
   },
   {

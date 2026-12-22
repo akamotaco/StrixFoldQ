@@ -153,8 +153,6 @@ pub const Images = struct {
     list: std.ArrayList([]const u8) = .empty,
 };
 
-pub const image_text_refusal = "image input: message text must not contain the image placeholder token";
-
 pub const image_role_refusal = "image input: images are accepted only in user messages and tool results";
 const text_only_refusal = "this server accepts text parts only; image, audio and video inputs are unsupported";
 

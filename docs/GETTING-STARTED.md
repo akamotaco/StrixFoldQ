@@ -249,7 +249,7 @@ cd ~/tfp/src/TensorFold
 
 ## 5. Build, prepare, deploy, serve
 
-Each part below follows [BUILD_AND_RUN.md](../tools/dsv41-hip/BUILD_AND_RUN.md). Run everything on node1, from
+Each part below follows [DEEPSEEK-1214.md](DEEPSEEK-1214.md). Run everything on node1, from
 `~/tfp/src/TensorFold`, unless it says otherwise.
 
 ### The Triton kit (once)
@@ -343,11 +343,11 @@ Ours, from [Results](../README.md#results):
 - Prompt reading is 1,414 tok/s at 2,952 tokens and 1,543 tok/s at 11,594 tokens.
 
 Prompts longer than about 8,000 tokens need a larger `CONTEXT` in your configuration
-([Settings that matter](../tools/dsv41-hip/BUILD_AND_RUN.md#settings-that-matter)).
+(`tools/dsv41-hip/serve.conf`).
 
 Our numbers were measured inside quiet windows on both boxes, with nothing else running. Other load on either box
-lowers the speed (`QUIET_BIN` in [BUILD_AND_RUN.md §6](../tools/dsv41-hip/BUILD_AND_RUN.md#6-check-and-measure)).
-That section also has the served functional suite (`qual/qual_serve.sh`) and the fault checks. If you measure a pair,
+lowers the speed.
+See also the served functional suite (`qual/qual_serve.sh`) and fault checks. If you measure a pair,
 please add your numbers to [COMMUNITY-RESULTS.md](COMMUNITY-RESULTS.md).
 
 ## 6. If something goes wrong
@@ -356,8 +356,7 @@ please add your numbers to [COMMUNITY-RESULTS.md](COMMUNITY-RESULTS.md).
   [BOSGAME-M5.md, If something goes wrong](BOSGAME-M5.md#if-something-goes-wrong).
 - **The link:** [TUNING.md](TUNING.md). A missing ping usually means crossed cables (step 3).
 - **Serving, the ranks and the link at run time:**
-  [BUILD_AND_RUN.md §7 Debugging](../tools/dsv41-hip/BUILD_AND_RUN.md#7-debugging) and
-  [§8 Known issues](../tools/dsv41-hip/BUILD_AND_RUN.md#8-known-issues).
+  [DEEPSEEK-1214.md](DEEPSEEK-1214.md) and [TUNING.md](TUNING.md).
 - **`inputs_manifest.json is X, the config pins Y`:** `BUNDLE_SHA256` in your configuration isn't your bundle's hash.
   Set it to `$H` (above) on both boxes.
 - **`no verify report`:** run `verify_inputs.sh` on that box (the Inputs and Deploy steps above).

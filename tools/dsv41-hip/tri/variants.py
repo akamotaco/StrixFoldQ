@@ -5,15 +5,8 @@ zig/src/families/dsv41/fixtures/derived_launches.json (launches.json's schema; e
 tri.zig's conformance tests replay through the wrappers like the recording: each derived launch must be exactly
 what the engine's own wrapper asks for (grid, constexprs, scalars, pointer types and alignment).
 
-- _gemm, the prompt path's EXL3 linear past 128 rows (prompt.zig mm / mmRows -> exl3_prefill.matmul ->
-  tri_markov.matmul): one variant per (K, N, OUT dtype, o_stride) of every linear the prompt sends through it, from
-  each rank's shapes in the bundle's inventory.json and each call site's output dtype and row stride (PROMPT_GEMM).
-  M is do_not_specialize, so no prompt length selects another variant; X (the rot_in workspace), W (the unpack
-  workspace), H, SVH and every OUT are 16-byte aligned and every o_stride is a multiple of 16.
 - The decode and verify windows (R = 1 .. tri.decode_rows = 16 rows a round): every kernel whose variant depends on R,
   for each configuration the recording holds, at every R:
-    _sparse_attn_merge_rot2 (tri_attn.sparseAttn): `rows` (1 folds into a constexpr, 16 is 16-divisible, the rest
-      not); POS 16-byte aligned (round inputs padded since 05832c5) as well as the recorded unaligned 1-row launch.
     _rowmm_parts (tri_norm.rowmmGate): RB = R, BN 16 up to 6 rows else 8 (rpTile), `rows` as above.
     _rowmm2r (tri_norm.rowmm2, R = 3 .. 16): RB = min(16, R).
     _hc_mix_part (tri_hc.mixPart): RB = hcRb(R) = [1, 2, 3, 2, 3, 2, 4, 4][R - 1] up to 8 rows, 4 up to 12, else 8.
@@ -23,15 +16,14 @@ what the engine's own wrapper asks for (grid, constexprs, scalars, pointer types
 
 Only launches no recorded variant already compiles are written (aot_build.plan_variant's key).
 
-Usage: python variants.py [--inventory INVENTORY_JSON] [--config CONFIG_JSON] [--out OUT_JSON]
-(defaults: the TP2 bundle inputs-tp2-c178a012, zig/src/families/dsv41/fixtures/derived_launches.json)
+Usage: python variants.py [--config CONFIG_JSON] [--out OUT_JSON]
+(defaults: the TP2 FITQ bundle fitq-1214, zig/src/families/dsv41/fixtures/derived_launches.json)
 """
 
 import argparse
 import copy
 import hashlib
 import json
-import re
 import sys
 from pathlib import Path
 
@@ -40,81 +32,8 @@ FIXTURES = HERE.parent.parent.parent / "zig" / "src" / "families" / "dsv41" / "f
 RECORDED = FIXTURES / "launches.json"
 # beside the recording: tri.zig's conformance tests replay both through the wrappers
 DERIVED = FIXTURES / "derived_launches.json"
-BUNDLE = Path.home() / "models" / "tf-port" / "inputs-tp2-c178a012"
+BUNDLE = Path.home() / "models" / "tf-port" / "fitq-1214"
 DECODE_ROWS = 16
-
-# prompt.zig's prompt-GEMM call sites: inventory role -> (OUT dtype, row stride). "n" = the linear's own N; "groups"
-# = wo_a's u row (its groups on this rank times their N). A compressor's wkv is bf16 at ratio 1 (RMSNorm of the
-# projection) and fp32 with its wgate at ratio 2.
-PROMPT_GEMM = {
-    "attn.wq_a": ("bfloat16", "n"),
-    "attn.wkv": ("bfloat16", "n"),
-    "attn.wq_b": ("bfloat16", "n"),
-    "attn.wo_a.slice.#": ("bfloat16", "groups"),
-    "attn.wo_b": ("float32", "n"),
-    "attn.compressor.wkv@1": ("bfloat16", "n"),
-    "attn.compressor.wkv@2": ("float32", "n"),
-    "attn.compressor.wgate@2": ("float32", "n"),
-    "attn.indexer.wk": ("bfloat16", "n"),
-    "attn.indexer.wq_b": ("bfloat16", "n"),
-    "engram.wkv": ("float32", "n"),
-}
-# linears that never reach the prompt GEMM: the experts and the shared expert (the MoE kernels), the head (one row,
-# mmRows(1)), the DSpark drafter's mtp.* layers (grouped, at most 128 rows)
-NOT_PROMPT_GEMM = re.compile(r"(\.experts\.|shared_experts|^head$|^mtp\.)")
-
-
-def role_of(name):
-    base = name.split("|")[0]
-    role = re.sub(r"^layers\.\d+\.", "", base)
-    return re.sub(r"\.\d+$", ".#", role), (int(base.split(".")[1]) if base.startswith("layers.") else None), base
-
-
-def gemm_cases(inventory, config, template):
-    ratios = config["text_config"]["compress_ratios"] if "text_config" in config else config["compress_ratios"]
-    want = {}
-    for rank, r in enumerate(inventory["ranks"]):
-        groups = {}
-        for name, _dt, shape, _off, _nb in r["entries"]:
-            if not name.endswith("|tr"):
-                continue
-            role, layer, base = role_of(name)
-            if role == "attn.wo_a.slice.#":
-                groups[layer] = groups.get(layer, 0) + shape[1] * 16
-        for name, _dt, shape, _off, _nb in r["entries"]:
-            if not name.endswith("|tr"):
-                continue
-            role, layer, base = role_of(name)
-            if NOT_PROMPT_GEMM.search(base):
-                continue
-            key = role
-            if role.startswith("attn.compressor."):
-                key = f"{role}@{ratios[layer]}"
-            if key not in PROMPT_GEMM:
-                raise SystemExit(f"{base} (rank {rank}): a linear with no prompt-GEMM rule; add it to PROMPT_GEMM or "
-                                 f"NOT_PROMPT_GEMM")
-            k, n = shape[0] * 16, shape[1] * 16
-            out, stride = PROMPT_GEMM[key]
-            os_ = n if stride == "n" else groups[layer]
-            if k % 32 or n % 128 or os_ % 16:
-                raise SystemExit(f"{base}: K {k} N {n} o_stride {os_} outside _gemm's tiling")
-            who = want.setdefault((k, n, out, os_), {})
-            who.setdefault(key, set()).add(layer)
-    cases = []
-    for (k, n, out, os_), who in sorted(want.items()):
-        c = copy.deepcopy(template)
-        c["consts"]["K"], c["consts"]["N"] = k, n
-        m = 2048
-        c["scalars"] = {"M": m, "o_stride": os_}
-        c["tensors"] = {"X": ["float16", [m, k], [k, 1], True], "W": ["float16", [k, n], [n, 1], True],
-                        "H": ["bfloat16", [128, 128], [128, 1], True], "SVH": ["float16", [n], [1], True],
-                        "BIAS": ["float16", [n], [1], True], "OUT": [out, [m, n], [os_, 1], True]}
-        c["grid"] = [(m + 127) // 128 * (n // 128), 1, 1]
-        c["phase"] = "derived:prompt_gemm"
-        c["derived"] = {"rule": "prompt GEMM of " + "; ".join(
-            f"{r} (layers {','.join(str(x) for x in sorted(ls)) if ls != {None} else '-'})" for r, ls in sorted(who.items()))}
-        cases.append(c)
-    return cases
 
 
 def with_rows(template, R, row_dims=(), rs_per_row=None):
@@ -157,14 +76,6 @@ def hc_rb(R):
 
 def window_cases(rec):
     out = {}
-    # _sparse_attn_merge_rot2: rows classes x POS aligned (the recorded 1-row launch keeps its unaligned POS)
-    for t in configs(rec["_sparse_attn_merge_rot2"], {"rows"}):
-        for R in range(1, DECODE_ROWS + 1):
-            c = with_rows(t, R, ("OUT", "POS", "XH"))
-            c["tensors"]["POS"][3] = True
-            c["grid"] = [R, t["consts"]["H"], 1]
-            c["phase"], c["derived"] = f"derived:window R={R}", {"rule": "merge_rot2 at R rows, POS 16-byte aligned"}
-            out.setdefault("_sparse_attn_merge_rot2", []).append(c)
     # _rowmm_parts: RB = R, BN by rpTile
     for t in configs(rec["_rowmm_parts"], {"RB", "BN", "rows"}):
         for R in range(1, DECODE_ROWS + 1):
@@ -420,18 +331,15 @@ def variant_key(fn, case):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--inventory", default=str(BUNDLE / "inventory.json"))
     ap.add_argument("--config", default=str(BUNDLE / "model" / "config.json"))
     ap.add_argument("--out", default=str(DERIVED))
     ap.add_argument("--pool-max", type=int, default=1048527, help="the longest pool served (the RoPE tables' rows)")
     a = ap.parse_args()
     sys.path.insert(0, str(HERE))
     rec = json.loads(RECORDED.read_text())
-    inv_p, cfg_p = Path(a.inventory), Path(a.config)
-    src = {"inventory_sha256": hashlib.sha256(inv_p.read_bytes()).hexdigest(),
-           "config_sha256": hashlib.sha256(cfg_p.read_bytes()).hexdigest()}
-    every = {"_gemm": gemm_cases(json.loads(inv_p.read_text()), json.loads(cfg_p.read_text()), rec["_gemm"][0])}
-    every.update(window_cases(rec))
+    cfg_p = Path(a.config)
+    src = {"config_sha256": hashlib.sha256(cfg_p.read_bytes()).hexdigest()}
+    every = window_cases(rec)
     for fn, cases in offset_cases(rec).items():
         every.setdefault(fn, []).extend(cases)
     for fn, cases in markov_cases(rec).items():
@@ -454,12 +362,9 @@ def main():
         print(f"{fn}: {len(cases)} new variants")
         for c in cases:
             k = c["consts"]
-            if fn == "_gemm":
-                what = f"K={k['K']} N={k['N']} OUT={c['tensors']['OUT'][0]} o_stride={c['scalars']['o_stride']}"
-            else:
-                what = (f"{c['phase']} RB={k.get('RB', '-')} rows={c['scalars'].get('rows', k.get('rows'))} "
-                        + " ".join(f"{x}={k[x]}" for x in ("N", "BN", "PDL", "POSTED", "WORLD") if x in k)
-                        + (f" POS aligned={c['tensors']['POS'][3]}" if "POS" in c["tensors"] else ""))
+            what = (f"{c['phase']} RB={k.get('RB', '-')} rows={c['scalars'].get('rows', k.get('rows'))} "
+                    + " ".join(f"{x}={k[x]}" for x in ("N", "BN", "PDL", "POSTED", "WORLD") if x in k)
+                    + (f" POS aligned={c['tensors']['POS'][3]}" if "POS" in c["tensors"] else ""))
             print(f"  {what}: {c['derived']['rule'][:160]}")
 
 

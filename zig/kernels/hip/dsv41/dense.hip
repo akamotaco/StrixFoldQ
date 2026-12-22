@@ -12,7 +12,7 @@
  *   Native gfx1151 WMMA_F32_16x16x16_BF16 with 8-row L2/MALL tile swizzle, K-staggered start, and register prefetch,
  *   replacing rocBLAS's scalar BSS fallback (4x-7x faster on gfx1151).
  *
- * tf_ds_dense_swiglu & tf_ds_dense_edit: kept exact for prefill shared experts and rank-1 edited weights. */
+ * tf_ds_dense_swiglu: kept exact for prefill shared experts. */
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
 #include <stdint.h>
@@ -350,29 +350,5 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_dense_swiglu(const float
     for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < total; i += int64_t(gridDim.x) * blockDim.x) {
         const int64_t r = i / width, j = i % width;
         h[r * ldh + j] = __float2bfloat16(tf_ds_act_swiglu_clamp(g[r * ld + j], u[r * ld + j], limit));
-    }
-}
-
-// out [rows, n] fp32 (rows ldo apart) = (out +) g * (y - alpha * r * (r . y)) of y [rows, n] fp32 (rows ldy apart),
-// r and g fp32 [n]; a block of 256 threads a row (grid rows). out may be y when not accumulating: each thread writes
-// only the elements it reads.
-extern "C" __global__ void __launch_bounds__(256) tf_ds_dense_edit(const float* r, const float* g, float alpha,
-                                                                   const float* y, int64_t ldy, float* out, int64_t ldo,
-                                                                   int32_t n, int32_t accumulate) {
-    __shared__ float part[8];
-    const float* yr = y + int64_t(blockIdx.x) * ldy;
-    float* orow = out + int64_t(blockIdx.x) * ldo;
-    float acc = 0.0f;
-    for (int j = threadIdx.x; j < n; j += 256) acc = fmaf(r[j], yr[j], acc);
-    acc = tf_ds_wave_sum(acc);
-    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = acc;
-    __syncthreads();
-    float dot = part[0];
-#pragma unroll
-    for (int w = 1; w < 8; ++w) dot += part[w];
-    const float s = alpha * dot;
-    for (int j = threadIdx.x; j < n; j += 256) {
-        const float v = g[j] * fmaf(-s, r[j], yr[j]);
-        orow[j] = accumulate ? orow[j] + v : v;
     }
 }

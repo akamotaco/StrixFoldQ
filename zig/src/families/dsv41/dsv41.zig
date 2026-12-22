@@ -23,7 +23,6 @@ pub const comm = @import("comm.zig");
 pub const tri = @import("tri.zig");
 pub const tri_basic = @import("tri_basic.zig");
 pub const cublas = @import("cublas.zig");
-pub const elf = @import("elf.zig");
 pub const tri_norm = @import("tri_norm.zig");
 pub const tri_index = @import("tri_index.zig");
 pub const tri_attn = @import("tri_attn.zig");
@@ -76,7 +75,6 @@ test {
     refAll(tri_basic);
     refAll(tri_aux);
     refAll(cublas);
-    refAll(elf);
     refAll(tri_norm);
     refAll(tri_index);
     refAll(tri_attn);

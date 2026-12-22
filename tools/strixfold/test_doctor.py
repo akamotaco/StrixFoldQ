@@ -23,7 +23,7 @@ G = 1000 ** 3
 PINS = {"checkpoint_files.json": [{"path": ".gitattributes", "bytes": 9}, {"path": "model-1.safetensors", "bytes": 200 * G}, {"path": "config.json", "bytes": 10}],
         "original_files.json": [{"path": "model-00001-of-00048.safetensors", "bytes": 5}, {"path": "model-00047-of-00048.safetensors", "bytes": 100 * G},
                                 {"path": "model-00048-of-00048.safetensors", "bytes": 100 * G}]}
-MODEL, ENGRAM, BUNDLE = f"{HOME}/models/tf-port/libertai-2.9bpw", f"{HOME}/models/tf-port/ds1017-1bae0e10", f"{HOME}/models/tf-port/inputs-tp2-c178a012"
+MODEL, ENGRAM, BUNDLE = f"{HOME}/models/tf-port/fitq-1214", f"{HOME}/models/tf-port/ds1017-1bae0e10", f"{HOME}/models/tf-port/fitq-1214"
 DEP, CONF = f"{HOME}/tfp/deploy/current", f"{HOME}/tfp/run/conf/my.conf"
 SITE = f"{HOME}/venvs/tfp-inputs/lib/python3.13/site-packages"
 TSITE = f"{HOME}/venvs/triton/lib/python3.13/site-packages"
@@ -40,7 +40,7 @@ UBUNTU = 'PRETTY_NAME="Ubuntu 26.10"\nVERSION_ID="26.10"\nID=ubuntu\n'
 FEDORA = 'PRETTY_NAME="Fedora Linux 44 (Server)"\nVERSION_ID=44\nID=fedora\n'
 KEYS = "        Subject: CN=Debian Secure Boot CA\n"
 MANIFEST = json.dumps({"rank_caches": [{"rank": r, "file": f"rank{r}of2-x.bin", "bytes": 106 * G} for r in (0, 1)]})
-CACHES = [f"{BUNDLE}/rank{r}/rank-cache/rank{r}of2-x.bin" for r in (0, 1)]  # as prepare_inputs.py writes them (AsTheDocsSay)
+CACHES = [f"{BUNDLE}/rank{r}/rank-cache/rank{r}of2-x.bin" for r in (0, 1)]  # rank caches under BUNDLE
 RECEIPT = f"{HOME}/tfp/arch/receipts/20261101T000000Z/run.json"
 MOVED = "0" * 40 + " " + "c" * 40 + " Pat <pat@x> 1700000000 +0000\tclone: from x\n"
 
@@ -60,7 +60,7 @@ class Fake:
             f"{HOME}/tfp/tri/kit/gfx1151/build_log.json": '[{"ok": true}]', RECEIPT: '{"all_passed": true}', "/repo/.git/logs/HEAD": MOVED, "/sys/firmware/efi": "",
             **{f: "x" for f in CACHES},
             f"{BUNDLE}.verify-rank{n - 1}-pats-box.json": json.dumps({"status": "pass", "manifest_sha256": SHA}),
-            CONF: f"MASTER_IP=10.40.0.1   # x\nTP_STRIPE=10.40.1.1\nBUNDLE='$HOME/models/tf-port/inputs-tp2-c178a012'\nBUNDLE_SHA256={SHA}   # mine\nPEAK_GIB=101\nSERVE_PORT=18080\n",
+            CONF: f"MASTER_IP=10.40.0.1   # x\nTP_STRIPE=10.40.1.1\nBUNDLE='$HOME/models/tf-port/fitq-1214'\nBUNDLE_SHA256={SHA}   # mine\nPEAK_GIB=101\nSERVE_PORT=18080\n",
             f"{DEP}/DEPLOY.json": json.dumps({"commit": "c" * 40})}
         self.files.update({f: "x" for f in (*PACKAGES, "/usr/bin/python3.13", *INPUT_VENV, *TRITON_VENV, *BUILT, *DEPLOYED)})
         for name, files in PINS.items():
@@ -259,7 +259,7 @@ class Walk(unittest.TestCase):
             for x in (node1, node0):
                 x.sizes.update({**CHECKPOINT, **SHARDS})
         elif t == "Inputs":
-            self.assertIn(BUILT[0], node1.files, "prepare_inputs.sh before the build")
+            self.assertIn(BUILT[0], node1.files, "prepare_fitq_inputs before the build")
             for x, caches in ((node1, CACHES), (node0, CACHES[:1])):
                 x.files[f"{BUNDLE}/inputs_manifest.json"] = MANIFEST
                 x.files.update({f: "x" for f in caches})
@@ -504,9 +504,9 @@ class Wrong(unittest.TestCase):
         copy = {f"{ENGRAM}/.model-00047-of-00048.safetensors.Ab12Cd": 99 * G}
         self.one("Disk space", "ok", "about 427 GB", lambda b: (nothing(b), b.sizes.update(copy), b.files.update({f: "x" for f in copy}), setattr(b, "space", 450 * G)), n=1)
         unmade = lambda b: (fresh(b), [b.files.pop(p) for p in [p for p in b.files if p.startswith(BUNDLE + "/")]])  # noqa: E731
-        self.one("Inputs", "todo", "Wait until it has ended", lambda b: (unmade(b), b.files.update({f"{BUNDLE}/PREPARING.json": "{}", "/proc/8/cmdline": "/home/pat/venvs/tfp-inputs/bin/python\0/r/prepare_inputs.py\0x\0"})))
-        self.one("Inputs", "todo", "Wait until it has ended", lambda b: (unmade(b), b.files.update({"/proc/8/cmdline": "/bin/bash\0tools/dsv41-hip/prepare_inputs.sh\0x\0"})))  # reading, its folder not there yet
-        self.one("Inputs", "todo", "not made yet", lambda b: (unmade(b), b.files.update({"/proc/8/cmdline": "vim\0tools/dsv41-hip/prepare_inputs.sh\0"})))
+        self.one("Inputs", "todo", "Wait until it has ended", lambda b: (unmade(b), b.files.update({f"{BUNDLE}/PREPARING.json": "{}", "/proc/8/cmdline": "/tmp/prepare_fitq_inputs\0x\0"})))
+        self.one("Inputs", "todo", "Wait until it has ended", lambda b: (unmade(b), b.files.update({"/proc/8/cmdline": "prepare_fitq_inputs\0x\0"})))
+        self.one("Inputs", "todo", "not made yet", lambda b: (unmade(b), b.files.update({"/proc/8/cmdline": "vim\0tools/dsv41-hip/prepare_fitq_inputs.cpp\0"})))
         for cmd in ("/home/pat/venvs/tfp-inputs/bin/python\0/home/pat/venvs/tfp-inputs/bin/hf\0download\0", "rsync\0--server\0"):
             self.one("Checkpoint", "todo", "under way", lambda b: (fresh(b), [b.sizes.pop(p) for p in CHECKPOINT], b.files.update({"/proc/8/cmdline": cmd, f"{MODEL}/.model-1.safetensors.Ab12Cd": "x"})), n=2 if "hf" in cmd else 1)
         self.one("Checkpoint", "wait", "rsync", lambda b: (fresh(b), [b.sizes.pop(p) for p in CHECKPOINT], b.files.update({"/proc/8/cmdline": "rsync\0--daemon\0"})), n=1)  # some other rsync
@@ -540,6 +540,7 @@ class Wrong(unittest.TestCase):
         self.one("Deployed", "wait", "deploy_rank0", lambda b: b.files.pop(f"{DEP}/DEPLOY.json"), n=1)
         self.one("Deployed", "todo", "without the engine", lambda b: b.files.pop(DEPLOYED[0]))
         self.one("Free memory", "bad", "Ask your user", lambda b: b.files.update({"/proc/meminfo": "MemTotal: 130495064 kB\nMemAvailable: 50000000 kB\n"}))
+        self.one("Free memory", "bad", "Ask your user", lambda b: b.files.update({"/proc/meminfo": "MemTotal: 130495064 kB\nMemAvailable: 128536208 kB\nCmaFree: 67108864 kB\n"}))
         self.one("GPU lock", "note", "held", lambda b: b.files.update({"/proc/locks": "1: FLOCK  ADVISORY  WRITE 5 00:1c:1000 0 EOF\n"}))
         for comm in ("tf-dsv41-lanes\n", "tf-dsv41-layer\n"):
             self.one("Engine", "ok", "running", lambda b: b.files.update({"/proc/9/comm": comm}))
@@ -637,32 +638,20 @@ class AsTheDocsSay(unittest.TestCase):
             return f.read()
 
     def test_what_it_pins_is_what_the_guides_and_scripts_pin(self):
-        start, m5, lib, prep, conf = (self.text(p) for p in ("docs/GETTING-STARTED.md", "docs/BOSGAME-M5.md", "tools/dsv41-hip/serve_lib.sh", "tools/dsv41-hip/prepare_inputs.sh", "tools/dsv41-hip/serve.conf"))
+        start, m5, lib, conf = (self.text(p) for p in ("docs/GETTING-STARTED.md", "docs/BOSGAME-M5.md", "tools/dsv41-hip/serve_lib.sh", "tools/dsv41-hip/serve.conf"))
         for word, where in ((doctor.KERNEL, m5), (doctor.KERNEL_KEY, m5), (doctor.ROCM, m5), (str(doctor.GTT), m5), (doctor.ZIG, start), (doctor.TRITON, start), (doctor.LOCK, start),
                             ("debs.ryai.dev", m5), ("MASTER_IP=10.40.0.1", conf), ("TP_STRIPE=10.40.1.1", conf), ("PEAK_GIB=101", conf), ("SERVE_PORT=18080", conf),
-                            ("inputs-tp2-c178a012", conf), ("ds1017-1bae0e10", conf), ("libertai-2.9bpw", start), ("~/tfp/run/conf/my.conf", start), ("~/tfp/tri/kit/gfx1151", start)):
+                            ("fitq-1214", conf), ("ds1017-1bae0e10", conf), ("prepare_fitq_inputs.cpp", start), ("~/tfp/tri/kit/gfx1151", start)):
             self.assertIn(word, where, word)
         self.assertEqual(set(re.search(r"pgrep -x -d, '([^']+)'", lib).group(1).split("|")), set(doctor.ENGINES + doctor.OTHERS))
-        for x in ("PREPARING.json", "FAILED.json"):
-            self.assertIn(x, self.text("tools/dsv41-hip/prepare_inputs.py"))
-        self.assertEqual({f"{k}-{v}" for k, v in re.findall(r'"(\w+)": "([\d.]+(?:\+cpu)?)"', re.search(r"want = \{(.*?)\}", prep).group(1))}, set(doctor.VENV))
         self.assertIn('r.get("status") != "pass"', lib)
         self.assertIn("aot.json", self.text("tools/dsv41-hip/tri/aot_build.py"))
         self.assertIn("build_log.json", self.text("tools/dsv41-hip/tri/aot_build.py"))
-        inputs = self.text("tools/dsv41-hip/prepare_inputs.py")
-        self.assertIn('output / f"rank{rank}" / "rank-cache"', inputs)
-        self.assertIn('f"rank{rank}of2-*.bin"', inputs)
         self.assertIn("RANK_CACHE='$BUNDLE/rank$RANK/rank-cache'", conf)
         self.assertIn("tfp/arch/receipts/", self.text("tools/dsv41-hip/run_gpu_tests.sh"))
         self.assertIn('"all_passed"', self.text("tools/dsv41-hip/run_gpu_tests.sh"))
         self.assertIn("sudo apt install git rsync wget curl python3-venv", start)
-        pins = [sum(x["bytes"] for x in json.loads(self.text(f"tools/dsv41-hip/assets/{n}"))["files"] if re.search(k, x["path"])) for n, k in
-                (("checkpoint_files.json", "."), ("original_files.json", "0004[78]-of"))]
-        need = [(sum(pins) + r * doctor.CACHE) * doctor.ROOM / G for r in (2, 1)]
-        said = [int(x) for x in re.search(r"about (\d+) GB on node1 and (\d+) GB on node0", start).groups()]
-        self.assertTrue(need[0] < said[0] < need[0] + 20 and need[1] < said[1] < need[1] + 20, (need, said))
-        for x in ("tf-dsv41-rank-cache", "tf-dsv41-check"):
-            self.assertIn(x, prep)
+        self.assertTrue(os.path.exists(os.path.join(REPO, "tools/dsv41-hip/prepare_fitq_inputs.cpp")))
 
     def test_every_section_it_names_is_there(self):
         with open(doctor.__file__) as f:
@@ -674,7 +663,7 @@ class AsTheDocsSay(unittest.TestCase):
         start = "docs/GETTING-STARTED.md"
         for step in re.findall(r'\{START\}, step (\d+a?)', src):
             self.assertTrue([h for h in heads[start] if h.startswith(step + ".")], step)
-        for title in ("The Triton kit", "Build and GPU tests", "Model files", "Inputs", "Deploy", "Serve"):
+        for title in ("The Triton kit", "Build and tests", "Model files & FITQ Inputs", "Serve & Daily Operations"):
             self.assertTrue([h for h in heads[start] if h.startswith(title)], title)
         for path, kind, n in re.findall(r"(docs/(?:BOSGAME-M5|FRAMEWORK-DESKTOP|FEDORA-PODMAN)\.md), (step|section)s? (\d+)", src):
             self.assertTrue([h for h in heads[path] if h.startswith(n + ".")], (path, n))
@@ -710,7 +699,7 @@ class AsTheDocsSay(unittest.TestCase):
             self.assertFalse([x for x in copies if "-i ~/.ssh/strixfold.pub -o PreferredAuthentications=keyboard-interactive,password " not in x], name)
             self.assertFalse([x for x in re.findall(r"ssh [^\n`]*-i ~/\.ssh/strixfold(?!\.pub)", page) if "IdentitiesOnly=yes" not in x], name)
             self.assertFalse([x for x in re.findall(r"ssh-keygen[^\n]*", page) if "-f ~/.ssh/strixfold" not in x and "ssh-keygen -p -f THAT_KEY" not in x], name)
-            entry = len(re.findall(r"Host node0(?:\n|\\n)", page))
+            entry = len(re.findall(r"Host node0(?:-lan)?(?:\n|\\n)", page))
             self.assertEqual(entry, page.count("IdentityFile ~/.ssh/strixfold"), name)
             self.assertEqual(entry, page.count("IdentitiesOnly yes"), name)
         self.assertNotIn("must have none", self.text("tools/strixfold/doctor.py"))

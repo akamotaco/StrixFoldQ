@@ -503,7 +503,6 @@ pub fn main(init: std.process.Init) !u8 {
     var token_map: ?[]const u8 = null;
     var dump: ?[]const u8 = null;
     var rdma_devices: ?[]const u8 = null; // 2D: the decode-size exchanges over RDMA rings (ring2d.zig) on these devices
-    var rdma_kernels: ?[]const u8 = null; // their kernels' image (rdma_gather.cu's fatbin)
     var anchor = false;
     var keep_going = false;
     var replay_gather = false;
@@ -559,8 +558,6 @@ pub fn main(init: std.process.Init) !u8 {
             dump = val;
         } else if (std.mem.eql(u8, key, "--rdma")) {
             rdma_devices = val;
-        } else if (std.mem.eql(u8, key, "--rdma-kernels")) {
-            rdma_kernels = val;
         } else if (std.mem.eql(u8, key, "--anchor")) {
             anchor = !std.mem.eql(u8, val, "0");
         } else if (std.mem.eql(u8, key, "--keep-going")) {
@@ -649,7 +646,7 @@ pub fn main(init: std.process.Init) !u8 {
     var cache_file = try cache_dir.openFile(io, cache_name, .{});
     defer cache_file.close(io);
     const sp = try dsv41.fan.split(rank, world);
-    var w = try dsv41.weights.load(gpa, &driver, .{ .cache = .{ .file = cache_file, .index = &ix, .io = io } }, cfg, sp, budgets.len > 0, null);
+    var w = try dsv41.weights.load(gpa, &driver, .{ .cache = .{ .file = cache_file, .index = &ix, .io = io } }, cfg, sp, budgets.len > 0);
     defer w.deinit();
     const load_s = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e9;
 

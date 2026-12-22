@@ -740,7 +740,7 @@ pub const Drafter = struct {
         const dk = e.dk orelse return error.NoDenseKernels;
         const fk = e.fk orelse return error.NoFitqKernels;
         try fitq_experts.decodeFp8(dk, fk, e.s, fex, dr.fp8_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm, c.hidden, R, dr.topk, c.swiglu_limit);
-        if (lay.shared) |sh| try prompt.sharedExpert(e, ch, sh, dr.x, R, .{ .g = dr.sh_g, .u = dr.sh_u, .h = dr.sh_h, .y = 0 }, pm, R <= 20);
+        if (lay.shared) |sh| try prompt.sharedExpert(e, ch, sh, dr.x, R, .{ .g = dr.sh_g, .u = dr.sh_u, .h = dr.sh_h }, pm, R <= 20);
     }
 };
 

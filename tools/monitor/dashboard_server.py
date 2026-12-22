@@ -766,7 +766,6 @@ def parse_rank_logs(rank0_lines: list[str], rank1_lines: list[str]) -> dict[str,
     return {
         "collectives": coll,
         "prompt_cache": pcache,
-        "recent_done": recent_done[-20:][::-1],
         "recent_done_chrono": recent_done,
         "sfdisk_last": sfdisk_last,
         "log_issues": log_issues[-40:][::-1],
@@ -808,7 +807,6 @@ class ClusterCollector:
         self._last_prefill_at: float | None = None
         self._prev_cpu: dict[str, list[int]] = {}
         self._prev_rdma: dict[str, tuple[float, dict[str, tuple[int, int, int]]]] = {}
-        self._prev_counters: tuple[float, int, int, int, int] | None = None
         self._lost_events: deque[tuple[float, str, int]] = deque(maxlen=60)
 
         self._kernel_logs: dict[str, list[str]] = {"node1": [], "node0": []}
@@ -1128,22 +1126,6 @@ class ClusterCollector:
             live_dec = float(llm_health["live"].get("decode_tokens_per_second", 0.0) or 0.0)
             live_pre = float(llm_health["live"].get("prefill_tokens_per_second", 0.0) or 0.0)
 
-        recent_mtp_pct: float | None = None
-        if llm_metrics:
-            cur_c = (
-                now,
-                llm_metrics["generation_tokens_total"],
-                llm_metrics["prompt_tokens_total"],
-                llm_metrics["mtp_accepted_total"],
-                llm_metrics["mtp_drafted_total"],
-            )
-            if self._prev_counters and (now - self._prev_counters[0]) > 0.5:
-                da = cur_c[3] - self._prev_counters[3]
-                dd = cur_c[4] - self._prev_counters[4]
-                if dd > 0:
-                    recent_mtp_pct = round(100.0 * da / dd, 1)
-            self._prev_counters = cur_c
-
         if node0_data is not None:
             self.usage.record_requests(
                 logs_info["recent_done_chrono"],
@@ -1260,7 +1242,6 @@ class ClusterCollector:
             "last_prefill_at": round(self._last_prefill_at, 1) if self._last_prefill_at else None,
             "live_connections": live_conns,
             "live_waiting": int(((llm_health or {}).get("live") or {}).get("waiting", 0)),
-            "recent_mtp_pct": recent_mtp_pct,
             "proxy_active": proxy_active,
             "proxy_lan_ok": self._proxy_lan_ok,
             "metrics": llm_metrics,

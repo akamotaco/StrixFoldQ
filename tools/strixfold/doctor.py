@@ -609,7 +609,7 @@ class Doctor:
         return ok, missing, wrong
 
     def bundle(self):
-        return self.expand(self.vars.get("BUNDLE")) or self.h("models/tf-port/inputs-tp2-c178a012")
+        return self.expand(self.vars.get("BUNDLE")) or self.h("models/tf-port/fitq-1214")
 
     def report(self):
         """This box's verify_inputs.sh report: (status, the manifest it is of) or None."""
@@ -627,7 +627,7 @@ class Doctor:
             return
         rep = self.report()
         done = bool(rep) and rep[0] == "pass"
-        model = self.h("models/tf-port/libertai-2.9bpw")
+        model = self.h("models/tf-port/fitq-1214")
         engram = self.expand(self.vars.get("ENGRAM_DIR")) or self.h("models/tf-port/ds1017-1bae0e10")
         sets = []
         c = self.pins("checkpoint_files.json")
@@ -669,7 +669,7 @@ class Doctor:
 
     def partial(self):
         """What a download or a copy under way already holds of the model files."""
-        folders = (self.h("models/tf-port/libertai-2.9bpw"), self.expand(self.vars.get("ENGRAM_DIR")) or self.h("models/tf-port/ds1017-1bae0e10"))
+        folders = (self.h("models/tf-port/fitq-1214"), self.expand(self.vars.get("ENGRAM_DIR")) or self.h("models/tf-port/ds1017-1bae0e10"))
         return sum(self.b.size(f) or 0 for d in folders for pat in (".cache/huggingface/download/*.incomplete", ".cache/huggingface/download/*/*.incomplete", ".*.safetensors.*")
                    for f in self.b.glob(os.path.join(d, pat)))
 
@@ -687,13 +687,13 @@ class Doctor:
             self.say("Inputs", "ok", "Inputs", f"there: BUNDLE_SHA256 is {sha}" if not node0 else "there")
         elif node0:
             self.say("Inputs", "wait", "Inputs", "not here yet", "Copy node0's part here from node1, with the step's rsync.", f"{START}, step 5, Inputs")
-        elif self.at_work("prepare_inputs.sh", "prepare_inputs.py"):
-            self.say("Inputs", "todo", "Inputs", "being made now", "Wait until it has ended (it takes more than an hour). Don't start it again and don't touch its folder.", f"{START}, step 5, Inputs")
+        elif self.at_work("prepare_fitq_inputs"):
+            self.say("Inputs", "todo", "Inputs", "being made now", "Wait until it has ended. Don't start it again and don't touch its folder.", f"{START}, step 5, Inputs")
         elif any(self.b.size(os.path.join(b, x)) is not None for x in ("PREPARING.json", "FAILED.json")):
             self.say("Inputs", "bad", "Inputs", "a preparation that stopped or failed left its folder half made", "Show your user the folder, and FAILED.json if it holds one (the error). Only with their yes, remove that "
                      "folder and prepare again.", f"{START}, step 5, Inputs")
         else:
-            self.say("Inputs", "todo", "Inputs", "not made yet", "prepare_inputs.sh on node1 (about 1 TB read, 212 GB written), then the rsync to node0.", f"{START}, step 5, Inputs")
+            self.say("Inputs", "todo", "Inputs", "not made yet", "Run prepare_fitq_inputs on node1, then rsync rank0 to node0.", f"{START}, step 5, Inputs")
         if not node0:
             self.check_of_inputs(sha)
 
@@ -794,8 +794,11 @@ class Doctor:
         elif held:
             self.say("Serving", "note", "GPU lock", "held by something, with no engine running", "A benchmark or another GPU job: wait for it, or ask your user.")
         else:
-            m = re.search(r"(?m)^MemAvailable:\s+(\d+) kB", self.b.read("/proc/meminfo") or "")
-            avail, peak = int(m.group(1)) // 1048576 if m else 0, self.vars.get("PEAK_GIB", "101")
+            meminfo = self.b.read("/proc/meminfo") or ""
+            m = re.search(r"(?m)^MemAvailable:\s+(\d+) kB", meminfo)
+            cma = re.search(r"(?m)^CmaFree:\s+(\d+) kB", meminfo)
+            avail_kb = max(0, (int(m.group(1)) if m else 0) - (int(cma.group(1)) if cma else 0))
+            avail, peak = avail_kb // 1048576, self.vars.get("PEAK_GIB", "101")
             need = int(peak) + 8 if re.fullmatch(r"[0-9]+", peak) else 109
             if avail >= need:
                 self.say("Serving", "ok", "Free memory", f"{avail} GiB, a rank needs {need}")

@@ -3,16 +3,12 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "abi.h"
+#include "fitq_common.cuh"
 
 // Every FP32 operation is one IEEE operation in a declared order: no contraction (the pragma above), no fast math.
 #define TF_DS_VISION_THREADS 256
 
-static __device__ __forceinline__ uint16_t tf_ds_v_bf16_round(float v) {
-    uint32_t u = __float_as_uint(v);
-    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t)((u >> 16u) | 0x40u);
-    u += 0x7FFFu + ((u >> 16u) & 1u);
-    return (uint16_t)(u >> 16u);
-}
+static __device__ __forceinline__ uint16_t tf_ds_v_bf16_round(float v) { return tf_ds_bf16_rne_u16(v); }
 static __device__ __forceinline__ float tf_ds_v_bf16_float(uint16_t b) { return __uint_as_float((uint32_t)b << 16u); }
 
 static __device__ __forceinline__ float tf_ds_v_pow2(int k) { return __uint_as_float((uint32_t)(k + 127) << 23u); }
@@ -132,10 +128,7 @@ tf_ds_vision_linear(const uint16_t* x, const uint16_t* w, const uint16_t* bias, 
     }
 }
 
-static __device__ __forceinline__ float tf_ds_v_wave_sum(float v) {
-    for (int d = 16; d != 0; d /= 2) v = v + __shfl_xor(v, d, 32);
-    return v;
-}
+static __device__ __forceinline__ float tf_ds_v_wave_sum(float v) { return tf_ds_wave_sum(v); }
 
 // RMSNorm: out = bf16(w * (x * (1 / sqrt(ss / D + eps)))), one wave a row, its lanes summed by the xor butterfly
 extern "C" __global__ void __launch_bounds__(TF_DS_VISION_THREADS)
@@ -532,9 +525,7 @@ tf_ds_vision_span(const uint16_t* __restrict__ rows, const uint16_t* __restrict_
 using tf_ds_v_bf16x16_t = __attribute__((__vector_size__(16 * sizeof(short)))) short;
 using tf_ds_v_f32x8_t   = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
-static __device__ __forceinline__ void tf_ds_v_lds_sync() {
-    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-}
+static __device__ __forceinline__ void tf_ds_v_lds_sync() { tf_ds_lds_sync(); }
 
 static __device__ __forceinline__ void tf_ds_v_lds_wait_wave() {
     asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");

@@ -24,6 +24,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "abi.h"
+#include "fitq_common.cuh"
 
 typedef uint32_t tf_u32x4 __attribute__((ext_vector_type(4)));
 typedef uint32_t tf_u32x2 __attribute__((ext_vector_type(2)));
@@ -39,14 +40,10 @@ constexpr int WP = 25;                                 // a column's 24 weights 
 
 template <class T> __device__ inline TF_GLOBAL T* gp(uint64_t a) { return (TF_GLOBAL T*)a; }
 
-__device__ inline void lds_sync() { asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory"); }
+__device__ inline void lds_sync() { tf_ds_lds_sync(); }
 
 // fp32 -> bf16 bits, round to nearest even; NaN stays NaN
-__device__ inline uint32_t bf16_rne(float f) {
-    const uint32_t u = __float_as_uint(f);
-    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (u >> 16) | 0x40u;
-    return (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
-}
+__device__ inline uint32_t bf16_rne(float f) { return tf_ds_bf16_rne(f); }
 
 __device__ inline float lo_f(uint32_t w) { return __uint_as_float(w << 16); }
 __device__ inline float hi_f(uint32_t w) { return __uint_as_float(w & 0xFFFF0000u); }
@@ -217,14 +214,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_hc_mix_pf_d5120(tf_d
 }
 
 namespace {
-__device__ inline float wave_sum32(float v) {
-    v += __shfl_xor(v, 16, 32);
-    v += __shfl_xor(v, 8, 32);
-    v += __shfl_xor(v, 4, 32);
-    v += __shfl_xor(v, 2, 32);
-    v += __shfl_xor(v, 1, 32);
-    return v;
-}
+__device__ inline float wave_sum32(float v) { return tf_ds_wave_sum(v); }
 __device__ inline float bf16_round_f32(float f) { return __uint_as_float(bf16_rne(f) << 16); }
 }  // namespace
 

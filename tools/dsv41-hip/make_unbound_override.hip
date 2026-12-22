@@ -1326,7 +1326,7 @@ int main(int argc, char** argv) {
       constexpr uint64_t kExpBytes = (uint64_t)kExpTiles * 96; // 2,211,840
       std::vector<uint8_t> patch_data((size_t)exp_ids.size() * kExpBytes);
 
-      std::vector<uint32_t> orig_s(kExpTiles * 24), out_s(kExpTiles * 24);
+      std::vector<uint32_t> orig_s(kExpTiles * 24);
       std::vector<uint16_t> s_row_h(N);
       std::vector<uint32_t> sign_in(K_exp / 32), sign_out(N / 32);
       std::vector<float> s_su(N), s_sq(N), W0_rot((size_t)N * K_exp), Wq_rot((size_t)N * K_exp);

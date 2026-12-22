@@ -13,6 +13,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "abi.h"
+#include "fitq_common.cuh"
 
 typedef uint32_t tf_u32x4 __attribute__((ext_vector_type(4)));
 typedef float tf_f32x4 __attribute__((ext_vector_type(4)));
@@ -22,11 +23,7 @@ namespace {
 template <class T> __device__ inline TF_GLOBAL T* gp(uint64_t a) { return (TF_GLOBAL T*)a; }
 
 // fp32 -> bf16 bits, round to nearest even; NaN stays NaN
-__device__ inline uint32_t bf16_rne(float f) {
-    const uint32_t u = __float_as_uint(f);
-    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (u >> 16) | 0x40u;
-    return (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
-}
+__device__ inline uint32_t bf16_rne(float f) { return tf_ds_bf16_rne(f); }
 }  // namespace
 
 extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_rope_heads(tf_ds_aux_rope_heads_args a) {

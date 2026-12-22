@@ -33,8 +33,6 @@ serve_load() {
   [ "$MAX_IMAGE_PIXELS" = 0 ] || { [ "$MAX_IMAGE_PIXELS" -ge 1048576 ] && [ "$MAX_IMAGE_PIXELS" -le 4294967296 ]; } ||
     die "MAX_IMAGE_PIXELS must be 0 (default 134217728) or 1048576..4294967296, not $MAX_IMAGE_PIXELS"
   [ -n "$VISION_DIR" ] && eval "VISION_DIR=\"$VISION_DIR\""
-  EDIT=${EDIT:-} EDIT_SHA256=${EDIT_SHA256:-}
-  [ -n "$EDIT" ] && eval "EDIT=\"$EDIT\""
   WEIGHT_OVERRIDE=${WEIGHT_OVERRIDE:-}
   [ -n "$WEIGHT_OVERRIDE" ] && eval "WEIGHT_OVERRIDE=\"$WEIGHT_OVERRIDE\""
   case $MODALITIES in text|text_image) ;; *) die "MODALITIES must be text or text_image, not $MODALITIES";; esac
@@ -155,21 +153,6 @@ serve_check() {
       (cd "$VISION_DIR" && sha256sum --quiet -c SHA256SUMS) >&2 || die "rank 0: the vision sidecar $VISION_DIR does not match its SHA256SUMS"
     fi
   fi
-  if [ -n "$EDIT" ]; then
-    [ -f "$EDIT" ] || die "rank $RANK: missing the edit $EDIT (tools/dsv41-hip/make_edit.py)"
-    [ -n "$EDIT_SHA256" ] || die "rank $RANK: EDIT needs EDIT_SHA256 (the edit file's sha256, which make_edit.py prints)"
-    sum=$(sha256sum "$EDIT" | cut -d' ' -f1)
-    [ "$sum" = "$EDIT_SHA256" ] || die "rank $RANK: $EDIT is $sum, the config pins $EDIT_SHA256"
-    # the pack the edit was made from (its metadata's base, REPO@COMMIT) is the bundle's checkpoint
-    python3 - "$EDIT" "$BUNDLE/inputs_manifest.json" <<'PY' || die "rank $RANK: $EDIT was made for another pack than $BUNDLE's"
-import json, struct, sys
-with open(sys.argv[1], "rb") as f:
-    meta = json.loads(f.read(struct.unpack("<Q", f.read(8))[0])).get("__metadata__") or {}
-dc = json.load(open(sys.argv[2])).get("declared_checkpoint") or {}
-repo, _, rev = str(meta.get("base", "")).partition("@")
-sys.exit(0 if (repo, rev) == (dc.get("repository"), dc.get("revision")) else 1)
-PY
-  fi
   if [ -n "$WEIGHT_OVERRIDE" ]; then
     [ -f "$WEIGHT_OVERRIDE" ] || die "rank $RANK: missing weight override $WEIGHT_OVERRIDE"
   fi
@@ -275,7 +258,6 @@ serve_env() {
   fi
   [ -n "${PREFILL_SPLIT:-}" ] && SERVE_ENV+=(TF_DS_PREFILL_SPLIT="$PREFILL_SPLIT")
   [ -n "${PREFILL_SPLIT_ZIP:-}" ] && SERVE_ENV+=(TF_DS_PREFILL_SPLIT_ZIP="$PREFILL_SPLIT_ZIP")
-  [ -n "${FITQ_DEC_KS4:-}" ] && SERVE_ENV+=(TF_DS_FITQ_DEC_KS4="$FITQ_DEC_KS4")
   [ -n "${LOGITS_SHA:-}" ] && SERVE_ENV+=(TF_DS_LOGITS_SHA="$LOGITS_SHA")
   [ -n "${WINDOW_LOGITS:-}" ] && SERVE_ENV+=(TF_DS_WINDOW_LOGITS="$WINDOW_LOGITS")
   # the inline mixes, both ranks alike (the handshake's plan says hc_inline=1); nothing at all when off
@@ -295,7 +277,6 @@ serve_env() {
   [ "$MODALITIES" = text_image ] && [ "$RANK" = 0 ] && [ -n "$MAX_IMAGE_TOKENS" ] && SERVE_ENV+=(TF_DS_IMAGE_TOKENS="$MAX_IMAGE_TOKENS")
   [ "$MODALITIES" = text_image ] && [ "$RANK" = 0 ] && [ "$MAX_IMAGE_PIXELS" != 0 ] && SERVE_ENV+=(TF_DS_IMAGE_MAX_PIXELS="$MAX_IMAGE_PIXELS")
   [ -n "$TEST_FAULT" ] && SERVE_ENV+=(TF_DS_TEST_FAULT="$TEST_FAULT")
-  [ -n "$EDIT" ] && SERVE_ENV+=(TF_DS_EDIT="$EDIT")
   [ -n "$WEIGHT_OVERRIDE" ] && SERVE_ENV+=(TF_DS_WEIGHT_OVERRIDE="$WEIGHT_OVERRIDE")
   [ "${ENGRAM_ROW_CACHE_MIB:-0}" != 0 ] && SERVE_ENV+=(TF_DS_ENGRAM_ROW_CACHE_MIB="$ENGRAM_ROW_CACHE_MIB")
   [ "$RANK" = 0 ] && [ -n "${ENGRAM_ROW_CACHE_MIB_R0:-}" ] && SERVE_ENV+=(TF_DS_ENGRAM_ROW_CACHE_MIB_R0="$ENGRAM_ROW_CACHE_MIB_R0")

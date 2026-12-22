@@ -27,6 +27,8 @@ test {
     _ = @import("pyrepr.zig");
     _ = @import("metrics.zig");
     _ = @import("http_conn.zig");
+    _ = @import("http_body.zig");
+    _ = @import("chat.zig");
     _ = @import("auth.zig");
     _ = @import("cli.zig");
     _ = @import("live.zig");

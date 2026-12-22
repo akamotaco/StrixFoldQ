@@ -143,6 +143,20 @@ static __device__ __forceinline__ void tf_ds_load_bf16x4(tf_ds_cgptr_t<uint16_t>
 }
 #endif
 
+static __device__ __forceinline__ void tf_ds_lds_sync() {
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+}
+
+static __device__ __forceinline__ uint32_t tf_ds_bf16_rne(float f) {
+    const uint32_t u = __float_as_uint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (u >> 16) | 0x40u;
+    return (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
+}
+
+static __device__ __forceinline__ uint16_t tf_ds_bf16_rne_u16(float f) {
+    return static_cast<uint16_t>(tf_ds_bf16_rne(f));
+}
+
 static __device__ __forceinline__ float tf_ds_wave_sum(float v) {
     v += __shfl_xor(v, 16);
     v += __shfl_xor(v, 8);

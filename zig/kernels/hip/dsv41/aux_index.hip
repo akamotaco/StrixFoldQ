@@ -17,6 +17,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "abi.h"
+#include "fitq_common.cuh"
 
 typedef __bf16 tf_bf16x16 __attribute__((ext_vector_type(16)));
 typedef float tf_f32x8 __attribute__((ext_vector_type(8)));
@@ -28,7 +29,7 @@ constexpr int IH = 32, ID = 128, RT = 8, NT = 64, KPAD = ID + 8;
 
 template <class T> __device__ inline TF_GLOBAL T* gp(uint64_t a) { return (TF_GLOBAL T*)a; }
 
-__device__ inline void lds_sync() { asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory"); }
+__device__ inline void lds_sync() { tf_ds_lds_sync(); }
 
 __device__ inline float e2m1(uint32_t c) {
     const uint32_t m = c & 7u;

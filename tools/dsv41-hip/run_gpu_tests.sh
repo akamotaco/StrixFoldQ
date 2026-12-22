@@ -1,8 +1,9 @@
 #!/bin/bash
 # Run the dsv41 HIP GPU test programs under the shared GPU lock and write one receipt directory.
-#   [EXTRA_KIT=DIR] [CROSS="LABEL=DIR ..."] tools/dsv41-hip/run_gpu_tests.sh [OUT_DIR]   (default: ~/tfp/arch/receipts/<UTC time>)
+#   [EXTRA_KIT=DIR] [CROSS="LABEL=DIR ..."] [VISION_DIR=DIR] tools/dsv41-hip/run_gpu_tests.sh [OUT_DIR]   (default: ~/tfp/arch/receipts/<UTC time>)
 # EXTRA_KIT: another kit for the ABI test to open through the loader (e.g. the imported Triton kit).
 # CROSS: other implementations of the glue kernels for the glue test's byte-for-byte cross-check (cross_objects.sh).
+# VISION_DIR: optional vision weights directory; when set and present, also runs tf-dsv41-vision-check --bench.
 # Build first: zig build dsv41-hip-gpu-test (programs land in zig-out/native-hip/test). Each program is bounded by a
 # timeout; the receipt records the git state, the toolchain and each program's own JSON. Exit 0 only if all pass.
 set -u
@@ -13,6 +14,7 @@ bin=$root/zig-out/native-hip/test
 programs=(tf-dsv41-hip-smoke)
 [ -x "$bin/tf-dsv41-hip-abi-test" ] && programs+=(tf-dsv41-hip-abi-test)
 [ -x "$bin/tf-dsv41-hip-glue-test" ] && programs+=(tf-dsv41-hip-glue-test)
+[ -n "${VISION_DIR:-}" ] && [ -d "$VISION_DIR" ] && [ -x "$bin/tf-dsv41-vision-check" ] && programs+=(tf-dsv41-vision-check)
 
 {
   echo "{"
@@ -39,9 +41,15 @@ for p in "${programs[@]}"; do
   [ "$p" = tf-dsv41-hip-abi-test ] && [ -n "${EXTRA_KIT:-}" ] && extra+=(--extra-kit "$EXTRA_KIT")
   [ "$p" = tf-dsv41-hip-glue-test ] && extra=(--kit "$bin/dsv41-kit")
   if [ "$p" = tf-dsv41-hip-glue-test ] && [ -n "${CROSS:-}" ]; then for c in $CROSS; do extra+=(--cross "$c"); done; fi
-  start=$(date +%s.%N)
-  timeout 600 "$bin/$p" "${extra[@]}" --receipt "$out/$p.json" > "$out/$p.log" 2>&1
-  rc=$?
+  if [ "$p" = tf-dsv41-vision-check ]; then
+    start=$(date +%s.%N)
+    timeout 600 "$bin/$p" --bench --kit "$bin/dsv41-kit" --weights "$VISION_DIR" > "$out/$p.log" 2>&1
+    rc=$?
+  else
+    start=$(date +%s.%N)
+    timeout 600 "$bin/$p" "${extra[@]}" --receipt "$out/$p.json" > "$out/$p.log" 2>&1
+    rc=$?
+  fi
   end=$(date +%s.%N)
   [ $rc -ne 0 ] && status=1
   [ $first -eq 1 ] || echo "," >> "$out/run.json"

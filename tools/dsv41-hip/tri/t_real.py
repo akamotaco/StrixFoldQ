@@ -16,7 +16,7 @@ import refs as R
 from hiprt import Buf, P
 import t_route as TR                     # its route_check (imported before this file's log opens)
 
-PACK = Path(__import__("os").environ.get("TRI_PACK", Path.home() / "models/tf-port/libertai-2.9bpw"))
+PACK = Path(__import__("os").environ.get("TRI_PACK", Path.home() / "models/tf-port/fitq-1214"))
 
 
 def pack_index():

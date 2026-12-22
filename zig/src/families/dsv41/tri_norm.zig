@@ -24,45 +24,6 @@ fn cb(name: []const u8, v: bool) aot.Const {
     return aot.ci(name, @intFromBool(v));
 }
 
-/// Optional fused Hadamard rotation of rmsnorm_rot / q_kv_norm: its suh [D] and input rows h [R, D], fp16.
-pub const Rot = struct { suh: u64, h: u64 };
-
-/// S0, H0, S1, H1 as the wrappers pass them: each rotation's (suh, h), then out (bf16) for each missing one.
-fn rotArgs(rot: []const Rot, out: u64) ![4]aot.Arg {
-    if (rot.len > 2) return error.TooManyRotations;
-    const names = [4][]const u8{ "S0", "H0", "S1", "H1" };
-    var a: [4]aot.Arg = undefined;
-    for (0..2) |i| {
-        a[2 * i] = if (i < rot.len) p(names[2 * i], "*fp16", rot[i].suh) else p(names[2 * i], "*bf16", out);
-        a[2 * i + 1] = if (i < rot.len) p(names[2 * i + 1], "*fp16", rot[i].h) else p(names[2 * i + 1], "*bf16", out);
-    }
-    return a;
-}
-
-/// q_kv_norm: rmsnorm_rot(x, w, eps, rot) into out [R, D] (row stride D) and kv_norm_rope(y, wk, ...) into kout [R, DK], one launch.
-pub fn qKvNorm(t: Tri, x: u64, xs: usize, w: u64, eps: f32, rot: []const Rot, y: u64, wk: u64, cos: u64, sin: u64, pos: u64, ring: u64, ring_rows: usize, slots: u64, quant: bool, rd: usize, out: u64, kout: u64, rows: usize, d: usize, dk: usize) !void {
-    if (d > 2048) return error.RowTooWide;
-    const st = try rotArgs(rot, out);
-    // switch "qkv_split" (on in the served build): each rotation a program of its own beside the norm's
-    const split = rot.len > 0;
-    const progs = 2 + (if (split) rot.len else 0);
-    try t.run("_q_kv_norm", .{ u(rows), u(progs), 1 }, &.{
-        p("X", "*bf16", x),       aot.int("xs", @intCast(xs)), p("W", "*bf16", w),          p("OUT", "*bf16", out),                    aot.int("os_", @intCast(d)),
-        aot.float("eps", eps),    st[0],                       st[1],                       st[2],                                     st[3],
-        p("Y", "*bf16", y),       p("WK", "*bf16", wk),        p("COS", "*fp32", cos),      p("SIN", "*fp32", sin),                    p("POS", "*i64", pos),
-        p("KOUT", "*bf16", kout), p("RING", "*bf16", ring),    p("SLOT_OF", "*i64", slots), aot.int("ring_size", @intCast(ring_rows)),
-    }, &.{ cb("QUANT", quant), ci("D", d), ci("BLOCK", tri.pow2(d)), ci("NROT", rot.len), ci("DK", dk), ci("RD", rd), t.pdlConst(), cb("SPLIT", split) });
-}
-
-/// rmsnorm_rot: out [R, D] (row stride os) = RMSNorm(x) bf16 and, from its rows, each rotation's h (rot_many's bits).
-pub fn rmsnormRot(t: Tri, x: u64, xs: usize, w: u64, eps: f32, rot: []const Rot, out: u64, os: usize, rows: usize, d: usize) !void {
-    const st = try rotArgs(rot, out);
-    try t.run("_rmsnorm_rot", .{ u(rows), 1, 1 }, &.{
-        p("X", "*bf16", x),    aot.int("xs", @intCast(xs)), p("W", "*bf16", w), p("OUT", "*bf16", out), aot.int("os_", @intCast(os)),
-        aot.float("eps", eps), st[0],                       st[1],              st[2],                  st[3],
-    }, &.{ ci("D", d), ci("BLOCK", tri.pow2(d)), ci("NROT", rot.len), t.pdlConst() });
-}
-
 /// kv_norm_rope: the window KV out [R, D] = RMSNorm(y), RoPE on its last rd dims, FP8 quant-dequant, also into ring row slots[r].
 pub fn kvNormRope(t: Tri, y: u64, w: u64, cos: u64, sin: u64, pos: u64, ring: u64, ring_rows: usize, slots: u64, eps: f32, quant: bool, rd: usize, out: u64, rows: usize, d: usize) !void {
     try t.run("_kv_norm_rope", .{ u(rows), 1, 1 }, &.{
@@ -199,38 +160,6 @@ const Case = tri.Case;
 /// A recorded tensor's dtype as torch names it ("bfloat16", "float32", ...).
 fn dtype(c: Case, tensor: []const u8) []const u8 {
     return c.v.get("tensors").?.object.get(tensor).?.array.items[0].string;
-}
-
-/// The wrapper's rot list from the recorded S0 H0 S1 H1: a rotation's suh is a vector [D], a missing one's slot holds out [R, D].
-fn rotOf(c: Case, buf: *[2]Rot) []const Rot {
-    const pairs = [2][2][]const u8{ .{ "S0", "H0" }, .{ "S1", "H1" } };
-    var n: usize = 0;
-    for (pairs) |pr| {
-        if (c.rank(pr[0]) != 1) break;
-        buf[n] = .{ .suh = c.ptr(pr[0]), .h = c.ptr(pr[1]) };
-        n += 1;
-    }
-    return buf[0..n];
-}
-
-test "q_kv_norm launches as recorded" {
-    try tri.conform("_q_kv_norm", struct {
-        fn call(t: Tri, c: Case) !void {
-            var buf: [2]Rot = undefined;
-            const quant = c.constInt("QUANT") != 0;
-            const rd: usize = @intCast(c.constInt("RD"));
-            try qKvNorm(t, c.ptr("X"), c.stride("X", 0), c.ptr("W"), c.float("eps"), rotOf(c, &buf), c.ptr("Y"), c.ptr("WK"), c.ptr("COS"), c.ptr("SIN"), c.ptr("POS"), c.ptr("RING"), c.dim("RING", 0), c.ptr("SLOT_OF"), quant, rd, c.ptr("OUT"), c.ptr("KOUT"), c.dim("X", 0), c.dim("X", 1), c.dim("Y", 1));
-        }
-    }.call);
-}
-
-test "rmsnorm_rot launches as recorded" {
-    try tri.conform("_rmsnorm_rot", struct {
-        fn call(t: Tri, c: Case) !void {
-            var buf: [2]Rot = undefined;
-            try rmsnormRot(t, c.ptr("X"), c.stride("X", 0), c.ptr("W"), c.float("eps"), rotOf(c, &buf), c.ptr("OUT"), c.stride("OUT", 0), c.dim("X", 0), c.dim("X", 1));
-        }
-    }.call);
 }
 
 test "kv_norm_rope launches as recorded" {

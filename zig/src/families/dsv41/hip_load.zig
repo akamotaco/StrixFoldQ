@@ -65,7 +65,6 @@ pub const params = struct {
     pub const Fp8GemmWmmaF32 = extern struct { w: u64, scales: u64, x: u64, y: u64, m: i32, n: i32, k: i32, ldx: i64, ldy: i64, accumulate: i32 };
     pub const Fp8GemmWmmaBf16 = extern struct { w: u64, scales: u64, x: u64, y: u64, m: i32, n: i32, k: i32, ldx: i64, ldy: i64 };
     pub const DenseSwiglu = extern struct { g: u64, u: u64, ld: i64, h: u64, ldh: i64, rows: i32, width: i32, limit: f32 };
-    pub const DenseEdit = extern struct { r: u64, g: u64, alpha: f32, y: u64, ldy: i64, out: u64, ldo: i64, n: i32, accumulate: i32 };
     // fitq_experts.zig: every fitq.moe.* kernel takes tf_ds_fitq_moe_args (240 B)
     pub const FitqMoe = extern struct { a: fitq_experts.Args };
     // fitq_linear.zig (fitq_linear.hip): native FITQ t4 attention projections & plain8 head
@@ -106,6 +105,10 @@ comptime {
     sameLayout(tri_aux.EngramGateArgs, C.tf_ds_aux_engram_gate_args);
     sameLayout(tri_aux.RouteArgs, C.tf_ds_aux_route_args);
     sameLayout(tri_aux.RowmmPartsArgs, C.tf_ds_aux_rowmm_parts_args);
+    sameLayout(tri_aux.GateArgs, C.tf_ds_aux_gate_args);
+    sameLayout(tri_aux.RopeHeadsArgs, C.tf_ds_aux_rope_heads_args);
+    sameLayout(tri_aux.MarkovKey, C.tf_ds_markov_key);
+    sameLayout(tri_aux.MarkovRaceArgs, C.tf_ds_aux_markov_race_args);
     sameLayout(fitq_experts.Args, C.tf_ds_fitq_moe_args);
     sameLayout(dense_mod.Fp8MultiArgs, C.tf_ds_fp8_multi_args);
 }
@@ -134,7 +137,6 @@ pub fn dense(kit: *const gpu.Kit) !?dense_mod.Kernels {
     return .{
         .gemv = gemv orelse return error.MissingKernel,
         .swiglu = swiglu orelse return error.MissingKernel,
-        .edit = try optional(kit, "dense.edit", params.DenseEdit),
         .gemv_bf16 = try optional(kit, "dense.gemv_bf16", params.DenseGemvBf16),
         .gemm_wmma_128_f32 = try optional(kit, "dense.gemm_wmma_128_f32", params.DenseGemmWmmaF32),
         .gemm_wmma_64_f32 = try optional(kit, "dense.gemm_wmma_64_f32", params.DenseGemmWmmaF32),
@@ -497,7 +499,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
 
     // dense.hip, on dense/FP8 shapes
     const dk: dense_mod.Kernels = .{
-        .gemv = fake(&n), .swiglu = fake(&n), .edit = fake(&n), .gemv_bf16 = fake(&n),
+        .gemv = fake(&n), .swiglu = fake(&n), .gemv_bf16 = fake(&n),
         .gemm_wmma_128_f32 = fake(&n), .gemm_wmma_64_f32 = fake(&n),
         .fp8_gemv = fake(&n), .fp8_gemv_bf16 = fake(&n), .fp8_shared_swiglu = fake(&n),
         .fp8_gemv_wmma_ks4 = fake(&n), .fp8_gemv_wmma_ks8 = fake(&n),
@@ -609,9 +611,6 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(fitq_linear.linear(&flk, s, fl_wqb, flsc_512, 0x1000, 1280, 0x2000, 16384, 512, true, false), .{ .{ flk.rot_q_256, p.FitqRotQ }, .{ flk.pre_t4_256_bf16.?, p.FitqLinPreT4Bf16 } });
     try expectPacked(fitq_linear.woa(&flk, s, &fl_woa, flsc_512, 0x1000, 16384, 0x2000, 4096, 512), .{ .{ flk.rot_q_1024, p.FitqRotQ }, .{ flk.woa_pre_t4_256_bf16.?, p.FitqWoaDecT4Bf16 } });
     try expectPacked(fitq_linear.linear(&flk, s, fl_head, flsc, 0x1000, 5120, 0x2000, 64640, 4, false, false), .{ .{ flk.rot_f32_1024, p.FitqRotF32 }, .{ flk.head_plain8, p.FitqHeadPlain8 } });
-    // the edit (edit.zig) of a block's wo_b output in place, and of its shared down's added to the MoE sum
-    try expectPacked(dense_mod.edit(&dk, s, .{ .r = 0x1000, .g = 0x2000, .alpha = 6.0 }, 0x3000, 5120, 0x3000, 5120, 5120, 6, false), .{.{ dk.edit.?, p.DenseEdit }});
-    try expectPacked(dense_mod.edit(&dk, s, .{ .r = 0x1000, .g = 0x2000, .alpha = 6.0 }, 0x3000, 5120, 0x4000, 5120, 5120, 6, true), .{.{ dk.edit.?, p.DenseEdit }});
 
     // vision.hip, on a 1920x1080 picture's shapes (8418 patches, 968 cells) through vit_hip.zig's launchers
     const vk: vit_hip.Kernels = .{ .linear = fake(&n), .rms_norm = fake(&n), .attention = fake(&n), .rope = fake(&n), .add = fake(&n), .silu_mul = fake(&n), .gelu = fake(&n), .unfold = fake(&n), .span = fake(&n) };

@@ -28,6 +28,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "abi.h"
+#include "fitq_common.cuh"
 
 typedef __bf16 tf_bf16x16 __attribute__((ext_vector_type(16)));
 typedef float tf_f32x8 __attribute__((ext_vector_type(8)));
@@ -44,11 +45,8 @@ __device__ inline float e4m3(uint32_t c) {
     return (c & 0x80u) ? -v : v;
 }
 
-// A workgroup barrier for LDS traffic only: this wave's LDS operations complete, then s_barrier. __syncthreads()
-// (a workgroup release/acquire fence) also waits for every global load in flight (vmcnt 0), which would serialise the
-// next chunk's key loads with this chunk's compute; those loads land in registers and are waited for where they are
-// used. The memory clobber keeps the compiler from moving LDS accesses across it.
-__device__ inline void lds_sync() { asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory"); }
+// A workgroup barrier for LDS traffic only: shared via fitq_common.cuh.
+__device__ inline void lds_sync() { tf_ds_lds_sync(); }
 
 __device__ inline tf_f32x8 wmma(tf_bf16x16 a, tf_bf16x16 b, tf_f32x8 c) {
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);

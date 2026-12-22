@@ -6,12 +6,9 @@ const Config = @import("config.zig").Config;
 const plan = @import("plan.zig");
 const rank_cache = @import("rank_cache.zig");
 const checkpoint = @import("checkpoint.zig");
-const edit_mod = @import("edit.zig");
 const dio = @import("core").direct_io;
 
-/// The largest stretch of the rank cache read whole for one layer's experts.
-const max_span = 4 << 30;
-/// The size of one direct read within such a stretch.
+/// The size of one direct read for streaming large rank-cache entries directly to GPU.
 const span_piece = 64 << 20;
 
 pub const FitqLinearKind = enum(u8) { t4 = 0, plain8 = 1 };
@@ -37,10 +34,7 @@ pub const FitqLinear = struct {
 pub const Linear = struct { k: u32, n: u32, dense: u64 = 0, fp8_scales: u64 = 0, fitq: ?FitqLinear = null };
 
 /// A block's shared expert (run standalone beside the routed experts).
-pub const SharedFfn = struct { w1: Linear, w3: Linear, w2: Linear, edit: ?Edit = null };
-
-/// edit.zig's edit of one projection's output rows, on the device: r and g fp32 [D] (dense.zig's edit).
-pub const Edit = struct { r: u64, g: u64, alpha: f32 };
+pub const SharedFfn = struct { w1: Linear, w3: Linear, w2: Linear };
 
 /// A layer's EP=2 FITQ t3 (3.0 bpw) local routed experts (fitq_moe.hip / fitq_experts.zig).
 pub const FitqExperts = struct {
@@ -90,7 +84,6 @@ pub const Layer = struct {
     wo_a: [4]Linear = undefined, // this rank's groups
     groups: u32 = 4, // wo_a's entries loaded: the rank's groups, its pair's half of them on a 2D node
     wo_b: Linear = undefined, // this rank's groups' input rows (a 2D node: its pair's output columns of them)
-    wo_b_edit: ?Edit = null, // an edit of wo_b's output (edit.zig): on this rank's partial sum, before the gather
     comp_wkv: ?Linear = null,
     comp_wgate: ?Linear = null,
     comp_norm: u64 = 0,
@@ -171,30 +164,16 @@ pub const Source = union(enum) {
     }
 };
 
-/// Fills `buf` from `f` at the aligned offset `base`, in direct reads of at most `piece` (aligned) bytes.
-fn readWhole(f: dio.File, buf: dio.Buffer, base: u64, piece: usize) !void {
-    var done: usize = 0;
-    while (done < buf.len) {
-        const n = @min(buf.len - done, piece);
-        _ = try f.read(@alignCast(buf[done..][0..n]), base + done, n);
-        done += n;
-    }
-}
-
 const Loader = struct {
     gpa: std.mem.Allocator,
     d: *const gpu.Driver,
     src: Source,
     w: *Weights,
-    edits: ?*const edit_mod.File = null, // the blocks' edits (load's `edits`)
     host: std.ArrayList(u8) = .empty,
     aux: std.ArrayList(u8) = .empty,
-    // A layer's expert entries read whole: experts() visits them out of file order, which defeats kernel readahead.
-    span: []u8 = &.{},
-    span_lo: u64 = 0,
     span_buf: ?dio.Buffer = null, // page_allocator's, so its pages go back to the system before the pool is sized
     direct: ?dio.File = null, // the cache reopened for direct reads (no page cache to fill and then reclaim)
-    span_bytes: u64 = 0, // bytes read as spans and the time they took, for the load's log line
+    span_bytes: u64 = 0, // bytes streamed via direct I/O and the time they took, for the load's log line
     span_ns: u64 = 0,
     override_entries: usize = 0,
     override_patches: usize = 0,
@@ -215,16 +194,6 @@ const Loader = struct {
         if (L.direct) |*f| f.close();
     }
 
-    /// Block `i`'s edit of `which` on the device, null when it has none.
-    fn edit(L: *Loader, i: usize, which: edit_mod.Which, d: usize) !?Edit {
-        const f = L.edits orelse return null;
-        const v = (try f.get(i, which, d)) orelse return null;
-        var nb: [96]u8 = undefined;
-        const r = try L.upload(try std.fmt.bufPrint(&nb, "layers.{d}.{s}.edit.r", .{ i, @tagName(which) }), v.r);
-        const g = try L.upload(try std.fmt.bufPrint(&nb, "layers.{d}.{s}.edit.g", .{ i, @tagName(which) }), v.g);
-        return .{ .r = r, .g = g, .alpha = v.alpha };
-    }
-
     fn upload(L: *Loader, name: []const u8, bytes: []const u8) !u64 {
         var b = try gpu.DeviceBuffer.alloc(L.d, bytes.len);
         errdefer b.free();
@@ -235,7 +204,7 @@ const Loader = struct {
         return b.ptr;
     }
 
-    /// The entry's bytes, valid until the next entry() (a view into the span until endSpan).
+    /// The entry's bytes, valid until the next entry().
     /// When a sidecar override holds `key` (whole tensor) or `<key>|patch_ids` + `<key>|patch_data` (sparse slices),
     /// its bytes replace/patch the base cache entry transparently.
     fn entry(L: *Loader, key: []const u8) ![]u8 {
@@ -251,16 +220,9 @@ const Loader = struct {
                 return L.host.items;
             }
         }
-        var out: []u8 = undefined;
-        var from_span = false;
-        if (L.spanned(key)) |bytes| {
-            out = bytes;
-            from_span = true;
-        } else {
-            try L.host.resize(L.gpa, try L.src.size(key));
-            try L.src.read(key, L.host.items);
-            out = L.host.items;
-        }
+        try L.host.resize(L.gpa, try L.src.size(key));
+        try L.src.read(key, L.host.items);
+        const out = L.host.items;
         if (L.overrideCache()) |ov| {
             var ikb: [320]u8 = undefined;
             var dkb: [320]u8 = undefined;
@@ -272,11 +234,6 @@ const Loader = struct {
                 const count = ie.numel();
                 if (de.shape[0] != count) return error.BadSize;
                 const stride: u64 = de.shape[1];
-                if (from_span) {
-                    try L.host.resize(L.gpa, out.len);
-                    @memcpy(L.host.items, out);
-                    out = L.host.items;
-                }
                 try L.aux.resize(L.gpa, @intCast(ie.bytes));
                 if (try ov.file.readPositionalAll(ov.io, L.aux.items, ie.offset) != ie.bytes) return error.ShortRead;
                 for (0..count) |m| {
@@ -292,55 +249,6 @@ const Loader = struct {
             }
         }
         return out;
-    }
-
-    /// The entry's bytes in the span, when it lies inside it.
-    fn spanned(L: *const Loader, key: []const u8) ?[]u8 {
-        if (L.span.len == 0) return null;
-        const c = switch (L.src) {
-            .cache => |c| c,
-            .shards => return null,
-        };
-        const e = c.index.get(key) orelse return null;
-        if (e.offset < L.span_lo or e.offset + e.bytes > L.span_lo + L.span.len) return null;
-        return L.span[@intCast(e.offset - L.span_lo)..][0..@intCast(e.bytes)];
-    }
-
-    /// Serves the entries in the cache bytes [lo, hi) from one whole read until endSpan; on failure each is read alone.
-    fn beginSpan(L: *Loader, lo: u64, hi: u64) void {
-        L.readSpan(lo, hi) catch |err| {
-            std.log.warn("rank cache: reading bytes {d}..{d} whole failed ({t}); their entries are read one by one", .{ lo, hi, err });
-            L.span = &.{};
-        };
-    }
-
-    fn readSpan(L: *Loader, lo: u64, hi: u64) !void {
-        const c = switch (L.src) {
-            .cache => |c| c,
-            .shards => return,
-        };
-        if (hi <= lo or hi - lo > max_span) return;
-        if (L.direct == null) {
-            var path: [64]u8 = undefined;
-            L.direct = try dio.File.open(try std.fmt.bufPrintSentinel(&path, "/proc/self/fd/{d}", .{c.file.handle}, 0));
-        }
-        const base = std.mem.alignBackward(u64, lo, dio.alignment);
-        const need = dio.span(lo, @intCast(hi - lo));
-        if (L.span_buf == null or L.span_buf.?.len < need) {
-            if (L.span_buf) |b| std.heap.page_allocator.free(b);
-            L.span_buf = null;
-            L.span_buf = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(dio.alignment), need);
-        }
-        const t0 = std.Io.Timestamp.now(c.io, .awake);
-        try readWhole(L.direct.?, L.span_buf.?[0..need], base, span_piece);
-        L.span_ns += @intCast(t0.durationTo(std.Io.Timestamp.now(c.io, .awake)).nanoseconds);
-        L.span_bytes += need;
-        L.span = L.span_buf.?[@intCast(lo - base)..][0..@intCast(hi - lo)];
-        L.span_lo = lo;
-    }
-
-    fn endSpan(L: *Loader) void {
-        L.span = &.{};
     }
 
     /// plain(name, dtype).cuda(): the entry as it is; streams >= 32 MiB entries (e.g. embed.weight 1.23 GiB) via O_DIRECT.
@@ -673,8 +581,6 @@ const Loader = struct {
                 try L.dense(wp, s.woBCols(c), s.range(gl * c.o_lora))
             else
                 try L.linear(wp, s.woBCols(c), s.range(gl * c.o_lora));
-            lay.wo_b_edit = if (i < c.layers) try L.edit(i, .wo_b, c.hidden) else null;
-            if (lay.wo_b_edit != null and (lay.wo_b.dense != 0 or lay.wo_b.fitq != null)) return error.EditOfDenseProjection;
         }
         if (c.kv_sources.has(i)) {
             lay.comp_wkv = try L.linear(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.wkv", .{p}), null, null);
@@ -705,11 +611,8 @@ const Loader = struct {
         var kb2: [256]u8 = undefined;
         var sb: [256]u8 = undefined;
         const dense_w2 = L.has(try plan.partKey(&kb2, try std.fmt.bufPrint(&sb, "{s}.ffn.shared_experts.w2", .{p}), xp.dcols, xp.half, "dense"));
-        const fp8_w2 = L.has(try plan.partKey(&kb2, try std.fmt.bufPrint(&sb, "{s}.ffn.shared_experts.w2", .{p}), xp.dcols, xp.half, "fp8_data"));
         const has_fitq = L.has(try std.fmt.bufPrint(&kb2, "{s}.ffn.fitq.meta_i32|None", .{p}));
         const has_q4_exp = L.has(try std.fmt.bufPrint(&kb2, "{s}.ffn.q4.meta_i32|None", .{p}));
-        const w2_edit = if (i < c.layers) try L.edit(i, .shared_w2, c.hidden) else null;
-        if (w2_edit != null and (dense_w2 or fp8_w2)) return error.EditOfDenseProjection;
         lay.n_experts = @intCast(n_experts);
         if (has_fitq) {
             lay.fitq_experts = try L.fitqExperts(p);
@@ -727,7 +630,6 @@ const Loader = struct {
                     try L.dense(try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w2", .{p}), xp.dcols, xp.half)
                 else
                     try L.linear(try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w2", .{p}), xp.dcols, xp.half),
-                .edit = w2_edit,
             };
         }
         if (c.engram_layers.has(i)) {
@@ -749,11 +651,11 @@ const Loader = struct {
     }
 };
 
-/// Every tensor of rank `s` on device `d`, from `src` (weights.py _load, in its order); `edits`: edit.zig's file.
-pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config, s: plan.Split, dspark: bool, edits: ?*const edit_mod.File) !Weights {
+/// Every tensor of rank `s` on device `d`, from `src` (weights.py _load, in its order).
+pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config, s: plan.Split, dspark: bool) !Weights {
     var w: Weights = .{ .gpa = gpa };
     errdefer w.deinit();
-    var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w, .edits = edits };
+    var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w };
     defer L.deinit();
     w.embed = try L.plain("embed.weight", null);
     w.norm = try L.plain("norm.weight", null);
@@ -783,7 +685,7 @@ pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config
             .conf = try L.plain(try std.fmt.bufPrint(&tb, "{s}.confidence_head.proj.weight", .{last}), null),
         };
     }
-    if (L.span_bytes > 0) std.log.info("rank cache: {d:.1} GiB of expert entries read whole in {d:.1} s", .{ @as(f64, @floatFromInt(L.span_bytes)) / (1 << 30), @as(f64, @floatFromInt(L.span_ns)) / 1e9 });
+    if (L.span_bytes > 0) std.log.info("rank cache: {d:.1} GiB of large entries streamed via O_DIRECT in {d:.1} s", .{ @as(f64, @floatFromInt(L.span_bytes)) / (1 << 30), @as(f64, @floatFromInt(L.span_ns)) / 1e9 });
     if (L.overrideCache()) |ov| {
         const total_keys = ov.index.entries.count();
         if (L.override_keys_used != total_keys) {
@@ -799,65 +701,4 @@ pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config
         });
     }
     return w;
-}
-
-test "rank cache span: entries read whole come back byte for byte, the rest one by one" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    // every boundary off the 4 KiB grid; "after" keeps the aligned end of [first, last] inside the file
-    const name = "rank0of1-span.bin";
-    try rank_cache.writeFake(a, io, tmp.dir, name, &.{
-        .{ .key = "before", .dtype = "uint8", .shape = &.{5000}, .fill = 1 },
-        .{ .key = "first", .dtype = "uint8", .shape = &.{3000}, .fill = 2 },
-        .{ .key = "middle", .dtype = "uint8", .shape = &.{70001}, .fill = 3 },
-        .{ .key = "last", .dtype = "uint8", .shape = &.{4096}, .fill = 4 },
-        .{ .key = "after", .dtype = "uint8", .shape = &.{9000}, .fill = 5 },
-    });
-    var ix = try rank_cache.open(std.testing.allocator, io, tmp.dir, name);
-    defer ix.deinit();
-    var file = try tmp.dir.openFile(io, name, .{});
-    defer file.close(io);
-    var L: Loader = .{ .gpa = std.testing.allocator, .d = undefined, .src = .{ .cache = .{ .file = file, .index = &ix, .io = io } }, .w = undefined };
-    defer L.deinit();
-
-    const first = ix.get("first").?;
-    const last = ix.get("last").?;
-    L.beginSpan(first.offset, last.offset + last.bytes);
-    try std.testing.expect(L.span.len > 0);
-    for ([_]struct { key: []const u8, len: usize, fill: u8 }{
-        .{ .key = "first", .len = 3000, .fill = 2 },
-        .{ .key = "middle", .len = 70001, .fill = 3 },
-        .{ .key = "last", .len = 4096, .fill = 4 },
-    }) |want| {
-        const got = L.spanned(want.key).?;
-        try std.testing.expectEqual(want.len, got.len);
-        for (got) |b| try std.testing.expectEqual(want.fill, b);
-    }
-    try std.testing.expect(L.spanned("before") == null);
-    try std.testing.expect(L.spanned("after") == null);
-    const before = try L.entry("before");
-    try std.testing.expectEqual(@as(usize, 5000), before.len);
-    for (before) |b| try std.testing.expectEqual(@as(u8, 1), b);
-    L.endSpan();
-    try std.testing.expect(L.spanned("first") == null);
-
-    // reads in pieces smaller than the span: the file's bytes, as a buffered read sees them
-    const pieces = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(dio.alignment), 12 * dio.alignment);
-    defer std.heap.page_allocator.free(pieces);
-    try readWhole(L.direct.?, pieces, 0, dio.alignment);
-    var buffered: [12 * dio.alignment]u8 = undefined;
-    try std.testing.expectEqual(@as(usize, buffered.len), try file.readPositionalAll(io, &buffered, 0));
-    try std.testing.expectEqualSlices(u8, &buffered, pieces);
-
-    // a span that runs past the end of the file is given up, and its entries are still read one by one
-    const after = ix.get("after").?;
-    L.beginSpan(after.offset, after.offset + after.bytes + (1 << 20));
-    try std.testing.expectEqual(@as(usize, 0), L.span.len);
-    const tail = try L.entry("after");
-    try std.testing.expectEqual(@as(usize, 9000), tail.len);
-    for (tail) |b| try std.testing.expectEqual(@as(u8, 5), b);
 }

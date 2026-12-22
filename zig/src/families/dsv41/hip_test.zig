@@ -61,7 +61,6 @@ test {
     _ = @import("ops.zig");
     _ = @import("exact.zig");
     _ = @import("weights.zig");
-    _ = @import("edit.zig");
     _ = @import("draft.zig");
     _ = @import("round.zig");
     _ = @import("prompt.zig");
@@ -78,5 +77,7 @@ test {
     _ = @import("vit_hip.zig");
     _ = @import("encoder.zig");
     _ = @import("picture.zig");
+    _ = @import("picture_test.zig");
+    _ = @import("png_test.zig");
     _ = @import("pil.zig");
 }

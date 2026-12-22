@@ -292,7 +292,6 @@ pub const Chunk = struct {
     sh_g: u64 = 0,
     sh_u: u64 = 0,
     sh_h: u64 = 0,
-    sh_y: u64 = 0, // an edited shared down's rows before their edit (fp32 [cap, D]; zero when no block is edited)
     pm: u64, // fp32 [cap, D]: the MoE partial
     gm: u64, // fp32 [world, cap, D]: its gather (the pending post)
     fitq: ?fitq_experts.Scratch = null, // FITQ routed MoE scratch
@@ -392,7 +391,6 @@ pub const Chunk = struct {
         ch.sh_g = 0;
         ch.sh_u = 0;
         ch.sh_h = 0;
-        ch.sh_y = 0;
         for (e.w.layers) |lay| {
             const sh = lay.shared orelse continue;
             ch.sh_g = try a.take(cap * sh.w1.n * 4);
@@ -400,10 +398,6 @@ pub const Chunk = struct {
             ch.sh_h = try a.take(cap * sh.w1.n * 2);
             break;
         }
-        for (e.w.layers) |lay| if (lay.shared) |sh| if (sh.edit != null) {
-            ch.sh_y = try a.take(cap * d * 4);
-            break;
-        };
         ch.pick_vl = try a.take(cap * sl * 4);
         ch.wts_vl = try a.take(cap * sl * 4);
         ch.pm = if (gpu.backend == .hip) 0 else try a.take(cap * d * 4);
@@ -933,8 +927,6 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
         try grouped(e, ch, n, lay.wo_a[0..groups], xs[0..groups], lds[0..groups], outs[0..groups], oss[0..groups], dts[0..groups]);
     }
     try mm(e, ch, lay.wo_b, ch.u, uw, ch.attnOut(e), .fp32, c.hidden);
-    // an edited wo_b (edit.zig): this rank's partial rows edited in place, before the gather sums them
-    if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, ch.attnOut(e), c.hidden, ch.attnOut(e), c.hidden, c.hidden, ch.n, false);
 }
 
 /// kv_source_update of a kv-source layer on the chunk (no earlier pending row: a chunk starting on a group boundary):
@@ -1159,11 +1151,11 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     } else {
         try fitq_experts.prompt(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
     }
-    if (lay.shared) |sh| try sharedExpert(e, ch, sh, ch.x, n, .{ .g = ch.sh_g, .u = ch.sh_u, .h = ch.sh_h, .y = ch.sh_y }, ch.moeOut(e), n <= 16);
+    if (lay.shared) |sh| try sharedExpert(e, ch, sh, ch.x, n, .{ .g = ch.sh_g, .u = ch.sh_u, .h = ch.sh_h }, ch.moeOut(e), n <= 16);
 }
 
 /// A shared expert's scratch: gate and up (fp32 [rows, I]) and their activation (bf16 [rows, I]).
-pub const SharedBufs = struct { g: u64, u: u64, h: u64, y: u64 = 0 }; // y: an edited down's rows, fp32 [rows, D]
+pub const SharedBufs = struct { g: u64, u: u64, h: u64 };
 
 /// A block's shared expert run on n rows of x (bf16 [n, D]), added to out (fp32 [n, D], the routed slots' sum):
 /// FP8 decode windows fuse gate + up + SwiGLU; wider chunks / dense projections run grouped or GEMM + swiglu, then w2.
@@ -1183,14 +1175,7 @@ pub fn sharedExpert(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x
         }
         try dense.swiglu(dk, e.s, b.g, b.u, iw, b.h, iw, n, iw, e.c.swiglu_limit);
     }
-    if (sh.w2.dense == 0) {
-        const ed = sh.edit orelse return error.SharedDownNotEdited;
-        if (b.y == 0) return error.NoEditBuffer;
-        if (n <= 128) {
-            try grouped(e, ch, n, &.{sh.w2}, &.{b.h}, &.{iw}, &.{b.y}, &.{d}, &.{.f32});
-        } else try mm(e, ch, sh.w2, b.h, iw, b.y, .fp32, d);
-        return dense.edit(dk, e.s, ed, b.y, d, out, d, d, n, true);
-    }
+    if (sh.w2.dense == 0) return error.UnsupportedProjection;
     if (window) return dense.gemv(dk, e.s, sh.w2, b.h, iw, out, d, n, true);
     try dense.gemm(e.dk, e.s, e.blas, sh.w2, b.h, iw, out, d, n, true);
 }
