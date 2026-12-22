@@ -148,7 +148,7 @@ const Wire = struct {
     }
 };
 
-const Call = struct { id: []const u8 = "", name: []const u8 = "", arguments: []const u8 = "", sent: usize = 0, done: bool = false };
+const Call = struct { id: []const u8 = "", name: std.ArrayList(u8) = .empty, arguments: std.ArrayList(u8) = .empty, sent: usize = 0, done: bool = false };
 const Pending = struct { kind: []const u8, text: []const u8 };
 
 /// Typed Messages events from chat chunks, each delta on a block of its own type.
@@ -298,8 +298,10 @@ const Reply = struct {
                     target.id = id.string;
                 };
                 const function = call.get("function") orelse Value.null;
-                target.name = std.mem.concat(r.a, u8, &.{ target.name, json.strOr(function.get("name")) }) catch return error.Closed;
-                target.arguments = std.mem.concat(r.a, u8, &.{ target.arguments, json.strOr(function.get("arguments")) }) catch return error.Closed;
+                const fn_name = json.strOr(function.get("name"));
+                if (fn_name.len > 0) target.name.appendSlice(r.a, fn_name) catch return error.Closed;
+                const fn_args = json.strOr(function.get("arguments"));
+                if (fn_args.len > 0) target.arguments.appendSlice(r.a, fn_args) catch return error.Closed;
             };
         };
         try r.drain(false);
@@ -308,7 +310,7 @@ const Reply = struct {
     fn drain(r: *Reply, final: bool) E!void {
         for (r.calls.keys(), r.calls.values()) |at, *call| {
             if (call.done) continue;
-            if (call.id.len == 0 or call.name.len == 0) return;
+            if (call.id.len == 0 or call.name.items.len == 0) return;
             if (r.active == null) {
                 try r.close();
                 r.index += 1;
@@ -316,7 +318,7 @@ const Reply = struct {
                 r.active = at;
                 const block = try r.obj("tool_use");
                 try r.put(block, "id", .{ .string = call.id });
-                try r.put(block, "name", .{ .string = call.name });
+                try r.put(block, "name", .{ .string = call.name.items });
                 try r.put(block, "input", .{ .object = json.newObject(r.a) catch return error.Closed });
                 const o = try r.obj("content_block_start");
                 try r.put(o, "index", json.intValue(r.a, r.index) catch return error.Closed);
@@ -324,7 +326,8 @@ const Reply = struct {
                 try r.send("content_block_start", o);
             }
             if (at != r.active.?) return;
-            const delta = call.arguments[call.sent..];
+            const args = call.arguments.items;
+            const delta = args[call.sent..];
             if (delta.len > 0) {
                 const d = try r.obj("input_json_delta");
                 try r.put(d, "partial_json", .{ .string = delta });
@@ -332,11 +335,11 @@ const Reply = struct {
                 try r.put(o, "index", json.intValue(r.a, r.index) catch return error.Closed);
                 try r.put(o, "delta", .{ .object = d });
                 try r.send("content_block_delta", o);
-                call.sent = call.arguments.len;
+                call.sent = args.len;
             }
             var complete = false;
-            if (std.mem.endsWith(u8, std.mem.trimEnd(u8, call.arguments, " \t\r\n"), "}")) {
-                if (json.parseText(r.a, call.arguments) catch null) |res| complete = res == .ok and res.ok == .object;
+            if (std.mem.endsWith(u8, std.mem.trimEnd(u8, args, " \t\r\n"), "}")) {
+                if (json.parseText(r.a, args) catch null) |res| complete = res == .ok and res.ok == .object;
             }
             if (!complete and !final) return;
             try r.close();

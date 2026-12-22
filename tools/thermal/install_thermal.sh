@@ -22,7 +22,7 @@ source "${SCRIPT_DIR}/hw_guard.sh"
 NODE0_SSH="${NODE0_SSH:-node0-lan}"
 LOCAL_ONLY=0
 UNINSTALL=0
-TARGET_USER="${USER}"
+TARGET_USER="${SUDO_USER:-$USER}"
 
 for arg in "$@"; do
   case "$arg" in
@@ -121,18 +121,27 @@ if [ "$UNINSTALL" -eq 1 ]; then
   exit 0
 fi
 
-# Stage files onto node0 first (non-root SCP)
+# Stage files onto node0 first (non-root SCP into a unique mktemp directory)
+REMOTE_STAGE=""
+cleanup_stage() {
+  if [ -n "$REMOTE_STAGE" ]; then
+    ssh -n -o BatchMode=yes "$NODE0_SSH" "rm -rf '${REMOTE_STAGE}'" 2>/dev/null || true
+  fi
+}
+trap cleanup_stage EXIT INT TERM
+
 if [ "$LOCAL_ONLY" -eq 0 ]; then
   echo ""
   echo "============================================================"
   echo " [3] 설치 파일 node0 동기화"
   echo "============================================================"
-  ssh -o BatchMode=yes "$NODE0_SSH" "mkdir -p /tmp/strixfold-thermal-stage/it87"
-  scp -q "$RYZENADJ_SRC" "${NODE0_SSH}:/tmp/strixfold-thermal-stage/ryzenadj"
-  scp -q "$DAEMON_SRC" "${NODE0_SSH}:/tmp/strixfold-thermal-stage/strixfold_thermald.py"
+  REMOTE_STAGE=$(ssh -n -o BatchMode=yes "$NODE0_SSH" "mktemp -d /tmp/strixfold-thermal-stage.XXXXXX")
+  ssh -n -o BatchMode=yes "$NODE0_SSH" "mkdir -p '${REMOTE_STAGE}/it87'"
+  scp -q "$RYZENADJ_SRC" "${NODE0_SSH}:${REMOTE_STAGE}/ryzenadj"
+  scp -q "$DAEMON_SRC" "${NODE0_SSH}:${REMOTE_STAGE}/strixfold_thermald.py"
   scp -q "${IT87_SRC_DIR}/it87.c" "${IT87_SRC_DIR}/compat.h" "${IT87_SRC_DIR}/Makefile" "${IT87_SRC_DIR}/dkms.conf" \
-    "${NODE0_SSH}:/tmp/strixfold-thermal-stage/it87/"
-  echo "[ OK ] node0 스테이징 완료"
+    "${NODE0_SSH}:${REMOTE_STAGE}/it87/"
+  echo "[ OK ] node0 스테이징 완료 (${REMOTE_STAGE})"
 fi
 
 build_install_cmd() {
@@ -183,7 +192,7 @@ chmod 0644 /var/lib/strixfold-thermal/mode
 cat > /etc/systemd/system/strixfold-thermal.service <<'UNIT'
 [Unit]
 Description=StrixFold Beelink GTR9 Pro Dynamic TDP and IT8613E Fan Daemon
-After=multi-user.target systemd-modules-load.service
+After=systemd-modules-load.service
 
 [Service]
 Type=simple
@@ -214,8 +223,9 @@ run_root_local "$(build_install_cmd "$RYZENADJ_SRC" "$DAEMON_SRC" "$IT87_SRC_DIR
 
 if [ "$LOCAL_ONLY" -eq 0 ]; then
   echo "--- node0 ---"
-  run_root_node0 "$(build_install_cmd "/tmp/strixfold-thermal-stage/ryzenadj" "/tmp/strixfold-thermal-stage/strixfold_thermald.py" "/tmp/strixfold-thermal-stage/it87")"
-  ssh -o BatchMode=yes "$NODE0_SSH" "rm -rf /tmp/strixfold-thermal-stage"
+  run_root_node0 "$(build_install_cmd "${REMOTE_STAGE}/ryzenadj" "${REMOTE_STAGE}/strixfold_thermald.py" "${REMOTE_STAGE}/it87")"
+  ssh -n -o BatchMode=yes "$NODE0_SSH" "rm -rf '${REMOTE_STAGE}'"
+  REMOTE_STAGE=""
 fi
 
 echo ""

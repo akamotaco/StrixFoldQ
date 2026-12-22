@@ -54,7 +54,6 @@ from protocol import (
     OP_PING,
     OP_PONG,
     ProtocolError,
-    STREAM_CHUNK_SIZE,
     encode_http_chunk,
     graceful_early_close as _graceful_early_close,
     iter_http_body,
@@ -62,6 +61,7 @@ from protocol import (
     open_upstream_connection as _open_upstream_connection,
     pack_tunnel_msg,
     read_http_head,
+    read_http_response_head,
     strip_hop_headers,
     unpack_tunnel_msg,
     ws_accept_key,
@@ -148,9 +148,9 @@ class RelayConfig:
             app_title=os.environ.get("APP_TITLE", "가족 AI 비서").strip() or "가족 AI 비서",
             tls_cert=os.environ.get("TLS_CERT", "").strip(),
             tls_key=os.environ.get("TLS_KEY", "").strip(),
-            tls_reload_s=float(os.environ.get("TLS_RELOAD_S", "60")),
+            tls_reload_s=max(5.0, float(os.environ.get("TLS_RELOAD_S", "60"))),
             trust_proxy=os.environ.get("TRUST_PROXY", "0").strip() in ("1", "true", "yes"),
-            max_body_bytes=int(max_body_mb * 1024 * 1024),
+            max_body_bytes=max(1024 * 1024, int(max_body_mb * 1024 * 1024)),
             enable_chat_ui=os.environ.get("ENABLE_CHAT_UI", "1").strip() not in ("0", "false", "no"),
         )
 
@@ -214,19 +214,34 @@ class LoginRateLimiter:
         self.window_s = window_s
         self._fails: dict[str, deque[float]] = {}
 
-    def _prune(self, ip: str, now: float) -> deque[float]:
-        q = self._fails.setdefault(ip, deque())
+    def _prune(self, ip: str, now: float, *, create: bool = False) -> deque[float] | None:
         cutoff = now - self.window_s
+        if len(self._fails) > 4096:
+            stale = [k for k, dq in self._fails.items() if not dq or dq[-1] < cutoff]
+            for k in stale:
+                self._fails.pop(k, None)
+        q = self._fails.get(ip)
+        if q is None:
+            if not create:
+                return None
+            q = deque()
+            self._fails[ip] = q
         while q and q[0] < cutoff:
             q.popleft()
+        if not q and not create:
+            self._fails.pop(ip, None)
+            return None
         return q
 
     def is_blocked(self, ip: str) -> bool:
-        return len(self._prune(ip, time.monotonic())) >= self.max_fails
+        q = self._prune(ip, time.monotonic(), create=False)
+        return q is not None and len(q) >= self.max_fails
 
     def record_failure(self, ip: str) -> None:
-        q = self._prune(ip, time.monotonic())
-        q.append(time.monotonic())
+        now = time.monotonic()
+        q = self._prune(ip, now, create=True)
+        assert q is not None
+        q.append(now)
 
     def reset(self, ip: str) -> None:
         self._fails.pop(ip, None)
@@ -250,7 +265,7 @@ class TunnelSession:
         self._next_id = (self._next_id + 1) & 0xFFFFFFFF
         if self._next_id == 0:
             self._next_id = 1
-        q: asyncio.Queue[tuple[int, bytes] | None] = asyncio.Queue(maxsize=256)
+        q: asyncio.Queue[tuple[int, bytes] | None] = asyncio.Queue(maxsize=1024)
         self.streams[sid] = q
         return sid, q
 
@@ -262,31 +277,48 @@ class TunnelSession:
             raise ConnectionError("Tunnel session closed")
         await ws_send(self.writer, self.send_lock, OP_BINARY, pack_tunnel_msg(msg_type, stream_id, payload), mask=False)
 
+    @staticmethod
+    def _signal_queue_closed(q: asyncio.Queue[tuple[int, bytes] | None]) -> None:
+        try:
+            q.put_nowait(None)
+        except asyncio.QueueFull:
+            try:
+                q.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                q.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
+
     async def close(self, reason: str = "closing") -> None:
         if self.closed.is_set():
             return
         self.closed.set()
         for q in list(self.streams.values()):
-            try:
-                q.put_nowait(None)
-            except asyncio.QueueFull:
-                pass
+            self._signal_queue_closed(q)
         try:
-            await ws_send(self.writer, self.send_lock, OP_CLOSE, b"", mask=False)
+            await asyncio.wait_for(ws_send(self.writer, self.send_lock, OP_CLOSE, b"", mask=False), timeout=1.0)
         except Exception:
             pass
         try:
             self.writer.close()
-            await self.writer.wait_closed()
+            await asyncio.wait_for(self.writer.wait_closed(), timeout=2.0)
         except Exception:
             pass
         log.info("Tunnel session closed (%s): %s", self.peer, reason)
 
     async def run(self) -> None:
         ping_task = asyncio.create_task(self._ping_loop())
+
+        async def _on_ctrl(op: int, pl: bytes) -> None:
+            self.last_rx = time.monotonic()
+            if op == OP_PING:
+                await ws_send(self.writer, self.send_lock, OP_PONG, pl, mask=False)
+
         try:
             while not self.closed.is_set():
-                msg = await ws_read_message(self.reader, expect_masked=True)
+                msg = await ws_read_message(self.reader, expect_masked=True, on_control=_on_ctrl)
                 if msg is None:
                     break
                 self.last_rx = time.monotonic()
@@ -301,7 +333,16 @@ class TunnelSession:
                     mtype, sid, data = unpack_tunnel_msg(payload)
                     q = self.streams.get(sid)
                     if q is not None:
-                        await q.put((mtype, data))
+                        try:
+                            q.put_nowait((mtype, data))
+                        except asyncio.QueueFull:
+                            log.warning("Tunnel stream %d consumer stalled (queue full); cancelling stream", sid)
+                            self.streams.pop(sid, None)
+                            self._signal_queue_closed(q)
+                            try:
+                                await asyncio.wait_for(self.send_msg(MSG_CANCEL, sid), timeout=2.0)
+                            except Exception:
+                                pass
         except (asyncio.CancelledError, ConnectionError, ProtocolError, OSError) as exc:
             log.warning("Tunnel session %s ended: %s", self.peer, exc)
         finally:
@@ -350,6 +391,14 @@ class RelayServer:
             self._up_host = ""
             self._up_port = 0
             self._up_prefix = ""
+
+        self._cached_direct_ssl: ssl.SSLContext | None = None
+        if self._up_scheme == "https":
+            ctx = ssl.create_default_context()
+            if self.cfg.upstream_insecure_tls:
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+            self._cached_direct_ssl = ctx
 
         if self.cfg.tls_enabled:
             self.tls_mgr = TlsContextManager(self.cfg.tls_cert, self.cfg.tls_key, self.cfg.tls_reload_s)
@@ -463,13 +512,7 @@ class RelayServer:
         return ok
 
     def _direct_ssl_ctx(self) -> ssl.SSLContext | None:
-        if self._up_scheme != "https":
-            return None
-        ctx = ssl.create_default_context()
-        if self.cfg.upstream_insecure_tls:
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-        return ctx
+        return self._cached_direct_ssl
 
     # ---- HTTP response writers ----
 
@@ -526,7 +569,7 @@ class RelayServer:
         out: list[tuple[str, str]] = []
         for k, v in cleaned:
             lk = k.lower()
-            if lk in ("cookie", "authorization", "x-api-key", "content-length", "accept-encoding"):
+            if lk in ("cookie", "authorization", "x-api-key", "content-length", "accept-encoding", "expect"):
                 continue
             out.append((k, v))
         # Avoid compressed upstream responses so SSE chunks flush cleanly
@@ -576,6 +619,7 @@ class RelayServer:
             return
 
         body_complete = not (has_fixed_req or use_chunked_req)
+        sent_headers = False
         resp_head_task: asyncio.Task | None = None
         body_task: asyncio.Task | None = None
         try:
@@ -587,7 +631,11 @@ class RelayServer:
             up_w.write("".join(req_lines).encode("iso-8859-1"))
             await up_w.drain()
 
-            resp_head_task = asyncio.create_task(read_http_head(up_r))
+            if (has_fixed_req or use_chunked_req) and hdr_map.get("expect", "").lower() == "100-continue":
+                writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+                await writer.drain()
+
+            resp_head_task = asyncio.create_task(read_http_response_head(up_r))
 
             if has_fixed_req or use_chunked_req:
                 async def _stream_req_body() -> None:
@@ -654,16 +702,26 @@ class RelayServer:
             out_headers.append(("Transfer-Encoding", "chunked"))
             out_headers.append(("Connection", "close"))
 
+            if body_complete and hasattr(up_w.transport, "get_protocol"):
+                proto = up_w.transport.get_protocol()
+                if hasattr(proto, "allow_reset"):
+                    proto.allow_reset = False
             head_bytes = (
                 f"HTTP/1.1 {status_code} {reason}\r\n"
                 + "".join(f"{k}: {v}\r\n" for k, v in out_headers)
                 + "\r\n"
             ).encode("iso-8859-1")
+            sent_headers = True
             writer.write(head_bytes)
             await writer.drain()
 
             read_eof = ("chunked" not in resp_map.get("transfer-encoding", "").lower()) and ("content-length" not in resp_map)
-            async for chunk in iter_http_body(up_r, resp_map, max_bytes=0, read_until_eof=read_eof):
+            body_iter = iter_http_body(up_r, resp_map, max_bytes=0, read_until_eof=read_eof)
+            while True:
+                try:
+                    chunk = await asyncio.wait_for(body_iter.__anext__(), timeout=UPSTREAM_TIMEOUT_S)
+                except StopAsyncIteration:
+                    break
                 writer.write(encode_http_chunk(chunk))
                 await writer.drain()
                 if is_sse:
@@ -673,9 +731,13 @@ class RelayServer:
             if not body_complete:
                 await _graceful_early_close(reader, writer)
         except BodyTooLargeError:
-            lim_mib = max(1, self.cfg.max_body_bytes // (1024 * 1024))
-            await self._send_json(writer, 413, {"error": {"message": f"요청 크기가 최대 한도({lim_mib} MiB)를 초과했습니다."}}, cors=cors)
-            await _graceful_early_close(reader, writer)
+            if not sent_headers:
+                lim_mib = max(1, self.cfg.max_body_bytes // (1024 * 1024))
+                await self._send_json(writer, 413, {"error": {"message": f"요청 크기가 최대 한도({lim_mib} MiB)를 초과했습니다."}}, cors=cors)
+                await _graceful_early_close(reader, writer)
+        except asyncio.TimeoutError:
+            if not sent_headers:
+                await self._send_json(writer, 504, {"error": {"message": "Upstream timeout"}}, cors=cors)
         except (ConnectionResetError, BrokenPipeError):
             pass
         except Exception as exc:
@@ -725,13 +787,19 @@ class RelayServer:
             await session.send_msg(MSG_REQ_START, sid, meta)
 
             has_body = ("chunked" in hdr_map.get("transfer-encoding", "").lower()) or ("content-length" in hdr_map)
+            if has_body and hdr_map.get("expect", "").lower() == "100-continue":
+                writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+                await writer.drain()
             if has_body:
                 async for chunk in iter_http_body(reader, hdr_map, max_bytes=self.cfg.max_body_bytes):
                     await session.send_msg(MSG_REQ_BODY, sid, chunk)
             await session.send_msg(MSG_REQ_END, sid)
 
             while True:
-                item = await asyncio.wait_for(queue.get(), timeout=UPSTREAM_TIMEOUT_S)
+                if session.closed.is_set() and queue.empty():
+                    item = None
+                else:
+                    item = await asyncio.wait_for(queue.get(), timeout=UPSTREAM_TIMEOUT_S)
                 if item is None:
                     if not sent_headers:
                         await self._send_json(
@@ -893,7 +961,7 @@ class RelayServer:
                 resp = (
                     "HTTP/1.1 204 No Content\r\n"
                     "Access-Control-Allow-Origin: *\r\n"
-                    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                    "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
                     "Access-Control-Allow-Headers: Authorization, Content-Type, x-api-key, anthropic-version\r\n"
                     "Access-Control-Max-Age: 86400\r\n"
                     "Connection: close\r\n\r\n"
@@ -972,10 +1040,16 @@ class RelayServer:
                         )
                         return
                     body = bytearray()
-                    async for ch in iter_http_body(reader, hdr_map, max_bytes=16384):
-                        body.extend(ch)
+                    try:
+                        async for ch in iter_http_body(reader, hdr_map, max_bytes=16384):
+                            body.extend(ch)
+                    except BodyTooLargeError:
+                        await self._send_json(writer, 413, {"ok": False, "error": "요청 본문이 너무 큽니다."})
+                        return
                     try:
                         payload = json.loads(body.decode("utf-8"))
+                        if not isinstance(payload, dict):
+                            raise ValueError("JSON body must be an object")
                     except Exception:
                         await self._send_json(writer, 400, {"ok": False, "error": "잘못된 요청입니다."})
                         return
@@ -1189,6 +1263,10 @@ def generate_self_signed(cert_path: Path, key_path: Path, domains_csv: str) -> t
     res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     if res.returncode != 0:
         return False, (res.stderr or "").strip() or f"openssl exit {res.returncode}"
+    try:
+        os.chmod(key_path, 0o600)
+    except OSError:
+        pass
     return True, f"CN={cn}, SAN={san}"
 
 
@@ -1241,11 +1319,18 @@ def run_init_wizard(env_path: str | Path, *, force: bool = False) -> int:
     upstream_api_key = ""
     tunnel_secret = secrets.token_hex(32)
 
+    upstream_insecure_tls = "0"
     if mode_sel != "2":
         upstream_url = _prompt("StrixFold node0 LAN 주소 (UPSTREAM_URL)", "http://192.168.1.157:8080")
         upstream_api_key = _prompt("node0 프록시 API Key (UPSTREAM_API_KEY, 없으면 Enter)", "")
         ok_up, msg_up = _probe_upstream_quick(upstream_url, upstream_api_key)
         print(f"  [{'OK' if ok_up else 'WARN'}] 업스트림 점검: {msg_up}")
+        if ok_up and upstream_url.strip().lower().startswith("https://"):
+            try:
+                urllib.request.urlopen(urllib.request.Request(f"{upstream_url.rstrip('/')}/health"), timeout=1.5).close()
+            except Exception:
+                upstream_insecure_tls = "1"
+                print("  [INFO] 자체 서명 HTTPS 업스트림 감지 -> UPSTREAM_INSECURE_TLS=1 자동 설정")
 
     print("")
     print("  [1] Python 단독 HTTPS (:8443) + 공인 Let's Encrypt PEM (win-acme / certbot) [추천]")
@@ -1309,7 +1394,7 @@ def run_init_wizard(env_path: str | Path, *, force: bool = False) -> int:
         "",
         f"UPSTREAM_URL={upstream_url}",
         f"UPSTREAM_API_KEY={upstream_api_key}",
-        "UPSTREAM_INSECURE_TLS=0",
+        f"UPSTREAM_INSECURE_TLS={upstream_insecure_tls}",
         "",
         f"API_KEYS={api_key}",
         "",
@@ -1322,7 +1407,7 @@ def run_init_wizard(env_path: str | Path, *, force: bool = False) -> int:
         f"TLS_KEY={tls_key}",
         "TLS_RELOAD_S=60",
         f"TRUST_PROXY={trust_proxy}",
-        "MAX_BODY_MIB=36",
+        "MAX_BODY_MIB=128",
     ]
     if upstream_url == "tunnel":
         lines.extend(["", f"TUNNEL_SECRET={tunnel_secret}"])

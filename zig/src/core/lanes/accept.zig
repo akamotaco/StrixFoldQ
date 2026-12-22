@@ -78,6 +78,37 @@ pub fn sanitizeTree(gpa: Allocator, tokens: []const u32, parents: []const i32, b
     return .{ .tokens = try out_t.toOwnedSlice(gpa), .parents = try out_p.toOwnedSlice(gpa) };
 }
 
+/// Trim a tree with `held` GPU-resident prefix nodes (indices 0..held) followed by `tokens` (indices held..),
+/// preserving held node indices intact and sanitizing grafted host nodes up to `budget` total nodes.
+pub fn sanitizeHeldTree(gpa: Allocator, held: usize, tokens: []const u32, parents: []const i32, budget: usize) !struct { held: usize, tokens: []u32, parents: []i32 } {
+    const total = @min(budget, @min(held + tokens.len, parents.len));
+    var keep_held: usize = 0;
+    const max_held = @min(total, held);
+    while (keep_held < max_held) : (keep_held += 1) {
+        const q = parents[keep_held];
+        if (q >= @as(i32, @intCast(keep_held))) break;
+    }
+    var out_t: std.ArrayList(u32) = .empty;
+    errdefer out_t.deinit(gpa);
+    var out_p: std.ArrayList(i32) = .empty;
+    errdefer out_p.deinit(gpa);
+    try out_p.appendSlice(gpa, parents[0..keep_held]);
+    if (total > held and keep_held == held) {
+        const kept = try gpa.alloc(i32, total);
+        defer gpa.free(kept);
+        @memset(kept, -1);
+        for (0..held) |i| kept[i] = @intCast(i);
+        for (held..total) |i| {
+            const q = parents[i];
+            if (q >= 0 and (q >= @as(i32, @intCast(i)) or kept[@intCast(q)] < 0)) continue;
+            kept[i] = @intCast(out_p.items.len);
+            try out_t.append(gpa, tokens[i - held]);
+            try out_p.append(gpa, if (q < 0) -1 else kept[@intCast(q)]);
+        }
+    }
+    return .{ .held = keep_held, .tokens = try out_t.toOwnedSlice(gpa), .parents = try out_p.toOwnedSlice(gpa) };
+}
+
 test "accept path follows matching children" {
     const gpa = std.testing.allocator;
     const parents = [_]i32{ -1, 0, 0, 1 };

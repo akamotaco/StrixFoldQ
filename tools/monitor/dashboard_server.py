@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """StrixFold 2-Node Real-Time Monitoring Dashboard Server (stdlib-only, zero pip deps).
 
-Runs on node1 (default 0.0.0.0:8888) and aggregates live telemetry from BOTH nodes
+Runs on node1 (default 0.0.0.0:8899) and aggregates live telemetry from BOTH nodes
 with zero impact on LLM inference:
   - IPs & Network (node0/node1 LAN, 10GbE direct, RDMA tbv0, API proxy, optional external relay)
   - USB4 40G + 40G dual-link verification & per-rail RDMA throughput / rx_lost_frames delta
@@ -12,7 +12,7 @@ with zero impact on LLM inference:
   - Automated anomaly alerts + tabbed live log viewer (rank0, rank1, kernel node1/node0, alerts)
 
 Usage:
-  python3 dashboard_server.py [--host 0.0.0.0] [--port 8888] [--node0 node0-lan] [--interval 2.0]
+  python3 dashboard_server.py [--host 0.0.0.0] [--port 8899] [--node0 node0-lan] [--interval 2.0]
 """
 from __future__ import annotations
 
@@ -22,8 +22,7 @@ import json
 import math
 import os
 import re
-import socket
-import ssl
+import signal
 import subprocess
 import sys
 import threading
@@ -31,7 +30,6 @@ import time
 import urllib.error
 import urllib.request
 from collections import deque
-from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -251,9 +249,18 @@ def collect_llm_and_logs(want_kernel):
     run_dir = ""
     rank_alive = False
     log_tail = []
-    runs = sorted(glob.glob(os.path.expanduser("~/tfp/run/serve/2026*")), key=os.path.getmtime, reverse=True)
-    if runs:
-        run_dir = runs[0]
+    latest_link = os.path.expanduser("~/tfp/run/serve/latest")
+    if os.path.isdir(latest_link):
+        run_dir = os.path.realpath(latest_link)
+    else:
+        runs = sorted(
+            [p for p in glob.glob(os.path.expanduser("~/tfp/run/serve/[0-9][0-9][0-9][0-9]*")) if os.path.isdir(p)],
+            key=os.path.getmtime,
+            reverse=True,
+        )
+        if runs:
+            run_dir = runs[0]
+    if run_dir:
         pf = Path(run_dir) / "rank0.pid"
         if pf.is_file():
             try:
@@ -496,9 +503,18 @@ def collect_local_rank1(want_kernel: bool) -> dict[str, Any]:
     run_dir = ""
     rank_alive = False
     log_tail: list[str] = []
-    runs = sorted(glob.glob(os.path.expanduser("~/tfp/run/serve/2026*")), key=os.path.getmtime, reverse=True)
-    if runs:
-        run_dir = runs[0]
+    latest_link = os.path.expanduser("~/tfp/run/serve/latest")
+    if os.path.isdir(latest_link):
+        run_dir = os.path.realpath(latest_link)
+    else:
+        runs = sorted(
+            [p for p in glob.glob(os.path.expanduser("~/tfp/run/serve/[0-9][0-9][0-9][0-9]*")) if os.path.isdir(p)],
+            key=os.path.getmtime,
+            reverse=True,
+        )
+        if runs:
+            run_dir = runs[0]
+    if run_dir:
         pf = Path(run_dir) / "rank1.pid"
         if pf.is_file():
             try:
@@ -638,16 +654,17 @@ _PCACHE_RE = re.compile(
     r"prompt cache:.*?(\d+)\s+states,\s*(\d+)\s+MiB\s+and\s+(\d+)\s+MiB\s+spare\s+of\s+(\d+)\s+MiB\s*\(hits\s+(\d+),\s*misses\s+(\d+),\s*evicted\s+(\d+),\s*refused\s+(\d+),\s*failed\s+(\d+)\)"
 )
 _DONE_RE = re.compile(
-    r"\[tensorfold\]\s+done\s+(\S+)\s+prompt=(\d+)\s+cached=(\d+)\s+thinking=(\S+)\s+effort=(\S+)\s+tokens=(\d+)\s+sha=(\S+)\s+finish=(\S+)\s+rounds=(\d+)\s+accepted=(\d+)/(\d+)"
+    r"\[tensorfold\]\s+done\s+(\S+)\s+prompt=(\d+)\s+cached=(\d+)\s+thinking=(\S+)\s+effort=(\S+)\s+tokens=(\d+)\s+sha=(\S+)\s+finish=(\S+)(?:\s+loop=period:(\d+))?(?:\s+budget=(\S+))?\s+rounds=(\d+)\s+accepted=(\d+)/(\d+)"
 )
 _SFDISK_RE = re.compile(r"sf-disk:.*event=(\S+).*result=(\S+).*tokens=(\d+).*bytes=(\d+)\s+ms=(\d+)")
-_ERR_RE = re.compile(r"\b(error|err:|fatal|panic|oom|killed|traceback|refused [1-9]|failed [1-9]|warn:|warning)\b", re.IGNORECASE)
+_SFDISK_FAIL_RE = re.compile(r"sf-disk:.*result=(?:failed|bad)\b", re.IGNORECASE)
+_ERR_RE = re.compile(r"\b(error|err:|fatal|panic|oom|killed|traceback|refused [1-9]|failed [1-9]|result=failed|result=bad|warn:|warning)\b", re.IGNORECASE)
 _NOISE_RE = re.compile(
     r"(amdxdna.*SVA bind device failed|workqueue:.*hogged CPU|kauditd_printk_skb:.*callbacks suppressed)",
     re.IGNORECASE,
 )
 _HARD_ERR_RE = re.compile(
-    r"\b(fatal|panic|oom|out of memory|killed process|traceback|segfault|error:|err:|refused [1-9]|failed [1-9]|link down|disconnected)\b",
+    r"\b(fatal|panic|oom|out of memory|killed process|traceback|segfault|error:|err:|refused [1-9]|failed [1-9]|result=failed|result=bad|link down|disconnected)\b",
     re.IGNORECASE,
 )
 _WARN_LINE_RE = re.compile(
@@ -671,6 +688,8 @@ def classify_log_line(source: str, line: str) -> str:
         return "info"
     if _WARN_LINE_RE.search(line):
         return "warn"
+    if _SFDISK_FAIL_RE.search(line):
+        return "err"
     if _HARD_ERR_RE.search(line) and not line.startswith("info: prompt cache:") and not line.startswith("info: sf-disk:"):
         return "err"
     return "info"
@@ -704,7 +723,10 @@ def parse_rank_logs(rank0_lines: list[str], rank1_lines: list[str]) -> dict[str,
             }
         md = _DONE_RE.search(line)
         if md:
-            acc, dra = int(md.group(10)), int(md.group(11))
+            loop_period = int(md.group(9)) if md.group(9) else None
+            budget_cut = md.group(10) or ""
+            rounds_n = int(md.group(11))
+            acc, dra = int(md.group(12)), int(md.group(13))
             recent_done.append({
                 "req_id": md.group(1),
                 "id": md.group(1)[-10:],
@@ -715,7 +737,9 @@ def parse_rank_logs(rank0_lines: list[str], rank1_lines: list[str]) -> dict[str,
                 "tokens": int(md.group(6)),
                 "sha": md.group(7),
                 "finish": md.group(8),
-                "rounds": int(md.group(9)),
+                "loop_period": loop_period,
+                "budget_cut": budget_cut,
+                "rounds": rounds_n,
                 "accepted": acc,
                 "drafted": dra,
                 "acc_pct": round(100.0 * acc / dra, 1) if dra > 0 else 0.0,
@@ -729,14 +753,14 @@ def parse_rank_logs(rank0_lines: list[str], rank1_lines: list[str]) -> dict[str,
                 "bytes": int(ms.group(4)),
                 "ms": int(ms.group(5)),
             }
-        if _ERR_RE.search(line) and not line.startswith("info: prompt cache:"):
+        if _SFDISK_FAIL_RE.search(line) or (_ERR_RE.search(line) and not line.startswith("info: prompt cache:") and not line.startswith("info: sf-disk:")):
             log_issues.append({"source": "rank0", "line": line})
 
     for line in rank1_lines:
         mc = _COLL_RE.search(line)
         if mc and int(mc.group(4)) > coll["host"]:
             coll["host"] = int(mc.group(4))
-        if _ERR_RE.search(line) and not line.startswith("info: sf-disk:"):
+        if _SFDISK_FAIL_RE.search(line) or (_ERR_RE.search(line) and not line.startswith("info: prompt cache:") and not line.startswith("info: sf-disk:")):
             log_issues.append({"source": "rank1", "line": line})
 
     return {
@@ -803,6 +827,8 @@ class ClusterCollector:
     def stop(self) -> None:
         self._stop.set()
         self._wake.set()
+        with self._cond:
+            self._cond.notify_all()
         if self._thread:
             self._thread.join(timeout=3)
         self.usage.close()
@@ -812,7 +838,9 @@ class ClusterCollector:
         with self._cond:
             self.interval_s = clamped
             if isinstance(self.latest, dict):
-                self.latest["interval_s"] = clamped
+                snap = dict(self.latest)
+                snap["interval_s"] = clamped
+                self.latest = snap
                 self._seq += 1
                 self._cond.notify_all()
         self._wake.set()
@@ -889,11 +917,20 @@ class ClusterCollector:
             return None, str(exc)
 
     def _probe_relay_and_proxy(self, node0_lan_ip: str) -> None:
-        # Check node0 LAN :8080/health directly from node1
+        # Check node0 LAN :8080/health directly from node1 (503 backend_offline/backend_not_ready still means proxy is alive)
         if node0_lan_ip:
             try:
                 with urllib.request.urlopen(f"http://{node0_lan_ip}:8080/health", timeout=2.0) as r:
                     self._proxy_lan_ok = (r.status == 200)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 503:
+                    try:
+                        body = json.loads(exc.read().decode("utf-8", "replace"))
+                        self._proxy_lan_ok = body.get("status") in ("backend_offline", "backend_not_ready")
+                    except Exception:
+                        self._proxy_lan_ok = False
+                else:
+                    self._proxy_lan_ok = False
             except Exception:
                 self._proxy_lan_ok = False
 
@@ -939,40 +976,43 @@ class ClusterCollector:
         def add(sev: str, code: str, title: str, detail: str) -> None:
             alerts.append({"sev": sev, "code": code, "title": title, "detail": detail})
 
+        nodes_to_check: list[tuple[str, dict[str, Any]]] = [("node1", node1)]
         if node0 is None:
             add("crit", "NODE0_UNREACHABLE", "node0 SSH 연결 불가", node0_err or "node0-lan 응답 없음")
         else:
-            # USB4 40G + 40G check on both nodes
-            for nm, nd in (("node1", node1), ("node0", node0)):
-                u4 = nd.get("usb4") or []
-                ok40 = sum(1 for x in u4 if x.get("ok40"))
-                if ok40 < 2:
-                    desc = ", ".join(f"{x['port']}={int(x['rx_gbps'])}G/{int(x['tx_gbps'])}G" for x in u4) or "링크 없음"
-                    add("crit", f"USB4_{nm.upper()}", f"{nm} USB4 40G+40G 비정상 ({ok40}/2)", f"{desc} — 케이블 접촉/HW 점검 필요")
+            nodes_to_check.append(("node0", node0))
 
-                # RDMA active check
-                rails = nd.get("rdma") or []
-                down_rails = [r["dev"] for r in rails if "ACTIVE" not in r.get("state", "")]
-                if down_rails:
-                    add("crit", f"RDMA_DOWN_{nm.upper()}", f"{nm} RDMA 포트 비활성", ", ".join(down_rails))
+        # USB4 40G + 40G, RDMA, thermal, and memory checks for every reachable node (never suppress node1 alerts)
+        for nm, nd in nodes_to_check:
+            u4 = nd.get("usb4") or []
+            ok40 = sum(1 for x in u4 if x.get("ok40"))
+            if ok40 < 2:
+                desc = ", ".join(f"{x['port']}={int(x['rx_gbps'])}G/{int(x['tx_gbps'])}G" for x in u4) or "링크 없음"
+                add("crit", f"USB4_{nm.upper()}", f"{nm} USB4 40G+40G 비정상 ({ok40}/2)", f"{desc} — 케이블 접촉/HW 점검 필요")
 
-                # Thermal & Memory checks
-                sysd = nd.get("sys") or {}
-                th = sysd.get("thermal") or {}
-                temp = float(th.get("temp_c", 0) or 0)
-                if th.get("thermal_throttled"):
-                    add("warn", f"THROTTLE_{nm.upper()}", f"{nm} 140W 열 보호 강하 작동 중", f"현재 온도 {temp:.1f}°C")
-                elif temp >= 87.0:
-                    add("crit", f"TEMP_{nm.upper()}", f"{nm} 고온 경고 ({temp:.1f}°C)", f"팬 {th.get('fan_rpm', '?')} RPM")
-                elif temp >= 83.0:
-                    add("warn", f"TEMP_{nm.upper()}", f"{nm} 온도 상승 ({temp:.1f}°C)", f"팬 {th.get('fan_rpm', '?')} RPM")
+            # RDMA active check
+            rails = nd.get("rdma") or []
+            down_rails = [r["dev"] for r in rails if "ACTIVE" not in r.get("state", "")]
+            if down_rails:
+                add("crit", f"RDMA_DOWN_{nm.upper()}", f"{nm} RDMA 포트 비활성", ", ".join(down_rails))
 
-                if float(sysd.get("cma_free_gib", 0)) > 0.5:
-                    add("warn", f"KHO_{nm.upper()}", f"{nm} CmaFree={sysd['cma_free_gib']} GiB", "GRUB에 kho=off 확인 필요")
-                if float(sysd.get("non_cma_avail_gib", 99)) < 2.0:
-                    add("warn", f"MEM_{nm.upper()}", f"{nm} 실가용 RAM 부족 ({sysd['non_cma_avail_gib']} GiB)", "OOM 주의")
-                if not sysd.get("h2h_applied"):
-                    add("warn", f"H2H_{nm.upper()}", f"{nm} SMU H2H 미적용", "sudo gtr9-usb4-h2h apply 권장")
+            # Thermal & Memory checks
+            sysd = nd.get("sys") or {}
+            th = sysd.get("thermal") or {}
+            temp = float(th.get("temp_c", 0) or 0)
+            if th.get("thermal_throttled"):
+                add("warn", f"THROTTLE_{nm.upper()}", f"{nm} 140W 열 보호 강하 작동 중", f"현재 온도 {temp:.1f}°C")
+            elif temp >= 87.0:
+                add("crit", f"TEMP_{nm.upper()}", f"{nm} 고온 경고 ({temp:.1f}°C)", f"팬 {th.get('fan_rpm', '?')} RPM")
+            elif temp >= 83.0:
+                add("warn", f"TEMP_{nm.upper()}", f"{nm} 온도 상승 ({temp:.1f}°C)", f"팬 {th.get('fan_rpm', '?')} RPM")
+
+            if float(sysd.get("cma_free_gib", 0)) > 0.5:
+                add("warn", f"KHO_{nm.upper()}", f"{nm} CmaFree={sysd['cma_free_gib']} GiB", "GRUB에 kho=off 확인 필요")
+            if float(sysd.get("non_cma_avail_gib", 99)) < 2.0:
+                add("warn", f"MEM_{nm.upper()}", f"{nm} 실가용 RAM 부족 ({sysd['non_cma_avail_gib']} GiB)", "OOM 주의")
+            if not sysd.get("h2h_applied"):
+                add("warn", f"H2H_{nm.upper()}", f"{nm} SMU H2H 미적용", "sudo gtr9-usb4-h2h apply 권장")
 
         # Active RDMA rx_lost_frames in last 60s
         recent_lost = [e for e in self._lost_events if (now - e[0]) <= 60.0]
@@ -1155,9 +1195,9 @@ class ClusterCollector:
                 elif live_pre > 0.0:
                     stable_rate = round(live_pre, 1)
 
-            display_pre = stable_rate
-            if stable_rate > 0.0:
-                self._last_prefill_tok_s = stable_rate
+            display_pre = stable_rate if stable_rate > 0.0 else (round(live_pre, 1) if live_pre > 0.0 else 0.0)
+            if display_pre > 0.0:
+                self._last_prefill_tok_s = display_pre
                 self._last_prefill_at = now
             pp_rem = max(0, pp_total - pp_done)
             eta_s = round(pp_rem / stable_rate, 1) if stable_rate > 1.0 else None
@@ -1333,10 +1373,19 @@ class ClusterCollector:
                 "history": list(self.history),
             }
 
-    def wait_next(self, last_seq: int, timeout: float = 10.0) -> tuple[int, dict[str, Any]]:
+    def get_snapshot_with_seq(self) -> tuple[int, dict[str, Any]]:
+        with self._lock:
+            return self._seq, {
+                "snapshot": self.latest,
+                "history": list(self.history),
+            }
+
+    def wait_next(self, last_seq: int, timeout: float = 10.0) -> tuple[int, dict[str, Any] | None]:
         with self._cond:
-            if self._seq == last_seq:
+            if self._seq == last_seq and not self._stop.is_set():
                 self._cond.wait(timeout=timeout)
+            if self._stop.is_set() or self._seq == last_seq:
+                return self._seq, None
             return self._seq, {"snapshot": self.latest, "history": list(self.history)[-1:]}
 
     def get_logs(self, source: str) -> list[dict[str, str]]:
@@ -1479,12 +1528,18 @@ def make_handler(collector: ClusterCollector):
                     self.send_header("Connection", "keep-alive")
                     self.end_headers()
                     # Initial full history burst
-                    init_msg = f"event: init\ndata: {json.dumps(collector.get_snapshot_payload(), ensure_ascii=False)}\n\n".encode("utf-8")
+                    seq, init_payload = collector.get_snapshot_with_seq()
+                    init_msg = f"event: init\ndata: {json.dumps(init_payload, ensure_ascii=False)}\n\n".encode("utf-8")
                     self.wfile.write(init_msg)
                     self.wfile.flush()
-                    seq = collector._seq
-                    while True:
+                    while not collector._stop.is_set():
                         seq, delta = collector.wait_next(seq, timeout=15.0)
+                        if collector._stop.is_set():
+                            break
+                        if delta is None:
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                            continue
                         msg = f"event: tick\ndata: {json.dumps(delta, ensure_ascii=False)}\n\n".encode("utf-8")
                         self.wfile.write(msg)
                         self.wfile.flush()
@@ -1520,9 +1575,19 @@ def main() -> None:
     collector.start()
 
     ThreadingHTTPServer.allow_reuse_address = True
+    ThreadingHTTPServer.daemon_threads = True
     httpd = ThreadingHTTPServer((args.host, args.port), make_handler(collector))
     lan_ip = collect_local_ips().get("lan", "127.0.0.1")
     print(f"[strixfold-dashboard] listening on http://{args.host}:{args.port} (LAN: http://{lan_ip}:{args.port})", flush=True)
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        collector._stop.set()
+        with collector._cond:
+            collector._cond.notify_all()
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

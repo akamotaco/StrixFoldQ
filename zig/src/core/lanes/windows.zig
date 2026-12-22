@@ -183,9 +183,18 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
             p.tokens = &.{};
             p.parents = null;
         } else if (p.parents) |parents| {
-            const tree = try accept.sanitizeTree(a, p.tokens, parents, c);
-            p.tokens = tree.tokens;
-            p.parents = tree.parents;
+            if (p.held > 0) {
+                const tree = try accept.sanitizeHeldTree(a, p.held, p.tokens, parents, c);
+                p.held = @intCast(tree.held);
+                p.tokens = tree.tokens;
+                p.parents = if (tree.parents.len > 0) tree.parents else null;
+                if (p.count() == 0) p.kind = .none;
+            } else {
+                const tree = try accept.sanitizeTree(a, p.tokens, parents, c);
+                p.tokens = tree.tokens;
+                p.parents = if (tree.parents.len > 0) tree.parents else null;
+                if (p.count() == 0) p.kind = .none;
+            }
         } else if (p.held > 0) {
             p.held = c;
         } else p.tokens = p.tokens[0..c];

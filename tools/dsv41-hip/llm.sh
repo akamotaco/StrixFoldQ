@@ -212,7 +212,7 @@ apply_transport_to_conf() {
       -e 's|^TP_STRIPE=.*|TP_STRIPE=|' \
       -e 's|^COLL_KIND=.*|COLL_KIND=rdma|' \
       -e 's|^COLL_PROXY_CPU=.*|COLL_PROXY_CPU=15|' \
-      -e 's|^ENGINE_CPUS=.*|ENGINE_CPUS=0-5,8-14,16-21,24-31|' \
+      -e 's|^ENGINE_CPUS=.*|ENGINE_CPUS=0-14,16-30|' \
       -e 's|^COLL_SLOT_KIB=.*|COLL_SLOT_KIB=41024|' \
       -e 's|^COLL_PROXY_STRIPE_KIB=.*|COLL_PROXY_STRIPE_KIB=0|' \
       -e 's|^ROUND_MS=.*|ROUND_MS=30.1,37.4,42.3,47.1,51.6,53.9,58.1,62.3,66.4,70.5,74.3,77.9,81.4,84.8,88.1,91.4|' \

@@ -35,8 +35,10 @@ from protocol import (
     encode_http_chunk,
     iter_http_body,
     load_dotenv,
+    open_upstream_connection,
     pack_tunnel_msg,
     read_http_head,
+    read_http_response_head,
     strip_hop_headers,
     unpack_tunnel_msg,
     ws_accept_key,
@@ -89,26 +91,28 @@ class TunnelClient:
         self._l_prefix = lp.path.rstrip("/")
 
         self._stop = asyncio.Event()
+        self._cached_relay_ssl: ssl.SSLContext | None = None
+        if self._r_scheme == "wss":
+            ctx = ssl.create_default_context()
+            if self.insecure_tls:
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+            self._cached_relay_ssl = ctx
+        self._cached_local_ssl: ssl.SSLContext | None = None
+        if self._l_scheme == "https":
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            self._cached_local_ssl = ctx
 
     def stop(self) -> None:
         self._stop.set()
 
     def _relay_ssl_ctx(self) -> ssl.SSLContext | None:
-        if self._r_scheme != "wss":
-            return None
-        ctx = ssl.create_default_context()
-        if self.insecure_tls:
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-        return ctx
+        return self._cached_relay_ssl
 
     def _local_ssl_ctx(self) -> ssl.SSLContext | None:
-        if self._l_scheme != "https":
-            return None
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        return ctx
+        return self._cached_local_ssl
 
     async def _connect_once(self) -> None:
         ssl_ctx = self._relay_ssl_ctx()
@@ -169,13 +173,15 @@ class TunnelClient:
 
                 try:
                     up_r, up_w = await asyncio.wait_for(
-                        asyncio.open_connection(self._l_host, self._l_port, ssl=self._local_ssl_ctx()),
+                        open_upstream_connection(self._l_host, self._l_port, ssl_ctx=self._local_ssl_ctx()),
                         timeout=10.0,
                     )
                 except Exception as exc:
                     await send_tunnel(MSG_STREAM_ERR, sid, f"local upstream unreachable: {exc}".encode("utf-8"))
                     return
 
+                body_task: asyncio.Task | None = None
+                resp_head_task: asyncio.Task | None = None
                 try:
                     # Peek first body item so GET/empty requests avoid chunked header
                     first = await body_q.get()
@@ -183,7 +189,7 @@ class TunnelClient:
                     full_path = f"{self._l_prefix}{path}"
                     req_lines = [f"{method} {full_path} HTTP/1.1\r\n", f"Host: {self._l_host}:{self._l_port}\r\n"]
                     for k, v in headers:
-                        if k.lower() == "content-length":
+                        if k.lower() in ("content-length", "expect"):
                             continue
                         req_lines.append(f"{k}: {v}\r\n")
                     if has_body:
@@ -192,28 +198,64 @@ class TunnelClient:
                     up_w.write("".join(req_lines).encode("iso-8859-1"))
                     await up_w.drain()
 
-                    if has_body:
-                        assert first is not None
-                        if first:
-                            up_w.write(encode_http_chunk(first))
-                            await up_w.drain()
-                        while True:
-                            ch = await body_q.get()
-                            if ch is None:
-                                break
-                            if ch:
-                                up_w.write(encode_http_chunk(ch))
-                                await up_w.drain()
-                        up_w.write(b"0\r\n\r\n")
-                        await up_w.drain()
+                    resp_head_task = asyncio.create_task(read_http_response_head(up_r))
+                    body_complete = not has_body
 
-                    rhead = await asyncio.wait_for(read_http_head(up_r), timeout=UPSTREAM_TIMEOUT_S)
+                    if has_body:
+                        async def _pump_req_body() -> None:
+                            assert first is not None
+                            if first:
+                                up_w.write(encode_http_chunk(first))
+                                await up_w.drain()
+                            while True:
+                                ch = await body_q.get()
+                                if ch is None:
+                                    break
+                                if ch:
+                                    up_w.write(encode_http_chunk(ch))
+                                    await up_w.drain()
+                            up_w.write(b"0\r\n\r\n")
+                            await up_w.drain()
+
+                        body_task = asyncio.create_task(_pump_req_body())
+                        done, _ = await asyncio.wait({body_task, resp_head_task}, return_when=asyncio.FIRST_COMPLETED)
+                        if resp_head_task in done:
+                            if not body_task.done():
+                                body_task.cancel()
+                                try:
+                                    await body_task
+                                except (asyncio.CancelledError, BrokenPipeError, ConnectionResetError):
+                                    pass
+                            elif not body_task.cancelled() and body_task.exception() is None:
+                                body_complete = True
+                            rhead = resp_head_task.result()
+                        else:
+                            b_exc = body_task.exception()
+                            if b_exc is None:
+                                body_complete = True
+                                rhead = await asyncio.wait_for(resp_head_task, timeout=UPSTREAM_TIMEOUT_S)
+                            elif isinstance(b_exc, (BrokenPipeError, ConnectionResetError)):
+                                rhead = await asyncio.wait_for(resp_head_task, timeout=10.0)
+                            else:
+                                resp_head_task.cancel()
+                                try:
+                                    await resp_head_task
+                                except BaseException:
+                                    pass
+                                raise b_exc
+                    else:
+                        rhead = await asyncio.wait_for(resp_head_task, timeout=UPSTREAM_TIMEOUT_S)
+
                     if rhead is None:
                         await send_tunnel(MSG_STREAM_ERR, sid, b"empty upstream response")
                         return
+                    if body_complete and hasattr(up_w.transport, "get_protocol"):
+                        proto = up_w.transport.get_protocol()
+                        if hasattr(proto, "allow_reset"):
+                            proto.allow_reset = False
                     rstatus, rheaders, rmap = rhead
                     sp = rstatus.split(" ", 2)
-                    code = int(sp[1]) if len(sp) >= 2 else 502
+                    code = int(sp[1]) if len(sp) >= 2 and sp[1].isdigit() else 502
                     reason = sp[2] if len(sp) >= 3 else ""
                     rmeta = json.dumps({
                         "status": code,
@@ -235,6 +277,13 @@ class TunnelClient:
                     except Exception:
                         pass
                 finally:
+                    for t in (body_task, resp_head_task):
+                        if t is not None and not t.done():
+                            t.cancel()
+                            try:
+                                await t
+                            except BaseException:
+                                pass
                     req_queues.pop(sid, None)
                     active_tasks.pop(sid, None)
                     try:
@@ -244,16 +293,43 @@ class TunnelClient:
                         pass
 
             async def ping_loop() -> None:
-                while not self._stop.is_set():
-                    await asyncio.sleep(PING_INTERVAL_S)
-                    if time.monotonic() - last_rx > PONG_TIMEOUT_S:
-                        raise ConnectionError("Relay heartbeat timed out")
-                    await ws_send(writer, send_lock, OP_PING, b"ping", mask=True)
+                try:
+                    while not self._stop.is_set():
+                        await asyncio.sleep(PING_INTERVAL_S)
+                        if time.monotonic() - last_rx > PONG_TIMEOUT_S:
+                            log.warning("Relay heartbeat timed out (>%.0fs); closing tunnel to reconnect", PONG_TIMEOUT_S)
+                            writer.close()
+                            return
+                        await ws_send(writer, send_lock, OP_PING, b"ping", mask=True)
+                except asyncio.CancelledError:
+                    return
+                except Exception as exc:
+                    log.warning("Tunnel ping failed (%s); closing tunnel to reconnect", exc)
+                    try:
+                        writer.close()
+                    except Exception:
+                        pass
+
+            async def _on_ctrl(op: int, pl: bytes) -> None:
+                nonlocal last_rx
+                last_rx = time.monotonic()
+                if op == OP_PING:
+                    await ws_send(writer, send_lock, OP_PONG, pl, mask=True)
 
             ping_task = asyncio.create_task(ping_loop())
+            stop_task = asyncio.create_task(self._stop.wait())
             try:
                 while not self._stop.is_set():
-                    msg = await ws_read_message(reader, expect_masked=False)
+                    read_task = asyncio.create_task(ws_read_message(reader, expect_masked=False, on_control=_on_ctrl))
+                    done, _ = await asyncio.wait({read_task, stop_task, ping_task}, return_when=asyncio.FIRST_COMPLETED)
+                    if read_task not in done:
+                        read_task.cancel()
+                        try:
+                            await read_task
+                        except BaseException:
+                            pass
+                        break
+                    msg = read_task.result()
                     if msg is None:
                         break
                     last_rx = time.monotonic()
@@ -268,23 +344,39 @@ class TunnelClient:
                         mtype, sid, data = unpack_tunnel_msg(payload)
                         if mtype == MSG_REQ_START:
                             meta = json.loads(data.decode("utf-8"))
-                            q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=256)
+                            q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=1024)
                             req_queues[sid] = q
                             active_tasks[sid] = asyncio.create_task(handle_stream(sid, meta, q))
                         elif mtype == MSG_REQ_BODY:
                             q = req_queues.get(sid)
                             if q is not None:
-                                await q.put(data)
+                                try:
+                                    q.put_nowait(data)
+                                except asyncio.QueueFull:
+                                    log.warning("Tunnel stream %d upload queue full; cancelling stream", sid)
+                                    req_queues.pop(sid, None)
+                                    t = active_tasks.pop(sid, None)
+                                    if t is not None:
+                                        t.cancel()
+                                    await send_tunnel(MSG_STREAM_ERR, sid, b"local upstream backpressure timeout")
                         elif mtype == MSG_REQ_END:
                             q = req_queues.get(sid)
                             if q is not None:
-                                await q.put(None)
+                                try:
+                                    q.put_nowait(None)
+                                except asyncio.QueueFull:
+                                    try:
+                                        q.get_nowait()
+                                    except asyncio.QueueEmpty:
+                                        pass
+                                    q.put_nowait(None)
                         elif mtype == MSG_CANCEL:
                             t = active_tasks.pop(sid, None)
                             req_queues.pop(sid, None)
                             if t is not None:
                                 t.cancel()
             finally:
+                stop_task.cancel()
                 ping_task.cancel()
                 for t in list(active_tasks.values()):
                     t.cancel()

@@ -181,7 +181,7 @@
   tr:last-child td { border-bottom: none; }
   .num { text-align: right; }
   .scroll-tbl { max-height: 380px; overflow: auto; }
-  .scroll-tbl thead th { position: sticky; top: 0; background: var(--card); z-index: 1; }
+  .scroll-tbl thead th { position: sticky; top: 0; background: var(--panel); z-index: 1; }
 
   /* USB4 visual matrix */
   .usb4-box {
@@ -1259,22 +1259,25 @@ function renderSnapshot(snap) {
   $('ov-u4-pill').className = `pill ${ok40All ? 'ok' : 'crit'}`;
   const rdmaTot = n1?.rdma_summary?.total_gbps ?? 0;
   const lostTot = (n1?.rdma_summary?.lost_total || 0) + (n0?.rdma_summary?.lost_total || 0);
+  const relayHost = (() => {
+    try { return relay.url ? new URL(relay.url).host : 'Relay'; } catch { return 'Relay'; }
+  })();
   $('ov-net-list').innerHTML = `
     <div class="kv-row"><span class="k">node0 (API/rank0) ↔ node1 (Monitor/rank1)</span><span class="v">${esc(n0?.ips?.lan||'-')} ↔ ${esc(n1?.ips?.lan||'-')}</span></div>
     <div class="kv-row"><span class="k">USB4 · RDMA 실시간 대역폭</span><span class="v ${ok40All?'c-green':'c-red'}">${ok40All?'40G+40G':'비정상'} · ${rdmaTot.toFixed(1)} Gbps (lost ${lostTot})</span></div>
     <div class="kv-row"><span class="k">Collectives 폴백 · Prompt Cache</span><span class="v ${(coll.host||0)>0?'c-red':''}">host=${coll.host||0} · 캐시 ${pc.used_mib??'-'}/${pc.total_mib??'-'} MiB (${pc.hit_pct??'-'}%)</span></div>
-    <div class="kv-row"><span class="k">API 프록시 · 외부 공인 HTTPS 릴레이</span><span class="v">${llm.proxy_lan_ok?'Proxy OK':'Proxy 확인'} · ${relay.ok===true?`ai.tuever.net (${relay.ms}ms)`:(relay.status||'-')}</span></div>
+    <div class="kv-row"><span class="k">API 프록시 · 외부 공인 HTTPS 릴레이</span><span class="v">${llm.proxy_lan_ok?'Proxy OK':'Proxy 확인'} · ${relay.ok===true?`${esc(relayHost)} (${esc(relay.ms)}ms)`:esc(relay.status||'-')}</span></div>
   `;
 
   const n0th = n0?.sys?.thermal || {}, n1th = n1?.sys?.thermal || {};
   const totW = Number(n0th.power_w || 0) + Number(n1th.power_w || 0);
   $('ov-pwr-pill').textContent = `합계 ${totW.toFixed(0)} W`;
   const mkHwRow = (nm, nd) => {
-    if (!nd) return `<div class="kv-row"><span class="k">${nm}</span><span class="v c-red">연결 불가</span></div>`;
+    if (!nd) return `<div class="kv-row"><span class="k">${esc(nm)}</span><span class="v c-red">연결 불가</span></div>`;
     const s = nd.sys, t = s.thermal || {};
     return `<div class="kv-row">
-      <span class="k">${nm} (${t.mode||'off'})</span>
-      <span class="v">GPU ${t.gpu_busy||0}% · ${Number(t.power_w||0).toFixed(0)}W · <span class="${(t.temp_c||0)>=83?'c-amber':'c-green'}">${Number(t.temp_c||0).toFixed(1)}°C</span> · ${t.fan_rpm??'-'} RPM</span>
+      <span class="k">${esc(nm)} (${esc(t.mode||'off')})</span>
+      <span class="v">GPU ${t.gpu_busy||0}% · ${Number(t.power_w||0).toFixed(0)}W · <span class="${(t.temp_c||0)>=83?'c-amber':'c-green'}">${Number(t.temp_c||0).toFixed(1)}°C</span> · ${esc(t.fan_rpm??'-')} RPM</span>
     </div>
     <div class="kv-row">
       <span class="k">${nm} 메모리 (GTT / 실가용 RAM)</span>
@@ -1343,10 +1346,10 @@ function renderSnapshot(snap) {
   renderNodeCard('card-node1', 'node1 (rank 1 · Monitor)', n1, '');
 
   const ipRows = [
-    ['node0 LAN (API / rank 0)', `${n0?.ips?.lan||'-'}  (HTTP :8080 · HTTPS :8443)`, llm.proxy_active && llm.proxy_lan_ok ? '<span class="pill ok">프록시 정상</span>' : '<span class="pill warn">확인 필요</span>'],
-    ['node1 LAN (Monitor / rank 1)', `${n1?.ips?.lan||'-'}  (Dashboard :${location.port || 8899})`, '<span class="pill ok">접속 중</span>'],
-    ['10GbE 제어망 (직결)', `node0 ${n0?.ips?.direct_10g || '-'} ↔ node1 ${n1?.ips?.direct_10g || '-'}`, (n0?.ips?.direct_10g && n1?.ips?.direct_10g) ? '<span class="pill ok">직결 OK</span>' : '<span class="pill warn">미감지</span>'],
-    ['USB4-RDMA (tbv0)', `node0 ${n0?.ips?.rdma_tbv || '-'} ↔ node1 ${n1?.ips?.rdma_tbv || '-'}`, (n1?.rdma?.length > 0) ? '<span class="pill ok">RDMA 활성</span>' : '<span class="pill muted">TCP 모드</span>'],
+    ['node0 LAN (API / rank 0)', `${esc(n0?.ips?.lan||'-')}  (HTTP :8080 · HTTPS :8443)`, llm.proxy_active && llm.proxy_lan_ok ? '<span class="pill ok">프록시 정상</span>' : '<span class="pill warn">확인 필요</span>'],
+    ['node1 LAN (Monitor / rank 1)', `${esc(n1?.ips?.lan||'-')}  (Dashboard :${esc(location.port || 8899)})`, '<span class="pill ok">접속 중</span>'],
+    ['10GbE 제어망 (직결)', `node0 ${esc(n0?.ips?.direct_10g || '-')} ↔ node1 ${esc(n1?.ips?.direct_10g || '-')}`, (n0?.ips?.direct_10g && n1?.ips?.direct_10g) ? '<span class="pill ok">직결 OK</span>' : '<span class="pill warn">미감지</span>'],
+    ['USB4-RDMA (tbv0)', `node0 ${esc(n0?.ips?.rdma_tbv || '-')} ↔ node1 ${esc(n1?.ips?.rdma_tbv || '-')}`, (n1?.rdma?.length > 0) ? '<span class="pill ok">RDMA 활성</span>' : '<span class="pill muted">TCP 모드</span>'],
   ];
   if (relay.url) {
     const rCls = relay.ok === true ? 'ok' : (relay.ok === false ? 'warn' : 'muted');

@@ -386,7 +386,6 @@ pub const EngramCache = struct {
         opt: Options,
     ) !*EngramCache {
         const ec = try gpa.create(EngramCache);
-        errdefer gpa.destroy(ec);
         ec.* = .{ .gpa = gpa, .io = io, .n_layers = @min(engram.max_layers, engram_layers.len) };
         errdefer ec.deinit();
 
@@ -515,7 +514,7 @@ pub const EngramCache = struct {
                 }
             }
 
-            if (has_cache) {
+            if (has_cache and (got_pin_scale or lc.store_s)) {
                 if (lc.lookupLocked(row, dw, if (got_pin_scale) null else ds)) {
                     c_hits += 1;
                     continue;

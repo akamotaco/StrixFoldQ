@@ -517,6 +517,9 @@ async def test_helper_e2e(cert_pair: tuple[Path, Path]) -> None:
         try:
             r_start = await asyncio.to_thread(run_cli, "start")
             assert r_start.returncode == 0, f"helper start failed:\n{r_start.stdout}\n{r_start.stderr}"
+            # Verify --env isolates relay.pid & relay.log inside env_file.parent
+            assert (Path(td) / "relay.pid").is_file()
+            assert (Path(td) / "relay.log").is_file()
             r_test = await asyncio.to_thread(run_cli, "test")
             assert r_test.returncode == 0, f"helper test failed:\n{r_test.stdout}\n{r_test.stderr}"
             assert "[4/6 OK" in r_test.stdout and "[5/6 OK" in r_test.stdout
@@ -525,17 +528,110 @@ async def test_helper_e2e(cert_pair: tuple[Path, Path]) -> None:
         finally:
             await asyncio.to_thread(run_cli, "stop")
             await mock.stop()
-    print("[PASS] relay_helper (env update, start, 6-step HTTPS+SSE self-test, info, stop)")
+    print("[PASS] relay_helper (env update, isolated pid/log, start, 6-step HTTPS+SSE self-test, info, stop)")
+
+
+async def test_expect_100_continue_and_proxy() -> None:
+    """Verify Expect: 100-continue succeeds through strixfold_https_proxy.py & relay_server.py
+    even when upstream echoes HTTP/1.1 100 Continue (matching Zig server.zig behavior),
+    and verify fragmented WebSocket frames survive an interleaved PING."""
+    import importlib.util
+    from protocol import OP_BINARY, OP_CONT, OP_PING, encode_ws_frame, ws_read_message
+
+    # 1) Fragmented WebSocket message with interleaved OP_PING
+    sr = asyncio.StreamReader()
+    f1 = bytes([0x00 | OP_BINARY, 3]) + b"abc"        # FIN=0, OP_BINARY
+    fp = encode_ws_frame(OP_PING, b"hi", mask=False)  # FIN=1, OP_PING
+    f2 = bytes([0x80 | OP_CONT, 3]) + b"def"          # FIN=1, OP_CONT
+    sr.feed_data(f1 + fp + f2)
+    sr.feed_eof()
+    seen_ctrl: list[tuple[int, bytes]] = []
+
+    async def on_ctrl(op: int, pl: bytes) -> None:
+        seen_ctrl.append((op, pl))
+
+    got = await ws_read_message(sr, expect_masked=False, on_control=on_ctrl)
+    assert got == (OP_BINARY, b"abcdef"), f"bad frag reassembly: {got!r}"
+    assert seen_ctrl == [(OP_PING, b"hi")], f"missed interleaved ping: {seen_ctrl!r}"
+
+    # 2) Mock upstream that ALWAYS writes HTTP/1.1 100 Continue before final 200 OK
+    async def handle_up(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        try:
+            head = await read_http_head(r)
+            if head is None:
+                return
+            _line, _hdrs, hmap = head
+            # Emit 100 Continue unconditionally to test read_http_response_head skipping 1xx
+            w.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+            await w.drain()
+            body = bytearray()
+            async for ch in iter_http_body(r, hmap):
+                body.extend(ch)
+            out = json.dumps({"echo_len": len(body)}).encode("utf-8")
+            w.write(
+                f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(out)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                + out
+            )
+            await w.drain()
+        finally:
+            w.close()
+
+    up_srv = await asyncio.start_server(handle_up, "127.0.0.1", 0)
+    up_port = up_srv.sockets[0].getsockname()[1]
+
+    proxy_path = Path(__file__).resolve().parent.parent / "tools" / "dsv41-hip" / "strixfold_https_proxy.py"
+    spec = importlib.util.spec_from_file_location("strixfold_https_proxy", proxy_path)
+    assert spec and spec.loader
+    proxy_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(proxy_mod)
+
+    proxy = proxy_mod.ProxyServer("127.0.0.1", up_port, ["sk-test-proxy"])
+    prx_srv = await asyncio.start_server(proxy.handle_client, "127.0.0.1", 0)
+    prx_port = prx_srv.sockets[0].getsockname()[1]
+
+    try:
+        # Send raw HTTP POST with Expect: 100-continue through strixfold_https_proxy.py
+        payload = b"A" * 4096
+        cr, cw = await asyncio.open_connection("127.0.0.1", prx_port)
+        cw.write(
+            f"POST /v1/chat/completions HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{prx_port}\r\n"
+            f"Authorization: Bearer sk-test-proxy\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(payload)}\r\n"
+            f"Expect: 100-continue\r\n"
+            f"Connection: close\r\n\r\n".encode("ascii")
+        )
+        await cw.drain()
+        # Proxy must immediately satisfy 100 Continue so curl does not wait 1s
+        cont = await asyncio.wait_for(read_http_head(cr), timeout=3.0)
+        assert cont is not None and " 100 " in cont[0], f"expected 100 Continue, got {cont!r}"
+        cw.write(payload)
+        await cw.drain()
+        final = await asyncio.wait_for(read_http_head(cr), timeout=5.0)
+        assert final is not None and " 200 " in final[0], f"expected 200 OK, got {final!r}"
+        resp_body = await cr.read()
+        assert json.loads(resp_body.decode("utf-8")) == {"echo_len": 4096}
+        cw.close()
+        await cw.wait_closed()
+    finally:
+        prx_srv.close()
+        await prx_srv.wait_closed()
+        up_srv.close()
+        await up_srv.wait_closed()
+    print("[PASS] expect_100_continue_and_proxy (interleaved WS PING + Expect:100-continue + 1xx skip)")
 
 
 async def main() -> None:
     await test_protocol_units()
     await test_init_wizard()
+    await test_expect_100_continue_and_proxy()
     with tempfile.TemporaryDirectory() as td:
         cert_pair = make_temp_cert(Path(td))
         await test_direct_mode(cert_pair)
         await test_tunnel_mode(cert_pair)
-        await test_helper_e2e(cert_pair)
+        if cert_pair is not None:
+            await test_helper_e2e(cert_pair)
     print("ALL RELAY TESTS PASSED!")
 
 

@@ -140,16 +140,23 @@ async def ws_read_message(
     *,
     expect_masked: bool,
     max_payload: int = 8 * 1024 * 1024,
+    on_control=None,
 ) -> tuple[int, bytes] | None:
-    """Read one complete RFC 6455 message (handling fragmentation). Returns None on EOF."""
+    """Read one complete RFC 6455 message (handling fragmentation & interleaved control frames). Returns None on EOF."""
     frag_opcode: int | None = None
     frag_buf = bytearray()
+
+    async def _read_exact(n: int) -> bytes:
+        try:
+            return await reader.readexactly(n)
+        except asyncio.IncompleteReadError as exc:
+            raise ProtocolError("Truncated WebSocket frame") from exc
 
     while True:
         try:
             hdr = await reader.readexactly(2)
         except asyncio.IncompleteReadError as exc:
-            if not exc.partial:
+            if not exc.partial and frag_opcode is None:
                 return None
             raise ProtocolError("Truncated WebSocket frame header") from exc
 
@@ -162,21 +169,27 @@ async def ws_read_message(
         if masked != expect_masked:
             raise ProtocolError(f"WebSocket mask mismatch (got {masked}, expected {expect_masked})")
 
+        if opcode >= 0x8 and (not fin or length > 125):
+            raise ProtocolError("Invalid RFC 6455 control frame")
+
         if length == 126:
-            length = struct.unpack("!H", await reader.readexactly(2))[0]
+            length = struct.unpack("!H", await _read_exact(2))[0]
         elif length == 127:
-            length = struct.unpack("!Q", await reader.readexactly(8))[0]
+            length = struct.unpack("!Q", await _read_exact(8))[0]
 
         if length > max_payload:
             raise ProtocolError(f"WebSocket frame too large ({length} > {max_payload})")
 
-        mask_key = await reader.readexactly(4) if masked else b""
-        payload = await reader.readexactly(length) if length else b""
+        mask_key = await _read_exact(4) if masked else b""
+        payload = await _read_exact(length) if length else b""
         if masked and payload:
             payload = _xor_mask(payload, mask_key)
 
         # Control frames (PING/PONG/CLOSE) may arrive interleaved inside fragmented messages
         if opcode >= 0x8:
+            if frag_opcode is not None and on_control is not None and opcode != OP_CLOSE:
+                await on_control(opcode, payload)
+                continue
             return opcode, payload
 
         if opcode == OP_CONT:
@@ -188,6 +201,8 @@ async def ws_read_message(
             if fin:
                 return frag_opcode, bytes(frag_buf)
         else:
+            if frag_opcode is not None:
+                raise ProtocolError("Unexpected data frame during fragmented WebSocket message")
             if fin:
                 return opcode, payload
             frag_opcode = opcode
@@ -245,6 +260,25 @@ async def read_http_head(
     return start_line, raw_headers, hdr_map
 
 
+async def read_http_response_head(
+    reader: asyncio.StreamReader,
+    *,
+    max_bytes: int = MAX_HEADER_BYTES,
+) -> tuple[str, list[tuple[str, str]], dict[str, str]] | None:
+    """Read final HTTP/1.x response head, transparently skipping any 1xx interim responses (e.g. 100 Continue)."""
+    for _ in range(8):
+        head = await read_http_head(reader, max_bytes=max_bytes)
+        if head is None:
+            return None
+        sp = head[0].split(" ", 2)
+        if len(sp) >= 2 and len(sp[1]) == 3 and sp[1].isdigit():
+            code = int(sp[1])
+            if 100 <= code < 200 and code != 101:
+                continue
+        return head
+    raise ProtocolError("Too many 1xx interim responses")
+
+
 async def iter_http_body(
     reader: asyncio.StreamReader,
     hdr_map: dict[str, str],
@@ -257,20 +291,31 @@ async def iter_http_body(
     total = 0
 
     if "chunked" in te:
+        empty_lines = 0
         while True:
             size_line = await reader.readline()
             if not size_line:
                 raise ProtocolError("Truncated chunked stream")
             chunk_hex = size_line.split(b";", 1)[0].strip()
             if not chunk_hex:
+                empty_lines += 1
+                if empty_lines > 4:
+                    raise ProtocolError("Too many empty lines in chunked stream")
                 continue
+            empty_lines = 0
+            if chunk_hex.startswith((b"-", b"+")):
+                raise ProtocolError(f"Invalid chunk size: {chunk_hex!r}")
             try:
                 chunk_len = int(chunk_hex, 16)
             except ValueError as exc:
                 raise ProtocolError(f"Invalid chunk size: {chunk_hex!r}") from exc
             if chunk_len == 0:
-                while True:
+                trailer_bytes = 0
+                for _ in range(128):
                     trailer = await reader.readline()
+                    trailer_bytes += len(trailer)
+                    if trailer_bytes > MAX_HEADER_BYTES:
+                        raise ProtocolError("Chunked trailer too large")
                     if trailer in (b"\r\n", b"\n", b""):
                         break
                 return
@@ -285,7 +330,10 @@ async def iter_http_body(
                 rem -= len(data)
                 yield data
             # Consume trailing CRLF after chunk payload
-            crlf = await reader.readexactly(2)
+            try:
+                crlf = await reader.readexactly(2)
+            except asyncio.IncompleteReadError as exc:
+                raise ProtocolError("Truncated CRLF after chunk") from exc
             if crlf != b"\r\n":
                 raise ProtocolError("Missing CRLF after chunk")
         return
@@ -342,6 +390,7 @@ class GracefulResetProtocol(asyncio.StreamReaderProtocol):
     def __init__(self, stream_reader: asyncio.StreamReader, loop: asyncio.AbstractEventLoop):
         super().__init__(stream_reader, loop=loop)
         self._got_data = False
+        self.allow_reset = True
 
     def data_received(self, data: bytes) -> None:
         if data:
@@ -349,7 +398,7 @@ class GracefulResetProtocol(asyncio.StreamReaderProtocol):
         super().data_received(data)
 
     def connection_lost(self, exc: BaseException | None) -> None:
-        if isinstance(exc, (ConnectionResetError, BrokenPipeError)):
+        if self.allow_reset and isinstance(exc, (ConnectionResetError, BrokenPipeError)):
             transport = self._transport
             sock = transport.get_extra_info("socket") if transport is not None else None
             raw_sock = getattr(sock, "_sock", sock)

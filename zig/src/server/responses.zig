@@ -247,7 +247,9 @@ const Reply = struct {
     cx: *Cx,
     items: std.ArrayList(*json.Object) = .empty,
     current: ?*json.Object = null,
+    current_text: std.ArrayList(u8) = .empty,
     calls: std.AutoArrayHashMapUnmanaged(i64, *json.Object) = .empty,
+    call_args: std.AutoArrayHashMapUnmanaged(i64, std.ArrayList(u8)) = .empty,
     seq: u64 = 0,
     final: ?Value = null,
 
@@ -320,6 +322,7 @@ const Reply = struct {
         }
         r.items.append(r.a, item) catch return error.Closed;
         r.current = item;
+        r.current_text = .empty;
         try r.event("response.output_item.added", &.{ .{ "output_index", try r.int(r.items.items.len - 1) }, .{ "item", .{ .object = item } } });
         if (part) |p| {
             const list = r.a.alloc(Value, 1) catch return error.Closed;
@@ -330,6 +333,14 @@ const Reply = struct {
         return item;
     }
 
+    fn syncCalls(r: *Reply) E!void {
+        for (r.calls.keys(), r.calls.values()) |at, item| {
+            if (r.call_args.get(at)) |buf| {
+                try r.put(item, "arguments", .{ .string = buf.items });
+            }
+        }
+    }
+
     fn close(r: *Reply, status: []const u8) E!void {
         const item = r.current orelse return;
         r.current = null;
@@ -337,9 +348,12 @@ const Reply = struct {
         const where_id = item.get("id").?;
         const where_index = try r.int(r.index(item));
         if (std.mem.eql(u8, item.get("type").?.string, "function_call")) {
+            try r.syncCalls();
             try r.event("response.function_call_arguments.done", &.{ .{ "item_id", where_id }, .{ "output_index", where_index }, .{ "name", item.get("name").? }, .{ "arguments", item.get("arguments").? } });
         } else {
             const part = item.get("content").?.array[0].object;
+            try r.put(part, "text", .{ .string = r.current_text.items });
+            r.current_text = .empty;
             if (std.mem.eql(u8, item.get("type").?.string, "message")) {
                 try r.event("response.output_text.done", &.{ .{ "item_id", where_id }, .{ "output_index", where_index }, .{ "content_index", .{ .int = "0" } }, .{ "text", part.get("text").? }, .{ "logprobs", .{ .array = &.{} } } });
             } else {
@@ -353,8 +367,7 @@ const Reply = struct {
     fn write(r: *Reply, kind: []const u8, text: []const u8) E!void {
         const reuse = if (r.current) |c| std.mem.eql(u8, c.get("type").?.string, kind) else false;
         const item = if (reuse) r.current.? else try r.open(kind, "", "");
-        const part = item.get("content").?.array[0].object;
-        try r.put(part, "text", .{ .string = std.mem.concat(r.a, u8, &.{ part.get("text").?.string, text }) catch return error.Closed });
+        r.current_text.appendSlice(r.a, text) catch return error.Closed;
         const where_id = item.get("id").?;
         const where_index = try r.int(r.index(item));
         if (std.mem.eql(u8, kind, "message")) {
@@ -385,7 +398,9 @@ const Reply = struct {
                 break :blk made;
             };
             if (textOf(function.get("arguments"))) |args| {
-                try r.put(item, "arguments", .{ .string = std.mem.concat(r.a, u8, &.{ item.get("arguments").?.string, args }) catch return error.Closed });
+                const got = r.call_args.getOrPut(r.a, at) catch return error.Closed;
+                if (!got.found_existing) got.value_ptr.* = .empty;
+                got.value_ptr.appendSlice(r.a, args) catch return error.Closed;
                 try r.event("response.function_call_arguments.delta", &.{ .{ "item_id", item.get("id").? }, .{ "output_index", try r.int(r.index(item)) }, .{ "delta", .{ .string = args } } });
             }
         }
@@ -412,6 +427,7 @@ const Reply = struct {
     }
 
     fn itemsValue(r: *Reply) E!Value {
+        try r.syncCalls();
         const list = r.a.alloc(Value, r.items.items.len) catch return error.Closed;
         for (r.items.items, list) |item, *slot| slot.* = .{ .object = item };
         return .{ .array = list };

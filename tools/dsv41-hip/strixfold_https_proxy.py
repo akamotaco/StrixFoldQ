@@ -23,11 +23,12 @@ for _cand in (_HERE, _HERE.parent.parent / "relay"):
         break
 
 from protocol import (  # noqa: E402
-    MAX_HEADER_BYTES,
     ProtocolError,
     graceful_early_close,
     open_upstream_connection as open_upstream,
     read_http_head,
+    read_http_response_head,
+    strip_hop_headers,
 )
 
 CHUNK_SIZE = 16384
@@ -78,7 +79,12 @@ async def relay_chunked_body(reader: asyncio.StreamReader, up_writer: asyncio.St
             raise BrokenPipeError("Upstream closed during chunked body")
         up_writer.write(size_line)
         chunk_hex = size_line.split(b";", 1)[0].strip()
-        chunk_len = int(chunk_hex, 16)
+        if not chunk_hex or chunk_hex.startswith((b"-", b"+")):
+            raise ProtocolError(f"Invalid chunk size: {chunk_hex!r}")
+        try:
+            chunk_len = int(chunk_hex, 16)
+        except ValueError as exc:
+            raise ProtocolError(f"Invalid chunk size: {chunk_hex!r}") from exc
         if chunk_len == 0:
             while True:
                 trailer = await reader.readline()
@@ -130,8 +136,12 @@ class ProxyServer:
         up_writer: asyncio.StreamWriter | None = None
         body_task: asyncio.Task | None = None
         resp_head_task: asyncio.Task | None = None
+        sent_headers = False
         try:
-            head = await asyncio.wait_for(read_http_head(reader), timeout=30.0)
+            try:
+                head = await asyncio.wait_for(read_http_head(reader), timeout=30.0)
+            except asyncio.TimeoutError:
+                return
             if head is None:
                 return
             req_line, raw_headers, hdr_map = head
@@ -139,7 +149,7 @@ class ProxyServer:
             if len(parts) < 3:
                 await send_json(writer, 400, "Bad Request", {"error": {"message": "Malformed HTTP request line"}})
                 return
-            method, target, version = parts
+            method, target, _version = parts
             path_only = target.split("?", 1)[0]
 
             te = hdr_map.get("transfer-encoding", "").lower()
@@ -167,20 +177,28 @@ class ProxyServer:
 
             # /health stays open for lightweight liveness checks (proxies status only)
             if path_only == "/health" and method == "GET":
+                is_tls = writer.get_extra_info("ssl_object") is not None
+                uw: asyncio.StreamWriter | None = None
                 try:
                     ur, uw = await asyncio.wait_for(
                         asyncio.open_connection(self.upstream_host, self.upstream_port), timeout=3.0
                     )
-                    uw.write(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                    uw.write(f"GET /health HTTP/1.1\r\nHost: {self.upstream_host}:{self.upstream_port}\r\nConnection: close\r\n\r\n".encode("ascii"))
                     await uw.drain()
                     status_line = await asyncio.wait_for(ur.readline(), timeout=3.0)
-                    uw.close()
                     if b" 200 " in status_line:
-                        await send_json(writer, 200, "OK", {"status": "ok", "tls": True})
+                        await send_json(writer, 200, "OK", {"status": "ok", "tls": is_tls})
                     else:
-                        await send_json(writer, 503, "Service Unavailable", {"status": "backend_not_ready", "tls": True})
+                        await send_json(writer, 503, "Service Unavailable", {"status": "backend_not_ready", "tls": is_tls})
                 except Exception:
-                    await send_json(writer, 503, "Service Unavailable", {"status": "backend_offline", "tls": True})
+                    await send_json(writer, 503, "Service Unavailable", {"status": "backend_offline", "tls": is_tls})
+                finally:
+                    if uw is not None:
+                        try:
+                            uw.close()
+                            await uw.wait_closed()
+                        except Exception:
+                            pass
                 return
 
             # Enforce API key on all other endpoints (/v1/*, /messages*, /responses*, /metrics, etc.)
@@ -211,21 +229,28 @@ class ProxyServer:
                     await graceful_early_close(reader, writer)
                 return
 
-            # Forward request head (strip hop-by-hop connection & auth headers so backend sees clean local request)
-            out_lines = [f"{method} {target} HTTP/1.1"]
-            for k, v in raw_headers:
+            # Forward request head (strip hop-by-hop, expect, & auth headers so backend sees clean local request)
+            out_lines = [f"{method} {target} HTTP/1.1", f"Host: {self.upstream_host}:{self.upstream_port}"]
+            for k, v in strip_hop_headers(raw_headers):
                 kl = k.lower()
-                if kl in ("connection", "keep-alive", "proxy-connection", "authorization", "x-api-key"):
+                if kl in ("authorization", "x-api-key", "expect"):
                     continue
                 out_lines.append(f"{k}: {v}")
+            if "chunked" in te:
+                out_lines.append("Transfer-Encoding: chunked")
             out_lines.append("Connection: close")
             up_writer.write(("\r\n".join(out_lines) + "\r\n\r\n").encode("iso-8859-1"))
             await up_writer.drain()
 
+            # Satisfy client Expect: 100-continue locally after auth & upstream connect succeed
+            if has_req_body and hdr_map.get("expect", "").lower() == "100-continue":
+                writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+                await writer.drain()
+
             # Read upstream response head concurrently with body upload so early rejections
             # (e.g. 400 body/image limit / 429 queue full) stop body writes immediately and deliver
             # the backend's exact HTTP JSON error to the client without TCP RST data loss.
-            resp_head_task = asyncio.create_task(read_http_head(up_reader))
+            resp_head_task = asyncio.create_task(read_http_response_head(up_reader))
             body_complete = not has_req_body
 
             if has_req_body:
@@ -270,18 +295,23 @@ class ProxyServer:
                     await graceful_early_close(reader, writer)
                 return
             resp_line, resp_headers, resp_hdr_map = up_head
+            if body_complete and hasattr(up_writer.transport, "get_protocol"):
+                proto = up_writer.transport.get_protocol()
+                if hasattr(proto, "allow_reset"):
+                    proto.allow_reset = False
             out_resp = [resp_line]
             has_cors = False
-            for k, v in resp_headers:
+            for k, v in strip_hop_headers(resp_headers):
                 kl = k.lower()
-                if kl in ("connection", "keep-alive"):
-                    continue
                 if kl == "access-control-allow-origin":
                     has_cors = True
                 out_resp.append(f"{k}: {v}")
+            if "chunked" in resp_hdr_map.get("transfer-encoding", "").lower():
+                out_resp.append("Transfer-Encoding: chunked")
             if not has_cors:
                 out_resp.append("Access-Control-Allow-Origin: *")
             out_resp.append("Connection: close")
+            sent_headers = True
             writer.write(("\r\n".join(out_resp) + "\r\n\r\n").encode("iso-8859-1"))
             await writer.drain()
 
@@ -317,10 +347,11 @@ class ProxyServer:
         except (ConnectionResetError, BrokenPipeError, asyncio.IncompleteReadError, EOFError, ProtocolError):
             pass
         except asyncio.TimeoutError:
-            try:
-                await send_json(writer, 504, "Gateway Timeout", {"error": {"message": "Upstream timeout"}})
-            except Exception:
-                pass
+            if not sent_headers:
+                try:
+                    await send_json(writer, 504, "Gateway Timeout", {"error": {"message": "Upstream timeout"}})
+                except Exception:
+                    pass
         except Exception as e:
             print(f"[https-proxy] error: {e}", file=sys.stderr, flush=True)
         finally:

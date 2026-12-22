@@ -12,8 +12,8 @@
   <system.webServer>
     <security>
       <requestFiltering>
-        <!-- Allow up to 36 MiB multimodal image uploads -->
-        <requestLimits maxAllowedContentLength="37748736" />
+        <!-- Allow up to 128 MiB multimodal image / long-agent uploads -->
+        <requestLimits maxAllowedContentLength="134217728" />
       </requestFiltering>
     </security>
 

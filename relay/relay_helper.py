@@ -43,6 +43,18 @@ LOG_FILE = HERE / "relay.log"
 TASK_NAME = "StrixFoldRelay"
 
 
+def _pid_file_for(env_path: Path = DEFAULT_ENV) -> Path:
+    return PID_FILE if env_path.resolve() == DEFAULT_ENV.resolve() else env_path.resolve().parent / "relay.pid"
+
+
+def _log_file_for(env_path: Path = DEFAULT_ENV) -> Path:
+    return LOG_FILE if env_path.resolve() == DEFAULT_ENV.resolve() else env_path.resolve().parent / "relay.log"
+
+
+def _ps_quote(s: str) -> str:
+    return "'" + s.replace("'", "''") + "'"
+
+
 # ---------------------------------------------------------------------------
 # .env helpers (preserve comments & order when updating individual keys)
 # ---------------------------------------------------------------------------
@@ -127,17 +139,18 @@ def _pid_is_alive(pid: int) -> bool:
         return False
 
 
-def read_running_pid() -> int | None:
-    if not PID_FILE.is_file():
+def read_running_pid(env_path: Path = DEFAULT_ENV) -> int | None:
+    pf = _pid_file_for(env_path)
+    if not pf.is_file():
         return None
     try:
-        pid = int(PID_FILE.read_text(encoding="utf-8").strip())
+        pid = int(pf.read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
         return None
     if _pid_is_alive(pid):
         return pid
     try:
-        PID_FILE.unlink()
+        pf.unlink()
     except OSError:
         pass
     return None
@@ -183,9 +196,6 @@ def _run_elevated_windows(exe: str, args_list: list[str]) -> tuple[bool, str]:
         res = subprocess.run([exe, *args_list], capture_output=True, text=True)
         out = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
         return res.returncode == 0, out
-
-    def _ps_quote(s: str) -> str:
-        return "'" + s.replace("'", "''") + "'"
 
     ps_arg_arr = "@(" + ", ".join(_ps_quote(a) for a in args_list) + ")"
     ps_cmd = (
@@ -267,7 +277,7 @@ def cmd_start(env_path: Path, foreground: bool = False) -> int:
         print("  -> '인증서 도우미(cert)' 메뉴에서 Self-Signed 또는 PEM 경로를 먼저 설정해 주세요.")
         return 1
 
-    existing = read_running_pid()
+    existing = read_running_pid(env_path)
     if existing:
         code, _, _ = http_probe(f"{scheme}://127.0.0.1:{port}/health", timeout=1.5)
         if code == 200:
@@ -279,8 +289,10 @@ def cmd_start(env_path: Path, foreground: bool = False) -> int:
         print(f"[INFO] 포그라운드 실행 중 ({scheme}://{host}:{port}) — 종료: Ctrl+C")
         return subprocess.call([sys.executable, str(server_py), "--env", str(env_path)])
 
-    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    log_fp = open(LOG_FILE, "a", encoding="utf-8")
+    pid_file = _pid_file_for(env_path)
+    log_file = _log_file_for(env_path)
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    log_fp = open(log_file, "a", encoding="utf-8")
     log_fp.write(f"\n--- StrixFold Relay start ({time.strftime('%Y-%m-%d %H:%M:%S')}) ---\n")
     log_fp.flush()
 
@@ -300,7 +312,7 @@ def cmd_start(env_path: Path, foreground: bool = False) -> int:
 
     proc = subprocess.Popen([sys.executable, str(server_py), "--env", str(env_path)], **kwargs)
     log_fp.close()
-    PID_FILE.write_text(f"{proc.pid}\n", encoding="utf-8")
+    pid_file.write_text(f"{proc.pid}\n", encoding="utf-8")
 
     # Wait up to 4s for /health
     deadline = time.monotonic() + 4.0
@@ -319,7 +331,7 @@ def cmd_start(env_path: Path, foreground: bool = False) -> int:
         print(f"[ OK ] 릴레이 서버 백그라운드 기동 성공! (PID={proc.pid})")
         print(f"       로컬 주소 : {scheme}://127.0.0.1:{port}")
         print(f"       LAN 주소  : {scheme}://{lan_ip}:{port}")
-        print(f"       로그 파일 : {LOG_FILE}")
+        print(f"       로그 파일 : {log_file}")
         fw_ok = _check_windows_firewall_rule(port)
         if fw_ok is False and host != "127.0.0.1":
             print(f"[TIP ] Windows 방화벽 규칙 'StrixFold Relay {port}'이 아직 없습니다.")
@@ -327,12 +339,13 @@ def cmd_start(env_path: Path, foreground: bool = False) -> int:
         return 0
 
     print("[ERROR] 서버 기동 확인에 실패했습니다. 최근 로그:")
-    cmd_logs(20)
+    cmd_logs(20, env_path)
     return 1
 
 
-def cmd_stop() -> int:
-    pid = read_running_pid()
+def cmd_stop(env_path: Path = DEFAULT_ENV) -> int:
+    pid_file = _pid_file_for(env_path)
+    pid = read_running_pid(env_path)
     if not pid:
         print("[INFO] 실행 중인 릴레이 백그라운드 프로세스가 없습니다 (relay.pid 없음).")
         return 0
@@ -349,11 +362,11 @@ def cmd_stop() -> int:
             ok = not _pid_is_alive(pid)
         except OSError:
             ok = False
-    try:
-        PID_FILE.unlink()
-    except OSError:
-        pass
     if ok:
+        try:
+            pid_file.unlink()
+        except OSError:
+            pass
         print(f"[ OK ] 릴레이 서버 중지 완료 (PID={pid}).")
         return 0
     print(f"[WARN] PID={pid} 종료에 실패했습니다. 작업 관리자/ps에서 확인해 주세요.")
@@ -594,51 +607,49 @@ def _detect_live_model(env: dict[str, str]) -> str:
 
 
 def _build_pi_models_json(base_url: str, api_key: str, primary_model: str) -> str:
-    models_oai = [
-        {
-            "id": "dsv41-fitq-unbound",
-            "name": "DeepSeek-V4.1-Flash 1214 Unbound (524K, Vision)",
-            "reasoning": True,
-            "input": ["text", "image"],
-            "contextWindow": 524270,
-            "maxTokens": 65536,
-            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
-            "compat": {
-                "supportsStore": False,
-                "supportsDeveloperRole": True,
-                "supportsReasoningEffort": True,
-                "supportsUsageInStreaming": True,
-                "maxTokensField": "max_tokens",
-                "thinkingFormat": "openai",
-            },
-        },
-        {
-            "id": "dsv41-fitq",
-            "name": "DeepSeek-V4.1-Flash 1214 Stock (524K, Vision)",
-            "reasoning": True,
-            "input": ["text", "image"],
-            "contextWindow": 524270,
-            "maxTokens": 65536,
-            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
-            "compat": {
-                "supportsStore": False,
-                "supportsDeveloperRole": True,
-                "supportsReasoningEffort": True,
-                "supportsUsageInStreaming": True,
-                "maxTokensField": "max_tokens",
-                "thinkingFormat": "openai",
-            },
-        },
-    ]
-    if primary_model == "dsv41-fitq":
-        models_oai.reverse()
+    tpl_path = HERE.parent / "tools" / "dsv41-hip" / "pi_models.template.json"
+    if tpl_path.is_file():
+        doc = json.loads(tpl_path.read_text(encoding="utf-8"))
+        for pname, prov in doc.get("providers", {}).items():
+            if not pname.startswith("strixfold"):
+                continue
+            prov["baseUrl"] = f"{base_url}/v1"
+            prov["apiKey"] = api_key
+        return json.dumps(doc, indent=2, ensure_ascii=False)
     doc = {
         "providers": {
             "strixfold": {
                 "baseUrl": f"{base_url}/v1",
                 "api": "openai-completions",
                 "apiKey": api_key,
-                "models": models_oai,
+                "models": [
+                    {
+                        "id": primary_model or "dsv41-fitq",
+                        "name": "DeepSeek-V4.1-Flash 1214 (524K, Vision)",
+                        "reasoning": True,
+                        "input": ["text", "image"],
+                        "contextWindow": 524270,
+                        "maxTokens": 65536,
+                        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+                        "compat": {
+                            "supportsStore": False,
+                            "supportsDeveloperRole": True,
+                            "supportsReasoningEffort": True,
+                            "supportsUsageInStreaming": True,
+                            "maxTokensField": "max_tokens",
+                            "thinkingFormat": "deepseek",
+                            "thinkingTokenBudgetField": "thinking_budget",
+                        },
+                        "thinkingLevelMap": {
+                            "minimal": None,
+                            "medium": None,
+                            "xhigh": None,
+                            "low": "low",
+                            "high": "high",
+                            "max": "max",
+                        },
+                    }
+                ],
             },
         }
     }
@@ -665,7 +676,7 @@ def build_share_bundle(env: dict[str, str], *, api_key: str | None = None, model
         f"  API Key              : {key or '(미설정)'}",
         f"  Model ID             : {model}",
         "  지원 기능            : 524K 컨텍스트 · 스트리밍 · 비전(이미지) · Reasoning",
-        '  Thinking 제어        : 기본 ON (끄기: reasoning_effort="none" | 켜기: low/medium/high)',
+        '  Thinking 제어        : 기본 OFF (켜기: reasoning_effort="low"|"high"|"max" | 예산: thinking_budget)',
         "",
         "  [OpenAI 호환 앱 입력값 (ChatBox / Cherry Studio / Open WebUI / Cursor 등)]",
         "   - Provider  : OpenAI Compatible (Custom)",
@@ -777,6 +788,10 @@ def cmd_cert(env_path: Path) -> int:
         if r1.returncode != 0 or r2.returncode != 0:
             print(f"[ERROR] .pfx 변환 실패:\n{r1.stderr}\n{r2.stderr}")
             return 1
+        try:
+            os.chmod(kpath, 0o600)
+        except OSError:
+            pass
         update_env_values(env_path, {"TLS_CERT": str(cpath), "TLS_KEY": str(kpath)})
         print("[ OK ] .pfx -> PEM 변환 및 .env 적용 완료!")
         print(_inspect_cert(cpath))
@@ -901,18 +916,19 @@ def cmd_service(env_path: Path) -> int:
     print("  [0] 돌아가기")
     sel = _prompt("선택", "1" if not exists else "0")
     if sel == "1":
-        # Use PowerShell Register-ScheduledTask so WorkingDirectory & RestartCount work cleanly
+        # Use PowerShell Register-ScheduledTask with strict single-quote escaping
+        arg_str = f'"{server_py}" --env "{env_path}"'
         ps_script = (
-            f"$a = New-ScheduledTaskAction -Execute '{runner}' "
-            f"-Argument '\"{server_py}\" --env \"{env_path}\"' "
-            f"-WorkingDirectory '{HERE}'; "
+            f"$a = New-ScheduledTaskAction -Execute {_ps_quote(runner)} "
+            f"-Argument {_ps_quote(arg_str)} "
+            f"-WorkingDirectory {_ps_quote(str(HERE))}; "
             f"$t = New-ScheduledTaskTrigger -AtStartup; "
             f"$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
             f"-RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) "
             f"-ExecutionTimeLimit ([TimeSpan]::Zero); "
-            f"Register-ScheduledTask -TaskName '{TASK_NAME}' -Action $a -Trigger $t -Settings $s "
+            f"Register-ScheduledTask -TaskName {_ps_quote(TASK_NAME)} -Action $a -Trigger $t -Settings $s "
             f"-User 'SYSTEM' -RunLevel Highest -Force | Out-Null; "
-            f"Start-ScheduledTask -TaskName '{TASK_NAME}'"
+            f"Start-ScheduledTask -TaskName {_ps_quote(TASK_NAME)}"
         )
         ok, msg = _run_elevated_windows("powershell", ["-NoProfile", "-Command", ps_script])
         if ok:
@@ -1035,12 +1051,13 @@ def cmd_info(env_path: Path, interactive: bool = False) -> int:
             print("잘못된 선택입니다.")
 
 
-def cmd_logs(lines: int = 40) -> int:
-    if not LOG_FILE.is_file():
-        print(f"[INFO] 로그 파일이 아직 없습니다: {LOG_FILE}")
+def cmd_logs(lines: int = 40, env_path: Path = DEFAULT_ENV) -> int:
+    log_file = _log_file_for(env_path)
+    if not log_file.is_file():
+        print(f"[INFO] 로그 파일이 아직 없습니다: {log_file}")
         return 0
-    content = LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
-    print(f"--- {LOG_FILE} (최근 {min(lines, len(content))}줄) ---")
+    content = log_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    print(f"--- {log_file} (최근 {min(lines, len(content))}줄) ---")
     for line in content[-lines:]:
         print(line)
     return 0
@@ -1080,7 +1097,7 @@ def run_menu(env_path: Path) -> int:
         elif sel == "2":
             cmd_start(env_path, foreground=False)
         elif sel == "3":
-            cmd_stop()
+            cmd_stop(env_path)
         elif sel == "4":
             cmd_test(env_path)
         elif sel == "5":
@@ -1096,7 +1113,7 @@ def run_menu(env_path: Path) -> int:
             if sub == "a":
                 cmd_chat_ui(env_path)
             else:
-                cmd_logs(40)
+                cmd_logs(40, env_path)
         else:
             print("잘못된 선택입니다.")
 
@@ -1120,9 +1137,9 @@ def main() -> None:
     elif cmd == "start":
         rc = cmd_start(env_path, foreground=args.fg)
     elif cmd == "stop":
-        rc = cmd_stop()
+        rc = cmd_stop(env_path)
     elif cmd == "restart":
-        cmd_stop()
+        cmd_stop(env_path)
         rc = cmd_start(env_path, foreground=args.fg)
     elif cmd == "status":
         rc = cmd_status(env_path)
@@ -1139,7 +1156,7 @@ def main() -> None:
     elif cmd in ("info", "share"):
         rc = cmd_info(env_path, interactive=False)
     elif cmd == "logs":
-        rc = cmd_logs(int(args.extra) if args.extra.isdigit() else 40)
+        rc = cmd_logs(int(args.extra) if args.extra.isdigit() else 40, env_path)
     else:
         parser.print_help()
         rc = 2

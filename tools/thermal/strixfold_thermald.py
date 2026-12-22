@@ -223,8 +223,9 @@ class ThermalDaemon:
 
         self.amdgpu_hwmon = find_amdgpu_hwmon()
         self.k10temp_path = find_k10temp_path()
-        self.gpu_busy_path = "/sys/class/drm/card0/device/gpu_busy_percent"
-        self.sclk_path = "/sys/class/drm/card0/device/pp_dpm_sclk"
+        drm_dev = os.path.dirname(os.path.dirname(self.amdgpu_hwmon)) if self.amdgpu_hwmon else "/sys/class/drm/card0/device"
+        self.gpu_busy_path = os.path.join(drm_dev, "gpu_busy_percent")
+        self.sclk_path = os.path.join(drm_dev, "pp_dpm_sclk")
 
         # Controller state
         self.mode = "off"
@@ -276,7 +277,7 @@ class ThermalDaemon:
                 tel.fan_rpm = -1
         return tel
 
-    def set_tdp(self, watts: int, tctl_c: int, force: bool = False) -> None:
+    def set_tdp(self, watts: int, tctl_c: int, force: bool = False) -> bool:
         now = time.monotonic()
         if (
             not force
@@ -284,7 +285,7 @@ class ThermalDaemon:
             and self.applied_tctl_c == tctl_c
             and (watts <= 120 or (now - self.last_tdp_ts) < 30.0)
         ):
-            return
+            return True
         mw = watts * 1000
         cmd = [
             self.ryzenadj,
@@ -296,27 +297,37 @@ class ThermalDaemon:
         if self.dry_run:
             print(f"[DRY-RUN] {' '.join(cmd)}", flush=True)
         else:
-            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=5)
+            try:
+                res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=5)
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                print(
+                    f"[THERMALD] WARN ryzenadj ({watts}W/{tctl_c}C) failed: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return False
             if res.returncode != 0:
                 print(
                     f"[THERMALD] WARN ryzenadj ({watts}W/{tctl_c}C) rc={res.returncode}: {res.stderr.strip()}",
                     file=sys.stderr,
                     flush=True,
                 )
+                return False
         self.applied_tdp_w = watts
         self.applied_tctl_c = tctl_c
         self.last_tdp_ts = now
+        return True
 
-    def set_fan_manual(self, target_pwm: int) -> None:
+    def set_fan_manual(self, target_pwm: int) -> bool:
         if not self.it8613:
-            return
+            return False
         target_pwm = max(self.auto_start_pwm, min(255, int(target_pwm)))
         if not self.fan_manual:
             stepped = target_pwm
         else:
             diff = target_pwm - self.current_pwm
             if abs(diff) < 5 and target_pwm not in (self.auto_start_pwm, 255):
-                return
+                return True
             if diff > 0:
                 stepped = min(target_pwm, self.current_pwm + 30)
             else:
@@ -325,12 +336,17 @@ class ThermalDaemon:
         if self.dry_run:
             print(f"[DRY-RUN] it8613 manual pwm2/pwm3={stepped}", flush=True)
         else:
-            _write_text(os.path.join(self.it8613, "pwm2_enable"), "1", False)
-            _write_text(os.path.join(self.it8613, "pwm3_enable"), "1", False)
-            _write_text(os.path.join(self.it8613, "pwm2"), str(stepped), False)
-            _write_text(os.path.join(self.it8613, "pwm3"), str(stepped), False)
+            ok = (
+                _write_text(os.path.join(self.it8613, "pwm2_enable"), "1", False)
+                and _write_text(os.path.join(self.it8613, "pwm3_enable"), "1", False)
+                and _write_text(os.path.join(self.it8613, "pwm2"), str(stepped), False)
+                and _write_text(os.path.join(self.it8613, "pwm3"), str(stepped), False)
+            )
+            if not ok:
+                return False
         self.fan_manual = True
         self.current_pwm = stepped
+        return True
 
     def restore_fan_auto(self, force: bool = False) -> None:
         """Mandatory IT8613E restore sequence: enable=1 -> pwm=auto_start -> enable=2."""
@@ -353,10 +369,12 @@ class ThermalDaemon:
         self.current_pwm = self.auto_start_pwm
 
     def restore_safe_defaults(self) -> None:
-        self.set_tdp(120, 90, force=True)
-        self.restore_fan_auto(force=True)
-        self.state = "OFF"
-        self.thermal_throttled_boost = False
+        try:
+            self.set_tdp(120, 90, force=True)
+        finally:
+            self.restore_fan_auto(force=True)
+            self.state = "OFF"
+            self.thermal_throttled_boost = False
 
     def step(self, mode: str, tel: Telemetry, dt: float) -> None:
         prev_mode = self.mode
@@ -395,6 +413,15 @@ class ThermalDaemon:
         boost_stop_temp = 82.0 if is_summer else 84.0
         boost_resume_temp = 74.0 if is_summer else 76.0
 
+        # Fail-safe if thermal sensors return 0/unreadable: never boost to 140W, force 120W + full fan
+        if tel.temp_c <= 0.0:
+            self.thermal_throttled_boost = True
+            self.set_tdp(120, 90)
+            if self.it8613:
+                self.set_fan_manual(255)
+            self.state = "COOLDOWN"
+            return
+
         load_active = (tel.gpu_busy >= busy_thr) or (tel.power_w >= pwr_thr)
         heavy_for_boost = (tel.gpu_busy >= 35) or (tel.power_w >= 45.0)
         heat_active = tel.temp_c >= temp_trigger
@@ -406,6 +433,11 @@ class ThermalDaemon:
         elif is_idle_now:
             self.idle_streak_s += dt
             self.active_streak_s = 0.0
+        else:
+            # Dead-band (15-34% busy / 30-45W): decay active_streak, gently accumulate idle_streak in COOLDOWN
+            self.active_streak_s = max(0.0, self.active_streak_s - dt)
+            if self.state == "COOLDOWN":
+                self.idle_streak_s += dt * 0.5
 
         # Thermal safety hysteresis for 140W boost
         if tel.temp_c >= boost_stop_temp:
@@ -426,11 +458,12 @@ class ThermalDaemon:
             if is_idle_now and self.idle_streak_s >= 3.0:
                 self.state = "COOLDOWN"
             else:
-                if allow_boost and heavy_for_boost and not self.thermal_throttled_boost:
+                fan_ok = self.set_fan_manual(interp_curve(tel.temp_c, curve))
+                # Never boost to 140W if IT8613E active fan control is unavailable/failed
+                if allow_boost and fan_ok and heavy_for_boost and not self.thermal_throttled_boost:
                     self.set_tdp(140, 86 if is_summer else 88)
                 else:
                     self.set_tdp(120, 86 if is_summer else 90)
-                self.set_fan_manual(interp_curve(tel.temp_c, curve))
                 return
 
         if self.state == "COOLDOWN":

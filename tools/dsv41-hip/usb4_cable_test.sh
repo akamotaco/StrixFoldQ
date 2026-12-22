@@ -10,10 +10,8 @@
 #   ./usb4_cable_test.sh node0-lan 10.40.0.1 --mode tcp --seconds 5
 set -euo pipefail
 
-PEER_HOST="${1:-node0-lan}"
-PEER_IP="${2:-}"
-shift $(( $# >= 2 ? 2 : $# )) || true
-
+PEER_HOST=""
+PEER_IP=""
 SECONDS_PER_TEST=3
 MODE="auto"
 GID_INDEX=1
@@ -21,17 +19,47 @@ TCP_IPS=("10.40.0.1" "10.40.1.1")
 
 while (( $# > 0 )); do
   case "$1" in
-    --seconds|-D) SECONDS_PER_TEST="$2"; shift 2 ;;
-    --mode)       MODE="$2"; shift 2 ;;
-    --gid|-x)     GID_INDEX="$2"; shift 2 ;;
-    --tcp-ips)    IFS=',' read -r -a TCP_IPS <<< "$2"; shift 2 ;;
+    --seconds|-D)
+      [ $# -ge 2 ] || { echo "Missing value for $1" >&2; exit 2; }
+      SECONDS_PER_TEST="$2"; shift 2 ;;
+    --seconds=*) SECONDS_PER_TEST="${1#*=}"; shift ;;
+    --mode)
+      [ $# -ge 2 ] || { echo "Missing value for $1" >&2; exit 2; }
+      MODE="$2"; shift 2 ;;
+    --mode=*) MODE="${1#*=}"; shift ;;
+    --gid|-x)
+      [ $# -ge 2 ] || { echo "Missing value for $1" >&2; exit 2; }
+      GID_INDEX="$2"; shift 2 ;;
+    --gid=*) GID_INDEX="${1#*=}"; shift ;;
+    --tcp-ips)
+      [ $# -ge 2 ] || { echo "Missing value for $1" >&2; exit 2; }
+      IFS=',' read -r -a TCP_IPS <<< "$2"; shift 2 ;;
+    --tcp-ips=*) IFS=',' read -r -a TCP_IPS <<< "${1#*=}"; shift ;;
     -h|--help)
       sed -n '2,12p' "$0"
       exit 0
       ;;
-    *) echo "Unknown arg: $1" >&2; exit 2 ;;
+    -*) echo "Unknown arg: $1" >&2; exit 2 ;;
+    *)
+      if [ -z "$PEER_HOST" ]; then
+        PEER_HOST="$1"
+      elif [ -z "$PEER_IP" ]; then
+        PEER_IP="$1"
+      else
+        echo "Unknown positional arg: $1" >&2; exit 2
+      fi
+      shift
+      ;;
   esac
 done
+PEER_HOST="${PEER_HOST:-node0-lan}"
+
+cleanup_remote() {
+  if [ -n "$PEER_HOST" ]; then
+    ssh -n -o BatchMode=yes -o ConnectTimeout=3 "$PEER_HOST" "pkill -x ib_write_bw 2>/dev/null || true; pkill -x iperf3 2>/dev/null || true" 2>/dev/null || true
+  fi
+}
+trap cleanup_remote EXIT INT TERM
 
 PASS=1
 warn() { echo "[WARN] $*"; }
@@ -39,7 +67,7 @@ fail() { echo "[FAIL] $*"; PASS=0; }
 ok()   { echo "[ OK ] $*"; }
 
 run_peer() {
-  ssh -o BatchMode=yes -o ConnectTimeout=5 "$PEER_HOST" "$@"
+  ssh -n -o BatchMode=yes -o ConnectTimeout=5 "$PEER_HOST" "$@"
 }
 
 check_usb4_links() {
@@ -143,7 +171,14 @@ EOF
 test_rdma() {
   command -v ib_write_bw >/dev/null || { fail "ib_write_bw not installed (sudo apt install perftest)"; return; }
   if [ -z "$PEER_IP" ]; then
-    PEER_IP=$(getent ahostsv4 "$PEER_HOST" | awk 'NR==1{print $1}')
+    PEER_IP=$(ssh -G "$PEER_HOST" 2>/dev/null | awk '/^hostname / {print $2; exit}')
+    if [ -z "$PEER_IP" ] || ! [[ "$PEER_IP" =~ ^[0-9.]+$ ]]; then
+      PEER_IP=$(getent ahostsv4 "${PEER_IP:-$PEER_HOST}" 2>/dev/null | awk 'NR==1{print $1}' || true)
+    fi
+    if [ -z "$PEER_IP" ]; then
+      fail "Could not resolve PEER_IP for $PEER_HOST (pass explicit IP as 2nd argument)"
+      return
+    fi
   fi
   local pair peer_dev loc_dev
   pair=$(find_rdma_pair)
@@ -157,7 +192,7 @@ test_rdma() {
   run_one_bw() {
     local label="$1"; shift
     echo "--- $label ---"
-    run_peer "timeout $((SECONDS_PER_TEST + 12)) ib_write_bw -d $peer_dev -x $GID_INDEX $* --report_gbits >/tmp/usb4_cable_test_s.log 2>&1 &"
+    run_peer "nohup timeout $((SECONDS_PER_TEST + 12)) ib_write_bw -d $peer_dev -x $GID_INDEX $* --report_gbits </dev/null >/tmp/usb4_cable_test_s.log 2>&1 &"
     sleep 0.8
     local res rc=0
     res=$(timeout $((SECONDS_PER_TEST + 12)) ib_write_bw -d "$loc_dev" -x "$GID_INDEX" $* --report_gbits "$PEER_IP" 2>&1) || rc=$?
