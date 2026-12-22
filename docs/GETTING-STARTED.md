@@ -338,7 +338,7 @@ qual/qual_bench.sh bench '$HOME/tfp/run/conf/my.conf' first --reps 5 --prefill 2
 
 Results land in `~/tfp/qual/out/bench-first/`.
 
-Ours, from [Verified Performance Summary](../README.md#verified-performance-summary):
+Ours, from [Verified Performance Summary](../README.md#verified-performance-summary-120w-balanced):
 - One chat writes 52.8 tok/s: the mean of the eight category medians, drafting on.
 - Prompt reading is 1,414 tok/s at 2,952 tokens and 1,543 tok/s at 11,594 tokens.
 

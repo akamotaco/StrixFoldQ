@@ -4,7 +4,47 @@ Verified measurements on **2 × Beelink GTR9 Pro** (AMD Ryzen AI Max+ 395 / Rade
 
 ---
 
-## 1. Post-9D Wave 1 + Wave 2 Ultra-Long Context & Stress Benchmarks (`9b647dd18`)
+## 1. Unified 120W Balanced Benchmark Suite (`f177795f953a`)
+
+Single-session end-to-end measurement at **120W Balanced (quiet)** on **`deploy f177795f953a` / `kit 5e6bb598028c`** (80G USB4-over-RDMA + `amd_iommu=off`, `wide --unbound` `524K ctx / 2M pool / 4 streams`, `temperature=0`, `THINKING=0`, **`108/108` native HIP kernels `0` spills**, **100% 0-bit SHA parity**, **`rx_lost_frames Δ = 0`** across all 8 RDMA rails):
+
+### Single-Stream Decode (`0K`, MTP vs. Pure AR)
+
+| Workload | Output Tokens | DSpark MTP (`draft=on`) | Pure AR (`draft=off`) | AR `TPOT` | `AR == MTP` 0-bit SHA |
+| --- | ---: | ---: | ---: | ---: | :---: |
+| **Code (Python LRU + TTL)** | `400` | **`74.86 tok/s`** | `35.80 tok/s` | `27.9 ms` | `True` (`3e8a59a34534`) |
+| **Code (C RB-Tree)** | `128` | **`62.85 tok/s`** | **`35.84 tok/s`** | `27.9 ms` | `True` (`95ba910f1e48`) |
+| **Prose (Raft Consensus)** | `300` | **`54.76 tok/s`** | `35.78 tok/s` | `27.9 ms` | `True` (`44fe6fc98707`) |
+| **Korean (Four Seasons)** | `200` | **`47.64 tok/s`** | `35.51 tok/s` | `28.2 ms` | `True` (`6056cd23334b`) |
+
+### Multi-Stream Parallel Decode (`DRAFTS=1`, `200t/stream`)
+
+| Concurrency | Total Tokens | Wall Time | Aggregate Throughput | Per-Stream Sum | `B=4 == B=1` 0-bit SHA |
+| --- | ---: | ---: | ---: | ---: | :---: |
+| **2 Streams (`2 × 200t`)** | `400` | `5.12 s` | **`78.12 tok/s`** | `105.94 tok/s` | — |
+| **4 Streams (`4 × 200t`)** | `800` | `9.01 s` | **`88.78 tok/s`** | **`127.07 tok/s`** | **`4/4` (`100%`)** |
+
+### Context Depth Scaling (`2K` → `164K`, Non-Repeating Real Source Corpus)
+
+| Depth | Prompt Tokens (`cached=0`) | Cold Prefill | Cold TTFT | Warm KV-Hit TTFT | Pure AR (`tg128`) | AR `TPOT` | DSpark MTP (`tg128`) | `AR == MTP` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **`2K`** | `2,545` | `1,372.3 tok/s` | `1.86 s` | `0.77 s` (`2,048` hit) | `34.78 tok/s` | `28.8 ms` | `66.14 tok/s` | `True` |
+| **`8K`** | `10,140` | `1,754.2 tok/s` | `5.79 s` | `1.27 s` (`8,192` hit) | `35.04 tok/s` | `28.5 ms` | `78.11 tok/s` | `True` |
+| **`16K`** | `20,222` | **`1,780.0 tok/s`** | `11.37 s` | `1.25 s` (`18,432` hit) | `33.91 tok/s` | `29.5 ms` | `50.80 tok/s` | `True` |
+| **`32K`** | `39,863` | `1,764.6 tok/s` | `22.61 s` | `0.88 s` (`38,912` hit) | `34.78 tok/s` | `28.8 ms` | `46.37 tok/s` | `True` |
+| **`64K`** | `81,517` | `1,743.2 tok/s` | `46.81 s` | `1.24 s` (`79,872` hit) | `34.75 tok/s` | `28.8 ms` | `49.56 tok/s` | `True` |
+| **`128K+`** | **`163,970`** | **`1,712.2 tok/s`** | `95.85 s` | **`0.47 s`** (`163,840` hit) | **`34.56 tok/s`** | **`28.9 ms`** | **`53.51 tok/s`** | `True` |
+
+### Vision E2E, Cut-In & Runtime Health (120W)
+
+- **Vision E2E (`1680×1050` PNG, WMMA v3)**: `1×` cold TTFT **`1.54 s`**, `1×` ViT row-cache hit on KV miss **`0.79 s`**, `3×` cold burst TTFT **`3.28 s`** (**`1.09 s/img`**).
+- **Short-Request Cut-In**: Fired `+2.5 s` into an `81.5K` cold prefill (`46.77 s` total) → short request achieved **`2.13 s` TTFT** (`2.31 s` wall) with zero errors.
+- **Thinking Auto Soft-Cut (No Explicit Budget)**: Verified on OpenAI `/v1/chat/completions` (JSON + SSE), `/v1/responses`, and Anthropic `/v1/messages` (`thinking.type=adaptive`) — when `thinking_budget` is omitted/`null`/`0`, `resolveThinkBudget` reserves `min(max_tokens / 4, 2048)` answer tokens (`budget=soft`), injects the newline-snapped wrap-up cue, and emits a complete final answer (`0` empty replies).
+- **Memory & Reliability**: `Expect: 100-continue` → `HTTP 200 OK`, Arena VRAM `4.23 GiB` (`rank 0`) / `4.31 GiB` (`rank 1`, `-49.8 MiB/node` saved), GPU GTT `110.7 / 109.5 GiB`, RDMA `rx_lost_frames Δ = 0` across all 8 rails (`node0` & `node1`).
+
+---
+
+## 2. Historical Ultra-Long Context (`70K` → `510K`) & Wave 1/2 Progression (`9b647dd18`)
 
 Measured on **`deploy 9b647dd186cf` / `kit 054bce8eb7f9`** (`OPT-1` through `OPT-10`, **80G USB4-over-RDMA + `amd_iommu=off`**, **`120W` Balanced quiet mode**, `wide --unbound` profile: `524K context / 2M KV pool / 4 streams`, `L2_PREFETCH=1`, `temperature=0`, **`cached_tokens = 0`** on every cold prefill, **100% 0-bit SHA parity**, **`rx_lost_frames Δ = 0 / 0`**):
 
@@ -37,7 +77,7 @@ Measured on **`deploy 9b647dd186cf` / `kit 054bce8eb7f9`** (`OPT-1` through `OPT
 
 ---
 
-## 2. Phase 9D TCP vs. 80G RDMA (`120W` / `140W` GTR9 Boost) Reference Table
+## 3. Historical Phase 9D TCP vs. 80G RDMA (`120W` / `140W` GTR9 Boost) Reference Table
 
 Measured on **Phase 9D (`kit 615eadfdd3ce`)**, production 524K config (same prompts across TCP, RDMA `120W`, and RDMA `140W` GTR9 Boost):
 
@@ -53,7 +93,7 @@ Measured on **Phase 9D (`kit 615eadfdd3ce`)**, production 524K config (same prom
 
 ---
 
-## 3. Standardized Context Scaling (`0K`–`153K`, Real-Code Corpus, Pure AR vs. DSpark MTP — `1032ff889`)
+## 4. Historical Context Scaling (`0K`–`153K`, `1032ff889`)
 
 Measured with `temperature=0`, non-repeating real Zig/HIP source files, unique nonce per prompt (`cached_tokens = 0`), `B=1`, pure Autoregressive (`"draft": false`) and native lossless **DSpark MTP** (`"draft": true`) on **Latest `deploy 1032ff889f51` (`kit f59149a5f2f1`, Wave 1+2 + H2D hoisting + Vision WMMA v2, 80G RDMA + `amd_iommu=off`, 120W Balanced, `wide --unbound`, `THINKING=0`)**:
 
@@ -72,7 +112,7 @@ Measured with `temperature=0`, non-repeating real Zig/HIP source files, unique n
 
 ---
 
-## 4. Vision Tower Acceleration (`gfx1151` BF16 WMMA v3 + CPU Pipeline — `d850bd0ac`)
+## 5. Vision Tower Acceleration (`gfx1151` BF16 WMMA v3 + CPU Pipeline — `d850bd0ac` → `f177795f9`)
 
 Native RDNA3.5 BF16 WMMA (`v_wmma_f32_16x16x16_bf16`) kernels (`tf_ds_vision_linear_wmma` 2-stage ping-pong XOR-swizzled LDS + DPP `xor1` 32-bit coalesced epilogue, fused `tf_ds_vision_linear_add_wmma`, `tf_ds_vision_attention_wmma` `QT=128` at `191 VGPRs / 0 spills / 8 waves/SIMD` with conflict-free `ks ^ dj` `sVt` & bijective `sP` LDS swizzles + vectorized auxiliary kernels) + RoPE grid caching + zero double-prepare on `IMAGE_MEMO` miss + 1 MiB image frames + same-request cache dedupe + `IMAGE_ROWS_CACHE_MIB=512` (**0 MiB extra GPU memory**):
 
@@ -110,7 +150,7 @@ Native RDNA3.5 BF16 WMMA (`v_wmma_f32_16x16x16_bf16`) kernels (`tf_ds_vision_lin
 
 ---
 
-## 5. Interconnect Options & Physical Topology
+## 6. Interconnect Options & Physical Topology
 
 All three configurations run from the single `main` branch (zero code fork, identical binary/kernels, auto-detected by [`llm.sh`](../tools/dsv41-hip/llm.sh)):
 
