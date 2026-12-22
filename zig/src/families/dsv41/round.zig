@@ -670,13 +670,17 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
             if (lay.idx_wk) |iwk| {
                 const id = c.index_head_dim;
                 try prompt.grouped(e, ch, R, &.{iwk}, &.{rd.lat}, &.{hd}, &.{rd.ikp}, &.{id}, &.{.bf16});
-                try tri_basic.rmsnorm(t, rd.ikp, id, lay.idx_k_norm, rd.ik, id, c.eps, R, id);
-                try tri_norm.ropeHeads(t, rd.ik, rope.cos, rope.sin, gpos, rd_dim, false, R, 1, id);
-                try tri_attn.fp4Store(t, rd.ik, id, cs.idx_codes[li], cs.idx_scales[li], ctarget, R, id, 32, false);
+                if (!try tri_attn.tryRmsnormRopeFp4Store(t, rd.ikp, id, lay.idx_k_norm, rope.cos, rope.sin, gpos, cs.idx_codes[li], cs.idx_scales[li], ctarget, c.eps, R, id, rd_dim, 32, false, false)) {
+                    try tri_basic.rmsnorm(t, rd.ikp, id, lay.idx_k_norm, rd.ik, id, c.eps, R, id);
+                    try tri_norm.ropeHeads(t, rd.ik, rope.cos, rope.sin, gpos, rd_dim, false, R, 1, id);
+                    try tri_attn.fp4Store(t, rd.ik, id, cs.idx_codes[li], cs.idx_scales[li], ctarget, R, id, 32, false);
+                }
             }
-            // the latent rotated in place (it is not read again), then stored
-            try tri_norm.ropeHeads(t, rd.lat, rope.cos, rope.sin, gpos, rd_dim, false, R, 1, hd);
-            try tri_attn.fp4Store(t, rd.lat, hd, cs.comp_codes[li], cs.comp_scales[li], ctarget, R, hd, 16, true);
+            // the latent rotated and stored (fused kernel reads rd.lat non-destructively)
+            if (!try tri_attn.tryRmsnormRopeFp4Store(t, rd.lat, hd, null, rope.cos, rope.sin, gpos, cs.comp_codes[li], cs.comp_scales[li], ctarget, c.eps, R, hd, rd_dim, 16, true, false)) {
+                try tri_norm.ropeHeads(t, rd.lat, rope.cos, rope.sin, gpos, rd_dim, false, R, 1, hd);
+                try tri_attn.fp4Store(t, rd.lat, hd, cs.comp_codes[li], cs.comp_scales[li], ctarget, R, hd, 16, true);
+            }
         }
         const src = sh.kv_layer orelse return error.NoKvSource;
         const vis = rd.g(if (ratio == 1) .vis1 else .vis2);
@@ -690,8 +694,10 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
             const ih = c.index_heads;
             const id = c.index_head_dim;
             const k: tri_index.IndexK = .{ .fp4 = .{ .codes = cs.idx_codes[src], .scales = cs.idx_scales[src] } };
-            try tri_norm.ropeHeads(t, rd.iq, rope.cos, rope.sin, pos, rd_dim, false, R, ih, id);
-            try tri_attn.fp4QdP2(t, rd.iq, rd.iq4, R * ih * id);
+            if (!try tri_attn.tryRopeFp4QdP2(t, rd.iq, rope.cos, rope.sin, pos, rd.iq4, R, ih, id, rd_dim)) {
+                try tri_norm.ropeHeads(t, rd.iq, rope.cos, rope.sin, pos, rd_dim, false, R, ih, id);
+                try tri_attn.fp4QdP2(t, rd.iq, rd.iq4, R * ih * id);
+            }
             try tri_norm.rowmmWts(t, rd.x, c.hidden, lay.idx_proj_h, exact.indexScale(c.index_head_dim, c.index_heads), rd.iw, R, c.hidden, ih);
             const kk = @min(c.index_topk, nb);
             const pow2 = kk & (kk - 1) == 0;

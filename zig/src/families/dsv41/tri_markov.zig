@@ -136,6 +136,21 @@ pub const Markov = struct {
 
     /// Markov.bias: _bias for n rows (tokens tok[r * t_stride] int64) into out [n, cols] fp16 (row stride o_row), each row whose token has no slot.
     pub fn bias(m: Markov, t: Tri, tok: u64, t_stride: usize, slot: u64, out: u64, o_row: usize, n: usize) !void {
+        if (t.aux) |ax| if (ax.markov_bias) |f| if (m.rank_dim == tri_aux.markov_bias_rank and n <= np and (m.emb | m.head) % 16 == 0) {
+            return t.runHipBlock("aux.markov_bias", f, .{ u(m.b_tiles), u(m.segs), 1 }, tri_aux.markov_bias_block, tri_aux.MarkovBiasArgs{
+                .tok = tok,
+                .slot = slot,
+                .emb = m.emb,
+                .head = m.head,
+                .out = out,
+                .t_stride = @intCast(t_stride),
+                .o_row = @intCast(o_row),
+                .n_rows = @intCast(n),
+                .n_cols = @intCast(m.n_cols),
+                .seg0 = @intCast(m.seg0),
+                .rank = @intCast(m.rank_dim),
+            });
+        };
         try t.run("_bias", .{ u(m.b_tiles), u(m.segs), 1 }, &.{
             p("TOK", "*i64", tok),      int("t_stride", t_stride), p("SLOT", "*i32", slot), p("EMB", "*bf16", m.emb),
             p("HEAD", "*fp16", m.head), p("OUT", "*fp16", out),    int("o_row", o_row),     int("n_rows", n),
@@ -449,4 +464,31 @@ test "raceRow: the served sampler's token on the same scores, the greedy token w
     lg[31] = 6;
     lg[20] = 6;
     try std.testing.expectEqual(@as(u32, 6), raceRow(&lg, &bias, .{}, 9, 0)[1]); // 6, 13, 17, 20, ... tie at 6
+}
+
+test "aux.markov_bias takes aligned rank-256 bias launches; Triton keeps fallback shapes" {
+    var log: tri.Log = .{ .gpa = std.testing.allocator };
+    defer log.deinit();
+    const cfg = try modelConfig();
+    const m = try Markov.init(cfg, .{ .rank = 1, .world = tp }, 0x1000, 0x2000, 0x3000);
+    const f: gpu.Function = undefined;
+    const aux: tri_aux.Aux = .{ .markov_bias = f };
+    const t: Tri = .{ .log = &log, .aux = &aux };
+    try m.bias(t, 0x4000, 6, 0x3000, 0x5000, m.cols, 4);
+    try std.testing.expectEqual(@as(usize, 1), log.items.items.len);
+    try std.testing.expectEqualStrings("aux.markov_bias", log.items.items[0].name);
+    try std.testing.expectEqual([3]u32{ u(m.b_tiles), u(m.segs), 1 }, log.items.items[0].grid);
+    try std.testing.expectEqual(@as(u32, tri_aux.markov_bias_block), log.items.items[0].block);
+    const a = log.hipArgs(tri_aux.MarkovBiasArgs, 0);
+    try std.testing.expectEqual(@as(u64, 0x4000), a.tok);
+    try std.testing.expectEqual(@as(u64, 0x2000), a.emb);
+    try std.testing.expectEqual(@as(u64, 0x1000), a.head);
+    try std.testing.expectEqual(@as(i64, 6), a.t_stride);
+    try std.testing.expectEqual(@as(i32, 4), a.n_rows);
+    try std.testing.expectEqual(@as(i32, 1), a.seg0);
+    try std.testing.expectEqual(@as(i32, 256), a.rank);
+    // misaligned emb falls back to Triton _bias
+    const m_unaligned = try Markov.init(cfg, .{ .rank = 0, .world = tp }, 0x1000, 0x2008, 0x3000);
+    try m_unaligned.bias(t, 0x4000, 6, 0x3000, 0x5000, m_unaligned.cols, 4);
+    try std.testing.expectEqualStrings("_bias", log.items.items[1].name);
 }

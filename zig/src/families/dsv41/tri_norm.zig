@@ -26,6 +26,23 @@ fn cb(name: []const u8, v: bool) aot.Const {
 
 /// kv_norm_rope: the window KV out [R, D] = RMSNorm(y), RoPE on its last rd dims, FP8 quant-dequant, also into ring row slots[r].
 pub fn kvNormRope(t: Tri, y: u64, w: u64, cos: u64, sin: u64, pos: u64, ring: u64, ring_rows: usize, slots: u64, eps: f32, quant: bool, rd: usize, out: u64, rows: usize, d: usize) !void {
+    if (t.aux) |ax| if (ax.kv_norm_rope) |f| if (d == tri_aux.kv_norm_rope_d and rd % 2 == 0 and rd <= d and (y | w | out | ring) % 4 == 0) {
+        return t.runHipBlock("aux.kv_norm_rope", f, .{ u(rows), 1, 1 }, tri_aux.kv_norm_rope_block, tri_aux.KvNormRopeArgs{
+            .y = y,
+            .w = w,
+            .cos = cos,
+            .sin = sin,
+            .pos = pos,
+            .out = out,
+            .ring = ring,
+            .slot_of = slots,
+            .eps = eps,
+            .rows = @intCast(rows),
+            .d = @intCast(d),
+            .rd = @intCast(rd),
+            .flags = @intFromBool(quant),
+        });
+    };
     try t.run("_kv_norm_rope", .{ u(rows), 1, 1 }, &.{
         p("Y", "*bf16", y),     p("W", "*bf16", w),       p("COS", "*fp32", cos),      p("SIN", "*fp32", sin),                    p("POS", "*i64", pos),
         p("OUT", "*bf16", out), p("RING", "*bf16", ring), p("SLOT_OF", "*i64", slots), aot.int("ring_size", @intCast(ring_rows)), aot.float("eps", eps),
@@ -323,4 +340,18 @@ test "aux.route takes _route_parts and _route for ne <= 512; Triton keeps wider 
     try std.testing.expectEqual([3]u32{ 1024, 1, 1 }, it[1].grid);
     try std.testing.expectEqual(@as(i32, 0), log.hipArgs(tri_aux.RouteArgs, 1).kc);
     try std.testing.expectEqualStrings("_route_parts", it[2].name);
+}
+
+test "aux.kv_norm_rope takes aligned D=512 launches; Triton keeps fallback shapes" {
+    var log: tri.Log = .{ .gpa = std.testing.allocator };
+    defer log.deinit();
+    const f: gpu.Function = undefined;
+    const aux: tri_aux.Aux = .{ .kv_norm_rope = f };
+    const t: Tri = .{ .log = &log, .aux = &aux };
+    try kvNormRope(t, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 144, 0x7000, 1e-6, true, 64, 0x8000, 8, 512);
+    try kvNormRope(t, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 144, 0x7000, 1e-6, true, 64, 0x8000, 8, 256);
+    try std.testing.expectEqualStrings("aux.kv_norm_rope", log.items.items[0].name);
+    try std.testing.expectEqual([3]u32{ 8, 1, 1 }, log.items.items[0].grid);
+    try std.testing.expectEqual(@as(i32, 1), log.hipArgs(tri_aux.KvNormRopeArgs, 0).flags);
+    try std.testing.expectEqualStrings("_kv_norm_rope", log.items.items[1].name);
 }

@@ -270,10 +270,16 @@ pub const LaneHost = struct {
     }
 
     /// The first queued job its backend can take now (the lock held): an image job waits for its encode, others pass.
+    /// When idle (activeCount == 0), a multi-image job with streaming support admits as soon as its first picture is
+    /// ready so rank 0 can stream/upload completed pictures to rank 1 while subsequent pictures encode.
     fn firstReady(h: *LaneHost) ?usize {
+        const idle = h.core.activeCount() == 0;
         for (h.queued.items, 0..) |job, i| {
             const x = h.encoder(job.request) orelse return i;
             if (x.ready(x.ctx, job.request.images)) return i;
+            if (idle and job.request.images.len > 1) {
+                if (x.ready_first) |rf| if (rf(x.ctx, job.request.images)) return i;
+            }
         }
         return null;
     }

@@ -381,6 +381,75 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_rope_heads_args, rd) == 44, "rd");
 TF_DS_ASSERT(offsetof(tf_ds_aux_rope_heads_args, flags) == 48, "flags");
 TF_DS_ASSERT(offsetof(tf_ds_aux_rope_heads_args, pad0) == 52, "pad0");
 
+/* Fused window KV RMSNorm + RoPE + E4M3 quant-dequant + ring scatter (aux_rope.hip, tf_ds_aux_kv_norm_rope),
+ * replacing Triton _kv_norm_rope for D = 512 (0-bit exact). flags bit 0: QUANT. Grid (rows, 1, 1), block 128. */
+typedef struct {
+    uint64_t y, w, cos, sin, pos, out, ring, slot_of;
+    float eps;
+    int32_t rows, d, rd, flags, pad0;
+} tf_ds_aux_kv_norm_rope_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_kv_norm_rope_args) == 88, "tf_ds_aux_kv_norm_rope_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_kv_norm_rope_args, y) == 0, "y");
+TF_DS_ASSERT(offsetof(tf_ds_aux_kv_norm_rope_args, w) == 8, "w");
+TF_DS_ASSERT(offsetof(tf_ds_aux_kv_norm_rope_args, cos) == 16, "cos");
+TF_DS_ASSERT(offsetof(tf_ds_aux_kv_norm_rope_args, sin) == 24, "sin");
+TF_DS_ASSERT(offsetof(tf_ds_aux_kv_norm_rope_args, pos) == 32, "pos");
+TF_DS_ASSERT(offsetof(tf_ds_aux_kv_norm_rope_args, out) == 40, "out");
+TF_DS_ASSERT(offsetof(tf_ds_aux_kv_norm_rope_args, ring) == 48, "ring");
+TF_DS_ASSERT(offsetof(tf_ds_aux_kv_norm_rope_args, slot_of) == 56, "slot_of");
+TF_DS_ASSERT(offsetof(tf_ds_aux_kv_norm_rope_args, eps) == 64, "eps");
+TF_DS_ASSERT(offsetof(tf_ds_aux_kv_norm_rope_args, rows) == 68, "rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_kv_norm_rope_args, d) == 72, "d");
+TF_DS_ASSERT(offsetof(tf_ds_aux_kv_norm_rope_args, rd) == 76, "rd");
+TF_DS_ASSERT(offsetof(tf_ds_aux_kv_norm_rope_args, flags) == 80, "flags");
+TF_DS_ASSERT(offsetof(tf_ds_aux_kv_norm_rope_args, pad0) == 84, "pad0");
+
+/* Fused optional RMSNorm + RoPE + packed FP4 store (aux_rope.hip, tf_ds_aux_rmsnorm_rope_fp4_store) for D in {128, 512},
+ * block in {16, 32}. flags: bit 0 do_norm, bit 1 e4m3 scales (else e8m0), bit 2 exact_mode (prompt.zig FMA/rsqrt).
+ * Grid (ceil(rows / (256 / (d / 2))), 1, 1), block 256. */
+typedef struct {
+    uint64_t x, w, cos, sin, pos, codes, scales, dst_rows;
+    float eps;
+    int32_t xs, rows, d, rd, block, flags, pad0;
+} tf_ds_aux_rmsnorm_rope_fp4_store_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_rmsnorm_rope_fp4_store_args) == 96, "tf_ds_aux_rmsnorm_rope_fp4_store_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rmsnorm_rope_fp4_store_args, x) == 0, "x");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rmsnorm_rope_fp4_store_args, w) == 8, "w");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rmsnorm_rope_fp4_store_args, cos) == 16, "cos");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rmsnorm_rope_fp4_store_args, sin) == 24, "sin");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rmsnorm_rope_fp4_store_args, pos) == 32, "pos");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rmsnorm_rope_fp4_store_args, codes) == 40, "codes");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rmsnorm_rope_fp4_store_args, scales) == 48, "scales");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rmsnorm_rope_fp4_store_args, dst_rows) == 56, "dst_rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rmsnorm_rope_fp4_store_args, eps) == 64, "eps");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rmsnorm_rope_fp4_store_args, xs) == 68, "xs");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rmsnorm_rope_fp4_store_args, rows) == 72, "rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rmsnorm_rope_fp4_store_args, d) == 76, "d");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rmsnorm_rope_fp4_store_args, rd) == 80, "rd");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rmsnorm_rope_fp4_store_args, block) == 84, "block");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rmsnorm_rope_fp4_store_args, flags) == 88, "flags");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rmsnorm_rope_fp4_store_args, pad0) == 92, "pad0");
+
+/* Fused indexer query RoPE + FP4 pow2 quant-dequant (aux_rope.hip, tf_ds_aux_rope_fp4qd_p2) for hd = 128, block = 32.
+ * Reads bf16 x [rows, h, 128] once, applies RoPE on last rd dims, quant-dequants per 32 elems to bf16 out.
+ * Grid (ceil(rows * h / 4), 1, 1), block 256 (4 heads/WG, 0 LDS, 0 barriers). */
+typedef struct {
+    uint64_t x, cos, sin, pos, out;
+    int32_t rows, h, hd, rd, flags, pad0;
+} tf_ds_aux_rope_fp4qd_p2_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_rope_fp4qd_p2_args) == 64, "tf_ds_aux_rope_fp4qd_p2_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rope_fp4qd_p2_args, x) == 0, "x");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rope_fp4qd_p2_args, cos) == 8, "cos");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rope_fp4qd_p2_args, sin) == 16, "sin");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rope_fp4qd_p2_args, pos) == 24, "pos");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rope_fp4qd_p2_args, out) == 32, "out");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rope_fp4qd_p2_args, rows) == 40, "rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rope_fp4qd_p2_args, h) == 44, "h");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rope_fp4qd_p2_args, hd) == 48, "hd");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rope_fp4qd_p2_args, rd) == 52, "rd");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rope_fp4qd_p2_args, flags) == 56, "flags");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rope_fp4qd_p2_args, pad0) == 60, "pad0");
+
 /* glue.l2_prefetch's first parameter (ops.zig Prefetch): up to 16 device ranges, each
  * its first byte and length; the kernel's other two parameters are int64 delay_ns and wave_ns. */
 typedef struct {
@@ -429,6 +498,26 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_markov_race_args, n_rows) == 88, "n_rows");
 TF_DS_ASSERT(offsetof(tf_ds_aux_markov_race_args, n_cols) == 92, "n_cols");
 TF_DS_ASSERT(offsetof(tf_ds_aux_markov_race_args, id0) == 96, "id0");
 TF_DS_ASSERT(offsetof(tf_ds_aux_markov_race_args, step) == 100, "step");
+
+// tf_ds_aux_markov_bias_args (aux_markov.hip, tf_ds_aux_markov_bias): DSpark Markov bias rows for missed tokens,
+// replacing Triton _bias (0 spills, FP16 WMMA). Grid (ceil(n_cols / 256), segs, 1), block 256.
+typedef struct {
+    uint64_t tok, slot, emb, head, out;
+    int64_t t_stride, o_row;
+    int32_t n_rows, n_cols, seg0, rank;
+} tf_ds_aux_markov_bias_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_markov_bias_args) == 72, "tf_ds_aux_markov_bias_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_args, tok) == 0, "tok");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_args, slot) == 8, "slot");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_args, emb) == 16, "emb");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_args, head) == 24, "head");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_args, out) == 32, "out");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_args, t_stride) == 40, "t_stride");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_args, o_row) == 48, "o_row");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_args, n_rows) == 56, "n_rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_args, n_cols) == 60, "n_cols");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_args, seg0) == 64, "seg0");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_args, rank) == 68, "rank");
 
 /* FITQ EP=2 routed MoE (fitq_moe.hip, t3 specialized for gfx1151 wave32).
  * Every fitq.moe.* kernel takes this single 240-byte by-value struct. */

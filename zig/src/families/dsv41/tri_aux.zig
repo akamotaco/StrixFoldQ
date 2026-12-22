@@ -176,14 +176,73 @@ pub const GateArgs = extern struct { x: u64, w: u64, out: u64, rows: i32, ne: i3
 /// tf_ds_aux_rope_heads_args: x bf16 [rows, h, hd] rotated in place on its last rd dims. flags: 1 inverse.
 pub const RopeHeadsArgs = extern struct { x: u64, cos: u64, sin: u64, pos: u64, rows: i32, h: i32, hd: i32, rd: i32, flags: i32, pad0: i32 = 0 };
 
+/// tf_ds_aux_kv_norm_rope_args: fused window KV RMSNorm + RoPE + E4M3 quant-dequant + ring scatter (D = 512).
+pub const KvNormRopeArgs = extern struct {
+    y: u64,
+    w: u64,
+    cos: u64,
+    sin: u64,
+    pos: u64,
+    out: u64,
+    ring: u64,
+    slot_of: u64,
+    eps: f32,
+    rows: i32,
+    d: i32,
+    rd: i32,
+    flags: i32,
+    pad0: i32 = 0,
+};
+
+/// tf_ds_aux_rmsnorm_rope_fp4_store_args: fused optional RMSNorm + RoPE + packed FP4 store (D in {128, 512}).
+pub const RmsnormRopeFp4StoreArgs = extern struct {
+    x: u64,
+    w: u64,
+    cos: u64,
+    sin: u64,
+    pos: u64,
+    codes: u64,
+    scales: u64,
+    dst_rows: u64,
+    eps: f32,
+    xs: i32,
+    rows: i32,
+    d: i32,
+    rd: i32,
+    block: i32,
+    flags: i32,
+    pad0: i32 = 0,
+};
+
+/// tf_ds_aux_rope_fp4qd_p2_args: fused indexer query RoPE + FP4 pow2 quant-dequant (hd = 128, block = 32).
+pub const RopeFp4QdP2Args = extern struct {
+    x: u64,
+    cos: u64,
+    sin: u64,
+    pos: u64,
+    out: u64,
+    rows: i32,
+    h: i32,
+    hd: i32,
+    rd: i32,
+    flags: i32 = 0,
+    pad0: i32 = 0,
+};
+
 /// tf_ds_markov_key: a row's sampling seed, its first draft's position and 1 / its draft temperature (0: greedy).
 pub const MarkovKey = extern struct { seed: u64 = 0, position: u64 = 0, inv_t: f32 = 0, pad0: u32 = 0 };
 
 /// tf_ds_aux_markov_race_args: each row's best (value, token, 0, 0) of score * inv_t + its Gumbel draw into send.
 pub const MarkovRaceArgs = extern struct { lg: u64, tok: u64, slot: u64, cache: u64, stage: u64, keys: u64, send: u64, l_row: i64, t_stride: i64, c_row: i64, s_row: i64, n_rows: i32, n_cols: i32, id0: i32, step: i32 };
 
+/// tf_ds_aux_markov_bias_args: DSpark Markov bias rows for missed tokens (0-spill FP16 WMMA replacing Triton _bias).
+pub const MarkovBiasArgs = extern struct { tok: u64, slot: u64, emb: u64, head: u64, out: u64, t_stride: i64, o_row: i64, n_rows: i32, n_cols: i32, seg0: i32, rank: i32 };
+
 /// aux.markov_race's block: a row a workgroup.
 pub const markov_race_block = 1024;
+/// aux.markov_bias's block and compiled rank: 8 waves covering 256 columns per WG, rank 256.
+pub const markov_bias_block = 256;
+pub const markov_bias_rank = 256;
 
 /// The kernels' compiled shapes (registry.json's specs) and limits.
 pub const attn_heads = 32;
@@ -239,6 +298,10 @@ pub const gate32_rows_wg = 32;
 pub const gate32_block = 128;
 /// aux.rope_heads: pairs a thread (rd a multiple of 2 x this; 16-byte loads of x, cos and sin).
 pub const rope_pairs = 4;
+/// Fused RoPE + quant/store native HIP kernels (aux_rope.hip).
+pub const kv_norm_rope_d = 512;
+pub const kv_norm_rope_block = 128;
+pub const rope_fp4qd_hd = 128;
 
 /// Which of them take their HIP kernel (the field names are TF_DS_AUX's list items).
 pub const Which = struct {
@@ -310,7 +373,11 @@ pub const Aux = struct {
     rowmm_parts: ?gpu.Function = null, // aux.rowmm_parts, EWG=32, block 64 (epw=16, N > 128)
     rowmm_parts_small: ?gpu.Function = null, // aux.rowmm_parts, EWG=32, block 128 (epw=8, N <= 128)
     rope: ?gpu.Function = null,
+    kv_norm_rope: ?gpu.Function = null, // fused window KV RMSNorm + RoPE + E4M3 qd + ring scatter
+    rmsnorm_rope_fp4_store: ?gpu.Function = null, // fused optional RMSNorm + RoPE + FP4 cache store
+    rope_fp4qd_p2: ?gpu.Function = null, // fused indexer query RoPE + FP4 pow2 quant-dequant
     markov_race: ?gpu.Function = null, // the drafter's Markov step of a sampled pass (tri_markov.raceBest; no Triton form)
+    markov_bias: ?gpu.Function = null, // DSpark Markov bias rows (0-spill FP16 WMMA replacing Triton _bias)
 };
 
 /// aux.index_rows' grid: groups of 8 rows by key-tile ranges (240 WGs baseline; up to 512 WGs when each split
@@ -357,6 +424,17 @@ pub fn gateGrid(rows: usize, ne: usize) [3]u32 {
 /// aux.rope_heads' grid: a thread four pairs of a row's head, 256 threads a workgroup.
 pub fn ropeGrid(rows: usize, h: usize, rd: usize) [3]u32 {
     return .{ @intCast((rows * h * (rd / (2 * rope_pairs)) + 255) / 256), 1, 1 };
+}
+
+/// aux.rmsnorm_rope_fp4_store's grid: 4 rows/WG for d = 128, 1 row/WG for d = 512.
+pub fn rmsnormRopeFp4StoreGrid(rows: usize, d: usize) [3]u32 {
+    const rows_wg: usize = if (d == 128) 4 else 1;
+    return .{ @intCast((rows + rows_wg - 1) / rows_wg), 1, 1 };
+}
+
+/// aux.rope_fp4qd_p2's grid: 4 heads per 256-thread WG (hd = 128).
+pub fn ropeFp4QdP2Grid(rows: usize, h: usize) [3]u32 {
+    return .{ @intCast((rows * h + 3) / 4), 1, 1 };
 }
 
 test "TF_DS_AUX: hip, triton, or the kernels listed" {

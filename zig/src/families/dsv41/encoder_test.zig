@@ -456,6 +456,40 @@ test "a picture sent by its source is prepared on the thread, one payload alive 
     try std.testing.expectEqual(@as(usize, 0), counting.live);
 }
 
+test "stream_images wakes on picture 0 and lets takeStreaming read it while picture 1 still encodes" {
+    const gpa = std.testing.allocator;
+    var fake: Fake = .{};
+    fake.hold_v.store(8, .release); // hold picture 1 (v=8) while picture 0 (v=7) finishes
+    fake.hold.store(true, .release);
+    var e = Encoder.init(gpa, io, fake.tower(), 16);
+    e.options.stream_images = true;
+    try e.start();
+    defer e.stop();
+    var woken: Woken = .{};
+    const imgs = [_]Image{
+        .{ .at = 0, .tokens = 2, .bytes = &.{ 2, 7 } },
+        .{ .at = 4, .tokens = 3, .bytes = &.{ 3, 8 } },
+    };
+    try e.submit(&imgs, 0, woken.wake());
+    while (!e.readyFirst(&imgs)) sleepMs(1);
+    while (woken.n.load(.acquire) == 0) sleepMs(1);
+    // Picture 0 is ready and early wake fired, while picture 1 is still held in the tower.
+    try std.testing.expect(!e.ready(&imgs));
+    var out0: std.ArrayList(u8) = .empty;
+    defer out0.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 2), try e.takeStreaming(&imgs, 0, gpa, &out0, null));
+    try std.testing.expect(out0.items.len == 8 and std.mem.allEqual(u8, out0.items, 7));
+    try std.testing.expect(!e.ready(&imgs));
+    // Release picture 1 and takeStreaming waits only for picture 1 to complete.
+    fake.hold.store(false, .release);
+    var out1: std.ArrayList(u8) = .empty;
+    defer out1.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 3), try e.takeStreaming(&imgs, 1, gpa, &out1, null));
+    try std.testing.expect(out1.items.len == 12 and std.mem.allEqual(u8, out1.items, 8));
+    waitReady(&e, &imgs);
+    e.forget(&imgs);
+}
+
 test {
     _ = @import("encoder_pace_test.zig");
 }

@@ -145,6 +145,9 @@ pub const Encode = struct {
     // spans that end by `from` (where the prompt cache would resume) are encoded only if the prompt pass asks for them
     start: *const fn (ctx: *anyopaque, images: []const Image, from: u32, wake: Wake) void,
     ready: *const fn (ctx: *anyopaque, images: []const Image) bool,
+    /// Optional streaming check (HIP multi-image overlap): true once at least the first picture is ready
+    /// (or the job is done/failed/absent). Used only when no streams are actively decoding.
+    ready_first: ?*const fn (ctx: *anyopaque, images: []const Image) bool = null,
     forget: *const fn (ctx: *anyopaque, images: []const Image) void,
     /// Tower pacing (Info.tower_slice_ns; null: free): from now it runs only in `slice`; returns with its stream idle.
     hold: ?*const fn (ctx: *anyopaque) void = null,

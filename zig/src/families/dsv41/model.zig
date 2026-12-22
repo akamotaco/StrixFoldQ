@@ -1113,19 +1113,35 @@ pub const Model = struct {
         return if (gpu.backend == .hip) m.image_rows else null;
     }
 
+    /// Prepares `img_buf` for `total_bytes` of image rows and synchronizes `m.stream` once before incremental writes.
+    pub fn prepareImages(m: *Model, total_bytes: usize) !void {
+        if (total_bytes == 0) return;
+        if (m.img_buf == null or m.img_buf.?.len < total_bytes) {
+            if (m.imageRowsCap() != null) return error.TooManyImageRows; // HIP never reallocates (both ranks alike)
+            if (m.img_buf) |*b| b.free();
+            m.img_buf = null;
+            m.img_buf = try gpu.DeviceBuffer.alloc(m.ctx.d, total_bytes);
+        }
+        try m.stream.synchronize();
+    }
+
+    /// Uploads a contiguous slice of image rows at byte offset `off` into `img_buf` (after `prepareImages`).
+    /// On HIP uses the non-blocking `m.staging` ring on `m.stream` so H2D overlaps with the off-thread encoder.
+    pub fn putImagesSlice(m: *Model, off: usize, bytes: []const u8) !void {
+        if (bytes.len == 0) return;
+        const dst = m.img_buf.?.ptr + off;
+        if (gpu.backend == .hip) {
+            try m.staging.upload(m.stream, dst, bytes);
+            return;
+        }
+        try gpu.copyH2D(m.ctx.d, dst, bytes);
+    }
+
     /// The filling prompt's image spans (absolute positions, in order) and their rows bf16 [tokens, hidden] from the
     /// host, after fillBegin and before its chunks.
     pub fn setImages(m: *Model, spans: []const prompt.Span, rows: []const u8) !void {
         if (rows.len > 0) {
-            if (m.img_buf == null or m.img_buf.?.len < rows.len) {
-                if (m.imageRowsCap() != null) return error.TooManyImageRows; // HIP never reallocates (both ranks alike)
-                if (m.img_buf) |*b| b.free();
-                m.img_buf = null;
-                m.img_buf = try gpu.DeviceBuffer.alloc(m.ctx.d, rows.len);
-            }
-            // after the work already queued (it may read the previous prompt's rows), then a blocking copy: the
-            // caller's rows may go once this returns
-            try m.stream.synchronize();
+            try m.prepareImages(rows.len);
             try gpu.copyH2D(m.ctx.d, m.img_buf.?.ptr, rows);
         }
         try m.setSpans(spans);

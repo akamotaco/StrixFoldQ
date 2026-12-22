@@ -250,6 +250,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []
         enc.options = .{
             .rows_cache_bytes = mibBytes(getenv("TF_DS_IMAGE_ROWS_CACHE_MIB")) catch return error.BadImageRowsCache,
             .rows_budget_bytes = mibBytes(getenv("TF_DS_IMAGE_ROWS_BUDGET_MIB")) catch return error.BadImageRowsBudget,
+            .stream_images = true,
         };
         enc.start() catch |err| {
             gpa.destroy(enc);

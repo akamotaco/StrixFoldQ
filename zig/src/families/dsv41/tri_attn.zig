@@ -128,6 +128,54 @@ pub fn fp4Store(t: Tri, x: u64, xs: usize, codes: u64, scales: u64, rows: u64, n
     try t.run("_fp4_store", .{ u(n), 1, 1 }, &.{ p("X", "*bf16", x), aot.int("xs", @intCast(xs)), p("CODES", "*u8", codes), p("SCALES", "*u8", scales), p("ROWS", "*i64", rows) }, &.{ ci("D", d), ci("BLOCK", block), cb("E4M3", e4m3), t.pdlConst() });
 }
 
+/// Fused optional RMSNorm + RoPE + packed FP4 store (aux.rmsnorm_rope_fp4_store). Returns true if dispatched to native HIP.
+pub fn tryRmsnormRopeFp4Store(t: Tri, x: u64, xs: usize, w: ?u64, cos: u64, sin: u64, pos: u64, codes: u64, scales: u64, dst_rows: u64, eps: f32, rows: usize, d: usize, rd: usize, block: usize, e4m3: bool, exact_mode: bool) !bool {
+    const ax = t.aux orelse return false;
+    const f = ax.rmsnorm_rope_fp4_store orelse return false;
+    if ((d != 128 and d != 512) or (block != 16 and block != 32) or rd % 2 != 0 or rd > d or xs % 2 != 0) return false;
+    const w_addr = w orelse 0;
+    if ((x | w_addr) % 4 != 0) return false;
+    const flags: i32 = @as(i32, @intFromBool(w != null)) | (@as(i32, @intFromBool(e4m3)) << 1) | (@as(i32, @intFromBool(exact_mode)) << 2);
+    try t.runHip("aux.rmsnorm_rope_fp4_store", f, tri_aux.rmsnormRopeFp4StoreGrid(rows, d), tri_aux.RmsnormRopeFp4StoreArgs{
+        .x = x,
+        .w = w_addr,
+        .cos = cos,
+        .sin = sin,
+        .pos = pos,
+        .codes = codes,
+        .scales = scales,
+        .dst_rows = dst_rows,
+        .eps = eps,
+        .xs = @intCast(xs),
+        .rows = @intCast(rows),
+        .d = @intCast(d),
+        .rd = @intCast(rd),
+        .block = @intCast(block),
+        .flags = flags,
+    });
+    return true;
+}
+
+/// Fused indexer query RoPE + FP4 pow2 quant-dequant (aux.rope_fp4qd_p2) for hd = 128, block = 32.
+/// Returns true if dispatched to native HIP (reads x once, writes out once).
+pub fn tryRopeFp4QdP2(t: Tri, x: u64, cos: u64, sin: u64, pos: u64, out: u64, rows: usize, h: usize, hd: usize, rd: usize) !bool {
+    const ax = t.aux orelse return false;
+    const f = ax.rope_fp4qd_p2 orelse return false;
+    if (hd != tri_aux.rope_fp4qd_hd or rd % 2 != 0 or rd > hd or (x | out) % 4 != 0) return false;
+    try t.runHip("aux.rope_fp4qd_p2", f, tri_aux.ropeFp4QdP2Grid(rows, h), tri_aux.RopeFp4QdP2Args{
+        .x = x,
+        .cos = cos,
+        .sin = sin,
+        .pos = pos,
+        .out = out,
+        .rows = @intCast(rows),
+        .h = @intCast(h),
+        .hd = @intCast(hd),
+        .rd = @intCast(rd),
+    });
+    return true;
+}
+
 /// fp4_qd_p2: ops.fp4_qd(x, 32, e4m3_scale=False) of bf16 x (numel elements, a multiple of 32) into out, x's shape.
 pub fn fp4QdP2(t: Tri, x: u64, out: u64, numel: usize) !void {
     const nblk = numel / 32;
@@ -300,4 +348,23 @@ test "aux.sparse_attn takes the part launch it fits (the merge stays Triton), an
     try std.testing.expectEqualStrings("aux.sparse_attn", log.items.items[2].name);
     try std.testing.expectEqual(@as(i32, 8), log.hipArgs(tri_aux.AttnArgs, 2).flags);
     try std.testing.expectEqual(@as(i32, 0), log.hipArgs(tri_aux.AttnArgs, 2).n_idx);
+}
+
+test "fused aux.rmsnorm_rope_fp4_store and aux.rope_fp4qd_p2 dispatch on supported shapes" {
+    var log: tri.Log = .{ .gpa = std.testing.allocator };
+    defer log.deinit();
+    const f: gpu.Function = undefined;
+    const aux: tri_aux.Aux = .{ .rmsnorm_rope_fp4_store = f, .rope_fp4qd_p2 = f };
+    const t: Tri = .{ .log = &log, .aux = &aux };
+    try std.testing.expect(try tryRmsnormRopeFp4Store(t, 0x1000, 128, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 0x8000, 1e-6, 5, 128, 64, 32, false, true));
+    try std.testing.expect(try tryRmsnormRopeFp4Store(t, 0x1000, 512, null, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 0x8000, 1e-6, 5, 512, 64, 16, true, false));
+    try std.testing.expect(!try tryRmsnormRopeFp4Store(t, 0x1000, 256, null, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 0x8000, 1e-6, 5, 256, 64, 16, true, false));
+    try std.testing.expect(try tryRopeFp4QdP2(t, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 4, 32, 128, 64));
+    try std.testing.expect(!try tryRopeFp4QdP2(t, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 4, 32, 64, 64));
+    try std.testing.expectEqual(@as(usize, 3), log.items.items.len);
+    try std.testing.expectEqual([3]u32{ 2, 1, 1 }, log.items.items[0].grid);
+    try std.testing.expectEqual(@as(i32, 1 | 4), log.hipArgs(tri_aux.RmsnormRopeFp4StoreArgs, 0).flags);
+    try std.testing.expectEqual([3]u32{ 5, 1, 1 }, log.items.items[1].grid);
+    try std.testing.expectEqual(@as(i32, 2), log.hipArgs(tri_aux.RmsnormRopeFp4StoreArgs, 1).flags);
+    try std.testing.expectEqual([3]u32{ 32, 1, 1 }, log.items.items[2].grid);
 }

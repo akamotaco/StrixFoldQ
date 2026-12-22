@@ -1092,35 +1092,47 @@ pub const Lanes = struct {
             start = try self.diskResume(slot, base, disk_k);
             s.cached = @intCast(start);
         }
-        // the rows of the spans past the resume (a gate's or the tower's), sent to rank 1 at their absolute positions
+        // the rows of the spans past the resume (a gate's or the tower's), streamed per-picture to rank 1 and H2D
+        // so rank 0's encoder thread can overlap encoding picture k+1 with transfer & DMA of picture k.
         var spans: std.ArrayList(@import("prompt.zig").Span) = .empty;
         defer spans.deinit(gpa);
-        var rows: std.ArrayList(u8) = .empty;
-        defer rows.deinit(gpa);
         if (s.images.len > 0) {
             const row_bytes = m.cfg.hidden * 2;
             try fill_spans.rowSpans(gpa, s.images, start, &spans);
             var need: usize = 0;
             for (spans.items) |sp| need += sp.len;
-            try rows.ensureTotalCapacityPrecise(gpa, need * row_bytes); // the pass's rows exactly, no doubling
-            for (s.images, 0..) |img, k| {
-                if (!fill_spans.pastResume(img.at, img.tokens, start)) continue;
-                if (img.rows) {
-                    if (img.bytes.len != img.tokens * row_bytes) return error.BadImageRows;
-                    try rows.appendSlice(gpa, img.bytes);
-                } else {
-                    // a prepared picture (vision.zig): the tower's span rows on rank 0 (HIP: from its encoder thread)
-                    if (!gpu.features.vision) return error.NoVisionTower;
-                    const v = self.vision orelse return error.NoVisionTower;
-                    if (testFault(.tower)) return error.InjectedFault;
-                    const t = if (self.encoder) |enc| try enc.take(s.images, k, gpa, &rows) else try v.rows(img.bytes, gpa, &rows);
-                    if (t != img.tokens) return error.BadImageSpan;
+            const total_bytes = need * row_bytes;
+            if (spans.items.len > 0) {
+                try m.prepareImages(total_bytes);
+                var pic_rows: std.ArrayList(u8) = .empty;
+                defer pic_rows.deinit(gpa);
+                var off: usize = 0;
+                var pieces: usize = 0;
+                for (s.images, 0..) |img, k| {
+                    if (!fill_spans.pastResume(img.at, img.tokens, start)) continue;
+                    const slice: []const u8 = if (img.rows) blk: {
+                        if (img.bytes.len != img.tokens * row_bytes) return error.BadImageRows;
+                        break :blk img.bytes;
+                    } else blk: {
+                        // a prepared picture (vision.zig): the tower's span rows on rank 0 (HIP: from its encoder thread)
+                        if (!gpu.features.vision) return error.NoVisionTower;
+                        const v = self.vision orelse return error.NoVisionTower;
+                        if (testFault(.tower)) return error.InjectedFault;
+                        pic_rows.clearRetainingCapacity();
+                        const t = if (self.encoder) |enc|
+                            try enc.takeStreaming(s.images, k, gpa, &pic_rows, s.cancel_check)
+                        else
+                            try v.rows(img.bytes, gpa, &pic_rows);
+                        if (t != img.tokens) return error.BadImageSpan;
+                        break :blk pic_rows.items;
+                    };
+                    try self.sendImagesSlice(spans.items, off, slice, &pieces);
+                    try m.putImagesSlice(off, slice);
+                    off += slice.len;
                 }
+                if (off != total_bytes) return error.BadImageSpan;
+                try m.setSpans(spans.items);
             }
-        }
-        if (spans.items.len > 0) {
-            try self.sendImages(spans.items, rows.items);
-            try m.setImages(spans.items, rows.items);
         }
         // where this pass keeps states: the cache's marks and its last chunk end before the replay (the served lane's
         // kept prompt), each at the chunk end at or before it
@@ -1146,27 +1158,32 @@ pub const Lanes = struct {
         if (self.held) |*h| h.away = true; // (before this frame a cut-in changed neither rank's model: no resume)
     }
 
-    /// The spans and their rows to rank 1, image_piece bytes of rows a frame (a follower's frame buffer: 64 KiB + ids).
-    fn sendImages(self: *Lanes, spans: []const Span, rows: []const u8) !void {
+    /// The spans and a contiguous slice of their rows at byte offset `base_off` to rank 1, image_piece bytes a frame.
+    fn sendImagesSlice(self: *Lanes, spans: []const Span, base_off: usize, slice: []const u8, pieces: *usize) !void {
         const gpa = self.gpa;
         var off: usize = 0;
-        var pieces: usize = 0;
-        while (off < rows.len) {
-            if (testFaultAt(.fill_images, pieces)) return error.InjectedFault;
-            pieces += 1;
-            const n = @min(image_piece, rows.len - off);
+        while (off < slice.len) {
+            if (testFaultAt(.fill_images, pieces.*)) return error.InjectedFault;
+            pieces.* += 1;
+            const n = @min(image_piece, slice.len - off);
             if (try self.begin(.fill_images)) {
                 try self.wire.int(gpa, u32, @intCast(spans.len));
                 for (spans) |sp| {
                     try self.wire.int(gpa, u64, sp.at);
                     try self.wire.int(gpa, u64, sp.len);
                 }
-                try self.wire.int(gpa, u64, off);
-                try self.wire.buf.appendSlice(gpa, rows[off..][0..n]);
+                try self.wire.int(gpa, u64, base_off + off);
+                try self.wire.buf.appendSlice(gpa, slice[off..][0..n]);
                 try self.flush();
             }
             off += n;
         }
+    }
+
+    /// The spans and their rows to rank 1, image_piece bytes of rows a frame (a follower's frame buffer: 1 MiB + ids).
+    fn sendImages(self: *Lanes, spans: []const Span, rows: []const u8) !void {
+        var pieces: usize = 0;
+        try self.sendImagesSlice(spans, 0, rows, &pieces);
     }
 
     /// The pass's next chunks for up to budget_ns (or until `s.shouldPause()` when running alone), then its first token.
@@ -2108,6 +2125,30 @@ const AsideSpans = struct {
     }
 };
 
+/// Rank 1's streaming fill_images: validates each piece against `img_off` and uploads it directly into `m.img_buf`
+/// via non-blocking staging DMA as frames arrive, overlapping rank 1 H2D with TCP transfer and rank 0's encoder.
+fn followImagesStream(gpa: std.mem.Allocator, r: *Reader, m: *Model, spans: *std.ArrayList(Span), img_off: *usize) !bool {
+    const count = try r.int(u32);
+    spans.clearRetainingCapacity();
+    var row: usize = 0;
+    for (0..count) |_| {
+        const at: usize = @intCast(try r.int(u64));
+        const n: usize = @intCast(try r.int(u64));
+        try spans.append(gpa, .{ .at = at, .len = n, .row = row });
+        row += n;
+    }
+    const off: usize = @intCast(try r.int(u64));
+    const piece = r.rest();
+    try r.end();
+    if (!imageRowsFit(m.imageRowsCap(), row)) return error.BadFrame;
+    const total = row * m.cfg.hidden * 2;
+    if (off != img_off.* or off + piece.len > total or piece.len == 0) return error.BadFrame;
+    if (off == 0) try m.prepareImages(total);
+    try m.putImagesSlice(off, piece);
+    img_off.* = off + piece.len;
+    return img_off.* == total;
+}
+
 /// Rank 1's fill_images: its piece appended to `rows`; true once the prompt's rows are all there (spans in `spans`).
 fn followImages(gpa: std.mem.Allocator, r: *Reader, m: *const Model, spans: *std.ArrayList(Span), rows: *std.ArrayList(u8)) !bool {
     const count = try r.int(u32);
@@ -2518,13 +2559,11 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
     var step: u64 = 0;
     var slot: usize = 0;
     var plan_diffs: u64 = 0; // chunks whose read-ahead plan here differed from rank 0's (the warning: oftenEnough)
-    var img_rows: std.ArrayList(u8) = .empty; // a prompt's image rows as their pieces come
-    defer img_rows.deinit(gpa);
+    var img_off: usize = 0; // byte offset of the prompt's image rows streamed so far
     var img_spans: std.ArrayList(Span) = .empty; // and their spans
     defer img_spans.deinit(gpa);
     var aside: AsideSpans = .{}; // the image spans of a pass set aside for a cut-in
     defer aside.spans.deinit(gpa);
-    const img_keep = model.image_rows_default * m.cfg.hidden * 2; // the bytes img_rows keeps between prompts
     var pictures: FollowKey = .{}; // a prompt with images: its cache key (made from rank 0's spans)
     defer pictures.deinit(gpa);
     const kept = &held.kept;
@@ -2566,7 +2605,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
             .fill_begin => {
                 const b = try followBegin(gpa, &r, &seqs, held.disk, &passes, &pictures);
                 slot = b.slot;
-                dropImageRows(gpa, &img_rows, img_keep);
+                img_off = 0;
                 notePass(m, step - 1, 1, seqs[slot].items.len, slot, b.base, "");
                 try followView(m, &seqs, slot, b.base);
             },
@@ -2610,14 +2649,23 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 try r.end();
                 m.pass(f.tokens[0..f.n], f.q0[0..f.n], f.slots[0..f.n], f.steps, f.draftKeys()) catch |err| try refused(m, err);
             },
-            .fill_images => if (try followImages(gpa, &r, m, &img_spans, &img_rows)) {
-                // rank 0 sets these rows after sending them; refusing here would split the ranks: the follower ends
-                const set = if (testFault(.set_images)) error.InjectedFault else m.setImages(img_spans.items, img_rows.items);
-                set catch |err| {
-                    std.log.err("lanes: rank 1 could not take the prompt's image rows ({s}); the follower ends", .{@errorName(err)});
-                    return err;
+            .fill_images => {
+                const done = followImagesStream(gpa, &r, m, &img_spans, &img_off) catch |err| switch (err) {
+                    error.BadFrame, error.OutOfMemory => return err,
+                    else => {
+                        std.log.err("lanes: rank 1 could not take the prompt's image rows ({s}); the follower ends", .{@errorName(err)});
+                        return err;
+                    },
                 };
-                dropImageRows(gpa, &img_rows, img_keep);
+                if (done) {
+                    // rank 0 sets these rows after sending them; refusing here would split the ranks: the follower ends
+                    const set = if (testFault(.set_images)) error.InjectedFault else m.setSpans(img_spans.items);
+                    set catch |err| {
+                        std.log.err("lanes: rank 1 could not take the prompt's image rows ({s}); the follower ends", .{@errorName(err)});
+                        return err;
+                    };
+                    img_off = 0;
+                }
             },
             .snap_save => {
                 const id = try r.int(u64);

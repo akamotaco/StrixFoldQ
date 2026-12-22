@@ -52,7 +52,11 @@ pub const params = struct {
     pub const AuxRoute = extern struct { a: tri_aux.RouteArgs };
     pub const AuxRowmmParts = extern struct { a: tri_aux.RowmmPartsArgs };
     pub const AuxRopeHeads = extern struct { a: tri_aux.RopeHeadsArgs };
+    pub const AuxKvNormRope = extern struct { a: tri_aux.KvNormRopeArgs };
+    pub const AuxRmsnormRopeFp4Store = extern struct { a: tri_aux.RmsnormRopeFp4StoreArgs };
+    pub const AuxRopeFp4QdP2 = extern struct { a: tri_aux.RopeFp4QdP2Args };
     pub const AuxMarkovRace = extern struct { a: tri_aux.MarkovRaceArgs };
+    pub const AuxMarkovBias = extern struct { a: tri_aux.MarkovBiasArgs };
 
     // dense.zig (dense.hip / fp8.hip)
     pub const DenseGemv = extern struct { w: u64, x: u64, y: u64, k: i32, n: i32, rows: i32, ldx: i64, ldy: i64, accumulate: i32 };
@@ -107,8 +111,12 @@ comptime {
     sameLayout(tri_aux.RowmmPartsArgs, C.tf_ds_aux_rowmm_parts_args);
     sameLayout(tri_aux.GateArgs, C.tf_ds_aux_gate_args);
     sameLayout(tri_aux.RopeHeadsArgs, C.tf_ds_aux_rope_heads_args);
+    sameLayout(tri_aux.KvNormRopeArgs, C.tf_ds_aux_kv_norm_rope_args);
+    sameLayout(tri_aux.RmsnormRopeFp4StoreArgs, C.tf_ds_aux_rmsnorm_rope_fp4_store_args);
+    sameLayout(tri_aux.RopeFp4QdP2Args, C.tf_ds_aux_rope_fp4qd_p2_args);
     sameLayout(tri_aux.MarkovKey, C.tf_ds_markov_key);
     sameLayout(tri_aux.MarkovRaceArgs, C.tf_ds_aux_markov_race_args);
+    sameLayout(tri_aux.MarkovBiasArgs, C.tf_ds_aux_markov_bias_args);
     sameLayout(fitq_experts.Args, C.tf_ds_fitq_moe_args);
     sameLayout(dense_mod.Fp8MultiArgs, C.tf_ds_fp8_multi_args);
 }
@@ -297,8 +305,12 @@ pub fn aux(kit: *const gpu.Kit, which: tri_aux.Which) !tri_aux.Aux {
         .rowmm_parts = if (which.gate) try optionalSpec(kit, "aux.rowmm_parts", p.AuxRowmmParts, &aux_specs.rowmm_w2) else null,
         .rowmm_parts_small = if (which.gate) try optionalSpec(kit, "aux.rowmm_parts", p.AuxRowmmParts, &aux_specs.rowmm_w4) else null,
         .rope = if (which.rope) (try gpu.Kernel("aux.rope_heads", p.AuxRopeHeads).bind(kit, &aux_specs.rope)).f else null,
+        .kv_norm_rope = if (which.rope) try optional(kit, "aux.kv_norm_rope", p.AuxKvNormRope) else null,
+        .rmsnorm_rope_fp4_store = if (which.rope) try optional(kit, "aux.rmsnorm_rope_fp4_store", p.AuxRmsnormRopeFp4Store) else null,
+        .rope_fp4qd_p2 = if (which.rope) try optional(kit, "aux.rope_fp4qd_p2", p.AuxRopeFp4QdP2) else null,
         // a kit without it (an older one) drafts every stream greedily
         .markov_race = try optional(kit, "aux.markov_race", p.AuxMarkovRace),
+        .markov_bias = if (which.gate) try optional(kit, "aux.markov_bias", p.AuxMarkovBias) else null,
     };
 }
 
@@ -334,7 +346,11 @@ test "the aux kernels' specs are registry.json's" {
         .{ "aux.rowmm_parts", &aux_specs.rowmm_w2, tri_aux.rowmm_block_w2 },
         .{ "aux.rowmm_parts", &aux_specs.rowmm_w4, tri_aux.rowmm_block_w4 },
         .{ "aux.rope_heads", &aux_specs.rope, 256 },
+        .{ "aux.kv_norm_rope", &aux_specs.rope, tri_aux.kv_norm_rope_block },
+        .{ "aux.rmsnorm_rope_fp4_store", &aux_specs.rope, 256 },
+        .{ "aux.rope_fp4qd_p2", &aux_specs.rope, 256 },
         .{ "aux.markov_race", &aux_specs.rope, tri_aux.markov_race_block },
+        .{ "aux.markov_bias", &aux_specs.rope, tri_aux.markov_bias_block },
     };
     for (want) |w| {
         // exactly one entry of the id has this spec (aux.gate_logits has two builds), with the block the launch uses
@@ -468,7 +484,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(x.hcMean4(s, 16, 32, 5120, 4, 5120), .{.{ x.k_hc_mean4, p.HcMean4 }});
 
     // w-tri's kernels for Triton launches, through the Triton wrappers that hand them over (prompt-chunk shapes)
-    const ax: tri_aux.Aux = .{ .attn = fake(&n), .index = fake(&n), .index_kt = fake(&n), .index_pooled = fake(&n), .index_dec = fake(&n), .gather_tiles = fake(&n), .topk_pruned = fake(&n), .hc_mix = fake(&n), .hc_mix_dec = fake(&n), .hc_finish = fake(&n), .engram_gate = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .route = fake(&n), .rowmm_parts = fake(&n), .rowmm_parts_small = fake(&n), .rope = fake(&n), .markov_race = fake(&n) };
+    const ax: tri_aux.Aux = .{ .attn = fake(&n), .index = fake(&n), .index_kt = fake(&n), .index_pooled = fake(&n), .index_dec = fake(&n), .gather_tiles = fake(&n), .topk_pruned = fake(&n), .hc_mix = fake(&n), .hc_mix_dec = fake(&n), .hc_finish = fake(&n), .engram_gate = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .route = fake(&n), .rowmm_parts = fake(&n), .rowmm_parts_small = fake(&n), .rope = fake(&n), .kv_norm_rope = fake(&n), .rmsnorm_rope_fp4_store = fake(&n), .rope_fp4qd_p2 = fake(&n), .markov_race = fake(&n), .markov_bias = fake(&n) };
     const t: @import("tri.zig").Tri = .{ .stream = s, .aux = &ax };
     const attn = @import("tri_attn.zig");
     try expectPacked(attn.sparseAttn(t, .{ .q = 16, .out = 32, .rows = 2048, .h = 32, .hd = 512, .sink = 48, .wsrc = 64, .wsrc_rows = 2048, .wlo = 80, .ring = false, .comp = .{ .fp4 = .{ .codes = 96, .scales = 112 } }, .idx = 128, .n_idx = 512, .pos = 144, .scale = 0.044194173, .window = 128 }), .{.{ ax.attn.?, p.AuxAttn }});
@@ -494,8 +510,13 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     }.run };
     try expectPacked(@import("tri_index.zig").topkSelectPruned(t, 16, 65536, 32, 512, 48, 64, .{ .tpos = 80, .cand = 96, .every = 112 }, no_top, 64, 65536), .{.{ ax.topk_pruned.?, p.AuxTopkPruned }});
     try expectPacked(norm.ropeHeads(t, 16, 32, 48, 64, 64, false, 2048, 32, 512), .{.{ ax.rope.?, p.AuxRopeHeads }});
+    try expectPacked(norm.kvNormRope(t, 16, 32, 48, 64, 80, 96, 144, 112, 1e-6, true, 64, 128, 4, 512), .{.{ ax.kv_norm_rope.?, p.AuxKvNormRope }});
+    try expectPacked(dropValue(attn.tryRmsnormRopeFp4Store(t, 16, 128, 32, 48, 64, 80, 96, 112, 128, 1e-6, 4, 128, 64, 32, false, false)), .{.{ ax.rmsnorm_rope_fp4_store.?, p.AuxRmsnormRopeFp4Store }});
+    try expectPacked(dropValue(attn.tryRopeFp4QdP2(t, 16, 32, 48, 64, 80, 4, 32, 128, 64)), .{.{ ax.rope_fp4qd_p2.?, p.AuxRopeFp4QdP2 }});
     const mk = @import("tri_markov.zig");
     try expectPacked(mk.race(t, ax.markov_race.?, .{ .lg = 16, .tok = 32, .slot = 48, .cache = 64, .stage = 80, .keys = 96, .send = 112, .l_row = 5 * 64640, .t_stride = 6, .c_row = 64640, .s_row = 64640, .n_rows = 4, .n_cols = 64640, .id0 = 64640, .step = 2 }), .{.{ ax.markov_race.?, p.AuxMarkovRace }});
+    const mk_m: mk.Markov = .{ .head = 0x1000, .emb = 0x2000, .none = 0x3000, .slot = 0x3000, .world = 2, .rank_dim = 256, .split = true, .n_cols = 64640, .segs = 1, .seg0 = 0, .cols = 64640, .b_tiles = 253, .s_tiles = 64, .n_part = 64, .bp = 64 };
+    try expectPacked(mk_m.bias(t, 16, 6, 48, 80, 64640, 4), .{.{ ax.markov_bias.?, p.AuxMarkovBias }});
 
     // dense.hip, on dense/FP8 shapes
     const dk: dense_mod.Kernels = .{

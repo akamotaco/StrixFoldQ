@@ -22,6 +22,10 @@
 #include <hip/hip_fp16.h>
 #include <stdint.h>
 #include "abi.h"
+#include "fitq_common.cuh"
+
+typedef _Float16 tf_f16x16 __attribute__((ext_vector_type(16)));
+typedef float tf_f32x8 __attribute__((ext_vector_type(8)));
 
 #define TF_GLOBAL __attribute__((address_space(1)))
 
@@ -115,5 +119,139 @@ extern "C" __global__ __launch_bounds__(1024) void tf_ds_aux_markov_race(tf_ds_a
         send[1] = (float)(bi == 0x7fffffff ? a.id0 : bi);     // (no columns: this rank's first token, at -inf)
         send[2] = 0.0f;
         send[3] = 0.0f;
+    }
+}
+
+namespace {
+__device__ __forceinline__ tf_f16x16 frag_f16_lds(const uint16_t* p) {
+    const tf_ds_u32x4_t lo = *reinterpret_cast<const tf_ds_u32x4_t*>(p);
+    const tf_ds_u32x4_t hi = *reinterpret_cast<const tf_ds_u32x4_t*>(p + 8);
+    uint32_t w[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+    tf_f16x16 v;
+    __builtin_memcpy(&v, w, 32);
+    return v;
+}
+
+__device__ __forceinline__ tf_ds_u32x4_t bf16x8_to_f16x8(tf_ds_u32x4_t raw) {
+    const uint32_t in[4] = {raw.x, raw.y, raw.z, raw.w};
+    uint32_t out[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float f0 = __uint_as_float(in[i] << 16);
+        const float f1 = __uint_as_float(in[i] & 0xFFFF0000u);
+        const uint32_t h0 = __half_as_ushort(__float2half_rn(f0));
+        const uint32_t h1 = __half_as_ushort(__float2half_rn(f1));
+        out[i] = h0 | (h1 << 16);
+    }
+    return tf_ds_u32x4_t{out[0], out[1], out[2], out[3]};
+}
+}  // namespace
+
+/* Native HIP replacement for Triton _bias (markov.py): 0 scratch spills, FP16 WMMA on gfx1151 wave32.
+ * Each 256-thread WG (8 waves) covers 256 vocab columns (2 x 16 cols per wave) for up to 16 rows (rank = 256).
+ * Computes D[16 rows, 16 cols] = E[16, 256] @ HEAD[16, 256]^T using v_wmma_f32_16x16x16_f16_w32 so lane (l & 15)
+ * holds contiguous output column c and writes 16 contiguous fp16 elements (32 B coalesced) per missed row. */
+extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_markov_bias(tf_ds_aux_markov_bias_args a) {
+    constexpr int RANK = 256;
+    constexpr int E_PITCH = RANK + 8;   // 264 fp16 = 528 B (16B aligned, 4-bank stride: 0 conflicts)
+    constexpr int BK = 64;
+    constexpr int W_PITCH = BK + 8;     // 72 fp16 = 144 B (16B aligned, 4-bank stride: 0 conflicts)
+
+    __shared__ __attribute__((aligned(16))) uint16_t sE[16][E_PITCH];
+    __shared__ __attribute__((aligned(16))) uint16_t sW[8][16][W_PITCH];
+    __shared__ int64_t sTok[16];
+    __shared__ uint32_t sMissMask;
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+
+    if (tid < 32) {
+        const bool active = tid < a.n_rows;
+        const int64_t tk = active ? gp<const int64_t>(a.tok)[(int64_t)tid * a.t_stride] : 0;
+        const int32_t sl = active ? gp<const int32_t>(a.slot)[tk] : 0;
+        const bool miss = active && (sl < 0);
+        if (tid < 16) sTok[tid] = tk;
+        const uint32_t mask = static_cast<uint32_t>(__ballot(miss)) & 0xFFFFu;
+        if (tid == 0) sMissMask = mask;
+    }
+    tf_ds_lds_sync();
+
+    const uint32_t miss_mask = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(sMissMask)));
+    if (miss_mask == 0u) return;
+
+    // Cooperatively load E[16][256] bf16 -> fp16 into sE (16 threads/row x 16 bf16/thread = 256 threads).
+    {
+        const int er = tid >> 4;
+        const int ek = (tid & 15) * 16;
+        tf_ds_u32x4_t f0{0, 0, 0, 0}, f1{0, 0, 0, 0};
+        if ((miss_mask >> er) & 1u) {
+            const TF_GLOBAL uint16_t* ep = gp<const uint16_t>(a.emb) + sTok[er] * RANK + ek;
+            const tf_ds_u32x4_t b0 = *reinterpret_cast<const TF_GLOBAL tf_ds_u32x4_t*>(ep);
+            const tf_ds_u32x4_t b1 = *reinterpret_cast<const TF_GLOBAL tf_ds_u32x4_t*>(ep + 8);
+            f0 = bf16x8_to_f16x8(b0);
+            f1 = bf16x8_to_f16x8(b1);
+        }
+        *reinterpret_cast<tf_ds_u32x4_t*>(&sE[er][ek]) = f0;
+        *reinterpret_cast<tf_ds_u32x4_t*>(&sE[er][ek + 8]) = f1;
+    }
+    tf_ds_lds_sync();
+
+    const int s = blockIdx.y;
+    const int col_wg = blockIdx.x * 256;
+    const int v_seg = (a.seg0 + s) * a.n_cols;
+    const int64_t o_seg = (int64_t)s * a.n_cols;
+    const int load_r = lane >> 3;        // 0..3 (4 rows per global_load_b128)
+    const int load_c = (lane & 7) * 8;   // 0, 8, ..., 56 (128 B contiguous per row)
+
+    // Each wave processes 2 tiles of 16 columns sequentially: 102 VGPR / 0 scratch (full 2 WGs/CU = 16 waves/CU on gfx1151).
+#pragma unroll
+    for (int tile = 0; tile < 2; ++tile) {
+        const int c_base = col_wg + wave * 32 + tile * 16;
+        if (c_base >= a.n_cols) break;
+
+        tf_f32x8 acc = tf_f32x8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+#pragma unroll
+        for (int k0 = 0; k0 < RANK; k0 += BK) {
+            // Coalesced 4-row-at-a-time loads of HEAD[c_base..+16, k0..+64] into wave-private sW[wave].
+#pragma unroll
+            for (int r4 = 0; r4 < 16; r4 += 4) {
+                const int cr = c_base + r4 + load_r;
+                tf_ds_u32x4_t wv{0, 0, 0, 0};
+                if (cr < a.n_cols) {
+                    const int64_t v = (int64_t)(v_seg + cr);
+                    wv = *reinterpret_cast<const TF_GLOBAL tf_ds_u32x4_t*>(
+                        gp<const uint16_t>(a.head) + v * RANK + k0 + load_c);
+                }
+                *reinterpret_cast<tf_ds_u32x4_t*>(&sW[wave][r4 + load_r][load_c]) = wv;
+            }
+            // Wave-private LDS sync: wave32 executes in lockstep, no workgroup barrier needed.
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+
+#pragma unroll
+            for (int ks = 0; ks < BK / 16; ++ks) {
+                const tf_f16x16 ef = frag_f16_lds(&sE[l16][k0 + ks * 16]);
+                const tf_f16x16 wf = frag_f16_lds(&sW[wave][l16][ks * 16]);
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ef, wf, acc);
+            }
+            asm volatile("" ::: "memory");
+        }
+
+        const int c = c_base + l16;
+        if (c < a.n_cols) {
+            TF_GLOBAL uint16_t* out_base = gp<uint16_t>(a.out) + o_seg + c;
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const uint32_t pair_mask = (miss_mask >> (2 * v)) & 3u;
+                if (pair_mask == 0u) continue;
+                const int r = 2 * v + hi;
+                if ((miss_mask >> r) & 1u) {
+                    out_base[(int64_t)r * a.o_row] = __half_as_ushort(__float2half_rn(acc[v]));
+                }
+            }
+        }
     }
 }

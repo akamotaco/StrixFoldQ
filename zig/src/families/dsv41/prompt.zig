@@ -992,14 +992,18 @@ fn kvSourceUpdate(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, 
     if (lay.idx_wk) |iwk| {
         const id = c.index_head_dim;
         try mmRows(e, ch, full, iwk, ch.lat, hd, ch.lat2, .bf16, id);
-        try e.exact.rmsNorm(e.s, ch.lat2, id, lay.idx_k_norm, ch.ik, id, full, id, c.eps);
-        try e.exact.rope(e.s, ch.ik, id, id - rd, rot.cos, rot.sin, ch.gpos, full, rd / 2, false);
-        // switch "comp": the packed cache's rows in one launch (fp4_store: store_rows' bytes)
-        try tri_attn.fp4Store(e.t, ch.ik, id, cs.idx_codes[li], cs.idx_scales[li], ch.groups, full, id, 32, false);
+        if (!try tri_attn.tryRmsnormRopeFp4Store(e.t, ch.lat2, id, lay.idx_k_norm, rot.cos, rot.sin, ch.gpos, cs.idx_codes[li], cs.idx_scales[li], ch.groups, c.eps, full, id, rd, 32, false, true)) {
+            try e.exact.rmsNorm(e.s, ch.lat2, id, lay.idx_k_norm, ch.ik, id, full, id, c.eps);
+            try e.exact.rope(e.s, ch.ik, id, id - rd, rot.cos, rot.sin, ch.gpos, full, rd / 2, false);
+            // switch "comp": the packed cache's rows in one launch (fp4_store: store_rows' bytes)
+            try tri_attn.fp4Store(e.t, ch.ik, id, cs.idx_codes[li], cs.idx_scales[li], ch.groups, full, id, 32, false);
+        }
     }
-    try e.ops.copyRows(e.s, ch.lat, hd * 2, ch.lat2, hd * 2, hd * 2, full);
-    try e.exact.rope(e.s, ch.lat2, hd, hd - rd, rot.cos, rot.sin, ch.gpos, full, rd / 2, false);
-    try tri_attn.fp4Store(e.t, ch.lat2, hd, cs.comp_codes[li], cs.comp_scales[li], ch.groups, full, hd, 16, true);
+    if (!try tri_attn.tryRmsnormRopeFp4Store(e.t, ch.lat, hd, null, rot.cos, rot.sin, ch.gpos, cs.comp_codes[li], cs.comp_scales[li], ch.groups, c.eps, full, hd, rd, 16, true, true)) {
+        try e.ops.copyRows(e.s, ch.lat, hd * 2, ch.lat2, hd * 2, hd * 2, full);
+        try e.exact.rope(e.s, ch.lat2, hd, hd - rd, rot.cos, rot.sin, ch.gpos, full, rd / 2, false);
+        try tri_attn.fp4Store(e.t, ch.lat2, hd, cs.comp_codes[li], cs.comp_scales[li], ch.groups, full, hd, 16, true);
+    }
 }
 
 /// vis[r0..][0..m] at a 16-byte-aligned address, as the kit's indexer variants take VIS: the view, else a copy.
@@ -1026,9 +1030,11 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
     }
     if (n_comp_end > ch.max_comp) return error.ChunkTooLong;
     try mm(e, ch, wqb, ch.qr, lay.wq_a.n, ch.iq, .bf16, ih * id);
-    try tri_norm.ropeHeads(e.t, ch.iq, rope.cos, rope.sin, ch.pos, c.rope_dim, false, n, ih, id);
-    // switch "idx": fp4_qd's bytes in one launch
-    try tri_attn.fp4QdP2(e.t, ch.iq, ch.iq4, n * ih * id);
+    if (!try tri_attn.tryRopeFp4QdP2(e.t, ch.iq, rope.cos, rope.sin, ch.pos, ch.iq4, n, ih, id, c.rope_dim)) {
+        try tri_norm.ropeHeads(e.t, ch.iq, rope.cos, rope.sin, ch.pos, c.rope_dim, false, n, ih, id);
+        // switch "idx": fp4_qd's bytes in one launch
+        try tri_attn.fp4QdP2(e.t, ch.iq, ch.iq4, n * ih * id);
+    }
     if (n <= tri.decode_rows) {
         // a decode-sized chunk: the row-invariant matmul of the fp16 projection (rowmm2)
         try tri_norm.rowmm2(e.t, ch.x, c.hidden, lay.idx_proj_h, ch.wl, n, c.hidden, ih);
