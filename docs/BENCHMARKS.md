@@ -72,18 +72,30 @@ Measured with `temperature=0`, non-repeating real Zig/HIP source files, unique n
 
 ---
 
-## 4. Vision Tower Acceleration (`gfx1151` BF16 WMMA v2 + CPU Pipeline — `1032ff889`)
+## 4. Vision Tower Acceleration (`gfx1151` BF16 WMMA v3 + CPU Pipeline — `d850bd0ac`)
 
-Native RDNA3.5 BF16 WMMA (`v_wmma_f32_16x16x16_bf16`) kernels (`tf_ds_vision_linear_wmma` 2-stage ping-pong XOR-swizzled LDS, fused `tf_ds_vision_linear_add_wmma`, `tf_ds_vision_attention_wmma` `QT=128` at `189 VGPRs / 0 spills / 8 waves/SIMD` + packed `ds_store_b32`) + RoPE grid caching + zero double-prepare on `IMAGE_MEMO` miss + 1-pic CPU↔GPU lookahead + `IMAGE_ROWS_CACHE_MIB=512` (**0 MiB extra GPU memory**):
+Native RDNA3.5 BF16 WMMA (`v_wmma_f32_16x16x16_bf16`) kernels (`tf_ds_vision_linear_wmma` 2-stage ping-pong XOR-swizzled LDS + DPP `xor1` 32-bit coalesced epilogue, fused `tf_ds_vision_linear_add_wmma`, `tf_ds_vision_attention_wmma` `QT=128` at `191 VGPRs / 0 spills / 8 waves/SIMD` with conflict-free `ks ^ dj` `sVt` & bijective `sP` LDS swizzles + vectorized auxiliary kernels) + RoPE grid caching + zero double-prepare on `IMAGE_MEMO` miss + 1 MiB image frames + same-request cache dedupe + `IMAGE_ROWS_CACHE_MIB=512` (**0 MiB extra GPU memory**):
 
-### Real-Weights 32-Layer ViT + Aligner (`tf-dsv41-vision-check --bench`)
+### Real-Weights 32-Layer ViT + Aligner (`tf-dsv41-vision-check --bench`, Same-Box 120W Quiet A/B)
 
-| Resolution (Patches / Tokens) | Scalar Ref | WMMA v1 (`8b7499724`) | **WMMA v2 (`1032ff889`)** | Speedup vs Scalar | Accuracy / Determinism |
+| Resolution (Patches / Tokens) | Scalar Ref | WMMA v2 (`71094098e`, 120W A/B) | **WMMA v3 (`d850bd0ac`, 120W A/B)** | Speedup vs v2 / Scalar | Accuracy / Determinism |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `small-644×462` *(1,518p / 189t)* | `273.0 ms` | `69.8 ms` | **`71.4 ms`** | **`3.82×`** | `cos=0.999844`, `det=true`, `bad=0` |
-| `hd-1280×720` *(4,784p / 578t)* | `1,211.6 ms` | `311.5 ms` | **`292.4 ms`** | **`4.14×`** | `cos=0.999780`, `det=true`, `bad=0` |
-| **`fhd-1680×1050`** *(8,280p / 962t)* | `2,876.5 ms` | `708.0 ms` | **`660.0 ms`** | **`4.36×`** | **`cos=0.999703`**, `det=true`, `bad=0` |
-| **`square-1302×1302`** *(8,649p / 994t)* | `3,118.0 ms` | `762.6 ms` | **`712.7 ms`** | **`4.37×`** | **`cos=0.999688`**, `det=true`, `bad=0` |
+| `small-644×462` *(1,518p / 189t)* | `274.6 ms` | `73.4 ms` | **`70.9 ms`** | **`-3.4%` / `3.87×`** | `cos=0.999844`, `rmse=0.0007`, `det=true`, `bad=0` |
+| `hd-1280×720` *(4,784p / 578t)* | `1,206.8 ms` | `306.6 ms` | **`293.3 ms`** | **`-4.3%` / `4.11×`** | `cos=0.999780`, `rmse=0.0008`, `det=true`, `bad=0` |
+| **`fhd-1680×1050`** *(8,280p / 962t)* | `2,866.6 ms` | `709.7 ms` | **`675.0 ms`** | **`-4.9% (-34.7 ms)` / `4.25×`** | **`cos=0.999703`**, `rmse=0.0009`, `det=true`, `bad=0` |
+| **`square-1302×1302`** *(8,649p / 994t)* | `3,109.5 ms` | `758.6 ms` | **`720.0 ms`** | **`-5.1% (-38.6 ms)` / `4.32×`** | **`cos=0.999688`**, `rmse=0.0009`, `det=true`, `bad=0` |
+
+### Audit Packs 1–4 Live 2-Node Progression (`f171073a` → `d850bd0ac`, `wide --unbound`, 120W Quiet)
+
+| Stage / Deploy Commit | `Expect: 100-continue` | `Code 128t` MTP / AR | `Par4 160t` (agg / sum) | Cold Prefill `21.1K` | Vision `3× 1680×1050` Cold TTFT | 0-bit SHA (`AR==MTP`) |
+| --- | :---: | ---: | ---: | ---: | ---: | :---: |
+| Stage 0 Baseline (`f171073a2856`) | FAIL (`100`, rc=28) | `62.08` / `35.47` | `84.47` / `120.8` (`7.58 s`) | `1,809.0 tok/s` | `3.886 s` (`1.30 s/img`) | Baseline |
+| Pack 1 P0 Safety (`46cb512a8`) | **PASS (`200`)** | `61.73` / `35.42` | `86.76` / `123.9` | `1,817.9 tok/s` | `3.815 s` (`1.27 s/img`) | **100% match** |
+| Pack 2 P1 Parity (`71094098ec8b`) | **PASS (`200`)** | `61.94` / `35.38` | `86.83` / `121.8` (`7.37 s`) | `1,813.8 tok/s` | `3.954 s` (`1.32 s/img`) | **100% match** |
+| Pack 3 Perf (`c8178daccd92`) | **PASS (`200`)** | `61.28` / `35.43` | `85.40` / `121.6` (`7.49 s`) | `1,812.8 tok/s` | `3.851 s` (`1.28 s/img`) | **100% match** |
+| **Pack 4 Final (`d850bd0ac66a`)** | **PASS (`200`)** | **`61.41` / `35.39`** | **`86.71` / `123.8` (`7.38 s`, +2.7%)** | **`1,817.7 tok/s`** | **`3.852 s` (`1.28 s/img`)** | **100% match** |
+
+- **1-Pass Build & Zero-Spill Kit (`d850bd0ac66a` / `kit b9ced5995d91`)**: `107/107` native HIP kernels at **0 scratch spills**, `tf_ds_fitq_head_plain8` reduced `130 → 120 VGPR` (`+20%` wave occupancy while preserving all `80` `v_dual_fmac_f32`), incremental `hipcc` rebuild **`~20 s → 4.3 s`**, full EXL3 purge (`-1,494` net LOC).
 
 ### Live 2-Node Cluster E2E (`wide --unbound`, `1680×1050` PNG, `THINKING=0`)
 
