@@ -791,10 +791,10 @@ static __device__ __forceinline__ void FqlUnrotateStore(
             }
         }
         uint2 packed;
-        packed.x = static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16(v[0]))) |
-                   (static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16(v[1]))) << 16);
-        packed.y = static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16(v[2]))) |
-                   (static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16(v[3]))) << 16);
+        packed.x = static_cast<uint32_t>(tf_ds_bf16_rne_finite_u16(v[0])) |
+                   (static_cast<uint32_t>(tf_ds_bf16_rne_finite_u16(v[1])) << 16);
+        packed.y = static_cast<uint32_t>(tf_ds_bf16_rne_finite_u16(v[2])) |
+                   (static_cast<uint32_t>(tf_ds_bf16_rne_finite_u16(v[3])) << 16);
         reinterpret_cast<uint2*>(
             reinterpret_cast<__hip_bfloat16*>(dst_row) + out_col_base + row_base)[lane] = packed;
     } else {
@@ -1090,7 +1090,7 @@ static __device__ __forceinline__ void tf_ds_fitq_lin_pre_t4_body(
                         : tf_ds_i32x4_t{0, 0, 0, 0};
             }
         }
-        __syncthreads();
+        tf_ds_lds_sync();
 
         const uint32_t dt0_mine = (half_id == 0 || n_tj <= 1u) ? 0u : 1u;
         const uint32_t* wcur = row_tiles + static_cast<uint64_t>(tj0 + dt0_mine) * 32ULL;
@@ -1140,7 +1140,7 @@ static __device__ __forceinline__ void tf_ds_fitq_lin_pre_t4_body(
             }
             __builtin_amdgcn_sched_barrier(0);
         }
-        __syncthreads();
+        tf_ds_lds_sync();
     }
 
     const __half* s_row_blk = s_row + static_cast<uint32_t>(tile_n) * 128u;
@@ -1166,7 +1166,7 @@ static __device__ __forceinline__ void tf_ds_fitq_lin_pre_t4_body(
                 }
             }
         }
-        __syncthreads();
+        tf_ds_lds_sync();
 #pragma unroll
         for (int u = 0; u < 4; ++u) {
             const int epi_r = wave * 4 + u;
@@ -1180,7 +1180,7 @@ static __device__ __forceinline__ void tf_ds_fitq_lin_pre_t4_body(
                     sh.epi[epi_r], out_signs, dst_row, static_cast<uint32_t>(tile_n) * 128u, out_col_base, accumulate, lane);
             }
         }
-        if (st == 0 && 32 < m_rows) __syncthreads();
+        if (st == 0 && 32 < m_rows) tf_ds_lds_sync();
     }
 }
 
@@ -1335,7 +1335,7 @@ static __device__ __forceinline__ void tf_ds_fitq_lin_pre_t4_wide_body(
             sh.k.a[dec_dt1][dec_ti_loc][sub_lane] = {
                 static_cast<int>(qb[0]), static_cast<int>(qb[1]), static_cast<int>(qb[2]), static_cast<int>(qb[3])};
         }
-        __syncthreads();
+        tf_ds_lds_sync();
 
         if (cs + 1u < n_chunks) {
             ci += 1u;
@@ -1348,14 +1348,19 @@ static __device__ __forceinline__ void tf_ds_fitq_lin_pre_t4_wide_body(
             const uint32_t sl = static_cast<uint32_t>(sub_lane) ^ (d << B_XOR_SHIFT);
             const tf_ds_i32x4_t a0 = sh.k.a[d][nb + 0][sub_lane];
             const tf_ds_i32x4_t a1 = sh.k.a[d][nb + 1][sub_lane];
+            tf_ds_i32x4_t b_cur = sh.k.b[d][jb + 0][sl];
 #pragma unroll
             for (int im = 0; im < IM_TILES; ++im) {
-                const tf_ds_i32x4_t bv = sh.k.b[d][jb + im][sl];
-                acc[im][0] = tf_ds_wmma_i8(a0, bv, acc[im][0]);
-                acc[im][1] = tf_ds_wmma_i8(a1, bv, acc[im][1]);
+                tf_ds_i32x4_t b_nxt;
+                if (im + 1 < IM_TILES) b_nxt = sh.k.b[d][jb + im + 1][sl];
+                __builtin_amdgcn_sched_barrier(0);
+                acc[im][0] = tf_ds_wmma_i8(a0, b_cur, acc[im][0]);
+                acc[im][1] = tf_ds_wmma_i8(a1, b_cur, acc[im][1]);
+                __builtin_amdgcn_sched_barrier(0);
+                if (im + 1 < IM_TILES) b_cur = b_nxt;
             }
         }
-        __syncthreads();
+        tf_ds_lds_sync();
     }
 
     const __half* s_row_blk = s_row + static_cast<uint32_t>(tile_n) * 128u;
@@ -1384,7 +1389,7 @@ static __device__ __forceinline__ void tf_ds_fitq_lin_pre_t4_wide_body(
                 }
             }
         }
-        __syncthreads();
+        tf_ds_lds_sync();
 #pragma unroll
         for (int u = 0; u < 4; ++u) {
             const int epi_r = wave * 4 + u;
@@ -1398,7 +1403,7 @@ static __device__ __forceinline__ void tf_ds_fitq_lin_pre_t4_wide_body(
                     sh.epi[epi_r], out_signs, dst_row, static_cast<uint32_t>(tile_n) * 128u, out_col_base, accumulate, lane);
             }
         }
-        if (im + 1 < IM_TILES) __syncthreads();
+        if (im + 1 < IM_TILES) tf_ds_lds_sync();
     }
 }
 
@@ -1440,7 +1445,8 @@ tf_ds_fitq_woa_pre_t4_128_bf16(
         y, rows, n_group, k, ldy, unit, c_shift, 0, wg.out_col_base);
 }
 
-extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_lin_pre_t4_256_f32(
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(12, 16)))
+tf_ds_fitq_lin_pre_t4_256_f32(
     const uint32_t* streams, const __half* s_row, const uint32_t* out_signs,
     const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,
     float* y, int32_t m, int32_t n, int32_t k, int64_t ldy,
@@ -1449,7 +1455,8 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_lin_pre_t4_256_f32(
                                                 y, m, n, k, ldy, unit, c_shift, accumulate, 0u);
 }
 
-extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_lin_pre_t4_256_bf16(
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(12, 16)))
+tf_ds_fitq_lin_pre_t4_256_bf16(
     const uint32_t* streams, const __half* s_row, const uint32_t* out_signs,
     const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,
     __hip_bfloat16* y, int32_t m, int32_t n, int32_t k, int64_t ldy,
@@ -1458,7 +1465,8 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_lin_pre_t4_256_bf16
                                                y, m, n, k, ldy, unit, c_shift, 0, 0u);
 }
 
-extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_woa_pre_t4_256_bf16(
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(12, 16)))
+tf_ds_fitq_woa_pre_t4_256_bf16(
     const uint32_t* st0, const uint32_t* st1, const uint32_t* st2, const uint32_t* st3,
     const __half* sr0, const __half* sr1, const __half* sr2, const __half* sr3,
     const uint32_t* os0, const uint32_t* os1, const uint32_t* os2, const uint32_t* os3,

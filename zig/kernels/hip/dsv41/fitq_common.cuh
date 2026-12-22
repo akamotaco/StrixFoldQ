@@ -136,6 +136,11 @@ static __device__ __forceinline__ uint16_t tf_ds_bf16_rne_u16(float f) {
     return static_cast<uint16_t>(tf_ds_bf16_rne(f));
 }
 
+static __device__ __forceinline__ uint16_t tf_ds_bf16_rne_finite_u16(float f) {
+    const uint32_t u = __float_as_uint(f);
+    return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+
 static __device__ __forceinline__ float tf_ds_bf16_round_f32(float f) {
     return __uint_as_float(tf_ds_bf16_rne(f) << 16);
 }
