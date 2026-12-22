@@ -4,43 +4,44 @@ Verified measurements on **2 × Beelink GTR9 Pro** (AMD Ryzen AI Max+ 395 / Rade
 
 ---
 
-## 1. Unified 120W Balanced Benchmark Suite (`f177795f953a`)
+## 1. Unified 120W Balanced Benchmark Suite (`33beb4fa9993`)
 
-Single-session end-to-end measurement at **120W Balanced (quiet)** on **`deploy f177795f953a` / `kit 5e6bb598028c`** (80G USB4-over-RDMA + `amd_iommu=off`, `wide --unbound` `524K ctx / 2M pool / 4 streams`, `temperature=0`, `THINKING=0`, **`108/108` native HIP kernels `0` spills**, **100% 0-bit SHA parity**, **`rx_lost_frames Δ = 0`** across all 8 RDMA rails):
+Single-session end-to-end measurement at **120W Balanced (quiet)** on **`deploy 33beb4fa9993` / `kit ba9143ac7af8`** (80G USB4-over-RDMA + `amd_iommu=off`, `wide --unbound` `524K ctx / 2M pool / 4 streams`, `temperature=0`, `THINKING=0`, **`108/108` native HIP kernels `0` scratch spills & `0` hot K-loop SGPR spills**, `dec_t4_bf16_rope` `4 blks/MP` occupancy restored, **100% 0-bit SHA parity**, **`rx_lost_frames Δ = 0`** across all 8 RDMA rails):
 
 ### Single-Stream Decode (`0K`, MTP vs. Pure AR)
 
 | Workload | Output Tokens | DSpark MTP (`draft=on`) | Pure AR (`draft=off`) | AR `TPOT` | `AR == MTP` 0-bit SHA |
 | --- | ---: | ---: | ---: | ---: | :---: |
-| **Code (Python LRU + TTL)** | `400` | **`74.86 tok/s`** | `35.80 tok/s` | `27.9 ms` | `True` (`3e8a59a34534`) |
-| **Code (C RB-Tree)** | `128` | **`62.85 tok/s`** | **`35.84 tok/s`** | `27.9 ms` | `True` (`95ba910f1e48`) |
-| **Prose (Raft Consensus)** | `300` | **`54.76 tok/s`** | `35.78 tok/s` | `27.9 ms` | `True` (`44fe6fc98707`) |
-| **Korean (Four Seasons)** | `200` | **`47.64 tok/s`** | `35.51 tok/s` | `28.2 ms` | `True` (`6056cd23334b`) |
+| **Code (Python LRU + TTL)** | `400` | **`74.12 tok/s`** | `35.79 tok/s` | `27.9 ms` | `True` (`3e8a59a34534`) |
+| **Code (C RB-Tree)** | `128` | **`62.22 tok/s`** | `35.79 tok/s` | `27.9 ms` | `True` (`95ba910f1e48`) |
+| **Prose (Raft Consensus)** | `300` | **`54.17 tok/s`** | **`35.80 tok/s`** | `27.9 ms` | `True` (`44fe6fc98707`) |
+| **Korean (Four Seasons)** | `200` | **`47.29 tok/s`** | `35.78 tok/s` | `27.9 ms` | `True` (`6056cd23334b`) |
 
 ### Multi-Stream Parallel Decode (`DRAFTS=1`, `200t/stream`)
 
 | Concurrency | Total Tokens | Wall Time | Aggregate Throughput | Per-Stream Sum | `B=4 == B=1` 0-bit SHA |
 | --- | ---: | ---: | ---: | ---: | :---: |
-| **2 Streams (`2 × 200t`)** | `400` | `5.12 s` | **`78.12 tok/s`** | `105.94 tok/s` | — |
-| **4 Streams (`4 × 200t`)** | `800` | `9.01 s` | **`88.78 tok/s`** | **`127.07 tok/s`** | **`4/4` (`100%`)** |
+| **2 Streams (`2 × 200t`)** | `400` | `5.12 s` | **`78.12 tok/s`** | `105.76 tok/s` | — |
+| **4 Streams (`4 × 200t`)** | `800` | `9.02 s` | **`88.71 tok/s`** | **`127.49 tok/s`** | **`4/4` (`100%`)** |
 
 ### Context Depth Scaling (`2K` → `164K`, Non-Repeating Real Source Corpus)
 
 | Depth | Prompt Tokens (`cached=0`) | Cold Prefill | Cold TTFT | Warm KV-Hit TTFT | Pure AR (`tg128`) | AR `TPOT` | DSpark MTP (`tg128`) | `AR == MTP` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| **`2K`** | `2,545` | `1,372.3 tok/s` | `1.86 s` | `0.77 s` (`2,048` hit) | `34.78 tok/s` | `28.8 ms` | `66.14 tok/s` | `True` |
-| **`8K`** | `10,140` | `1,754.2 tok/s` | `5.79 s` | `1.27 s` (`8,192` hit) | `35.04 tok/s` | `28.5 ms` | `78.11 tok/s` | `True` |
-| **`16K`** | `20,222` | **`1,780.0 tok/s`** | `11.37 s` | `1.25 s` (`18,432` hit) | `33.91 tok/s` | `29.5 ms` | `50.80 tok/s` | `True` |
-| **`32K`** | `39,863` | `1,764.6 tok/s` | `22.61 s` | `0.88 s` (`38,912` hit) | `34.78 tok/s` | `28.8 ms` | `46.37 tok/s` | `True` |
-| **`64K`** | `81,517` | `1,743.2 tok/s` | `46.81 s` | `1.24 s` (`79,872` hit) | `34.75 tok/s` | `28.8 ms` | `49.56 tok/s` | `True` |
-| **`128K+`** | **`163,970`** | **`1,712.2 tok/s`** | `95.85 s` | **`0.47 s`** (`163,840` hit) | **`34.56 tok/s`** | **`28.9 ms`** | **`53.51 tok/s`** | `True` |
+| **`2K`** | `2,545` | `1,376.0 tok/s` | `1.85 s` | `0.75 s` (`2,048` hit) | `34.77 tok/s` | `28.8 ms` | `62.93 tok/s` | `True` |
+| **`8K`** | `10,140` | `1,767.2 tok/s` | `5.74 s` | `1.27 s` (`8,192` hit) | `34.96 tok/s` | `28.6 ms` | `54.20 tok/s` | `True` |
+| **`16K`** | `20,222` | **`1,785.8 tok/s`** | `11.34 s` | `1.23 s` (`18,432` hit) | `34.77 tok/s` | `28.8 ms` | `44.18 tok/s` | `True` |
+| **`32K`** | `39,863` | `1,774.8 tok/s` | `22.48 s` | `0.88 s` (`38,912` hit) | `32.64 tok/s` | `30.6 ms` | `45.51 tok/s` | `True` |
+| **`64K`** | `81,517` | `1,756.5 tok/s` | `46.45 s` | `1.24 s` (`79,872` hit) | `34.76 tok/s` | `28.8 ms` | `50.15 tok/s` | `True` |
+| **`128K+`** | **`163,970`** | **`1,704.3 tok/s`** | `96.30 s` | **`0.48 s`** (`163,840` hit) | **`34.88 tok/s`** | **`28.7 ms`** | **`50.97 tok/s`** | `True` |
 
 ### Vision E2E, Cut-In & Runtime Health (120W)
 
-- **Vision E2E (`1680×1050` PNG, WMMA v3)**: `1×` cold TTFT **`1.54 s`**, `1×` ViT row-cache hit on KV miss **`0.79 s`**, `3×` cold burst TTFT **`3.28 s`** (**`1.09 s/img`**).
-- **Short-Request Cut-In**: Fired `+2.5 s` into an `81.5K` cold prefill (`46.77 s` total) → short request achieved **`2.13 s` TTFT** (`2.31 s` wall) with zero errors.
+- **Vision E2E (`1680×1050` PNG, WMMA v3)**: `1×` cold TTFT **`1.55 s`**, `1×` ViT row-cache hit on KV miss **`0.79 s`**, `3×` cold burst TTFT **`4.01 s`** (**`1.34 s/img`**).
+- **Short-Request Cut-In**: Fired `+2.5 s` into an `81.5K` cold prefill (`46.66 s` total) → short request achieved **`2.13 s` TTFT** (`2.30 s` wall) with zero errors.
+- **FITQ Kernel Micro-Optimizations (`01c579640` → `33beb4fa9`)**: `fitq_linear.hip` `pre_t4_256`/`128` WMMA `bv` double-buffering (`lgkm1=12`), `tf_ds_lds_sync`, and branchless finite BF16 RNE (`cmp_u=0`); `FqlDecDot4Loop` & `fitq_moe.hip` `AccumulateRowDirectT3` SMEM load chunking (eliminating K-loop SGPR spills and restoring `dec_t4_bf16_rope` `3 → 4 blks/MP` occupancy); TP2 `down_pre` `bk1=36`, bit-shift `gateup_pre` LDS indexing, and overlapped `WmmaChunkT3` LDS loads (`8K`–`64K` cold prefill **`+5.8` to `+13.3 tok/s`**, `64K` TTFT **`-0.36 s`**, `164K` AR **`34.88 tok/s`**).
 - **Thinking Auto Soft-Cut (No Explicit Budget)**: Verified on OpenAI `/v1/chat/completions` (JSON + SSE), `/v1/responses`, and Anthropic `/v1/messages` (`thinking.type=adaptive`) — when `thinking_budget` is omitted/`null`/`0`, `resolveThinkBudget` reserves `min(max_tokens / 4, 2048)` answer tokens (`budget=soft`), injects the newline-snapped wrap-up cue, and emits a complete final answer (`0` empty replies).
-- **Memory & Reliability**: `Expect: 100-continue` → `HTTP 200 OK`, Arena VRAM `4.23 GiB` (`rank 0`) / `4.31 GiB` (`rank 1`, `-49.8 MiB/node` saved), GPU GTT `110.7 / 109.5 GiB`, RDMA `rx_lost_frames Δ = 0` across all 8 rails (`node0` & `node1`).
+- **Memory & Reliability**: `Expect: 100-continue` → `HTTP 200 OK`, Arena VRAM `4.23 GiB` (`rank 0`) / `4.31 GiB` (`rank 1`, `-49.8 MiB/node` saved), GPU GTT `110.7 / 109.5 GiB`, RDMA `rx_lost_frames Δ = 0` across all 8 rails (`node0` & `node1`), `run_gpu_tests.sh` (`smoke`/`abi`/`glue`) & `test_doctor.py` (`24/24`) all passing.
 
 ---
 
@@ -135,7 +136,8 @@ Native RDNA3.5 BF16 WMMA (`v_wmma_f32_16x16x16_bf16`) kernels (`tf_ds_vision_lin
 | Pack 3 Perf (`c8178daccd92`) | **PASS (`200`)** | `61.28` / `35.43` | `85.40` / `121.6` (`7.49 s`) | `1,812.8 tok/s` | `3.851 s` (`1.28 s/img`) | `AR==MTP` 100% |
 | Pack 4 (`d850bd0ac66a`) | **PASS (`200`)** | `61.41` / `35.39` | `86.71` / `123.8` (`7.38 s`) | `1,817.7 tok/s` | `3.852 s` (`1.28 s/img`) | `AR==MTP` 100% |
 | FITQ/RDMA Tuning (`d5c3aa00c212`) | **PASS (`200`)** | `63.27` / `36.10` | `88.38` / `126.8` (`7.24 s`) | `1,770.4 tok/s` | `3.928 s` (`1.31 s/img`) | `AR==MTP` 100% |
-| **FITQ/RDMA Audit S1–S3 (`f177795f953a`)** | **PASS (`200`)** | **`62.98` / `35.84`** | **`89.15` / `125.5` (`7.18 s`, +5.5%)** | **`1,779.7 tok/s`** | **`3.895 s` (`1.30 s/img`)** | **`AR==MTP` 100% & `B4==B1` `4/4` 100%** |
+| **FITQ/RDMA Audit S1–S3 (`f177795f953a`)** | **PASS (`200`)** | `62.98` / `35.84` | `89.15` / `125.5` (`7.18 s`, +5.5%) | `1,779.7 tok/s` | `3.895 s` (`1.30 s/img`) | `AR==MTP` 100% & `B4==B1` `4/4` 100% |
+| **FITQ ISA Opt S1–S3 (`33beb4fa9993`)** | **PASS (`200`)** | **`62.46` / `35.79`** | **`88.69` / `125.6` (`7.22 s`)** | **`1,774.6 tok/s`** | **`3.914 s` (`1.30 s/img`)** | **`AR==MTP` 100% & `B4==B1` `4/4` 100%** |
 
 - **FITQ/RDMA Audit & Codebase Deduplication (`f177795f953a` / `kit 5e6bb598028c`)**: **`108/108`** native HIP kernels at **`0` scratch spills** (`isa-lint: 0`, `bit_cast: 0`, `fitq.moe.rot_in_route 62 → 61 VGPR`), **`-3,645` net LOC** removed (EXL3/world4/ring2d/dead-kernel purge + HIP/Zig/Relay/Monitor/Shell deduplication), **`-49.8 MiB/node`** (`~100 MiB` cluster-wide) Arena VRAM saved (`4,676.8 → 4,624.6 MiB` on rank 1), chunked Phase-1 Engram RDMA gather (`0` host fallback), and **`m <= 20` decode path** restoring **4/4 `100%` true `B=4 == B=1` 0-bit batch invariance** while hitting **`89.15 agg tok/s`** on `Par4 160t`.
 - **1-Pass Build & Zero-Spill Kit (`d850bd0ac66a` → `f177795f953a`)**: `tf_ds_fitq_head_plain8` at `120 VGPR` (`+20%` wave occupancy, all `80` `v_dual_fmac_f32` preserved), incremental `hipcc` rebuild **`~20 s → 4.3 s`**, ViT WMMA v3 `square-1302` **`717.7 ms` (`4.33×` vs scalar)**, `fhd-1680×1050` **`675.0 ms` (`4.25×`)**.
