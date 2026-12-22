@@ -3,44 +3,9 @@
 # flags from rank 0 argv; positive THINKING_BUDGET adds --thinking-budget; THINKING_BUDGET_MODE=soft adds
 # --thinking-budget-mode soft; invalid values refused; rank 1 argv untouched).
 set -u
-here=$(cd "$(dirname "$0")" && pwd)
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-mkdir -p "$tmp/deploy/ds-kit"
-echo '{"commit": "70cfb8c"}' >"$tmp/deploy/DEPLOY.json"
-for f in rope-plain-cos rope-plain-sin rope-compressed-cos rope-compressed-sin; do
-  truncate -s $((16384 * 128)) "$tmp/deploy/ds-kit/$f.f32"
-done
-pass=0 fail=0
-
-resolve() {
-  local rank=$1; shift
-  { cat "$here/serve.conf"; printf "DEPLOY_DIR='%s'\n" "$tmp/deploy"; printf '%s\n' "$@"; } >"$tmp/serve.conf"
-  (
-    export TF_SERVE_CONF=$tmp/serve.conf
-    # shellcheck source=serve_lib.sh
-    source "$here/serve_lib.sh"
-    serve_load "$rank"
-    serve_cmd
-    printf 'CMD %s\n' "${SERVE_CMD[@]}"
-    exit 0
-  ) 2>&1
-}
-
-check() {
-  local name=$1 want=$2 has=$3 hasnt=$4 rank=$5; shift 5
-  local out st ok=1
-  out=$(resolve "$rank" "$@"); st=$?
-  if [ "$want" = 0 ] && [ "$st" != 0 ]; then ok=0; fi
-  if [ "$want" != 0 ] && [ "$st" = 0 ]; then ok=0; fi
-  if [ -n "$has" ] && ! grep -qxE -- "$has" <<<"$out"; then ok=0; fi
-  if [ -n "$hasnt" ] && grep -qxE -- "$hasnt" <<<"$out"; then ok=0; fi
-  if [ "$ok" = 1 ]; then
-    pass=$((pass + 1)); echo "PASS $name"
-  else
-    fail=$((fail + 1)); echo "FAIL $name (status $st)"; sed 's/^/    /' <<<"$out" | tail -n 20
-  fi
-}
+SERVE_TEST_RANK1_CMD=serve_cmd
+# shellcheck source=test_serve_common.sh
+source "$(cd "$(dirname "$0")" && pwd)/test_serve_common.sh"
 
 check "defaults omit --thinking-budget, --thinking-budget-mode and --no-thinking-budget-auto (rank 0)" 0 'CMD --no-thinking' 'CMD (--thinking-budget|--thinking-budget-mode|--no-thinking-budget-auto)' 0
 check "old conf without keys works (rank 0)" 0 'CMD --no-thinking' 'CMD (--thinking-budget|--thinking-budget-mode|--no-thinking-budget-auto)' 0 'unset THINKING_BUDGET THINKING_BUDGET_MODE THINKING_BUDGET_AUTO'
@@ -57,5 +22,4 @@ check "non-numeric THINKING_BUDGET refused" 1 '.*THINKING_BUDGET must be a whole
 check "invalid THINKING_BUDGET_MODE refused" 1 '.*THINKING_BUDGET_MODE must be hard or soft.*' 'CMD .*' 0 THINKING_BUDGET_MODE=gentle
 check "invalid THINKING_BUDGET_AUTO refused" 1 '.*THINKING_BUDGET_AUTO must be 0 or 1.*' 'CMD .*' 0 THINKING_BUDGET_AUTO=2
 
-echo "$pass passed, $fail failed"
-[ "$fail" = 0 ]
+serve_test_finish

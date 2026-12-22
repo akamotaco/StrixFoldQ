@@ -539,7 +539,7 @@ class Doctor:
             self.say("Tools", todo, "Triton kit", f"{failed} of its variants failed to build{tail}", "Move it aside (ask your user) and make it again; the lines it prints for FAILED say why.", f"{START}, step 5, The Triton kit")
         else:
             self.say("Tools", "ok" if kit else todo, "Triton kit", "made" if kit else f"not made yet, or not finished{tail}", "" if kit else "Make it once on node1.", "" if kit else f"{START}, step 5, The Triton kit")
-        lacks = [x for x in ("bin/tf-dsv41-rank-cache", "bin/tf-dsv41-check", "native-hip/bin/tensorfold-native", "native-hip/bin/tf-dsv41-lanes")
+        lacks = [x for x in ("native-hip/bin/tensorfold-native", "native-hip/bin/tf-dsv41-lanes")
                  if self.b.size(os.path.join(self.b.root, "zig-out", x)) is None]
         if lacks:
             self.say("Tools", todo, "Build", f"this checkout isn't built: no zig-out/{lacks[0]}{tail}", "Build it and run the GPU tests, all three commands.", f"{START}, step 5, Build and GPU tests")
@@ -628,7 +628,7 @@ class Doctor:
         rep = self.report()
         done = bool(rep) and rep[0] == "pass"
         model = self.h("models/tf-port/fitq-1214")
-        engram = self.expand(self.vars.get("ENGRAM_DIR")) or self.h("models/tf-port/ds1017-1bae0e10")
+        engram = self.expand(self.vars.get("ENGRAM_DIR")) or self.h("models/tf-port/fitq-1214/engram")
         sets = []
         c = self.pins("checkpoint_files.json")
         if c:
@@ -669,7 +669,7 @@ class Doctor:
 
     def partial(self):
         """What a download or a copy under way already holds of the model files."""
-        folders = (self.h("models/tf-port/fitq-1214"), self.expand(self.vars.get("ENGRAM_DIR")) or self.h("models/tf-port/ds1017-1bae0e10"))
+        folders = (self.h("models/tf-port/fitq-1214"), self.expand(self.vars.get("ENGRAM_DIR")) or self.h("models/tf-port/fitq-1214/engram"))
         return sum(self.b.size(f) or 0 for d in folders for pat in (".cache/huggingface/download/*.incomplete", ".cache/huggingface/download/*/*.incomplete", ".*.safetensors.*")
                    for f in self.b.glob(os.path.join(d, pat)))
 

@@ -17,7 +17,7 @@ QLOCK_MAX_S=${QLOCK_MAX_S:-1200}   # both ranks' load and 40 layers x 5 steps
 source "$(dirname "$0")/qual_lib.sh"
 ql_init
 GPORT=${GPORT:-29660}
-B1=$HOME/models/tf-port/inputs-tp2-c178a012
+B1=${BUNDLE_DIR:-$HOME/models/tf-port/fitq-1214}
 D1=${QDEPLOY//\$HOME/$HOME}
 (source "$QCONF1"; echo "$GPU_STRICT" "$AUX" "$KIT_SUBDIR" "$TP_STRIPE") > /tmp/cl-$$.txt
 read -r STRICT AUXV KITSUB STRIPE < /tmp/cl-$$.txt; rm -f /tmp/cl-$$.txt
@@ -29,11 +29,11 @@ mkdir -p "$G1"; ssh -n node0 "mkdir -p $G0"
 
 layer_cmd() {  # layer_cmd RANK FIXDIR GATEDIR BOXHOME: the rank's command line (paths in that box's terms)
   local r=$1 fix=$2 g=$3 h=$4 dep=${QDEPLOY//\$HOME/$4}
-  local b=$h/models/tf-port/inputs-tp2-c178a012
+  local b=$h/models/tf-port/fitq-1214
   echo "env TF_TP_STRIPE=$STRIPE TF_HIP_DEVICE=0 TF_GPU_STRICT=$STRICT TF_DS_AUX=$AUXV" \
-    "$dep/native-hip/bin/tf-dsv41-layer $h/models/tf-port/libertai-2.9bpw $b/rank$r/rank-cache $r 2 10.40.0.1 $GPORT $fix" \
-    "--layers 99 --chunks 1 --check-from 0 --rounds 4 --engram $h/models/tf-port/ds1017-1bae0e10 --token-map $b/dsv41_token_map.json" \
-    "--dump $g/dump --anchor 1 --keep-going 1 --hip-kit $dep/$KITSUB --kit-dir $b/kit ${LAYER_EXTRA:-}"
+    "$dep/native-hip/bin/tf-dsv41-layer $b/model $b/rank$r/rank-cache $r 2 10.40.0.1 $GPORT $fix" \
+    "--layers 99 --chunks 1 --check-from 0 --rounds 4 --engram $b/engram --token-map $b/dsv41_token_map.json" \
+    "--dump $g/dump --anchor 1 --keep-going 1 --hip-kit $dep/$KITSUB --kit-dir $dep/ds-kit ${LAYER_EXTRA:-}"
 }
 
 cleanup() { set +e; [ -n "${P1:-}" ] && kill "$P1" 2>/dev/null; ssh -n node0 "[ -s $G0/rank0.pid ] && kill \$(cat $G0/rank0.pid) 2>/dev/null"; ql_unlock; }

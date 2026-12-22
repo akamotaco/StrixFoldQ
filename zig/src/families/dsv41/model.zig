@@ -31,7 +31,6 @@ const hip_load = @import("hip_load.zig");
 const tri_aux = @import("tri_aux.zig");
 const tri_hc = @import("tri_hc.zig");
 const link = @import("link.zig");
-const ring2d = @import("ring2d.zig");
 const rdma = @import("rdma.zig");
 
 /// What a served request may carry (ADAPTER.md D13): text, or text with images when the vision tower is opened. The
@@ -40,9 +39,8 @@ pub const Modalities = enum { text, text_image };
 /// CUDA keeps serving images when the checkpoint has a tower; HIP serves text unless asked (TF_DS_MODALITIES).
 pub const default_modalities: Modalities = if (gpu.backend == .cuda and gpu.features.vision) .text_image else .text;
 
-/// CUDA-only state (gpu.features): NCCL behind the collectives, the four-node split, its RDMA rings. Empty on HIP.
+/// Backend-specific state (NCCL on CUDA; AMD kit handle on HIP).
 const Nccl = if (gpu.backend == .cuda) comm_mod.Comm else void;
-const Rings2d = if (gpu.features.world4 and gpu.features.verbs_rdma) ring2d.Rings else void;
 const HipKit = if (gpu.backend == .hip) *gpu.Kit else void;
 
 /// The served prompt chunk (TF_DS_PREFILL_CHUNK): a prompt runs in chunks that start at its multiples.
@@ -251,7 +249,6 @@ pub const Model = struct {
     token_map: ?[]const u8 = null,
     override_id: []const u8 = "",
     override_path: ?[]const u8 = null,
-    rdma_rings: ?Rings2d = null,
 
     /// Loads rank o.rank's weights from the lane's rank cache, links the ranks (rank 0 listens on o.port), opens the
     /// collectives and sets up every buffer. Needs `ctx` current on this thread.
@@ -316,7 +313,6 @@ pub const Model = struct {
         m.ring = null;
         m.graphs = null;
         m.pgraphs = null;
-        m.rdma_rings = null;
         m.ch2 = null;
         // every rank alike (the plan text carries it)
         m.split_min = if (std.c.getenv("TF_DS_PREFILL_SPLIT")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.BadSetting else 0;
@@ -422,7 +418,7 @@ pub const Model = struct {
             }
         }
         // TP2: the decode gathers' RDMA ring (both ranks connect before either returns)
-        if (gpu.features.verbs_rdma and sp.pair == null and o.rdma_devices != null) {
+        if (gpu.features.verbs_rdma and o.rdma_devices != null) {
             const list = o.rdma_devices.?;
             if (!gpu.kernels.available) return error.NoKernelImages;
             m.rdma_mod = try gpu.Module.load(d, gpu.kernels.dsv41_rdma);
@@ -476,7 +472,7 @@ pub const Model = struct {
                 std.log.err("layer {d} has a bf16-output dense projection and the kit has no dense.gemv_bf16", .{lay.idx});
                 return error.MissingKernel;
             }
-            if (any_fp8 and (m.dk == null or m.dk.?.fp8_gemv == null or m.dk.?.fp8_gemv_bf16 == null or m.dk.?.fp8_gemm_wmma_128_f32 == null or m.dk.?.fp8_gemm_wmma_128_bf16 == null or m.dk.?.fp8_gemm_wmma_64_f32 == null or m.dk.?.fp8_gemm_wmma_64_bf16 == null)) {
+            if (any_fp8 and (m.dk == null or m.dk.?.fp8_gemv_wmma_ks4 == null or m.dk.?.fp8_gemv_wmma_ks8 == null or m.dk.?.fp8_gemv_bf16_wmma_ks8 == null or m.dk.?.fp8_gemm_wmma_128_f32 == null or m.dk.?.fp8_gemm_wmma_128_bf16 == null or m.dk.?.fp8_gemm_wmma_64_f32 == null or m.dk.?.fp8_gemm_wmma_64_bf16 == null)) {
                 std.log.err("layer {d} has an FP8 projection and the kit is missing fp8.* kernels", .{lay.idx});
                 return error.MissingKernel;
             }
@@ -489,8 +485,8 @@ pub const Model = struct {
                 std.log.err("layer {d} has a FITQ linear projection and the kit has no fitq.lin.* kernels", .{lay.idx});
                 return error.MissingKernel;
             }
-            if (lay.fp8_experts) |fex| {
-                const ok = fex.is_q4 and m.dk != null and m.dk.?.fp8_moe_q4_gateup != null and m.dk.?.fp8_moe_q4_down != null and m.fk != null;
+            if (lay.q4_experts != null) {
+                const ok = m.dk != null and m.dk.?.fp8_moe_q4_gateup != null and m.dk.?.fp8_moe_q4_down != null and m.fk != null;
                 if (!ok) {
                     std.log.err("layer {d} has Q4 routed experts and the kit is missing fp8.moe_q4_* / fitq.moe.* kernels", .{lay.idx});
                     return error.MissingKernel;
@@ -498,18 +494,18 @@ pub const Model = struct {
             }
         }
         if (m.w.dspark) |ds| {
-            if (ds.main_proj.fp8_scales != 0 and (m.dk == null or m.dk.?.fp8_gemv_bf16 == null or m.dk.?.fp8_gemm_wmma_64_bf16 == null or m.dk.?.fp8_gemm_wmma_128_bf16 == null)) {
+            if (ds.main_proj.fp8_scales != 0 and (m.dk == null or m.dk.?.fp8_gemv_bf16_wmma_ks8 == null or m.dk.?.fp8_gemm_wmma_64_bf16 == null or m.dk.?.fp8_gemm_wmma_128_bf16 == null)) {
                 std.log.err("dspark main_proj is FP8 and the kit is missing fp8.* kernels", .{});
                 return error.MissingKernel;
             }
             for (ds.blocks) |lay| {
                 const any_fp8 = lay.wq_a.fp8_scales != 0 or lay.wq_b.fp8_scales != 0 or lay.wkv.fp8_scales != 0 or lay.wo_a[0].fp8_scales != 0 or lay.wo_b.fp8_scales != 0 or (lay.shared != null and (lay.shared.?.w1.fp8_scales != 0 or lay.shared.?.w2.fp8_scales != 0));
-                if (any_fp8 and (m.dk == null or m.dk.?.fp8_gemv == null or m.dk.?.fp8_gemv_bf16 == null or m.dk.?.fp8_shared_swiglu == null or m.dk.?.fp8_gemm_wmma_64_f32 == null or m.dk.?.fp8_gemm_wmma_64_bf16 == null or m.dk.?.fp8_gemm_wmma_128_f32 == null or m.dk.?.fp8_gemm_wmma_128_bf16 == null)) {
+                if (any_fp8 and (m.dk == null or m.dk.?.fp8_gemv_wmma_ks4 == null or m.dk.?.fp8_gemv_wmma_ks8 == null or m.dk.?.fp8_gemv_bf16_wmma_ks8 == null or m.dk.?.fp8_shared_swiglu_wmma_ks8 == null or m.dk.?.fp8_gemm_wmma_64_f32 == null or m.dk.?.fp8_gemm_wmma_64_bf16 == null or m.dk.?.fp8_gemm_wmma_128_f32 == null or m.dk.?.fp8_gemm_wmma_128_bf16 == null)) {
                     std.log.err("dspark layer {d} has an FP8 projection and the kit is missing fp8.* kernels", .{lay.idx});
                     return error.MissingKernel;
                 }
-                if (lay.fp8_experts) |fex| {
-                    const ok = fex.is_q4 and m.dk != null and m.dk.?.fp8_moe_q4_gateup != null and m.dk.?.fp8_moe_q4_down != null and m.fk != null;
+                if (lay.q4_experts != null) {
+                    const ok = m.dk != null and m.dk.?.fp8_moe_q4_gateup != null and m.dk.?.fp8_moe_q4_down != null and m.fk != null;
                     if (!ok) {
                         std.log.err("dspark layer {d} has Q4 routed experts and the kit is missing fp8.moe_q4_* / fitq.moe.* kernels", .{lay.idx});
                         return error.MissingKernel;
@@ -548,7 +544,6 @@ pub const Model = struct {
 
         m.arena = try prompt.Arena.init(d, o.arena_bytes);
         errdefer m.arena.deinit();
-        errdefer if (gpu.features.world4 and gpu.features.verbs_rdma) if (m.rdma_rings) |*x| x.close(gpa);
         m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .fk = if (m.fk) |*k| k else null, .fql = if (m.fql) |*k| k else null };
         m.eng.round_rows = o.round_rows;
         // split prefill: two halves in the space of one whole chunk (TP2 only; an Engram layer past the replay cut would
@@ -558,11 +553,12 @@ pub const Model = struct {
         }
         const caps = chunkCaps(m.split_min); // (the handshake's chunk_caps)
         // a chunk's compressed keys are its stream's (to the context); the caches hold every stream's extent (the pool)
-        // When split prefill is active, hs[0] and hs[1] run sequentially on one stream so they share ONE FITQ scratch (-161 MiB VRAM).
+        // When split prefill is active, hs[0] and hs[1] run sequentially on one stream so they share ONE FITQ scratch,
+        // FITQ-linear scratch, and hipBLAS/cuBLAS workspace (-210 MiB VRAM).
         if (caps[1] > 0) {
-            const shared_fitq = try prompt.allocFitqScratch(&m.eng, &m.arena, @max(caps[0], caps[1]));
-            m.ch = try prompt.Chunk.initWithFitq(&m.eng, &m.arena, caps[0], m.context_cap, shared_fitq);
-            m.ch2 = try prompt.Chunk.initWithFitq(&m.eng, &m.arena, caps[1], m.context_cap, shared_fitq);
+            const shared = try prompt.allocSharedScratch(&m.eng, &m.arena, @max(caps[0], caps[1]));
+            m.ch = try prompt.Chunk.initWithShared(&m.eng, &m.arena, caps[0], m.context_cap, shared);
+            m.ch2 = try prompt.Chunk.initWithShared(&m.eng, &m.arena, caps[1], m.context_cap, shared);
         } else {
             m.ch = try prompt.Chunk.init(&m.eng, &m.arena, caps[0], m.context_cap);
         }
@@ -577,11 +573,7 @@ pub const Model = struct {
             try gpu.fill8Async(d, m.stream.handle, r.*, 0, m.streams * m.eng.ringBytes());
         }
         m.rd = try round.Round.init(&m.eng, &m.arena, a, m.context_cap); // buckets to the context
-        errdefer {
-            m.rd.dropSide(&m.eng);
-            m.rd.dropPrefetch();
-            m.rd.sink.fork.deinit();
-        }
+        errdefer m.rd.deinit(&m.eng);
         m.amax = try m.arena.take(round.max_rows * 4);
         if (o.graphs) {
             m.graphs = round.Graphs.init(gpa);
@@ -784,8 +776,7 @@ pub const Model = struct {
             t.deinit();
             m.gpa.destroy(t);
         }
-        m.rd.dropSide(&m.eng);
-        m.rd.dropPrefetch();
+        m.rd.deinit(&m.eng);
         if (m.aio) |x| x.deinit();
         if (m.paio) |x| x.deinit();
         if (m.engram_cache) |x| {
@@ -807,7 +798,6 @@ pub const Model = struct {
         }
         if (m.epool) |p| p.deinit(m.gpa);
         if (m.tables) |*t| t.close();
-        if (gpu.features.world4 and gpu.features.verbs_rdma) if (m.rdma_rings) |*r| r.close(m.gpa);
         m.blas.close();
         m.arena.deinit();
         m.rope_buf.free();
@@ -1226,23 +1216,8 @@ pub const Model = struct {
         // Engram rows read ahead on a thread while the GPU runs the layers before them (the served reader pool's
         // overlap): this chunk's both layers' during the chunk before it (m.ahead), else the first layer's from the
         // chunk's start and the next's once the first is applied
-        var ahead: ?std.Thread = m.ahead;
-        m.ahead = null;
-        m.ahead_planned = false;
+        var ahead = m.startEngramAhead(seq, start, n);
         defer if (ahead) |th| th.join();
-        if (m.eh) |*eh| {
-            if (ahead != null and (eh.ahead_start != start or eh.ahead_n != n)) {
-                ahead.?.join();
-                ahead = null;
-            }
-            if (ahead == null) {
-                eh.ahead_start = start;
-                eh.ahead_n = n;
-                eh.ahead_ready = .{ false, false };
-                eh.ahead_err = null;
-                ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, @as(usize, 0) }) catch null;
-            }
-        }
         for (0..c.layers) |li| {
             if (li == c.layers / 2) {
                 if (!try prompt.replayCut(e, ch, &m.view, &shared, li, replay, m.host_pos)) {
@@ -1265,21 +1240,7 @@ pub const Model = struct {
                 }
                 if (eh.ahead_err) |err| return err;
                 try prompt.engramApply(e, ch, eh, li, seq);
-                const j = std.mem.indexOfScalar(u16, c.engram_layers.slice(), @intCast(li)).?;
-                const ne = @min(2, c.engram_layers.slice().len);
-                if (j + 1 < ne) {
-                    if (!eh.ahead_ready[j + 1])
-                        ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, j + 1 }) catch null;
-                } else if (m.fill_seq.len > start + n and m.fill_seq.ptr == seq.ptr) {
-                    // the next chunk's rows while this one's layers run
-                    const nn = @min(chunk_rows, m.fill_seq.len - start - n);
-                    eh.ahead_start = start + n;
-                    eh.ahead_n = nn;
-                    eh.ahead_ready = .{ false, false };
-                    eh.ahead_err = null;
-                    m.ahead_planned = true;
-                    m.ahead = std.Thread.spawn(.{}, prompt.engramReadAheadAll, .{ eh, c, m.fill_seq[0 .. start + n + nn], start + n, nn }) catch null;
-                }
+                try m.engramAheadNext(li, seq, start, n, &ahead);
                 if (pt) |t| try t.mark(m.stream, .engram);
             }
             try prompt.attnMixes(e, ch, li);
@@ -1301,16 +1262,7 @@ pub const Model = struct {
             if (pt) |t| try t.mark(m.stream, .gather_m);
             prompt.endLayer(ch);
         }
-        try m.dumpWindow(ch, seq);
-        m.wakeEngramNvme();
-        try prompt.head(e, ch);
-        if (pt) |t| try t.mark(m.stream, .head);
-        if (m.dr) |*dr| {
-            // its taps (the tap layers side by side) into the slot's drafter rings
-            const dw = c.hidden;
-            for (0..c.dspark_taps.slice().len) |j| try e.ops.copyRows(e.s, prompt.tapRows(e, ch, j), dw * 2, dr.at + j * dw * 2, dr.taps_w * 2, dw * 2, ch.n);
-            try dr.absorb(e, ch, &m.dpool.?, m.fill_slot, dr.at, ch.n, ch.start);
-        }
+        try m.finishChunkTail(ch, seq, false, pt);
         // no synchronize: the next chunk's host steps (its first Engram layer's hashing, table reads and decode, ~0.14 s
         // at 2,048 rows) run while this chunk's kernels do; readers of the results (the prompt's logits) synchronize.
         // The profile (--profile 2) times a chunk to its end, so it alone waits.
@@ -1319,6 +1271,46 @@ pub const Model = struct {
             try t.finish();
         }
         return true;
+    }
+
+    /// Takes ownership of any chunk-planned read-ahead thread matching `(start, n)`, or spawns layer 0 read-ahead.
+    fn startEngramAhead(m: *Model, seq: []const i32, start: usize, n: usize) ?std.Thread {
+        var ahead: ?std.Thread = m.ahead;
+        m.ahead = null;
+        m.ahead_planned = false;
+        if (m.eh) |*eh| {
+            if (ahead != null and (eh.ahead_start != start or eh.ahead_n != n)) {
+                ahead.?.join();
+                ahead = null;
+            }
+            if (ahead == null) {
+                eh.ahead_start = start;
+                eh.ahead_n = n;
+                eh.ahead_ready = .{ false, false };
+                eh.ahead_err = null;
+                ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, m.eng.c, seq, start, n, @as(usize, 0) }) catch null;
+            }
+        }
+        return ahead;
+    }
+
+    /// Post-decoder chunk tail shared by `fillWhole` and `fillSplit`: optional window logits dump, NVMe APST wake,
+    /// head projection (+ copy to `m.ch.head_g` when `ch` is `m.ch2`), and DSpark tap absorption.
+    fn finishChunkTail(m: *Model, ch: *prompt.Chunk, seq: []const i32, copy_head_to_ch0: bool, pt: ?*round.PhaseTimer) !void {
+        const e = &m.eng;
+        const c = e.c;
+        try m.dumpWindow(ch, seq);
+        m.wakeEngramNvme();
+        try prompt.head(e, ch);
+        if (pt) |t| try t.mark(m.stream, .head);
+        if (copy_head_to_ch0) {
+            try gpu.copyD2DAsync(e.d, e.s.handle, m.ch.head_g, ch.head_g, e.world * e.w.head.n * 4);
+        }
+        if (m.dr) |*dr| {
+            const dw = c.hidden;
+            for (0..c.dspark_taps.slice().len) |j| try e.ops.copyRows(e.s, prompt.tapRows(e, ch, j), dw * 2, dr.at + j * dw * 2, dr.taps_w * 2, dw * 2, ch.n);
+            try dr.absorb(e, ch, &m.dpool.?, m.fill_slot, dr.at, ch.n, ch.start);
+        }
     }
 
     /// fillSplit, once both halves' Engram rows of layer li are uploaded: the next Engram layer's rows, or the next
@@ -1364,23 +1356,8 @@ pub const Model = struct {
         // the whole chunk's Engram rows read ahead as fillWhole reads them; each half takes its rows out of them
         // (pre_read, rank 0's preRead from the frame: the chunk before planned them, so they are likely read by now; it
         // moves the first Engram layer's gathers a layer early, so every rank takes rank 0's, never its own)
-        m.ahead_planned = false;
-        var ahead: ?std.Thread = m.ahead;
-        m.ahead = null;
+        var ahead = m.startEngramAhead(seq, start, n);
         defer if (ahead) |th| th.join();
-        if (m.eh) |*eh| {
-            if (ahead != null and (eh.ahead_start != start or eh.ahead_n != n)) {
-                ahead.?.join();
-                ahead = null;
-            }
-            if (ahead == null) {
-                eh.ahead_start = start;
-                eh.ahead_n = n;
-                eh.ahead_ready = .{ false, false };
-                eh.ahead_err = null;
-                ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, @as(usize, 0) }) catch null;
-            }
-        }
         // the one begun gather: the half queued last's
         var pend: ?coll.Coll.Pending = null;
         const Zip = struct {
@@ -1483,16 +1460,7 @@ pub const Model = struct {
             try prompt.gather(e, ch, ch.moeOut(e), ch.gm, .at(.prompt_moe, li));
             prompt.endLayer(ch);
         }
-        try m.dumpWindow(ch, seq);
-        m.wakeEngramNvme();
-        try prompt.head(e, ch);
-        // the prompt's logits where promptLogits reads them
-        try gpu.copyD2DAsync(e.d, e.s.handle, m.ch.head_g, ch.head_g, e.world * e.w.head.n * 4);
-        if (m.dr) |*dr| {
-            const dw = c.hidden;
-            for (0..c.dspark_taps.slice().len) |j| try e.ops.copyRows(e.s, prompt.tapRows(e, ch, j), dw * 2, dr.at + j * dw * 2, dr.taps_w * 2, dw * 2, ch.n);
-            try dr.absorb(e, ch, &m.dpool.?, m.fill_slot, dr.at, ch.n, ch.start);
-        }
+        try m.finishChunkTail(ch, seq, true, null);
         return true;
     }
 

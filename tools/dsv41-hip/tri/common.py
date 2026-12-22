@@ -62,13 +62,14 @@ RESULTS.mkdir(exist_ok=True)
 
 def launches():
     """The kit's launches: the recording (upstream/launches.json) and, after each function's recorded cases, the
-    derived ones the recording lacks (zig/src/families/dsv41/fixtures/derived_launches.json, variants.py: prompt GEMM
-    shapes, window sizes)."""
+    derived ones the recording lacks (zig/src/families/dsv41/fixtures/derived_launches.json), excluding legacy EXL3
+    kernels (aot_build.SKIP_KERNELS)."""
+    from aot_build import SKIP_KERNELS
     rec = json.loads((ROOT / "upstream" / "launches.json").read_text())
     derived = Path(__file__).resolve().parents[3] / "zig" / "src" / "families" / "dsv41" / "fixtures" / "derived_launches.json"
     for fn, cases in json.loads(derived.read_text()).items():
         rec.setdefault(fn, []).extend(cases)
-    return rec
+    return {fn: cases for fn, cases in rec.items() if fn not in SKIP_KERNELS}
 _log = None
 FAILS = []
 

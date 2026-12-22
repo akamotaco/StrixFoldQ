@@ -67,25 +67,6 @@ test "a request's image rows are capped at the rows both HIP ranks reserved" {
     try std.testing.expect(imageRowsFit(null, spanRows(&over)) and imageRowsFit(null, 1 << 20));
 }
 
-/// Empties rank 1's host copy of a prompt's image rows: kept up to `keep` bytes (the default cap's), freed past it.
-fn dropImageRows(gpa: std.mem.Allocator, rows: *std.ArrayList(u8), keep: usize) void {
-    if (rows.capacity > keep) rows.clearAndFree(gpa) else rows.clearRetainingCapacity();
-}
-
-test "rank 1 keeps a default-size image buffer and frees a larger one" {
-    const gpa = std.testing.allocator;
-    var rows: std.ArrayList(u8) = .empty;
-    defer rows.deinit(gpa);
-    try rows.ensureTotalCapacityPrecise(gpa, 8);
-    try rows.appendSlice(gpa, "abcdefgh");
-    dropImageRows(gpa, &rows, 8);
-    try std.testing.expect(rows.items.len == 0 and rows.capacity == 8);
-    try rows.ensureTotalCapacityPrecise(gpa, 9);
-    try rows.appendSlice(gpa, "abcdefghi");
-    dropImageRows(gpa, &rows, 8);
-    try std.testing.expect(rows.items.len == 0 and rows.capacity == 0);
-}
-
 /// A gate's diagnostic (the tools' --logits-sha 1): each prompt's logits' sha256 and rows on stderr.
 pub var logits_sha = false;
 /// The most prompt plus max_tokens tokens a request may hold in a pool of `pool` positions: a stream's extent is the

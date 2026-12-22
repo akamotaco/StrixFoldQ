@@ -69,23 +69,6 @@ pub const Shards = struct {
     }
 };
 
-/// The blocks whose wo_b and shared expert's w2 the shards hold dense (`.weight` in place of `.trellis`; plan.Dense),
-/// the target layers' and, with `dspark`, the DSpark stages'.
-pub fn denseOf(sh: *const Shards, c: Config, dspark: bool) !plan.Dense {
-    var dn: plan.Dense = .{};
-    const blocks = c.layers + if (dspark and c.dspark_block > 0) c.draft_layers else 0;
-    if (blocks > 64) return error.TooManyBlocks;
-    for (0..blocks) |i| {
-        var pb: [32]u8 = undefined;
-        const p = if (i < c.layers) try std.fmt.bufPrint(&pb, "layers.{d}", .{i}) else try std.fmt.bufPrint(&pb, "mtp.{d}", .{i - c.layers});
-        var nb: [96]u8 = undefined;
-        const bit = @as(u64, 1) << @intCast(i);
-        if (sh.get(try std.fmt.bufPrint(&nb, "{s}.attn.wo_b.weight", .{p})) != null) dn.wo_b |= bit;
-        if (sh.get(try std.fmt.bufPrint(&nb, "{s}.ffn.shared_experts.w2.weight", .{p})) != null) dn.shared_w2 |= bit;
-    }
-    return dn;
-}
-
 /// A loader key split into its fields: "name|dtype" (plain) or "prefix|cols|rows|dense" (dense bf16 weight slice).
 const Key = struct {
     name: []const u8,

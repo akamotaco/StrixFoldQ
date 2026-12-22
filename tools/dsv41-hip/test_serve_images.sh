@@ -6,53 +6,13 @@
 # rank 0's resolved.json (serve_resolved, a dry run with a stand-in binary) and checks every key in it.
 # Run: tools/dsv41-hip/test_serve_images.sh (exit 0 when every case passes).
 set -u
-here=$(cd "$(dirname "$0")" && pwd)
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-mkdir -p "$tmp/deploy/ds-kit" "$tmp/deploy/native-hip/bin" "$tmp/kit" "$tmp/cache"
-echo '{"commit": "0ac8c68c5afc"}' >"$tmp/deploy/DEPLOY.json"
-for f in rope-plain-cos rope-plain-sin rope-compressed-cos rope-compressed-sin; do
-  truncate -s $((16384 * 128)) "$tmp/deploy/ds-kit/$f.f32"
-done
+# shellcheck source=test_serve_common.sh
+source "$(cd "$(dirname "$0")" && pwd)/test_serve_common.sh"
+mkdir -p "$tmp/deploy/native-hip/bin" "$tmp/kit" "$tmp/cache"
 echo stand-in >"$tmp/deploy/native-hip/bin/tensorfold-native"
 echo '{}' >"$tmp/kit/manifest.json"
 touch "$tmp/cache/rank0of2.bin"
-pass=0 fail=0
 all=(IMAGE_ROWS_CACHE_MIB=64 IMAGE_ROWS_BUDGET_MIB=1280 IMAGE_MEMO=65536 FILL_IMAGES=1 TOWER_SLICE_MS=200)
-
-# resolve KEY=VALUE... (appended to serve.conf) for RANK; prints SERVE_ENV and SERVE_CMD one word a line, or the die
-resolve() {
-  local rank=$1; shift
-  { cat "$here/serve.conf"; printf "DEPLOY_DIR='%s'\n" "$tmp/deploy"; printf '%s\n' "$@"; } >"$tmp/serve.conf"
-  (
-    export TF_SERVE_CONF=$tmp/serve.conf
-    # shellcheck source=serve_lib.sh
-    source "$here/serve_lib.sh"
-    serve_load "$rank"
-    serve_env
-    if [ "$rank" = 1 ]; then serve_lanes_cmd; else serve_cmd; fi
-    printf 'ENV %s\n' "${SERVE_ENV[@]}"
-    printf 'CMD %s\n' "${SERVE_CMD[@]}"
-    exit 0
-  ) 2>&1
-}
-
-# check NAME WANT_STATUS PATTERN_PRESENT PATTERN_ABSENT RANK KEY=VALUE...: the resolution's exit status, a line it must
-# print (grep -x; empty: none) and a line it must not print (grep -x; empty: none)
-check() {
-  local name=$1 want=$2 has=$3 hasnt=$4 rank=$5; shift 5
-  local out st ok=1
-  out=$(resolve "$rank" "$@"); st=$?
-  if [ "$want" = 0 ] && [ "$st" != 0 ]; then ok=0; fi
-  if [ "$want" != 0 ] && [ "$st" = 0 ]; then ok=0; fi
-  if [ -n "$has" ] && ! grep -qxE -- "$has" <<<"$out"; then ok=0; fi
-  if [ -n "$hasnt" ] && grep -qxE -- "$hasnt" <<<"$out"; then ok=0; fi
-  if [ "$ok" = 1 ]; then
-    pass=$((pass + 1)); echo "PASS $name"
-  else
-    fail=$((fail + 1)); echo "FAIL $name (status $st)"; sed 's/^/    /' <<<"$out" | tail -n 20
-  fi
-}
 
 none="(ENV TF_DS_(FILL_IMAGES|IMAGE_ROWS_CACHE_MIB|IMAGE_ROWS_BUDGET_MIB|TOWER_SLICE_MS)=.*|CMD --vision-image-memo)"
 check "unset: nothing (rank 0)" 0 "ENV TF_FILL_SLICE_MS=1000" "$none" 0
@@ -116,5 +76,4 @@ then
 else
   fail=$((fail + 1)); echo "FAIL resolved-rank0.json"
 fi
-echo "$pass passed, $fail failed"
-[ "$fail" = 0 ]
+serve_test_finish

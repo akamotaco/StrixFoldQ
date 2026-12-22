@@ -60,7 +60,7 @@ json.dump({"schema": "tf-port-bench-manifest/1", "mode": mode, "client_args": ar
            "prompt_set": {"file": "recipe 9fa230d3 bench/prompts-v1.json", "git_blob": "15f511f840bd946189264f22fdacaf088a2497c9",
                           "sha256": sha(os.path.join(creator, "prompts-v1.json"))},
            "client": {"benchmark.py": sha(os.path.join(tools, "benchmark.py")), "soak.py": sha(os.path.join(tools, "soak.py"))},
-           "checkpoint": "LibertAI EXL3 2.9 bpw @ c178a01284fc5c0e859d8668cffaac81ca8f4042; Engram 1017 @ 1bae0e1088993b9b82de08f59de5be5a34e42170",
+           "checkpoint": "DeepSeek-V4.1-Flash-1214-FITQ (TP2/EP2 native FITQ+FP8+Q4_0)",
            "sampling": "temperature 0, thinking off", "toolchain": {"hipcc": hip, "kernel": kern},
            "box_state": {"node0": s0.split("\n"), "node1": s1.split("\n")}}, open(out, "w"), indent=1)
 PY

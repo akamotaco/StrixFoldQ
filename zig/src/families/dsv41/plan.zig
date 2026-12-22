@@ -92,17 +92,6 @@ pub const Split = struct {
 
 pub const ExpertParts = struct { half: [2]usize, gu: [2]usize, dcols: ?[2]usize };
 
-/// The blocks whose attn.wo_b and ffn.shared_experts.w2 are stored dense (a `.weight` tensor, bf16 [N, K]):
-/// bit i for block i (a DSpark stage j is block layers + j).
-pub const Dense = struct {
-    wo_b: u64 = 0,
-    shared_w2: u64 = 0,
-
-    pub fn has(set: u64, i: usize) bool {
-        return i < 64 and (set >> @intCast(i)) & 1 != 0;
-    }
-};
-
 /// plain(name, dtype)'s key: f"{name}|{dtype}", the dtype as torch prints it.
 pub fn plainKey(buf: []u8, tensor: []const u8, dtype: ?DType) ![]const u8 {
     const t = if (dtype) |d| switch (d) {
@@ -149,6 +138,4 @@ test "each split tensor's ranges: TP2's slices, a 2D node's pair parts of them" 
     // its column partner, node 1
     try eq(ExpertParts{ .half = .{ 1152, 2304 }, .gu = .{ 1152, 1792 }, .dcols = .{ 0, 2560 } }, n3.atPair(0).expertParts(c));
     try eq([2]usize{ 4, 2 }, n3.atPair(0).woAGroups(c));
-    const dn: Dense = .{ .wo_b = 1 << 3, .shared_w2 = 1 << 3 };
-    try std.testing.expect(Dense.has(dn.wo_b, 3) and !Dense.has(dn.wo_b, 4) and !Dense.has(dn.wo_b, 70));
 }

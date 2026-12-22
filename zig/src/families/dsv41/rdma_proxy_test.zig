@@ -4,7 +4,9 @@ const coll = @import("coll.zig");
 const wire = @import("tcp_wire.zig");
 const nic = @import("rdma_nic.zig");
 const Core = @import("rdma_core.zig").Core;
-const Shared = @import("tcp_proxy.zig").Shared;
+const tcp_proxy = @import("tcp_proxy.zig");
+const Shared = tcp_proxy.Shared;
+const FakeGpu = tcp_proxy.FakeGpu;
 
 const c = std.c;
 const testing = std.testing;
@@ -89,72 +91,6 @@ test "an idle rdma proxy sleeps instead of spinning: its CPU time stays far unde
     // a spinning or yielding thread burns about the whole 300 ms; a sleeping one far less
     try testing.expect(cpu < 100 * std.time.ns_per_ms);
 }
-
-/// A host thread doing what coll.stage and coll.collect do on a GPU, with ways to misbehave.
-const FakeGpu = struct {
-    shared: *Shared,
-    tx: []u8,
-    rx: []u8,
-    nslot: u32,
-    slot_bytes: u64,
-    rank: u32,
-    gathers: usize,
-    bad: usize = 0,
-    /// stage only, never collect (the peer's slots then fill up and its stage must wait)
-    hold_collect_from: usize = std.math.maxInt(usize),
-    /// a slow collector: this long between done and consumed
-    collect_delay_ns: u64 = 0,
-    /// at this gather, a different site (or bytes) from the peer's
-    wrong_site_at: usize = 0,
-    wrong_bytes_at: usize = 0,
-    fixed_bytes: ?usize = null,
-    timed_out: bool = false,
-    /// ready -> done per gather (ns), for the timing test
-    rtt: ?[]u64 = null,
-
-    fn pattern(q: u64, rank: u32, i: usize) u8 {
-        return @truncate((q *% 131) ^ (@as(u64, rank) << 7) ^ i);
-    }
-
-    fn bytesOf(f: *const FakeGpu, q: u64) usize {
-        return f.fixed_bytes orelse 1000 + (q % 7) * 4096;
-    }
-
-    fn run(f: *FakeGpu) void {
-        for (1..f.gathers + 1) |qi| {
-            const q: u64 = qi;
-            const slot: usize = @intCast(q % f.nslot);
-            const bytes: usize = f.bytesOf(q) + @as(usize, if (qi == f.wrong_bytes_at) 64 else 0);
-            const t0 = wire.monotonicNs();
-            while (q > f.nslot and @atomicLoad(u64, &f.shared.slot[slot].consumed, .acquire) + f.nslot < q) {
-                if (@atomicLoad(u32, &f.shared.abort, .acquire) != 0 or wire.monotonicNs() - t0 > 2 * std.time.ns_per_s) {
-                    f.timed_out = true;
-                    return;
-                }
-                std.atomic.spinLoopHint();
-            }
-            const tx = f.tx[slot * f.slot_bytes ..][0..bytes];
-            for (tx, 0..) |*b, i| b.* = pattern(q, f.rank, i);
-            f.shared.slot[slot].bytes = bytes;
-            f.shared.slot[slot].site = if (qi == f.wrong_site_at) 9 else 7;
-            const t1 = wire.monotonicNs();
-            @atomicStore(u64, &f.shared.slot[slot].ready, q, .release);
-            if (qi >= f.hold_collect_from) continue;
-            while (@atomicLoad(u64, &f.shared.slot[slot].done, .acquire) != q) {
-                if (@atomicLoad(u32, &f.shared.abort, .acquire) != 0) return;
-                std.atomic.spinLoopHint();
-            }
-            if (f.rtt) |r| r[qi - 1] = wire.monotonicNs() - t1;
-            if (f.collect_delay_ns > 0) {
-                const t2 = wire.monotonicNs();
-                while (wire.monotonicNs() - t2 < f.collect_delay_ns) std.atomic.spinLoopHint();
-            }
-            const rx = f.rx[slot * f.slot_bytes ..][0..bytes];
-            for (rx, 0..) |b, i| f.bad += @intFromBool(b != pattern(q, 1 - f.rank, i));
-            @atomicStore(u64, &f.shared.slot[slot].consumed, q, .release);
-        }
-    }
-};
 
 const TestRank = struct {
     shared: Shared = std.mem.zeroes(Shared),

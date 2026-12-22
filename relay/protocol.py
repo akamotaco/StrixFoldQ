@@ -61,13 +61,27 @@ class BodyTooLargeError(Exception):
     """Raised when an HTTP request body exceeds the configured limit."""
 
 
-def load_dotenv(path: str | Path) -> dict[str, str]:
-    """Load key=value pairs from a .env file into os.environ (without overwriting existing vars)."""
+def is_truthy(value: str | None, *, default: bool = False) -> bool:
+    """Parse common boolean env/config strings ('1','true','yes','on' vs '0','false','no','off')."""
+    if value is None:
+        return default
+    v = value.strip().lower()
+    if not v:
+        return default
+    if v in ("1", "true", "yes", "on"):
+        return True
+    if v in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def parse_env_file(path: str | Path) -> dict[str, str]:
+    """Parse key=value pairs from a .env file without mutating os.environ."""
     p = Path(path)
     loaded: dict[str, str] = {}
     if not p.is_file():
         return loaded
-    for raw_line in p.read_text(encoding="utf-8").splitlines():
+    for raw_line in p.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -77,6 +91,13 @@ def load_dotenv(path: str | Path) -> dict[str, str]:
         if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
             val = val[1:-1]
         loaded[key] = val
+    return loaded
+
+
+def load_dotenv(path: str | Path) -> dict[str, str]:
+    """Load key=value pairs from a .env file into os.environ (without overwriting existing vars)."""
+    loaded = parse_env_file(path)
+    for key, val in loaded.items():
         os.environ.setdefault(key, val)
     return loaded
 
@@ -427,6 +448,70 @@ async def open_upstream_connection(
     transport, _ = await loop.create_connection(lambda: protocol, host, port, ssl=ssl_ctx)
     writer = asyncio.StreamWriter(transport, protocol, reader, loop)
     return reader, writer
+
+
+async def race_body_and_response_head(
+    up_reader: asyncio.StreamReader,
+    up_writer: asyncio.StreamWriter,
+    body_coro=None,
+    *,
+    timeout_s: float = 1800.0,
+) -> tuple[tuple[str, list[tuple[str, str]], dict[str, str]] | None, bool]:
+    """Upload request body (if any) concurrently with reading upstream response head.
+
+    Allows early upstream rejections (e.g. 400/413/429) to abort body streaming without losing
+    the backend's JSON error to a write-side TCP RST. Clears GracefulResetProtocol.allow_reset
+    once both the request body and response head have completed cleanly.
+    Returns (response_head, body_complete).
+    """
+    body_complete = body_coro is None
+    resp_head_task: asyncio.Task | None = None
+    body_task: asyncio.Task | None = None
+    try:
+        resp_head_task = asyncio.create_task(read_http_response_head(up_reader))
+        if body_coro is not None:
+            body_task = asyncio.create_task(body_coro)
+            done, _ = await asyncio.wait({body_task, resp_head_task}, return_when=asyncio.FIRST_COMPLETED)
+            if resp_head_task in done:
+                if not body_task.done():
+                    body_task.cancel()
+                    try:
+                        await body_task
+                    except (asyncio.CancelledError, ConnectionResetError, BrokenPipeError, EOFError):
+                        pass
+                elif not body_task.cancelled() and body_task.exception() is None:
+                    body_complete = True
+                head = resp_head_task.result()
+            else:
+                b_exc = body_task.exception()
+                if b_exc is None:
+                    body_complete = True
+                    head = await asyncio.wait_for(resp_head_task, timeout=timeout_s)
+                elif isinstance(b_exc, (ConnectionResetError, BrokenPipeError)):
+                    head = await asyncio.wait_for(resp_head_task, timeout=10.0)
+                else:
+                    resp_head_task.cancel()
+                    try:
+                        await resp_head_task
+                    except BaseException:
+                        pass
+                    raise b_exc
+        else:
+            head = await asyncio.wait_for(resp_head_task, timeout=timeout_s)
+    finally:
+        for t in (body_task, resp_head_task):
+            if t is not None and not t.done():
+                t.cancel()
+                try:
+                    await t
+                except BaseException:
+                    pass
+
+    if head is not None and body_complete and hasattr(up_writer.transport, "get_protocol"):
+        proto = up_writer.transport.get_protocol()
+        if hasattr(proto, "allow_reset"):
+            proto.allow_reset = False
+    return head, body_complete
 
 
 async def graceful_early_close(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

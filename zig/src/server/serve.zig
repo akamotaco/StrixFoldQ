@@ -28,10 +28,6 @@ pub fn installSignals(keys: bool) void {
     if (keys) auth.installHangup();
 }
 
-pub fn stopping() bool {
-    return stop_requested.load(.acquire);
-}
-
 /// The hard limit macOS reads as unlimited.
 const rlim_infinity: u64 = std.c.RLIM.INFINITY;
 

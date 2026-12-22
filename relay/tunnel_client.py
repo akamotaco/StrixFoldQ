@@ -33,12 +33,13 @@ from protocol import (
     OP_PONG,
     ProtocolError,
     encode_http_chunk,
+    is_truthy,
     iter_http_body,
     load_dotenv,
     open_upstream_connection,
     pack_tunnel_msg,
+    race_body_and_response_head,
     read_http_head,
-    read_http_response_head,
     strip_hop_headers,
     unpack_tunnel_msg,
     ws_accept_key,
@@ -180,8 +181,6 @@ class TunnelClient:
                     await send_tunnel(MSG_STREAM_ERR, sid, f"local upstream unreachable: {exc}".encode("utf-8"))
                     return
 
-                body_task: asyncio.Task | None = None
-                resp_head_task: asyncio.Task | None = None
                 try:
                     # Peek first body item so GET/empty requests avoid chunked header
                     first = await body_q.get()
@@ -198,9 +197,7 @@ class TunnelClient:
                     up_w.write("".join(req_lines).encode("iso-8859-1"))
                     await up_w.drain()
 
-                    resp_head_task = asyncio.create_task(read_http_response_head(up_r))
-                    body_complete = not has_body
-
+                    body_coro = None
                     if has_body:
                         async def _pump_req_body() -> None:
                             assert first is not None
@@ -217,42 +214,15 @@ class TunnelClient:
                             up_w.write(b"0\r\n\r\n")
                             await up_w.drain()
 
-                        body_task = asyncio.create_task(_pump_req_body())
-                        done, _ = await asyncio.wait({body_task, resp_head_task}, return_when=asyncio.FIRST_COMPLETED)
-                        if resp_head_task in done:
-                            if not body_task.done():
-                                body_task.cancel()
-                                try:
-                                    await body_task
-                                except (asyncio.CancelledError, BrokenPipeError, ConnectionResetError):
-                                    pass
-                            elif not body_task.cancelled() and body_task.exception() is None:
-                                body_complete = True
-                            rhead = resp_head_task.result()
-                        else:
-                            b_exc = body_task.exception()
-                            if b_exc is None:
-                                body_complete = True
-                                rhead = await asyncio.wait_for(resp_head_task, timeout=UPSTREAM_TIMEOUT_S)
-                            elif isinstance(b_exc, (BrokenPipeError, ConnectionResetError)):
-                                rhead = await asyncio.wait_for(resp_head_task, timeout=10.0)
-                            else:
-                                resp_head_task.cancel()
-                                try:
-                                    await resp_head_task
-                                except BaseException:
-                                    pass
-                                raise b_exc
-                    else:
-                        rhead = await asyncio.wait_for(resp_head_task, timeout=UPSTREAM_TIMEOUT_S)
+                        body_coro = _pump_req_body()
+
+                    rhead, _ = await race_body_and_response_head(
+                        up_r, up_w, body_coro, timeout_s=UPSTREAM_TIMEOUT_S
+                    )
 
                     if rhead is None:
                         await send_tunnel(MSG_STREAM_ERR, sid, b"empty upstream response")
                         return
-                    if body_complete and hasattr(up_w.transport, "get_protocol"):
-                        proto = up_w.transport.get_protocol()
-                        if hasattr(proto, "allow_reset"):
-                            proto.allow_reset = False
                     rstatus, rheaders, rmap = rhead
                     sp = rstatus.split(" ", 2)
                     code = int(sp[1]) if len(sp) >= 2 and sp[1].isdigit() else 502
@@ -277,13 +247,6 @@ class TunnelClient:
                     except Exception:
                         pass
                 finally:
-                    for t in (body_task, resp_head_task):
-                        if t is not None and not t.done():
-                            t.cancel()
-                            try:
-                                await t
-                            except BaseException:
-                                pass
                     req_queues.pop(sid, None)
                     active_tasks.pop(sid, None)
                     try:
@@ -432,7 +395,7 @@ def main() -> None:
     secret = args.secret or os.environ.get("TUNNEL_SECRET", "").strip()
     local_url = args.local or os.environ.get("LOCAL_UPSTREAM", "http://127.0.0.1:18080").strip()
     local_key = args.local_api_key if args.local_api_key is not None else os.environ.get("LOCAL_API_KEY", "").strip()
-    insecure = args.insecure or os.environ.get("RELAY_INSECURE_TLS", "0").strip() in ("1", "true", "yes")
+    insecure = args.insecure or is_truthy(os.environ.get("RELAY_INSECURE_TLS"), default=False)
 
     if not relay_url or not secret:
         parser.error("RELAY_WS_URL and TUNNEL_SECRET must be provided via CLI flags or .env")

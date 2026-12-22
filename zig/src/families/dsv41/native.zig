@@ -168,7 +168,7 @@ pub fn weightBytes(io: std.Io, dir: []const u8) u64 {
 /// positions (else `o.context`), a request at most `o.context`. Needs `ctx` current.
 pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []const u8, kernels: []const u8, o: Options) !Loaded {
     const world = std.fmt.parseInt(u32, getenv("TF_TP_WORLD") orelse "2", 10) catch return error.BadWorld;
-    if (world != 2 and world != 4) return error.BadWorld; // TP2, or the four-node 2D split
+    if (world != 2) return error.BadWorld; // FITQ TP2/EP2 only
     const master = link.parseIp(getenv("TF_TP_MASTER") orelse return error.NoMaster) catch return error.BadMaster;
     const port = std.fmt.parseInt(u16, getenv("TF_TP_PORT") orelse "29620", 10) catch return error.BadPort;
     const arena_gib = if (getenv("TF_DS_ARENA_GIB")) |t| std.fmt.parseInt(usize, t, 10) catch return error.BadArena else 0;

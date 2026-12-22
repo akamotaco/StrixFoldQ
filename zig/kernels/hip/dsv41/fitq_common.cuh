@@ -104,27 +104,6 @@ static __device__ __forceinline__ void tf_ds_wht128(float v[4]) {
     tf_ds_wht_stage<16>(v, threadIdx.x & 31);
 }
 
-template <typename SignsPtr>
-static __device__ __forceinline__ void tf_ds_unrotate_out128_wave(
-    float* __restrict__ y, SignsPtr out_signs, uint32_t row_base, int lane) {
-    constexpr float kInvSqrt128 = 0.08838834764831844f;
-    float v[4];
-    const float4 fv = reinterpret_cast<const float4*>(y)[lane];
-    v[0] = fv.x;
-    v[1] = fv.y;
-    v[2] = fv.z;
-    v[3] = fv.w;
-    tf_ds_wht128(v);
-    const uint32_t idx0 = row_base + static_cast<uint32_t>(lane) * 4u;
-    const uint32_t sw = out_signs[idx0 >> 5];
-    const uint32_t sb = idx0 & 31u;
-    v[0] *= ((sw >> (sb + 0u)) & 1u) ? -kInvSqrt128 : kInvSqrt128;
-    v[1] *= ((sw >> (sb + 1u)) & 1u) ? -kInvSqrt128 : kInvSqrt128;
-    v[2] *= ((sw >> (sb + 2u)) & 1u) ? -kInvSqrt128 : kInvSqrt128;
-    v[3] *= ((sw >> (sb + 3u)) & 1u) ? -kInvSqrt128 : kInvSqrt128;
-    reinterpret_cast<float4*>(y)[lane] = make_float4(v[0], v[1], v[2], v[3]);
-}
-
 static __device__ __forceinline__ void tf_ds_load_bf16x4(const uint16_t* p, float out[4]) {
     const uint2 raw = *reinterpret_cast<const uint2*>(p);
     out[0] = __uint_as_float(raw.x << 16);
@@ -155,6 +134,44 @@ static __device__ __forceinline__ uint32_t tf_ds_bf16_rne(float f) {
 
 static __device__ __forceinline__ uint16_t tf_ds_bf16_rne_u16(float f) {
     return static_cast<uint16_t>(tf_ds_bf16_rne(f));
+}
+
+static __device__ __forceinline__ float tf_ds_bf16_round_f32(float f) {
+    return __uint_as_float(tf_ds_bf16_rne(f) << 16);
+}
+
+static __device__ __forceinline__ bool tf_ds_tile_swizzle(
+    int bid, int num_m, int num_n, int group_m, int& tile_m, int& tile_n) {
+    const int tiles_per_grp = group_m * num_n;
+    const int grp = bid / tiles_per_grp;
+    const int first_m = grp * group_m;
+    const int gm = min(num_m - first_m, group_m);
+    const int rem = bid - grp * tiles_per_grp;
+    tile_m = first_m + (rem % gm);
+    tile_n = rem / gm;
+    return tile_m < num_m && tile_n < num_n;
+}
+
+/* Stage 2 of 1024-point Hadamard (8-point radix-2 butterfly across 128-stride LDS + 1/sqrt(1024) scale). */
+static __device__ __forceinline__ void tf_ds_wht1024_stage2(
+    const float* s_x, uint32_t base, float o[8]) {
+    const float p0 = s_x[base + 0u],   p1 = s_x[base + 128u];
+    const float p2 = s_x[base + 256u], p3 = s_x[base + 384u];
+    const float p4 = s_x[base + 512u], p5 = s_x[base + 640u];
+    const float p6 = s_x[base + 768u], p7 = s_x[base + 896u];
+    const float a0 = p0 + p1, a1 = p0 - p1, a2 = p2 + p3, a3 = p2 - p3;
+    const float a4 = p4 + p5, a5 = p4 - p5, a6 = p6 + p7, a7 = p6 - p7;
+    const float b0 = a0 + a2, b2 = a0 - a2, b1 = a1 + a3, b3 = a1 - a3;
+    const float b4 = a4 + a6, b6 = a4 - a6, b5 = a5 + a7, b7 = a5 - a7;
+    constexpr float kInvSqrt1024 = 0.03125f;
+    o[0] = (b0 + b4) * kInvSqrt1024;
+    o[1] = (b1 + b5) * kInvSqrt1024;
+    o[2] = (b2 + b6) * kInvSqrt1024;
+    o[3] = (b3 + b7) * kInvSqrt1024;
+    o[4] = (b0 - b4) * kInvSqrt1024;
+    o[5] = (b1 - b5) * kInvSqrt1024;
+    o[6] = (b2 - b6) * kInvSqrt1024;
+    o[7] = (b3 - b7) * kInvSqrt1024;
 }
 
 static __device__ __forceinline__ float tf_ds_wave_sum(float v) {

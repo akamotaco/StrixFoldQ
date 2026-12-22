@@ -138,40 +138,40 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_dense_gemv_bf16(const ui
 using tf_ds_bf16x16_t = __attribute__((__vector_size__(16 * sizeof(short)))) short;
 using tf_ds_f32x8_t   = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
-// BM=128, BN=128, BK=32, 8 waves (256 threads): 2x4 wave grid, each wave 64x32 (4x2 WMMA).
-extern "C" __global__ void __launch_bounds__(256) tf_ds_dense_gemm_wmma_128_f32(
+template <int BM, int BN, int WavesM, int WavesN>
+static __device__ __forceinline__ void tf_ds_dense_gemm_wmma_body(
     const uint16_t* __restrict__ w, const uint16_t* __restrict__ x, float* __restrict__ y,
     int32_t m, int32_t n, int32_t k, int64_t ldx, int64_t ldy, int32_t accumulate) {
+    constexpr int HalfM = BM / 2;
+    constexpr int HalfN = BN / 2;
+    constexpr int WaveM = BM / WavesM;
+    constexpr int WaveN = BN / WavesN;
+    constexpr int WM = WaveM / 16;
+    constexpr int WN = WaveN / 16;
+
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
-    const int wm = wave >> 2;
-    const int wn = wave & 3;
+    const int wm = wave / WavesN;
+    const int wn = wave % WavesN;
 
-    const int num_m = (m + 127) >> 7;
-    const int num_n = (n + 127) >> 7;
+    const int num_m = (m + BM - 1) / BM;
+    const int num_n = (n + BN - 1) / BN;
     const int bid = blockIdx.x;
-    constexpr int kGroupM = 8;
-    const int tiles_per_grp = kGroupM * num_n;
-    const int grp = bid / tiles_per_grp;
-    const int first_m = grp * kGroupM;
-    const int gm = min(num_m - first_m, kGroupM);
-    const int rem = bid - grp * tiles_per_grp;
-    const int tile_m = first_m + (rem % gm);
-    const int tile_n = rem / gm;
-    if (tile_m >= num_m || tile_n >= num_n) return;
+    int tile_m, tile_n;
+    if (!tf_ds_tile_swizzle(bid, num_m, num_n, 8, tile_m, tile_n)) return;
 
-    const int bm = tile_m * 128;
-    const int bn = tile_n * 128;
+    const int bm = tile_m * BM;
+    const int bn = tile_n * BN;
 
-    __shared__ uint16_t sX[128][40];
-    __shared__ uint16_t sW[128][40];
+    __shared__ uint16_t sX[BM][40];
+    __shared__ uint16_t sW[BN][40];
 
-    tf_ds_f32x8_t acc[4][2];
+    tf_ds_f32x8_t acc[WM][WN];
 #pragma unroll
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < WM; ++i)
 #pragma unroll
-        for (int j = 0; j < 2; ++j) acc[i][j] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (int j = 0; j < WN; ++j) acc[i][j] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
     const int l16 = lane & 15;
     const int k_tiles = k >> 5;
@@ -181,16 +181,16 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_dense_gemm_wmma_128_f32(
 
     int kt0 = k_start;
     const int k0 = kt0 << 5;
-    uint4 rx0 = (bm + lr      < m) ? *reinterpret_cast<const uint4*>(x + int64_t(bm + lr)      * ldx + k0 + lc) : make_uint4(0, 0, 0, 0);
-    uint4 rx1 = (bm + lr + 64 < m) ? *reinterpret_cast<const uint4*>(x + int64_t(bm + lr + 64) * ldx + k0 + lc) : make_uint4(0, 0, 0, 0);
-    uint4 rw0 = (bn + lr      < n) ? *reinterpret_cast<const uint4*>(w + int64_t(bn + lr)      * k   + k0 + lc) : make_uint4(0, 0, 0, 0);
-    uint4 rw1 = (bn + lr + 64 < n) ? *reinterpret_cast<const uint4*>(w + int64_t(bn + lr + 64) * k   + k0 + lc) : make_uint4(0, 0, 0, 0);
+    uint4 rx0 = (bm + lr         < m) ? *reinterpret_cast<const uint4*>(x + int64_t(bm + lr)         * ldx + k0 + lc) : make_uint4(0, 0, 0, 0);
+    uint4 rx1 = (bm + lr + HalfM < m) ? *reinterpret_cast<const uint4*>(x + int64_t(bm + lr + HalfM) * ldx + k0 + lc) : make_uint4(0, 0, 0, 0);
+    uint4 rw0 = (bn + lr         < n) ? *reinterpret_cast<const uint4*>(w + int64_t(bn + lr)         * k   + k0 + lc) : make_uint4(0, 0, 0, 0);
+    uint4 rw1 = (bn + lr + HalfN < n) ? *reinterpret_cast<const uint4*>(w + int64_t(bn + lr + HalfN) * k   + k0 + lc) : make_uint4(0, 0, 0, 0);
 
     for (int step = 0; step < k_tiles; ++step) {
-        *reinterpret_cast<uint4*>(&sX[lr][lc])      = rx0;
-        *reinterpret_cast<uint4*>(&sX[lr + 64][lc]) = rx1;
-        *reinterpret_cast<uint4*>(&sW[lr][lc])      = rw0;
-        *reinterpret_cast<uint4*>(&sW[lr + 64][lc]) = rw1;
+        *reinterpret_cast<uint4*>(&sX[lr][lc])         = rx0;
+        *reinterpret_cast<uint4*>(&sX[lr + HalfM][lc]) = rx1;
+        *reinterpret_cast<uint4*>(&sW[lr][lc])         = rw0;
+        *reinterpret_cast<uint4*>(&sW[lr + HalfN][lc]) = rw1;
         __syncthreads();
 
         if (step + 1 < k_tiles) {
@@ -198,24 +198,24 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_dense_gemm_wmma_128_f32(
             if (ktn >= k_tiles) ktn -= k_tiles;
             kt0 = ktn;
             const int kn = ktn << 5;
-            rx0 = (bm + lr      < m) ? *reinterpret_cast<const uint4*>(x + int64_t(bm + lr)      * ldx + kn + lc) : make_uint4(0, 0, 0, 0);
-            rx1 = (bm + lr + 64 < m) ? *reinterpret_cast<const uint4*>(x + int64_t(bm + lr + 64) * ldx + kn + lc) : make_uint4(0, 0, 0, 0);
-            rw0 = (bn + lr      < n) ? *reinterpret_cast<const uint4*>(w + int64_t(bn + lr)      * k   + kn + lc) : make_uint4(0, 0, 0, 0);
-            rw1 = (bn + lr + 64 < n) ? *reinterpret_cast<const uint4*>(w + int64_t(bn + lr + 64) * k   + kn + lc) : make_uint4(0, 0, 0, 0);
+            rx0 = (bm + lr         < m) ? *reinterpret_cast<const uint4*>(x + int64_t(bm + lr)         * ldx + kn + lc) : make_uint4(0, 0, 0, 0);
+            rx1 = (bm + lr + HalfM < m) ? *reinterpret_cast<const uint4*>(x + int64_t(bm + lr + HalfM) * ldx + kn + lc) : make_uint4(0, 0, 0, 0);
+            rw0 = (bn + lr         < n) ? *reinterpret_cast<const uint4*>(w + int64_t(bn + lr)         * k   + kn + lc) : make_uint4(0, 0, 0, 0);
+            rw1 = (bn + lr + HalfN < n) ? *reinterpret_cast<const uint4*>(w + int64_t(bn + lr + HalfN) * k   + kn + lc) : make_uint4(0, 0, 0, 0);
         }
 
 #pragma unroll
         for (int ks = 0; ks < 2; ++ks) {
-            tf_ds_bf16x16_t a_frag[4];
-            tf_ds_bf16x16_t b_frag[2];
+            tf_ds_bf16x16_t a_frag[WM];
+            tf_ds_bf16x16_t b_frag[WN];
 #pragma unroll
-            for (int mi = 0; mi < 4; ++mi) a_frag[mi] = *reinterpret_cast<const tf_ds_bf16x16_t*>(&sX[wm * 64 + mi * 16 + l16][ks * 16]);
+            for (int mi = 0; mi < WM; ++mi) a_frag[mi] = *reinterpret_cast<const tf_ds_bf16x16_t*>(&sX[wm * WaveM + mi * 16 + l16][ks * 16]);
 #pragma unroll
-            for (int ni = 0; ni < 2; ++ni) b_frag[ni] = *reinterpret_cast<const tf_ds_bf16x16_t*>(&sW[wn * 32 + ni * 16 + l16][ks * 16]);
+            for (int ni = 0; ni < WN; ++ni) b_frag[ni] = *reinterpret_cast<const tf_ds_bf16x16_t*>(&sW[wn * WaveN + ni * 16 + l16][ks * 16]);
 #pragma unroll
-            for (int mi = 0; mi < 4; ++mi)
+            for (int mi = 0; mi < WM; ++mi)
 #pragma unroll
-                for (int ni = 0; ni < 2; ++ni)
+                for (int ni = 0; ni < WN; ++ni)
                     acc[mi][ni] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_frag[mi], b_frag[ni], acc[mi][ni]);
         }
         __syncthreads();
@@ -223,14 +223,14 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_dense_gemm_wmma_128_f32(
 
     const int l_hi = lane >> 4;
 #pragma unroll
-    for (int mi = 0; mi < 4; ++mi) {
+    for (int mi = 0; mi < WM; ++mi) {
 #pragma unroll
-        for (int ni = 0; ni < 2; ++ni) {
-            const int col = bn + wn * 32 + ni * 16 + l16;
+        for (int ni = 0; ni < WN; ++ni) {
+            const int col = bn + wn * WaveN + ni * 16 + l16;
             if (col >= n) continue;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const int row = bm + wm * 64 + mi * 16 + i * 2 + l_hi;
+                const int row = bm + wm * WaveM + mi * 16 + i * 2 + l_hi;
                 if (row < m) {
                     float* dst = y + int64_t(row) * ldy + col;
                     *dst = accumulate ? (*dst + acc[mi][ni][i]) : acc[mi][ni][i];
@@ -240,106 +240,18 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_dense_gemm_wmma_128_f32(
     }
 }
 
+// BM=128, BN=128, BK=32, 8 waves (256 threads): 2x4 wave grid, each wave 64x32 (4x2 WMMA).
+extern "C" __global__ void __launch_bounds__(256) tf_ds_dense_gemm_wmma_128_f32(
+    const uint16_t* __restrict__ w, const uint16_t* __restrict__ x, float* __restrict__ y,
+    int32_t m, int32_t n, int32_t k, int64_t ldx, int64_t ldy, int32_t accumulate) {
+    tf_ds_dense_gemm_wmma_body<128, 128, 2, 4>(w, x, y, m, n, k, ldx, ldy, accumulate);
+}
+
 // BM=64, BN=64, BK=32, 4 waves (128 threads): 2x2 wave grid, each wave 32x32 (2x2 WMMA).
 extern "C" __global__ void __launch_bounds__(128) tf_ds_dense_gemm_wmma_64_f32(
     const uint16_t* __restrict__ w, const uint16_t* __restrict__ x, float* __restrict__ y,
     int32_t m, int32_t n, int32_t k, int64_t ldx, int64_t ldy, int32_t accumulate) {
-    const int tid = threadIdx.x;
-    const int wave = tid >> 5;
-    const int lane = tid & 31;
-    const int wm = wave >> 1;
-    const int wn = wave & 1;
-
-    const int num_m = (m + 63) >> 6;
-    const int num_n = (n + 63) >> 6;
-    const int bid = blockIdx.x;
-    constexpr int kGroupM = 8;
-    const int tiles_per_grp = kGroupM * num_n;
-    const int grp = bid / tiles_per_grp;
-    const int first_m = grp * kGroupM;
-    const int gm = min(num_m - first_m, kGroupM);
-    const int rem = bid - grp * tiles_per_grp;
-    const int tile_m = first_m + (rem % gm);
-    const int tile_n = rem / gm;
-    if (tile_m >= num_m || tile_n >= num_n) return;
-
-    const int bm = tile_m * 64;
-    const int bn = tile_n * 64;
-
-    __shared__ uint16_t sX[64][40];
-    __shared__ uint16_t sW[64][40];
-
-    tf_ds_f32x8_t acc[2][2];
-#pragma unroll
-    for (int i = 0; i < 2; ++i)
-#pragma unroll
-        for (int j = 0; j < 2; ++j) acc[i][j] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-
-    const int l16 = lane & 15;
-    const int k_tiles = k >> 5;
-    const int k_start = (bid * 5) % k_tiles;
-    const int lr = tid >> 2;
-    const int lc = (tid & 3) * 8;
-
-    int kt0 = k_start;
-    const int k0 = kt0 << 5;
-    uint4 rx0 = (bm + lr      < m) ? *reinterpret_cast<const uint4*>(x + int64_t(bm + lr)      * ldx + k0 + lc) : make_uint4(0, 0, 0, 0);
-    uint4 rx1 = (bm + lr + 32 < m) ? *reinterpret_cast<const uint4*>(x + int64_t(bm + lr + 32) * ldx + k0 + lc) : make_uint4(0, 0, 0, 0);
-    uint4 rw0 = (bn + lr      < n) ? *reinterpret_cast<const uint4*>(w + int64_t(bn + lr)      * k   + k0 + lc) : make_uint4(0, 0, 0, 0);
-    uint4 rw1 = (bn + lr + 32 < n) ? *reinterpret_cast<const uint4*>(w + int64_t(bn + lr + 32) * k   + k0 + lc) : make_uint4(0, 0, 0, 0);
-
-    for (int step = 0; step < k_tiles; ++step) {
-        *reinterpret_cast<uint4*>(&sX[lr][lc])      = rx0;
-        *reinterpret_cast<uint4*>(&sX[lr + 32][lc]) = rx1;
-        *reinterpret_cast<uint4*>(&sW[lr][lc])      = rw0;
-        *reinterpret_cast<uint4*>(&sW[lr + 32][lc]) = rw1;
-        __syncthreads();
-
-        if (step + 1 < k_tiles) {
-            int ktn = kt0 + 1;
-            if (ktn >= k_tiles) ktn -= k_tiles;
-            kt0 = ktn;
-            const int kn = ktn << 5;
-            rx0 = (bm + lr      < m) ? *reinterpret_cast<const uint4*>(x + int64_t(bm + lr)      * ldx + kn + lc) : make_uint4(0, 0, 0, 0);
-            rx1 = (bm + lr + 32 < m) ? *reinterpret_cast<const uint4*>(x + int64_t(bm + lr + 32) * ldx + kn + lc) : make_uint4(0, 0, 0, 0);
-            rw0 = (bn + lr      < n) ? *reinterpret_cast<const uint4*>(w + int64_t(bn + lr)      * k   + kn + lc) : make_uint4(0, 0, 0, 0);
-            rw1 = (bn + lr + 32 < n) ? *reinterpret_cast<const uint4*>(w + int64_t(bn + lr + 32) * k   + kn + lc) : make_uint4(0, 0, 0, 0);
-        }
-
-#pragma unroll
-        for (int ks = 0; ks < 2; ++ks) {
-            tf_ds_bf16x16_t a_frag[2];
-            tf_ds_bf16x16_t b_frag[2];
-#pragma unroll
-            for (int mi = 0; mi < 2; ++mi) a_frag[mi] = *reinterpret_cast<const tf_ds_bf16x16_t*>(&sX[wm * 32 + mi * 16 + l16][ks * 16]);
-#pragma unroll
-            for (int ni = 0; ni < 2; ++ni) b_frag[ni] = *reinterpret_cast<const tf_ds_bf16x16_t*>(&sW[wn * 32 + ni * 16 + l16][ks * 16]);
-#pragma unroll
-            for (int mi = 0; mi < 2; ++mi)
-#pragma unroll
-                for (int ni = 0; ni < 2; ++ni)
-                    acc[mi][ni] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_frag[mi], b_frag[ni], acc[mi][ni]);
-        }
-        __syncthreads();
-    }
-
-    const int l_hi = lane >> 4;
-#pragma unroll
-    for (int mi = 0; mi < 2; ++mi) {
-#pragma unroll
-        for (int ni = 0; ni < 2; ++ni) {
-            const int col = bn + wn * 32 + ni * 16 + l16;
-            if (col >= n) continue;
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int row = bm + wm * 32 + mi * 16 + i * 2 + l_hi;
-                if (row < m) {
-                    float* dst = y + int64_t(row) * ldy + col;
-                    *dst = accumulate ? (*dst + acc[mi][ni][i]) : acc[mi][ni][i];
-                }
-            }
-        }
-    }
+    tf_ds_dense_gemm_wmma_body<64, 64, 2, 2>(w, x, y, m, n, k, ldx, ldy, accumulate);
 }
 
 // h [rows, width] bf16 (rows ldh apart) = silu(min(g, limit)) * clamp(u, -limit, limit) of g, u fp32 [rows, width]

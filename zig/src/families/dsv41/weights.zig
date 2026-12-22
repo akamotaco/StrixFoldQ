@@ -55,8 +55,8 @@ pub const FitqExperts = struct {
     c_shift: f32,
 };
 
-/// A layer's TP=2 native FP8 E4M3fn + UE8M0 or block-32 INT4 (Q4_0) routed experts (fp8.hip / fitq_experts.zig).
-pub const Fp8Experts = struct {
+/// A layer's TP=2 block-32 INT4 (Q4_0) routed experts (DSpark; fp8.hip / fitq_experts.zig).
+pub const Q4Experts = struct {
     gu_data: u64,
     gu_scales: u64,
     down_data: u64,
@@ -65,7 +65,6 @@ pub const Fp8Experts = struct {
     e_local: u32,
     d: u32,
     inter: u32,
-    is_q4: bool = false,
 };
 
 pub const Layer = struct {
@@ -97,7 +96,7 @@ pub const Layer = struct {
     gate_b_vl: u64 = 0, // [E] f32: the routing bias of image-span tokens (the checkpoint's extra gate_bias_vl)
     n_experts: u32 = 0, // total routed expert count (e.g. 384 main, 128 DSpark)
     fitq_experts: ?FitqExperts = null, // EP=2 FITQ t3 routed experts
-    fp8_experts: ?Fp8Experts = null, // TP=2 native FP8 / Q4_0 routed experts (DSpark)
+    q4_experts: ?Q4Experts = null, // TP=2 Q4_0 routed experts (DSpark)
     shared: ?SharedFfn = null, // the shared expert run standalone
     engram_wkv: ?Linear = null, // this rank's hash columns' input rows
     engram_qk: u64 = 0, // q_weight * k_weight [hc, d] f32
@@ -113,8 +112,6 @@ pub const Weights = struct {
     embed: u64 = 0, // [V, d] bf16
     norm: u64 = 0,
     head: Linear = undefined, // this rank's vocabulary columns
-    vocab_lo: usize = 0,
-    vocab_hi: usize = 0,
     layers: []Layer = &.{},
     dspark: ?DSpark = null,
     buffers: std.ArrayList(gpu.DeviceBuffer) = .empty,
@@ -204,6 +201,38 @@ const Loader = struct {
         return b.ptr;
     }
 
+    fn applySparsePatch(L: *Loader, ov: OverrideCache, key: []const u8, total_bytes: u64, dst_host: ?[]u8, dst_dev: ?*gpu.DeviceBuffer) !void {
+        var ikb: [320]u8 = undefined;
+        var dkb: [320]u8 = undefined;
+        const ik = std.fmt.bufPrint(&ikb, "{s}|patch_ids", .{key}) catch return error.NameTooLong;
+        const dk = std.fmt.bufPrint(&dkb, "{s}|patch_data", .{key}) catch return error.NameTooLong;
+        const ie = ov.index.get(ik) orelse return;
+        const de = ov.index.get(dk) orelse return error.BadRankCache;
+        if (ie.dtype != .i32 or de.dtype != .u8 or de.rank != 2) return error.UnexpectedTensor;
+        const count = ie.numel();
+        if (de.shape[0] != count) return error.BadSize;
+        const stride: u64 = de.shape[1];
+        try L.aux.resize(L.gpa, @intCast(ie.bytes));
+        if (try ov.file.readPositionalAll(ov.io, L.aux.items, ie.offset) != ie.bytes) return error.ShortRead;
+        if (dst_dev != null) try L.host.resize(L.gpa, @intCast(stride));
+        for (0..count) |m| {
+            const id_i32 = std.mem.readInt(i32, L.aux.items[4 * m ..][0..4], .little);
+            if (id_i32 < 0) return error.BadRankCache;
+            const dst_off: u64 = @as(u64, @intCast(id_i32)) * stride;
+            if (dst_off + stride > total_bytes) return error.BadSize;
+            const src_off = de.offset + @as(u64, m) * stride;
+            if (dst_host) |out| {
+                if (try ov.file.readPositionalAll(ov.io, out[@intCast(dst_off)..][0..@intCast(stride)], src_off) != stride) return error.ShortRead;
+            } else if (dst_dev) |b| {
+                if (try ov.file.readPositionalAll(ov.io, L.host.items, src_off) != stride) return error.ShortRead;
+                try b.upload(@intCast(dst_off), L.host.items);
+            }
+        }
+        L.override_patches += count;
+        L.override_keys_used += 2;
+        L.override_bytes += de.bytes;
+    }
+
     /// The entry's bytes, valid until the next entry().
     /// When a sidecar override holds `key` (whole tensor) or `<key>|patch_ids` + `<key>|patch_data` (sparse slices),
     /// its bytes replace/patch the base cache entry transparently.
@@ -223,31 +252,7 @@ const Loader = struct {
         try L.host.resize(L.gpa, try L.src.size(key));
         try L.src.read(key, L.host.items);
         const out = L.host.items;
-        if (L.overrideCache()) |ov| {
-            var ikb: [320]u8 = undefined;
-            var dkb: [320]u8 = undefined;
-            const ik = std.fmt.bufPrint(&ikb, "{s}|patch_ids", .{key}) catch return error.NameTooLong;
-            const dk = std.fmt.bufPrint(&dkb, "{s}|patch_data", .{key}) catch return error.NameTooLong;
-            if (ov.index.get(ik)) |ie| {
-                const de = ov.index.get(dk) orelse return error.BadRankCache;
-                if (ie.dtype != .i32 or de.dtype != .u8 or de.rank != 2) return error.UnexpectedTensor;
-                const count = ie.numel();
-                if (de.shape[0] != count) return error.BadSize;
-                const stride: u64 = de.shape[1];
-                try L.aux.resize(L.gpa, @intCast(ie.bytes));
-                if (try ov.file.readPositionalAll(ov.io, L.aux.items, ie.offset) != ie.bytes) return error.ShortRead;
-                for (0..count) |m| {
-                    const id_i32 = std.mem.readInt(i32, L.aux.items[4 * m ..][0..4], .little);
-                    if (id_i32 < 0) return error.BadRankCache;
-                    const dst_off: u64 = @as(u64, @intCast(id_i32)) * stride;
-                    if (dst_off + stride > out.len) return error.BadSize;
-                    if (try ov.file.readPositionalAll(ov.io, out[@intCast(dst_off)..][0..@intCast(stride)], de.offset + @as(u64, m) * stride) != stride) return error.ShortRead;
-                }
-                L.override_patches += count;
-                L.override_keys_used += 2;
-                L.override_bytes += de.bytes;
-            }
-        }
+        if (L.overrideCache()) |ov| try L.applySparsePatch(ov, key, out.len, out, null);
         return out;
     }
 
@@ -323,33 +328,7 @@ const Loader = struct {
             L.span_bytes += e.bytes;
 
             // Optional sparse slice patch: `<key>|patch_ids` (i32 [M]) + `<key>|patch_data` (u8 [M, stride])
-            if (c.override) |ov| {
-                var ikb: [320]u8 = undefined;
-                var dkb: [320]u8 = undefined;
-                const ik = std.fmt.bufPrint(&ikb, "{s}|patch_ids", .{key}) catch return error.NameTooLong;
-                const dk = std.fmt.bufPrint(&dkb, "{s}|patch_data", .{key}) catch return error.NameTooLong;
-                if (ov.index.get(ik)) |ie| {
-                    const de = ov.index.get(dk) orelse return error.BadRankCache;
-                    if (ie.dtype != .i32 or de.dtype != .u8 or de.rank != 2) return error.UnexpectedTensor;
-                    const count = ie.numel();
-                    if (de.shape[0] != count) return error.BadSize;
-                    const stride: u64 = de.shape[1];
-                    try L.aux.resize(L.gpa, @intCast(ie.bytes));
-                    if (try ov.file.readPositionalAll(ov.io, L.aux.items, ie.offset) != ie.bytes) return error.ShortRead;
-                    try L.host.resize(L.gpa, @intCast(stride));
-                    for (0..count) |m| {
-                        const id_i32 = std.mem.readInt(i32, L.aux.items[4 * m ..][0..4], .little);
-                        if (id_i32 < 0) return error.BadRankCache;
-                        const dst_off: u64 = @as(u64, @intCast(id_i32)) * stride;
-                        if (dst_off + stride > e.bytes) return error.BadSize;
-                        if (try ov.file.readPositionalAll(ov.io, L.host.items, de.offset + @as(u64, m) * stride) != stride) return error.ShortRead;
-                        try b.upload(@intCast(dst_off), L.host.items);
-                    }
-                    L.override_patches += count;
-                    L.override_keys_used += 2;
-                    L.override_bytes += de.bytes;
-                }
-            }
+            if (c.override) |ov| try L.applySparsePatch(ov, key, e.bytes, null, &b);
         }
         try L.w.buffers.append(L.gpa, b);
         try L.w.named.append(L.gpa, .{ .name = try L.gpa.dupe(u8, name), .ptr = b.ptr, .len = @intCast(e.bytes) });
@@ -399,20 +378,20 @@ const Loader = struct {
         };
     }
 
-    /// Loads a layer's TP=2 native FP8 E4M3fn + UE8M0 or block-32 INT4 (Q4_0) routed experts from the rank cache.
-    fn fp8Experts(L: *Loader, p: []const u8, comptime tag: []const u8, is_q4: bool) !Fp8Experts {
+    /// Loads a layer's TP=2 block-32 INT4 (Q4_0) routed experts from the rank cache.
+    fn q4Experts(L: *Loader, p: []const u8) !Q4Experts {
         var kb: [256]u8 = undefined;
         var nb: [256]u8 = undefined;
-        const mi_bytes = try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.{s}.meta_i32|None", .{ p, tag }));
+        const mi_bytes = try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.q4.meta_i32|None", .{p}));
         if (mi_bytes.len != 16) return error.UnexpectedTensor;
         const expert_lo: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[0..4], .little));
         const e_local: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[4..8], .little));
         const d: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[8..12], .little));
         const inter: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[12..16], .little));
-        const gu_data = try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.ffn.{s}.gu_data", .{ p, tag }), try std.fmt.bufPrint(&kb, "{s}.ffn.{s}.gu_data|None", .{ p, tag }));
-        const gu_scales = try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.ffn.{s}.gu_scales", .{ p, tag }), try std.fmt.bufPrint(&kb, "{s}.ffn.{s}.gu_scales|None", .{ p, tag }));
-        const down_data = try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.ffn.{s}.down_data", .{ p, tag }), try std.fmt.bufPrint(&kb, "{s}.ffn.{s}.down_data|None", .{ p, tag }));
-        const down_scales = try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.ffn.{s}.down_scales", .{ p, tag }), try std.fmt.bufPrint(&kb, "{s}.ffn.{s}.down_scales|None", .{ p, tag }));
+        const gu_data = try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.ffn.q4.gu_data", .{p}), try std.fmt.bufPrint(&kb, "{s}.ffn.q4.gu_data|None", .{p}));
+        const gu_scales = try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.ffn.q4.gu_scales", .{p}), try std.fmt.bufPrint(&kb, "{s}.ffn.q4.gu_scales|None", .{p}));
+        const down_data = try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.ffn.q4.down_data", .{p}), try std.fmt.bufPrint(&kb, "{s}.ffn.q4.down_data|None", .{p}));
+        const down_scales = try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.ffn.q4.down_scales", .{p}), try std.fmt.bufPrint(&kb, "{s}.ffn.q4.down_scales|None", .{p}));
         return .{
             .gu_data = gu_data,
             .gu_scales = gu_scales,
@@ -422,7 +401,6 @@ const Loader = struct {
             .e_local = e_local,
             .d = d,
             .inter = inter,
-            .is_q4 = is_q4,
         };
     }
 
@@ -574,14 +552,7 @@ const Loader = struct {
         const ga = s.woAGroups(c);
         for (0..ga[1]) |g| lay.wo_a[g] = try L.linear(try std.fmt.bufPrint(&nb, "{s}.attn.wo_a.slice.{d}", .{ p, ga[0] + g }), null, null);
         lay.groups = @intCast(ga[1]);
-        {
-            const wp = try std.fmt.bufPrint(&nb, "{s}.attn.wo_b", .{p});
-            var kb: [256]u8 = undefined;
-            lay.wo_b = if (L.has(try plan.partKey(&kb, wp, s.woBCols(c), s.range(gl * c.o_lora), "dense")))
-                try L.dense(wp, s.woBCols(c), s.range(gl * c.o_lora))
-            else
-                try L.linear(wp, s.woBCols(c), s.range(gl * c.o_lora));
-        }
+        lay.wo_b = try L.linear(try std.fmt.bufPrint(&nb, "{s}.attn.wo_b", .{p}), s.woBCols(c), s.range(gl * c.o_lora));
         if (c.kv_sources.has(i)) {
             lay.comp_wkv = try L.linear(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.wkv", .{p}), null, null);
             lay.comp_norm = try L.plain(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.norm.weight", .{p}), null);
@@ -609,15 +580,13 @@ const Loader = struct {
         lay.gate_b = try L.plain(try std.fmt.bufPrint(&nb, "{s}.ffn.gate.bias", .{p}), .f32);
         const xp = s.expertParts(c);
         var kb2: [256]u8 = undefined;
-        var sb: [256]u8 = undefined;
-        const dense_w2 = L.has(try plan.partKey(&kb2, try std.fmt.bufPrint(&sb, "{s}.ffn.shared_experts.w2", .{p}), xp.dcols, xp.half, "dense"));
         const has_fitq = L.has(try std.fmt.bufPrint(&kb2, "{s}.ffn.fitq.meta_i32|None", .{p}));
         const has_q4_exp = L.has(try std.fmt.bufPrint(&kb2, "{s}.ffn.q4.meta_i32|None", .{p}));
         lay.n_experts = @intCast(n_experts);
         if (has_fitq) {
             lay.fitq_experts = try L.fitqExperts(p);
         } else if (has_q4_exp) {
-            lay.fp8_experts = try L.fp8Experts(p, "q4", true);
+            lay.q4_experts = try L.q4Experts(p);
         } else {
             return error.MissingEntry;
         }
@@ -626,10 +595,7 @@ const Loader = struct {
             lay.shared = .{
                 .w1 = try L.linear(try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w1", .{p}), xp.gu, null),
                 .w3 = try L.linear(try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w3", .{p}), xp.gu, null),
-                .w2 = if (dense_w2)
-                    try L.dense(try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w2", .{p}), xp.dcols, xp.half)
-                else
-                    try L.linear(try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w2", .{p}), xp.dcols, xp.half),
+                .w2 = try L.linear(try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w2", .{p}), xp.dcols, xp.half),
             };
         }
         if (c.engram_layers.has(i)) {
@@ -661,8 +627,6 @@ pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config
     w.norm = try L.plain("norm.weight", null);
     const vr = s.headCols(c);
     w.head = try L.linear("head", vr, null);
-    w.vocab_lo = vr[0];
-    w.vocab_hi = vr[1];
     w.layers = try gpa.alloc(Layer, c.layers);
     var nb: [64]u8 = undefined;
     for (0..c.layers) |i| w.layers[i] = try L.block(c, s, try std.fmt.bufPrint(&nb, "layers.{d}", .{i}), i, c.experts);

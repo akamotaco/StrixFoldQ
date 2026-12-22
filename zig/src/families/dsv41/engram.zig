@@ -193,9 +193,19 @@ pub const Hasher = struct {
         return out[0..n_out];
     }
 
-    /// `ids`: the whole sequence so far (negative at image positions, which no n-gram reaches across); `out`:
-    /// [n][layers][cols_map.len] row ids in `cols_map` slot order, skipping modulo for other ranks' columns.
-    pub fn hashesCols(h: Hasher, ids: []const i32, start: usize, n: usize, cols_map: []const u8, out: []i64) void {
+    const HashMode = enum { packed_all, split, single };
+
+    fn hashesColsImpl(
+        h: Hasher,
+        ids: []const i32,
+        start: usize,
+        n: usize,
+        cols_map: []const u8,
+        comptime mode: HashMode,
+        layer_single: usize,
+        out: []i64,
+        layer_outs: []const []i64,
+    ) void {
         const k = cols_map.len;
         const Entry = struct { slot: u8, col: u8 };
         var by_ord: [max_ngram - 1][max_heads]Entry = undefined;
@@ -213,6 +223,11 @@ pub const Hasher = struct {
                 hist[s] = if (start >= s) comp(h, ids[start - s]) else -1;
             }
         }
+        const n_layers = switch (mode) {
+            .packed_all => h.layers,
+            .split => @min(h.layers, layer_outs.len),
+            .single => 1,
+        };
         for (0..n) |r| {
             const pos = start + r;
             hist[0] = comp(h, ids[pos]);
@@ -223,109 +238,42 @@ pub const Hasher = struct {
                 blocked = blocked or pos < shift or src < 0;
                 toks[shift] = if (blocked) h.pad else src;
             }
-            for (0..h.layers) |l| {
+            for (0..n_layers) |li| {
+                const l = if (mode == .single) layer_single else li;
                 var rolling: i64 = toks[0] *% h.mult[l][0];
-                const base = (r * h.layers + l) * k;
+                const dst = switch (mode) {
+                    .packed_all => out[(r * h.layers + l) * k ..],
+                    .split => layer_outs[l][r * k ..],
+                    .single => out[r * k ..],
+                };
                 for (1..ng) |i| {
                     rolling ^= toks[i] *% h.mult[l][i];
                     const ord = i - 1;
                     for (by_ord[ord][0..ord_len[ord]]) |ent| {
-                        out[base + ent.slot] = fastModSigned(rolling, h.primes[l][ent.col], h.prime_inv[l][ent.col], h.prime_neg_adj[l][ent.col]) + h.offsets[l][ent.col];
+                        dst[ent.slot] = fastModSigned(rolling, h.primes[l][ent.col], h.prime_inv[l][ent.col], h.prime_neg_adj[l][ent.col]) + h.offsets[l][ent.col];
                     }
                 }
             }
             var s = ng - 1;
             while (s > 0) : (s -= 1) hist[s] = hist[s - 1];
         }
+    }
+
+    /// `ids`: the whole sequence so far (negative at image positions, which no n-gram reaches across); `out`:
+    /// [n][layers][cols_map.len] row ids in `cols_map` slot order, skipping modulo for other ranks' columns.
+    pub fn hashesCols(h: Hasher, ids: []const i32, start: usize, n: usize, cols_map: []const u8, out: []i64) void {
+        h.hashesColsImpl(ids, start, n, cols_map, .packed_all, 0, out, &.{});
     }
 
     /// Directly writes per-layer flat buffers (`layer_outs[l][r * k + slot]`) for layers `0..layer_outs.len`,
     /// avoiding the intermediate `[n][layers][k]` -> `[layers][n][k]` transpose copy.
     pub fn hashesColsSplit(h: Hasher, ids: []const i32, start: usize, n: usize, cols_map: []const u8, layer_outs: []const []i64) void {
-        const k = cols_map.len;
-        const n_layers = @min(h.layers, layer_outs.len);
-        const Entry = struct { slot: u8, col: u8 };
-        var by_ord: [max_ngram - 1][max_heads]Entry = undefined;
-        var ord_len: [max_ngram - 1]usize = @splat(0);
-        for (cols_map, 0..) |c_u8, slot| {
-            const ord = c_u8 / h.heads;
-            by_ord[ord][ord_len[ord]] = .{ .slot = @intCast(slot), .col = c_u8 };
-            ord_len[ord] += 1;
-        }
-        var hist: [max_ngram]i64 = undefined;
-        const ng = h.ngram;
-        if (n > 0) {
-            for (1..ng) |s| {
-                hist[s] = if (start >= s) comp(h, ids[start - s]) else -1;
-            }
-        }
-        for (0..n) |r| {
-            const pos = start + r;
-            hist[0] = comp(h, ids[pos]);
-            var toks: [max_ngram]i64 = undefined;
-            var blocked = false;
-            for (0..ng) |shift| {
-                const src = hist[shift];
-                blocked = blocked or pos < shift or src < 0;
-                toks[shift] = if (blocked) h.pad else src;
-            }
-            const base = r * k;
-            for (0..n_layers) |l| {
-                var rolling: i64 = toks[0] *% h.mult[l][0];
-                const dst = layer_outs[l];
-                for (1..ng) |i| {
-                    rolling ^= toks[i] *% h.mult[l][i];
-                    const ord = i - 1;
-                    for (by_ord[ord][0..ord_len[ord]]) |ent| {
-                        dst[base + ent.slot] = fastModSigned(rolling, h.primes[l][ent.col], h.prime_inv[l][ent.col], h.prime_neg_adj[l][ent.col]) + h.offsets[l][ent.col];
-                    }
-                }
-            }
-            var s = ng - 1;
-            while (s > 0) : (s -= 1) hist[s] = hist[s - 1];
-        }
+        h.hashesColsImpl(ids, start, n, cols_map, .split, 0, &.{}, layer_outs);
     }
 
     /// Directly computes row ids for a single Engram layer `l` into flat `out[r * k + slot]`.
     pub fn hashesColsLayer(h: Hasher, ids: []const i32, start: usize, n: usize, l: usize, cols_map: []const u8, out: []i64) void {
-        const k = cols_map.len;
-        const Entry = struct { slot: u8, col: u8 };
-        var by_ord: [max_ngram - 1][max_heads]Entry = undefined;
-        var ord_len: [max_ngram - 1]usize = @splat(0);
-        for (cols_map, 0..) |c_u8, slot| {
-            const ord = c_u8 / h.heads;
-            by_ord[ord][ord_len[ord]] = .{ .slot = @intCast(slot), .col = c_u8 };
-            ord_len[ord] += 1;
-        }
-        var hist: [max_ngram]i64 = undefined;
-        const ng = h.ngram;
-        if (n > 0) {
-            for (1..ng) |s| {
-                hist[s] = if (start >= s) comp(h, ids[start - s]) else -1;
-            }
-        }
-        for (0..n) |r| {
-            const pos = start + r;
-            hist[0] = comp(h, ids[pos]);
-            var toks: [max_ngram]i64 = undefined;
-            var blocked = false;
-            for (0..ng) |shift| {
-                const src = hist[shift];
-                blocked = blocked or pos < shift or src < 0;
-                toks[shift] = if (blocked) h.pad else src;
-            }
-            var rolling: i64 = toks[0] *% h.mult[l][0];
-            const base = r * k;
-            for (1..ng) |i| {
-                rolling ^= toks[i] *% h.mult[l][i];
-                const ord = i - 1;
-                for (by_ord[ord][0..ord_len[ord]]) |ent| {
-                    out[base + ent.slot] = fastModSigned(rolling, h.primes[l][ent.col], h.prime_inv[l][ent.col], h.prime_neg_adj[l][ent.col]) + h.offsets[l][ent.col];
-                }
-            }
-            var s = ng - 1;
-            while (s > 0) : (s -= 1) hist[s] = hist[s - 1];
-        }
+        h.hashesColsImpl(ids, start, n, cols_map, .single, l, out, &.{});
     }
 
     /// `ids`: the whole sequence so far (negative at image positions, which no n-gram reaches across); `out`:

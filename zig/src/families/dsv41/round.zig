@@ -30,6 +30,7 @@ const ops_mod = @import("ops.zig");
 const Engine = prompt.Engine;
 const Chunk = prompt.Chunk;
 const Caches = prompt.Caches;
+const notPorted = prompt.notPorted;
 
 /// kernels.ROUND_ROWS (TF_DS_ROUND_ROWS unset: TF_DS_DECODE_ROWS, 16): a round's rows at most.
 pub const max_rows = 48; // the most rows any round-row setting (Engine.round_rows) gives a round
@@ -418,6 +419,12 @@ pub const Round = struct {
         rd.pf_fork = null;
         rd.pf_join = null;
         rd.pf = null;
+    }
+
+    pub fn deinit(rd: *Round, e: *const Engine) void {
+        rd.dropSide(e);
+        rd.dropPrefetch();
+        rd.sink.fork.deinit();
     }
 
     /// These ranges touched into L2 behind the work queued so far, on the prefetch stream.
@@ -857,7 +864,7 @@ fn hcFnBytes(c: anytype) u64 {
 /// A round's GPU time by phase (tf-dsv41-lanes --profile 2): a timing event on the main stream at each phase's end,
 /// the elapsed times read after the round. Eager rounds only (in a graph the events would be captured).
 pub const PhaseTimer = struct {
-    pub const Phase = enum(u8) { start, embed, engram, mix_attn, attn, gather_a, mix_ffn, moe, gather_m, post, head, a_in, a_q, a_idx, a_core, a_woa, a_x, m_rt, m_gu, m_x };
+    pub const Phase = enum(u8) { start, embed, engram, mix_attn, attn, gather_a, mix_ffn, moe, gather_m, post, head, a_in, a_q, a_idx, a_core, a_woa, a_x, m_rt };
     pub const phases = @typeInfo(Phase).@"enum".field_names;
     const max_marks = 1024;
     events: []gpu.Event,
@@ -1313,12 +1320,6 @@ test "context buckets as graph.py makes them" {
     try std.testing.expectEqual(@as(usize, 4096), bucketFor(4096, 1 << 20));
     try std.testing.expectEqual(@as(usize, 8192), bucketFor(4097, 1 << 20));
     try std.testing.expectEqual(@as(usize, 4096), bucketFor(5000, 4096));
-}
-
-/// error.NotPortedYet with its site on stderr (a request that reaches a path the port lacks names it in the log).
-fn notPorted(src: std.builtin.SourceLocation) error{NotPortedYet} {
-    std.debug.print("{{\"not_ported\": \"{s}:{d}\"}}\n", .{ src.file, src.line });
-    return error.NotPortedYet;
 }
 
 test "TF_DS_HC_INLINE: a round's mixes hand hcPre2 no sink, and the side stream is refused" {

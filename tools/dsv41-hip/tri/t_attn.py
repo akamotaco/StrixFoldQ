@@ -193,59 +193,6 @@ def t_attention():
                  nl2=m2["nl2"], max_err_over_allowed=m2.get("max_err_over_allowed"))
 
 
-def t_merge_rot2():
-    """_sparse_attn_merge_rot2 at every window size R = 1 .. 16 with POS 16-byte aligned (round inputs since 05832c5),
-    and at 1 row with POS unaligned (the recorded launch), each on its own kit variant (exact selection, as the
-    engine's strict mode; derived variants: variants.py): the split partials of a verify round's _sparse_attn_part case
-    (packed FP4 picks) merged, inverse RoPE on the last 64 dims, wo_a's rotation."""
-    base = LAUNCHES["_sparse_attn_part"][4]
-    mk = consts_of(LAUNCHES["_sparse_attn_merge"][0])
-    rk = {k: v for k, v in consts_of(LAUNCHES["_sparse_attn_merge_rot2"][0]).items() if k != "rows"}
-    for rows, aligned in [(1, False)] + [(r, True) for r in range(1, 17)]:
-        tag = f"rows={rows} POS aligned={aligned}"
-        d = build(base, rows)
-        Hh, sp = d["Hh"], d["k"]["SPLITS"]
-        parts = (Buf(rows * Hh * sp * 4), Buf(rows * Hh * sp * 4), Buf(rows * Hh * sp * HD * 4))
-        out = run_part(d, base, parts)
-        C.KIT.run("_sparse_attn_merge", (rows, Hh // HB, 1), dict(PM=P(parts[0], "*fp32"), PL=P(parts[1], "*fp32"),
-                  PO=P(parts[2], "*fp32"), SINK=P(Buf.of(d["sink"]), "*fp32"), OUT=P(out, "*bf16")), mk)
-        got = C.from_bf16_bits(out.download((rows, Hh, HD), np.uint16))
-        GH = rk["GH"]
-        suh = np.sign(rng.standard_normal(Hh * HD)).astype(np.float16)
-        pos_b = Buf((rows + 2) * 8)
-        pos_b.upload(d["pos"], 0 if aligned else 8)
-        out2, xh = Buf(rows * Hh * HD * 2), Buf((Hh // GH) * rows * GH * HD * 2)
-        args = dict(PM=P(parts[0], "*fp32"), PL=P(parts[1], "*fp32"), PO=P(parts[2], "*fp32"),
-                    SINK=P(Buf.of(d["sink"]), "*fp32"), OUT=P(out2, "*bf16"), COS=P(COS_B, "*fp32"),
-                    SIN=P(SIN_B, "*fp32"), POS=P(pos_b, "*i64", 0 if aligned else 8), SUH=P(Buf.of(suh), "*fp16"),
-                    XH=P(xh, "*fp16"), rows=rows)
-        consts = rk
-        try:
-            var = C.KIT.find("_sparse_attn_merge_rot2", args, consts, exact_only=True)
-        except KeyError as e:
-            C.record(kernel="_sparse_attn_merge_rot2", case=tag + " exact variant in the kit", ok=False, error=str(e))
-            continue
-        C.KIT.run("_sparse_attn_merge_rot2", (rows, Hh, 1), args, consts, variant=var)
-        g2 = C.from_bf16_bits(out2.download((rows, Hh, HD), np.uint16))
-        # the merged bf16 row is _sparse_attn_merge's (graded in t_attention); the kernel ropes that row: exact
-        # reference of that step
-        ex = got.copy()
-        ex[..., -64:] = R.rope_pairs(got[..., -64:], COS[d["pos"]][:, None, :].astype(np.float64),
-                                     SIN[d["pos"]][:, None, :].astype(np.float64), inverse=True)
-        m = C.cmp_rounded(g2, ex, R.bf16(ex), C.ulp_bf16)
-        m["nope_dims_equal_merge"] = bool(np.array_equal(g2[..., :-64], got[..., :-64]))
-        m["ok"] = m["ok"] and m["nope_dims_equal_merge"]
-        C.record(kernel="_sparse_attn_merge_rot2", case=f"{tag} merge + inverse rope", **m)
-        gx = xh.download((Hh // GH, rows, GH * HD), np.float16).astype(np.float64)
-        want = np.zeros_like(gx)
-        for h in range(Hh):
-            v = g2[:, h, :] * suh[h * HD:(h + 1) * HD].astype(np.float64)
-            want[h // GH, :, (h % GH) * HD:(h % GH + 1) * HD] = (v.reshape(rows, HD // 128, 128) @ R.H128.T
-                                                               / np.sqrt(128)).reshape(rows, HD)
-        m = C.cmp_rounded(gx, want, R.f16(want), C.ulp_f16)
-        C.record(kernel="_sparse_attn_merge_rot2", case=f"{tag} wo_a rotation", **m)
-
-
 def t_fp4_store():
     for ci, c in enumerate(LAUNCHES["_fp4_store"]):
         k = consts_of(c)
@@ -275,7 +222,7 @@ def t_fp4_store():
 
 if __name__ == "__main__":
     only = sys.argv[1:] or None
-    for t in (t_attention, t_merge_rot2, t_fp4_store):
+    for t in (t_attention, t_fp4_store):
         if only and t.__name__ not in only:
             continue
         t()

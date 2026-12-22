@@ -153,9 +153,16 @@ pub fn main(init: std.process.Init) !u8 {
     var rank1_leaving = false; // only its two normal ways out; an error exit is unchanged
     defer if (o.rank != 0 and rank1_leaving) rank1Exit(rank1_code);
 
+    const dev_ord: c_int = blk: {
+        const key: [:0]const u8 = if (gpu.backend == .hip) "TF_HIP_DEVICE" else "TF_CUDA_DEVICE";
+        const raw = std.c.getenv(key) orelse break :blk 0;
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t");
+        if (s.len == 0) break :blk 0;
+        break :blk std.fmt.parseInt(c_int, s, 10) catch return error.BadArgument;
+    };
     var driver = try gpu.Driver.open();
     defer driver.close();
-    var ctx = try gpu.Context.init(&driver, 0);
+    var ctx = try gpu.Context.init(&driver, dev_ord);
     defer ctx.deinit();
     const t0 = std.Io.Timestamp.now(io, .awake);
     const m = try dsv41.model.Model.open(gpa, io, &ctx, o);

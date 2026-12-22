@@ -21,7 +21,7 @@ pub const Flag = struct {
     native_values: ?[]const []const u8 = null,
 };
 
-const backend_values: []const []const u8 = if (builtin.os.tag == .macos) &.{ "auto", "mlx" } else &.{ "auto", "cuda" };
+const backend_values: []const []const u8 = if (builtin.os.tag == .macos) &.{ "auto", "mlx" } else &.{ "auto", "cuda", "hip" };
 
 /// The CUDA build's own flags and variables (the Metal build refuses them).
 const cuda_build = builtin.os.tag == .linux;
@@ -81,7 +81,7 @@ pub const flags = [_]Flag{
     .{ .name = "--ssd-experts" },
     .{ .name = "--ple-on-ssd", .kind = .store_true },
     .{ .name = "--no-update-check", .kind = .store_true, .native = true },
-    .{ .name = "--backend", .choices = &.{ "auto", "mlx", "cuda" }, .native = true, .native_values = backend_values },
+    .{ .name = "--backend", .choices = &.{ "auto", "mlx", "cuda", "hip" }, .native = true, .native_values = backend_values },
     .{ .name = "--tp", .choices = &.{ "1", "2" } },
     .{ .name = "--rank", .choices = &.{ "0", "1" } },
     .{ .name = "--master" },
@@ -101,9 +101,12 @@ pub const flags = [_]Flag{
     .{ .name = "--vision-image-memo", .native = true },
 };
 
-/// The variables this binary honours as the Python engine does, then the CUDA build's.
-pub const env = [_][]const u8{ "TENSORFOLD_API_KEY", "TENSORFOLD_NO_LIVE", "TENSORFOLD_SEED_SALT", "TENSORFOLD_REQUEST_LOG", "TENSORFOLD_NO_UPDATE_CHECK", "HF_HOME", "HF_HUB_CACHE", "HF_HUB_OFFLINE" } ++
-    (if (cuda_build) [_][]const u8{ "TF_CUDA_DEVICE", "TF_CUDA_SEGMENTS", "TENSORFOLD_CUDA_KERNELS", "TENSORFOLD_MEMORY_RESERVE_GIB", "TENSORFOLD_CUDA_MEMORY_LIMIT_GB" } else [_][]const u8{});
+const common_env = [_][]const u8{ "TENSORFOLD_API_KEY", "TENSORFOLD_NO_LIVE", "TENSORFOLD_SEED_SALT", "TENSORFOLD_REQUEST_LOG", "TENSORFOLD_NO_UPDATE_CHECK", "HF_HOME", "HF_HUB_CACHE", "HF_HUB_OFFLINE" };
+const cuda_env = [_][]const u8{ "TF_CUDA_DEVICE", "TF_CUDA_SEGMENTS", "TENSORFOLD_CUDA_KERNELS", "TENSORFOLD_MEMORY_RESERVE_GIB", "TENSORFOLD_CUDA_MEMORY_LIMIT_GB" };
+const hip_env = [_][]const u8{ "TF_HIP_DEVICE", "TENSORFOLD_HIP_KERNELS", "TENSORFOLD_MEMORY_RESERVE_GIB", "TENSORFOLD_HIP_MEMORY_LIMIT_GB" };
+
+/// The variables this binary honours as the Python engine does, then the Linux GPU build's.
+pub const env = common_env ++ (if (cuda_build) cuda_env else [_][]const u8{});
 
 pub const Args = struct {
     model: []const u8 = "",
@@ -307,13 +310,22 @@ pub fn capabilities(w: *std.Io.Writer, e: Engines) !void {
         for (f.formats, 0..) |fmt, j| try w.print("{s}\"{s}\"", .{ if (j > 0) ", " else "", fmt });
         try w.writeAll("]");
     }
+    var is_hip = false;
+    for (e.backends) |b| if (std.mem.eql(u8, b, "hip")) {
+        is_hip = true;
+        break;
+    };
+    const hip_backend_values: []const []const u8 = &.{ "auto", "hip" };
     try w.writeAll("}, \"serve\": {\"flags\": {");
     var first = true;
     for (flags) |f| {
         if (!f.native) continue;
         try w.print("{s}\"{s}\": {{", .{ if (first) "" else ", ", f.name });
         first = false;
-        const values = f.native_values orelse f.choices;
+        const values = if (is_hip and std.mem.eql(u8, f.name, "--backend"))
+            hip_backend_values
+        else
+            f.native_values orelse f.choices;
         if (values.len > 0) {
             try w.writeAll("\"values\": [");
             for (values, 0..) |v, j| try w.print("{s}\"{s}\"", .{ if (j > 0) ", " else "", v });
@@ -322,7 +334,8 @@ pub fn capabilities(w: *std.Io.Writer, e: Engines) !void {
         try w.writeAll("}");
     }
     try w.writeAll("}}, \"env\": [");
-    for (env, 0..) |name, i| try w.print("{s}\"{s}\"", .{ if (i > 0) ", " else "", name });
+    const env_list: []const []const u8 = if (is_hip) &(common_env ++ hip_env) else &env;
+    for (env_list, 0..) |name, i| try w.print("{s}\"{s}\"", .{ if (i > 0) ", " else "", name });
     try w.writeAll("]}\n");
 }
 

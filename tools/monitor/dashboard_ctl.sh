@@ -10,7 +10,7 @@ UNIT_DIR="${HOME}/.config/systemd/user"
 UNIT_FILE="${UNIT_DIR}/${UNIT_NAME}"
 PORT="${STRIXFOLD_DASH_PORT:-8899}"
 HOST="${STRIXFOLD_DASH_HOST:-0.0.0.0}"
-RELAY_URL="${STRIXFOLD_RELAY_URL:-https://ai.tuever.net:8443/health}"
+RELAY_URL="${STRIXFOLD_RELAY_URL:-}"
 
 detect_lan_ip() {
   ip -4 -o addr show | awk '$2 != "lo" && $4 !~ /^10\.42\./ && $4 !~ /^10\.40\./ && $4 !~ /^192\.168\.240\./ {sub(/\/.*/, "", $4); print $4; exit}'
@@ -18,6 +18,8 @@ detect_lan_ip() {
 
 write_unit() {
   mkdir -p "$UNIT_DIR"
+  local relay_arg=""
+  [ -n "$RELAY_URL" ] && relay_arg=" --relay-url ${RELAY_URL}"
   cat > "$UNIT_FILE" <<EOF
 [Unit]
 Description=StrixFold 2-Node Real-Time Monitoring Dashboard
@@ -25,7 +27,7 @@ After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 ${SERVER_PY} --host ${HOST} --port ${PORT} --relay-url ${RELAY_URL}
+ExecStart=/usr/bin/python3 ${SERVER_PY} --host ${HOST} --port ${PORT}${relay_arg}
 Restart=always
 RestartSec=3
 

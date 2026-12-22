@@ -23,7 +23,7 @@ G = 1000 ** 3
 PINS = {"checkpoint_files.json": [{"path": ".gitattributes", "bytes": 9}, {"path": "model-1.safetensors", "bytes": 200 * G}, {"path": "config.json", "bytes": 10}],
         "original_files.json": [{"path": "model-00001-of-00048.safetensors", "bytes": 5}, {"path": "model-00047-of-00048.safetensors", "bytes": 100 * G},
                                 {"path": "model-00048-of-00048.safetensors", "bytes": 100 * G}]}
-MODEL, ENGRAM, BUNDLE = f"{HOME}/models/tf-port/fitq-1214", f"{HOME}/models/tf-port/ds1017-1bae0e10", f"{HOME}/models/tf-port/fitq-1214"
+MODEL, ENGRAM, BUNDLE = f"{HOME}/models/tf-port/fitq-1214", f"{HOME}/models/tf-port/fitq-1214/engram", f"{HOME}/models/tf-port/fitq-1214"
 DEP, CONF = f"{HOME}/tfp/deploy/current", f"{HOME}/tfp/run/conf/my.conf"
 SITE = f"{HOME}/venvs/tfp-inputs/lib/python3.13/site-packages"
 TSITE = f"{HOME}/venvs/triton/lib/python3.13/site-packages"
@@ -32,7 +32,7 @@ SHARDS = {f"{ENGRAM}/model-00047-of-00048.safetensors": 100 * G, f"{ENGRAM}/mode
 PACKAGES = ("/usr/bin/git", "/usr/bin/rsync", "/usr/bin/wget", "/usr/bin/curl", "/usr/lib/python3.13/ensurepip")
 INPUT_VENV = [f"{HOME}/venvs/tfp-inputs/bin/python", SITE] + [f"{SITE}/{w}.dist-info" for w in doctor.VENV]
 TRITON_VENV = [f"{HOME}/venvs/triton/bin/python", TSITE, f"{TSITE}/{doctor.TRITON}.dist-info"]
-BUILT = [f"/repo/zig-out/{x}" for x in ("bin/tf-dsv41-rank-cache", "bin/tf-dsv41-check", "native-hip/bin/tensorfold-native", "native-hip/bin/tf-dsv41-lanes")]
+BUILT = [f"/repo/zig-out/{x}" for x in ("native-hip/bin/tensorfold-native", "native-hip/bin/tf-dsv41-lanes")]
 DEPLOYED = [f"{DEP}/{x}" for x in ("native-hip/bin/tensorfold-native", "native-hip/bin/tf-dsv41-lanes", "ds-kit/engram.json")]
 HALO = 'PRETTY_NAME="AMD Ryzen AI Developer Platform 1 (rex)"\nVERSION_ID="1"\nID=debian\n'
 GLUE = json.dumps({"programs": [{"program": "tf-dsv41-hip-smoke", "exit": 0}, {"program": "tf-dsv41-hip-glue-test", "exit": 1}], "all_passed": False})
@@ -641,7 +641,7 @@ class AsTheDocsSay(unittest.TestCase):
         start, m5, lib, conf = (self.text(p) for p in ("docs/GETTING-STARTED.md", "docs/BOSGAME-M5.md", "tools/dsv41-hip/serve_lib.sh", "tools/dsv41-hip/serve.conf"))
         for word, where in ((doctor.KERNEL, m5), (doctor.KERNEL_KEY, m5), (doctor.ROCM, m5), (str(doctor.GTT), m5), (doctor.ZIG, start), (doctor.TRITON, start), (doctor.LOCK, start),
                             ("debs.ryai.dev", m5), ("MASTER_IP=10.40.0.1", conf), ("TP_STRIPE=10.40.1.1", conf), ("PEAK_GIB=101", conf), ("SERVE_PORT=18080", conf),
-                            ("fitq-1214", conf), ("ds1017-1bae0e10", conf), ("prepare_fitq_inputs.cpp", start), ("~/tfp/tri/kit/gfx1151", start)):
+                            ("fitq-1214", conf), ("ENGRAM_DIR='$BUNDLE/engram'", conf), ("prepare_fitq_inputs.cpp", start), ("~/tfp/tri/kit/gfx1151", start)):
             self.assertIn(word, where, word)
         self.assertEqual(set(re.search(r"pgrep -x -d, '([^']+)'", lib).group(1).split("|")), set(doctor.ENGINES + doctor.OTHERS))
         self.assertIn('r.get("status") != "pass"', lib)

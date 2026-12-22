@@ -38,7 +38,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("kind", choices=("a1", "a23"))
     ap.add_argument("out")
-    ap.add_argument("--model", default=os.path.expanduser("~/models/tf-port/inputs-tp2-c178a012/model"))
+    ap.add_argument("--model", default=os.path.expanduser("~/models/tf-port/fitq-1214/model"))
     ap.add_argument("--texts", default=os.path.expanduser("~/tfp/par/texts"))
     a = ap.parse_args()
     import tokenizers

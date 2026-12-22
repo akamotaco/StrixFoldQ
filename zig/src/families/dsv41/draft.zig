@@ -28,6 +28,7 @@ pub const scheduler_costs = @import("scheduler_costs.zig");
 
 const Engine = prompt.Engine;
 const Chunk = prompt.Chunk;
+const notPorted = prompt.notPorted;
 
 /// MultiDecoder's stream slots in the served lane (--parallel 4): the pool's streams.
 pub const max_streams = 16; // the most streams any stream setting (Model.streams) gives the pool
@@ -212,7 +213,7 @@ pub const Drafter = struct {
     mw: u64,
     pm: u64,
     gm: u64,
-    fp8_sc: fitq_experts.Scratch, // native FP8/Q4 grouped MoE scratch
+    q4_sc: fitq_experts.Scratch, // native Q4_0 grouped MoE scratch
     sh_g: u64 = 0, // shared expert scratch for R > 16 fallback
     sh_u: u64 = 0,
     sh_h: u64 = 0,
@@ -329,9 +330,9 @@ pub const Drafter = struct {
         dr.mw = try a.take(R * dr.slots_moe * 4);
         dr.pm = if (gpu.backend == .hip) 0 else try a.take(R * d * 4);
         dr.gm = try a.take(e.world * R * d * 4);
-        const fex = b0.fp8_experts orelse return notPorted(@src());
-        const sz = fitq_experts.Scratch.fp8Sizes(R, dr.topk, d, fex.inter, fex.e_local);
-        dr.fp8_sc = .{
+        const fex = b0.q4_experts orelse return notPorted(@src());
+        const sz = fitq_experts.Scratch.q4Sizes(R, dr.topk, d, fex.inter, fex.e_local);
+        dr.q4_sc = .{
             .cap = R,
             .top_k = dr.topk,
             .e_local = fex.e_local,
@@ -736,10 +737,10 @@ pub const Drafter = struct {
         try tri_norm.route(e.t, dr.gl, kc, lay.gate_b, dr.topk, c.routed_scaling, shared_id, dr.pick, dr.mw, R, ne, dr.slots_moe);
         // (on HIP the MoE gather's own block: an in-place gather, Engine.sendOf)
         const pm = e.sendOf(dr.pm, dr.gm, R * c.hidden * 4);
-        const fex = lay.fp8_experts orelse return notPorted(@src());
+        const fex = lay.q4_experts orelse return notPorted(@src());
         const dk = e.dk orelse return error.NoDenseKernels;
         const fk = e.fk orelse return error.NoFitqKernels;
-        try fitq_experts.decodeFp8(dk, fk, e.s, fex, dr.fp8_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm, c.hidden, R, dr.topk, c.swiglu_limit);
+        try fitq_experts.decodeQ4(dk, fk, e.s, fex, dr.q4_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm, c.hidden, R, dr.topk, c.swiglu_limit);
         if (lay.shared) |sh| try prompt.sharedExpert(e, ch, sh, dr.x, R, .{ .g = dr.sh_g, .u = dr.sh_u, .h = dr.sh_h }, pm, R <= 20);
     }
 };
@@ -838,10 +839,4 @@ test "Drafter.rowCapacity returns usize without integer narrowing" {
     try std.testing.expectEqual(@as(usize, 102400), R * tri_basic.hc_blocks * 32 * 4);
     try std.testing.expectEqual(@as(usize, 80), Drafter.rowCapacity(16, 5));
     try std.testing.expectEqual(@as(usize, 5), Drafter.rowCapacity(0, 5));
-}
-
-/// error.NotPortedYet with its site on stderr (a request that reaches a path the port lacks names it in the log).
-fn notPorted(src: std.builtin.SourceLocation) error{NotPortedYet} {
-    std.debug.print("{{\"not_ported\": \"{s}:{d}\"}}\n", .{ src.file, src.line });
-    return error.NotPortedYet;
 }

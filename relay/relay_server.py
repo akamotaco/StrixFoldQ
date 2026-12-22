@@ -5,7 +5,7 @@ Zero external dependencies (Python 3.10+ standard library only).
 Runs cleanly on Windows (alongside IIS or behind IIS ARR) and Linux.
 
 Two upstream modes (selected by UPSTREAM_URL in .env / environment):
-  1) Direct intranet mode (e.g. UPSTREAM_URL=http://192.168.1.157:8080):
+  1) Direct intranet mode (e.g. UPSTREAM_URL=http://192.168.1.100:8080):
      Connects straight to StrixFold over your local LAN. Zero daemon needed on node0.
   2) Outbound reverse-tunnel mode (UPSTREAM_URL=tunnel):
      Accepts an outbound WSS/WS connection from tunnel_client.py on /_tunnel.
@@ -56,12 +56,13 @@ from protocol import (
     ProtocolError,
     encode_http_chunk,
     graceful_early_close as _graceful_early_close,
+    is_truthy,
     iter_http_body,
     load_dotenv,
     open_upstream_connection as _open_upstream_connection,
     pack_tunnel_msg,
+    race_body_and_response_head,
     read_http_head,
-    read_http_response_head,
     strip_hop_headers,
     unpack_tunnel_msg,
     ws_accept_key,
@@ -140,7 +141,7 @@ class RelayConfig:
             listen_port=int(os.environ.get("LISTEN_PORT", "8443")),
             upstream_url=os.environ.get("UPSTREAM_URL", "http://127.0.0.1:8080").strip(),
             upstream_api_key=os.environ.get("UPSTREAM_API_KEY", "").strip(),
-            upstream_insecure_tls=os.environ.get("UPSTREAM_INSECURE_TLS", "0").strip() in ("1", "true", "yes"),
+            upstream_insecure_tls=is_truthy(os.environ.get("UPSTREAM_INSECURE_TLS"), default=False),
             api_keys=api_keys,
             tunnel_secret=os.environ.get("TUNNEL_SECRET", "").strip(),
             chat_password=os.environ.get("CHAT_PASSWORD", "").strip(),
@@ -149,9 +150,9 @@ class RelayConfig:
             tls_cert=os.environ.get("TLS_CERT", "").strip(),
             tls_key=os.environ.get("TLS_KEY", "").strip(),
             tls_reload_s=max(5.0, float(os.environ.get("TLS_RELOAD_S", "60"))),
-            trust_proxy=os.environ.get("TRUST_PROXY", "0").strip() in ("1", "true", "yes"),
+            trust_proxy=is_truthy(os.environ.get("TRUST_PROXY"), default=False),
             max_body_bytes=max(1024 * 1024, int(max_body_mb * 1024 * 1024)),
-            enable_chat_ui=os.environ.get("ENABLE_CHAT_UI", "1").strip() not in ("0", "false", "no"),
+            enable_chat_ui=is_truthy(os.environ.get("ENABLE_CHAT_UI"), default=True),
         )
 
 
@@ -191,7 +192,6 @@ class TlsContextManager:
             return False
         try:
             fresh = self._build_ctx()
-            self.base_ctx.load_cert_chain(str(self.cert_path), str(self.key_path))
             self.current_ctx = fresh
             self._mtime = st
             log.info("Hot-reloaded TLS certificate from %s", self.cert_path)
@@ -618,10 +618,8 @@ class RelayServer:
                 await _graceful_early_close(reader, writer)
             return
 
-        body_complete = not (has_fixed_req or use_chunked_req)
+        has_req_body = has_fixed_req or use_chunked_req
         sent_headers = False
-        resp_head_task: asyncio.Task | None = None
-        body_task: asyncio.Task | None = None
         try:
             full_path = f"{self._up_prefix}{target_path}"
             req_lines = [f"{method} {full_path} HTTP/1.1\r\n", f"Host: {self._up_host}:{self._up_port}\r\n"]
@@ -631,13 +629,12 @@ class RelayServer:
             up_w.write("".join(req_lines).encode("iso-8859-1"))
             await up_w.drain()
 
-            if (has_fixed_req or use_chunked_req) and hdr_map.get("expect", "").lower() == "100-continue":
+            if has_req_body and hdr_map.get("expect", "").lower() == "100-continue":
                 writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
                 await writer.drain()
 
-            resp_head_task = asyncio.create_task(read_http_response_head(up_r))
-
-            if has_fixed_req or use_chunked_req:
+            body_coro = None
+            if has_req_body:
                 async def _stream_req_body() -> None:
                     async for chunk in iter_http_body(reader, hdr_map, max_bytes=self.cfg.max_body_bytes):
                         if up_w.is_closing():
@@ -653,34 +650,11 @@ class RelayServer:
                         up_w.write(b"0\r\n\r\n")
                         await up_w.drain()
 
-                body_task = asyncio.create_task(_stream_req_body())
-                done, _ = await asyncio.wait({body_task, resp_head_task}, return_when=asyncio.FIRST_COMPLETED)
-                if resp_head_task in done:
-                    if not body_task.done():
-                        body_task.cancel()
-                        try:
-                            await body_task
-                        except (asyncio.CancelledError, ConnectionResetError, BrokenPipeError, EOFError):
-                            pass
-                    elif not body_task.cancelled() and body_task.exception() is None:
-                        body_complete = True
-                    head = resp_head_task.result()
-                else:
-                    b_exc = body_task.exception()
-                    if b_exc is None:
-                        body_complete = True
-                        head = await asyncio.wait_for(resp_head_task, timeout=UPSTREAM_TIMEOUT_S)
-                    elif isinstance(b_exc, (ConnectionResetError, BrokenPipeError)):
-                        head = await asyncio.wait_for(resp_head_task, timeout=10.0)
-                    else:
-                        resp_head_task.cancel()
-                        try:
-                            await resp_head_task
-                        except BaseException:
-                            pass
-                        raise b_exc
-            else:
-                head = await asyncio.wait_for(resp_head_task, timeout=UPSTREAM_TIMEOUT_S)
+                body_coro = _stream_req_body()
+
+            head, body_complete = await race_body_and_response_head(
+                up_r, up_w, body_coro, timeout_s=UPSTREAM_TIMEOUT_S
+            )
 
             if head is None:
                 await self._send_json(writer, 502, {"error": {"message": "Empty upstream response"}}, cors=cors)
@@ -702,10 +676,6 @@ class RelayServer:
             out_headers.append(("Transfer-Encoding", "chunked"))
             out_headers.append(("Connection", "close"))
 
-            if body_complete and hasattr(up_w.transport, "get_protocol"):
-                proto = up_w.transport.get_protocol()
-                if hasattr(proto, "allow_reset"):
-                    proto.allow_reset = False
             head_bytes = (
                 f"HTTP/1.1 {status_code} {reason}\r\n"
                 + "".join(f"{k}: {v}\r\n" for k, v in out_headers)
@@ -743,13 +713,6 @@ class RelayServer:
         except Exception as exc:
             log.warning("Direct forward error (%s %s): %s", method, target_path, exc)
         finally:
-            for t in (body_task, resp_head_task):
-                if t is not None and not t.done():
-                    t.cancel()
-                    try:
-                        await t
-                    except BaseException:
-                        pass
             try:
                 up_w.close()
                 await up_w.wait_closed()
@@ -1321,7 +1284,7 @@ def run_init_wizard(env_path: str | Path, *, force: bool = False) -> int:
 
     upstream_insecure_tls = "0"
     if mode_sel != "2":
-        upstream_url = _prompt("StrixFold node0 LAN 주소 (UPSTREAM_URL)", "http://192.168.1.157:8080")
+        upstream_url = _prompt("StrixFold node0 LAN 주소 (UPSTREAM_URL)", "http://192.168.1.100:8080")
         upstream_api_key = _prompt("node0 프록시 API Key (UPSTREAM_API_KEY, 없으면 Enter)", "")
         ok_up, msg_up = _probe_upstream_quick(upstream_url, upstream_api_key)
         print(f"  [{'OK' if ok_up else 'WARN'}] 업스트림 점검: {msg_up}")

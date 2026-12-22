@@ -167,12 +167,15 @@ __device__ __forceinline__ void AccumulateRowDirectT3(
     ABCWordsT3 c1 = LoadTileT3DirectB64(row_base + static_cast<uint64_t>(tj0 + static_cast<uint32_t>(KSplit)) * kW, r);
 #pragma clang loop unroll(disable)
     for (uint32_t s = 0; s < n_steps; s += 2u) {
+        const bool has_next = (s + 2u < n_steps);
         uint32_t si_next = si + 2u;
         if (si_next >= n_steps) si_next -= n_steps;
-        const uint32_t tn0 = (s + 2u < n_steps) ? (ks_uni + si_next * static_cast<uint32_t>(KSplit)) : tj0;
-        const ABCWordsT3 n0 = LoadTileT3DirectB64(row_base + static_cast<uint64_t>(tn0) * kW, r);
+        const uint32_t tn0 = ks_uni + si_next * static_cast<uint32_t>(KSplit);
+        ABCWordsT3 n0;
+        if (has_next) n0 = LoadTileT3DirectB64(row_base + static_cast<uint64_t>(tn0) * kW, r);
         dot_one(c0, tj0);
-        const ABCWordsT3 n1 = LoadTileT3DirectB64(row_base + static_cast<uint64_t>(tn0 + static_cast<uint32_t>(KSplit)) * kW, r);
+        ABCWordsT3 n1;
+        if (has_next) n1 = LoadTileT3DirectB64(row_base + static_cast<uint64_t>(tn0 + static_cast<uint32_t>(KSplit)) * kW, r);
         dot_one(c1, tj0 + static_cast<uint32_t>(KSplit));
         c0 = n0;
         c1 = n1;
@@ -507,13 +510,8 @@ static __device__ __forceinline__ void FitqPrefillT3Body(tf_ds_fitq_moe_args a) 
     }
 }
 
-} // namespace
-
-/* 1. Input Hadamard rot_in=1024 + dynamic A8 quantize on BF16 x [rows, 5120] (shared sign_in).
- * Grid: (rows, 1, 1), Block: 640 (20 waves = 5 groups of 128 threads, 1 group per 1024-block). */
-extern "C" __global__ void __launch_bounds__(640) tf_ds_fitq_rot_quant_in_bf16(tf_ds_fitq_moe_args a) {
-    const uint32_t row = blockIdx.x;
-    if (row >= a.rows) return;
+static __device__ __forceinline__ void FitqRotQuantInBlock(
+    tf_ds_fitq_moe_args a, uint32_t row, float s_x[5120], float s_max[20], int32_t s_sum[20]) {
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
@@ -523,10 +521,6 @@ extern "C" __global__ void __launch_bounds__(640) tf_ds_fitq_rot_quant_in_bf16(t
 
     tf_ds_cgptr_t<uint16_t> x_row = tf_ds_gconst<uint16_t>(a.x) + static_cast<uint64_t>(row) * a.ldx;
     tf_ds_cgptr_t<uint32_t> sig = tf_ds_gconst<uint32_t>(a.gu_sign_in);
-
-    __shared__ float s_x[5120];
-    __shared__ float s_max[20];
-    __shared__ int32_t s_sum[20];
 
     const uint32_t b1024 = static_cast<uint32_t>(blk5) * 1024u;
 #pragma unroll
@@ -547,35 +541,8 @@ extern "C" __global__ void __launch_bounds__(640) tf_ds_fitq_rot_quant_in_bf16(t
     __syncthreads();
 
     const uint32_t base = b1024 + static_cast<uint32_t>(ltid);
-    const float p0 = s_x[base + 0u];
-    const float p1 = s_x[base + 128u];
-    const float p2 = s_x[base + 256u];
-    const float p3 = s_x[base + 384u];
-    const float p4 = s_x[base + 512u];
-    const float p5 = s_x[base + 640u];
-    const float p6 = s_x[base + 768u];
-    const float p7 = s_x[base + 896u];
-
-    const float a0 = p0 + p1, a1 = p0 - p1;
-    const float a2 = p2 + p3, a3 = p2 - p3;
-    const float a4 = p4 + p5, a5 = p4 - p5;
-    const float a6 = p6 + p7, a7 = p6 - p7;
-
-    const float b0 = a0 + a2, b2 = a0 - a2;
-    const float b1 = a1 + a3, b3 = a1 - a3;
-    const float b4 = a4 + a6, b6 = a4 - a6;
-    const float b5 = a5 + a7, b7 = a5 - a7;
-
-    constexpr float kInvSqrt1024 = 0.03125f;
     float o[8];
-    o[0] = (b0 + b4) * kInvSqrt1024;
-    o[4] = (b0 - b4) * kInvSqrt1024;
-    o[1] = (b1 + b5) * kInvSqrt1024;
-    o[5] = (b1 - b5) * kInvSqrt1024;
-    o[2] = (b2 + b6) * kInvSqrt1024;
-    o[6] = (b2 - b6) * kInvSqrt1024;
-    o[3] = (b3 + b7) * kInvSqrt1024;
-    o[7] = (b3 - b7) * kInvSqrt1024;
+    tf_ds_wht1024_stage2(s_x, base, o);
 
     float local_max = 0.0f;
 #pragma unroll
@@ -622,16 +589,144 @@ extern "C" __global__ void __launch_bounds__(640) tf_ds_fitq_rot_quant_in_bf16(t
     }
 }
 
+template <bool Prefill, bool Guard512>
+static __device__ __forceinline__ void FitqRouteBlock(
+    tf_ds_fitq_moe_args a, uint32_t s_cnt[512], uint32_t s_off[512],
+    uint32_t s_wave_c[16], uint32_t s_wave_g[16]) {
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const bool active = !Guard512 || (tid < 512);
+    const uint32_t total_slots = a.rows * a.top_k;
+    tf_ds_cgptr_t<int32_t> pick = tf_ds_gconst<int32_t>(a.pick);
+    tf_ds_gptr_t<int32_t> rows_token = tf_ds_gmut<int32_t>(a.rows_token);
+    tf_ds_gptr_t<int32_t> rows_expert = tf_ds_gmut<int32_t>(a.rows_expert);
+    tf_ds_gptr_t<int32_t> slot_to_pos = tf_ds_gmut<int32_t>(a.slot_to_pos);
+    tf_ds_gptr_t<uint32_t> counters = tf_ds_gmut<uint32_t>(a.counters);
+
+    if (active) s_cnt[tid] = 0u;
+    __syncthreads();
+
+    if (active) {
+        for (uint32_t s = static_cast<uint32_t>(tid); s < total_slots; s += 512u) {
+            slot_to_pos[s] = -1;
+            const uint32_t r = s / a.top_k;
+            const uint32_t k = s - r * a.top_k;
+            const int32_t le = pick[r * a.pick_stride + k] - static_cast<int32_t>(a.expert_lo);
+            if (le >= 0 && static_cast<uint32_t>(le) < a.e_local)
+                atomicAdd(&s_cnt[le], 1u);
+        }
+    }
+    __syncthreads();
+
+    uint32_t cnt = 0u, ng = 0u, scan_c = 0u, scan_g = 0u;
+    if (active) {
+        cnt = (static_cast<uint32_t>(tid) < a.e_local) ? s_cnt[tid] : 0u;
+        const uint32_t chunk = Prefill ? kPrefillTileRows : a.max_group;
+        ng = (cnt > 0u) ? ((cnt + chunk - 1u) / chunk) : 0u;
+        scan_c = cnt;
+        scan_g = ng;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const uint32_t up_c = __shfl_up(scan_c, off, 32);
+            const uint32_t up_g = __shfl_up(scan_g, off, 32);
+            if (lane >= off) {
+                scan_c += up_c;
+                scan_g += up_g;
+            }
+        }
+        if (lane == 31) {
+            s_wave_c[wave] = scan_c;
+            s_wave_g[wave] = scan_g;
+        }
+    }
+    __syncthreads();
+
+    if (wave == 0) {
+        uint32_t wc = (lane < 16) ? s_wave_c[lane] : 0u;
+        uint32_t wg = (lane < 16) ? s_wave_g[lane] : 0u;
+#pragma unroll
+        for (int off = 1; off < 16; off <<= 1) {
+            const uint32_t up_c = __shfl_up(wc, off, 32);
+            const uint32_t up_g = __shfl_up(wg, off, 32);
+            if (lane >= off) {
+                wc += up_c;
+                wg += up_g;
+            }
+        }
+        if (lane < 16) {
+            s_wave_c[lane] = wc;
+            s_wave_g[lane] = wg;
+        }
+    }
+    __syncthreads();
+
+    if (active) {
+        const uint32_t c_excl = ((wave > 0) ? s_wave_c[wave - 1] : 0u) + scan_c - cnt;
+        const uint32_t g_excl = ((wave > 0) ? s_wave_g[wave - 1] : 0u) + scan_g - ng;
+        s_off[tid] = c_excl;
+        s_cnt[tid] = 0u;
+        if constexpr (Prefill) {
+            tf_ds_gptr_t<int32_t> bounds = tf_ds_gmut<int32_t>(a.bounds);
+            tf_ds_gptr_t<int32_t> tiles = tf_ds_gmut<int32_t>(a.groups);
+            if (static_cast<uint32_t>(tid) < a.e_local)
+                bounds[tid] = static_cast<int32_t>(c_excl);
+            if (tid == 511) {
+                bounds[a.e_local] = static_cast<int32_t>(s_wave_c[15]);
+                counters[0] = s_wave_g[15];
+                counters[1] = s_wave_c[15];
+            }
+            for (uint32_t k = 0; k < ng; ++k)
+                tiles[g_excl + k] = static_cast<int32_t>(static_cast<uint32_t>(tid) | (k << 16));
+        } else {
+            tf_ds_gptr_t<tf_ds_u32x2_t> groups = tf_ds_gmut<tf_ds_u32x2_t>(a.groups);
+            if (tid == 511) {
+                counters[0] = s_wave_g[15];
+                counters[1] = s_wave_c[15];
+            }
+            for (uint32_t k = 0; k < ng; ++k) {
+                const uint32_t off = k * a.max_group;
+                const uint32_t m = min(a.max_group, cnt - off);
+                groups[g_excl + k] = {static_cast<uint32_t>(tid) | (m << 16), c_excl + off};
+            }
+        }
+    }
+    __syncthreads();
+
+    if (active) {
+        for (uint32_t s = static_cast<uint32_t>(tid); s < total_slots; s += 512u) {
+            const uint32_t r = s / a.top_k;
+            const uint32_t k = s - r * a.top_k;
+            const int32_t le = pick[r * a.pick_stride + k] - static_cast<int32_t>(a.expert_lo);
+            if (le >= 0 && static_cast<uint32_t>(le) < a.e_local) {
+                const uint32_t pos = s_off[le] + atomicAdd(&s_cnt[le], 1u);
+                rows_token[pos] = static_cast<int32_t>(r);
+                rows_expert[pos] = le;
+                slot_to_pos[s] = static_cast<int32_t>(pos);
+            }
+        }
+    }
+}
+
+} // namespace
+
+/* 1. Input Hadamard rot_in=1024 + dynamic A8 quantize on BF16 x [rows, 5120] (shared sign_in).
+ * Grid: (rows, 1, 1), Block: 640 (20 waves = 5 groups of 128 threads, 1 group per 1024-block). */
+extern "C" __global__ void __launch_bounds__(640) tf_ds_fitq_rot_quant_in_bf16(tf_ds_fitq_moe_args a) {
+    const uint32_t row = blockIdx.x;
+    if (row >= a.rows) return;
+    __shared__ float s_x[5120];
+    __shared__ float s_max[20];
+    __shared__ int32_t s_sum[20];
+    FitqRotQuantInBlock(a, row, s_x, s_max, s_sum);
+}
+
 /* 1b. Fused Input Hadamard rot_in=1024 A8 quant + Decode Routing & Compaction in a single launch.
  * Grid: (rows + 1, 1, 1), Block: 640. Blocks [0..rows-1] run rot_quant_in; block `rows` runs decode_route
  * concurrently on an otherwise idle CU (-40 launches/round, 0-bit identical). */
 extern "C" __global__ void __launch_bounds__(640) tf_ds_fitq_rot_quant_in_route_bf16(tf_ds_fitq_moe_args a) {
     const uint32_t bid = blockIdx.x;
     if (bid > a.rows) return;
-    const int tid = threadIdx.x;
-    const int wave = tid >> 5;
-    const int lane = tid & 31;
-
     __shared__ union {
         struct {
             float x[5120];
@@ -647,187 +742,10 @@ extern "C" __global__ void __launch_bounds__(640) tf_ds_fitq_rot_quant_in_route_
     } sh;
 
     if (bid == a.rows) {
-        const uint32_t total_slots = a.rows * a.top_k;
-        tf_ds_cgptr_t<int32_t> pick = tf_ds_gconst<int32_t>(a.pick);
-        tf_ds_gptr_t<int32_t> rows_token = tf_ds_gmut<int32_t>(a.rows_token);
-        tf_ds_gptr_t<int32_t> rows_expert = tf_ds_gmut<int32_t>(a.rows_expert);
-        tf_ds_gptr_t<int32_t> slot_to_pos = tf_ds_gmut<int32_t>(a.slot_to_pos);
-        tf_ds_gptr_t<tf_ds_u32x2_t> groups = tf_ds_gmut<tf_ds_u32x2_t>(a.groups);
-        tf_ds_gptr_t<uint32_t> counters = tf_ds_gmut<uint32_t>(a.counters);
-
-        if (tid < 512) sh.rt.cnt[tid] = 0u;
-        __syncthreads();
-
-        if (tid < 512) {
-            for (uint32_t s = static_cast<uint32_t>(tid); s < total_slots; s += 512u) {
-                slot_to_pos[s] = -1;
-                const uint32_t r = s / a.top_k;
-                const uint32_t k = s - r * a.top_k;
-                const int32_t le = pick[r * a.pick_stride + k] - static_cast<int32_t>(a.expert_lo);
-                if (le >= 0 && static_cast<uint32_t>(le) < a.e_local)
-                    atomicAdd(&sh.rt.cnt[le], 1u);
-            }
-        }
-        __syncthreads();
-
-        uint32_t cnt = 0u, ng = 0u, scan_c = 0u, scan_g = 0u;
-        if (tid < 512) {
-            cnt = (static_cast<uint32_t>(tid) < a.e_local) ? sh.rt.cnt[tid] : 0u;
-            ng = (cnt > 0u) ? ((cnt + a.max_group - 1u) / a.max_group) : 0u;
-            scan_c = cnt;
-            scan_g = ng;
-#pragma unroll
-            for (int off = 1; off < 32; off <<= 1) {
-                const uint32_t up_c = __shfl_up(scan_c, off, 32);
-                const uint32_t up_g = __shfl_up(scan_g, off, 32);
-                if (lane >= off) {
-                    scan_c += up_c;
-                    scan_g += up_g;
-                }
-            }
-            if (lane == 31) {
-                sh.rt.wave_c[wave] = scan_c;
-                sh.rt.wave_g[wave] = scan_g;
-            }
-        }
-        __syncthreads();
-
-        if (wave == 0) {
-            uint32_t wc = (lane < 16) ? sh.rt.wave_c[lane] : 0u;
-            uint32_t wg = (lane < 16) ? sh.rt.wave_g[lane] : 0u;
-#pragma unroll
-            for (int off = 1; off < 16; off <<= 1) {
-                const uint32_t up_c = __shfl_up(wc, off, 32);
-                const uint32_t up_g = __shfl_up(wg, off, 32);
-                if (lane >= off) {
-                    wc += up_c;
-                    wg += up_g;
-                }
-            }
-            if (lane < 16) {
-                sh.rt.wave_c[lane] = wc;
-                sh.rt.wave_g[lane] = wg;
-            }
-        }
-        __syncthreads();
-
-        if (tid < 512) {
-            const uint32_t c_excl = ((wave > 0) ? sh.rt.wave_c[wave - 1] : 0u) + scan_c - cnt;
-            const uint32_t g_excl = ((wave > 0) ? sh.rt.wave_g[wave - 1] : 0u) + scan_g - ng;
-            sh.rt.off[tid] = c_excl;
-            sh.rt.cnt[tid] = 0u;
-            if (tid == 511) {
-                counters[0] = sh.rt.wave_g[15];
-                counters[1] = sh.rt.wave_c[15];
-            }
-            for (uint32_t k = 0; k < ng; ++k) {
-                const uint32_t off = k * a.max_group;
-                const uint32_t m = min(a.max_group, cnt - off);
-                groups[g_excl + k] = {static_cast<uint32_t>(tid) | (m << 16), c_excl + off};
-            }
-        }
-        __syncthreads();
-
-        if (tid < 512) {
-            for (uint32_t s = static_cast<uint32_t>(tid); s < total_slots; s += 512u) {
-                const uint32_t r = s / a.top_k;
-                const uint32_t k = s - r * a.top_k;
-                const int32_t le = pick[r * a.pick_stride + k] - static_cast<int32_t>(a.expert_lo);
-                if (le >= 0 && static_cast<uint32_t>(le) < a.e_local) {
-                    const uint32_t pos = sh.rt.off[le] + atomicAdd(&sh.rt.cnt[le], 1u);
-                    rows_token[pos] = static_cast<int32_t>(r);
-                    rows_expert[pos] = le;
-                    slot_to_pos[s] = static_cast<int32_t>(pos);
-                }
-            }
-        }
+        FitqRouteBlock<false, true>(a, sh.rt.cnt, sh.rt.off, sh.rt.wave_c, sh.rt.wave_g);
         return;
     }
-
-    const int blk5 = tid >> 7;
-    const int sub_wave = (tid >> 5) & 3;
-    const int ltid = tid & 127;
-    tf_ds_cgptr_t<uint16_t> x_row = tf_ds_gconst<uint16_t>(a.x) + static_cast<uint64_t>(bid) * a.ldx;
-    tf_ds_cgptr_t<uint32_t> sig = tf_ds_gconst<uint32_t>(a.gu_sign_in);
-
-    const uint32_t b1024 = static_cast<uint32_t>(blk5) * 1024u;
-#pragma unroll
-    for (int it = 0; it < 2; ++it) {
-        const uint32_t s = static_cast<uint32_t>(it * 4 + sub_wave);
-        const uint32_t col0 = b1024 + s * 128u + static_cast<uint32_t>(lane) * 4u;
-        const uint32_t sw = sig[col0 >> 5];
-        const uint32_t sb = col0 & 31u;
-        float v[4];
-        tf_ds_load_bf16x4(x_row + col0, v);
-        v[0] = ((sw >> (sb + 0u)) & 1u) ? -v[0] : v[0];
-        v[1] = ((sw >> (sb + 1u)) & 1u) ? -v[1] : v[1];
-        v[2] = ((sw >> (sb + 2u)) & 1u) ? -v[2] : v[2];
-        v[3] = ((sw >> (sb + 3u)) & 1u) ? -v[3] : v[3];
-        tf_ds_wht128(v);
-        reinterpret_cast<float4*>(sh.rot.x)[col0 >> 2] = make_float4(v[0], v[1], v[2], v[3]);
-    }
-    __syncthreads();
-
-    const uint32_t base = b1024 + static_cast<uint32_t>(ltid);
-    const float p0 = sh.rot.x[base + 0u],   p1 = sh.rot.x[base + 128u];
-    const float p2 = sh.rot.x[base + 256u], p3 = sh.rot.x[base + 384u];
-    const float p4 = sh.rot.x[base + 512u], p5 = sh.rot.x[base + 640u];
-    const float p6 = sh.rot.x[base + 768u], p7 = sh.rot.x[base + 896u];
-    const float a0 = p0 + p1, a1 = p0 - p1, a2 = p2 + p3, a3 = p2 - p3;
-    const float a4 = p4 + p5, a5 = p4 - p5, a6 = p6 + p7, a7 = p6 - p7;
-    const float b0 = a0 + a2, b2 = a0 - a2, b1 = a1 + a3, b3 = a1 - a3;
-    const float b4 = a4 + a6, b6 = a4 - a6, b5 = a5 + a7, b7 = a5 - a7;
-
-    constexpr float kInvSqrt1024 = 0.03125f;
-    float o[8];
-    o[0] = (b0 + b4) * kInvSqrt1024; o[4] = (b0 - b4) * kInvSqrt1024;
-    o[1] = (b1 + b5) * kInvSqrt1024; o[5] = (b1 - b5) * kInvSqrt1024;
-    o[2] = (b2 + b6) * kInvSqrt1024; o[6] = (b2 - b6) * kInvSqrt1024;
-    o[3] = (b3 + b7) * kInvSqrt1024; o[7] = (b3 - b7) * kInvSqrt1024;
-
-    float local_max = 0.0f;
-#pragma unroll
-    for (int k = 0; k < 8; ++k) local_max = fmaxf(local_max, fabsf(o[k]));
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1)
-        local_max = fmaxf(local_max, __shfl_xor(local_max, off, 32));
-    if (lane == 0) sh.rot.max_w[wave] = local_max;
-    __syncthreads();
-    if (wave == 0) {
-        float wm = (lane < 20) ? sh.rot.max_w[lane] : 0.0f;
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1)
-            wm = fmaxf(wm, __shfl_xor(wm, off, 32));
-        if (lane == 0) sh.rot.max_w[0] = fmaxf(wm, 1e-8f);
-    }
-    __syncthreads();
-
-    const float amax = sh.rot.max_w[0];
-    const float inv_s = 127.0f / amax;
-    tf_ds_gptr_t<int8_t> dst = tf_ds_gmut<int8_t>(a.act_i8) + static_cast<uint64_t>(bid) * 5120ULL + base;
-    int32_t local_sum = 0;
-#pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        const int q = max(-127, min(127, __float2int_rn(o[k] * inv_s)));
-        dst[static_cast<uint32_t>(k) * 128u] = static_cast<int8_t>(q);
-        local_sum += q;
-    }
-
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1)
-        local_sum += __shfl_xor(local_sum, off, 32);
-    if (lane == 0) sh.rot.sum_w[wave] = local_sum;
-    __syncthreads();
-    if (wave == 0) {
-        int32_t ws = (lane < 20) ? sh.rot.sum_w[lane] : 0;
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1)
-            ws += __shfl_xor(ws, off, 32);
-        if (lane == 0) {
-            tf_ds_gmut<float>(a.act_scale)[bid] = amax / 127.0f;
-            tf_ds_gmut<int32_t>(a.act_sum)[bid] = ws;
-        }
-    }
+    FitqRotQuantInBlock(a, bid, sh.rot.x, sh.rot.max_w, sh.rot.sum_w);
 }
 
 /* 2. Mid Hadamard rot_in=128 + dynamic A8 quantize on compacted FP32 mid [total_active, inter] (per-expert sign_in).
@@ -930,205 +848,21 @@ extern "C" __global__ void __launch_bounds__(288) tf_ds_fitq_rot_quant_mid_f32(t
 /* 3. Decode Routing & Compaction (max e_local <= 512: supports EP2=192 and TP2=384).
  * Grid: (1, 1, 1), Block: 512. */
 extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_decode_route(tf_ds_fitq_moe_args a) {
-    const int tid = threadIdx.x;
-    const int wave = tid >> 5;
-    const int lane = tid & 31;
-    const uint32_t total_slots = a.rows * a.top_k;
-    tf_ds_cgptr_t<int32_t> pick = tf_ds_gconst<int32_t>(a.pick);
-    tf_ds_gptr_t<int32_t> rows_token = tf_ds_gmut<int32_t>(a.rows_token);
-    tf_ds_gptr_t<int32_t> rows_expert = tf_ds_gmut<int32_t>(a.rows_expert);
-    tf_ds_gptr_t<int32_t> slot_to_pos = tf_ds_gmut<int32_t>(a.slot_to_pos);
-    tf_ds_gptr_t<tf_ds_u32x2_t> groups = tf_ds_gmut<tf_ds_u32x2_t>(a.groups);
-    tf_ds_gptr_t<uint32_t> counters = tf_ds_gmut<uint32_t>(a.counters);
-
     __shared__ uint32_t s_cnt[512];
     __shared__ uint32_t s_off[512];
     __shared__ uint32_t s_wave_c[16];
     __shared__ uint32_t s_wave_g[16];
-
-    s_cnt[tid] = 0u;
-    __syncthreads();
-
-    for (uint32_t s = static_cast<uint32_t>(tid); s < total_slots; s += 512u) {
-        slot_to_pos[s] = -1;
-        const uint32_t r = s / a.top_k;
-        const uint32_t k = s - r * a.top_k;
-        const int32_t le = pick[r * a.pick_stride + k] - static_cast<int32_t>(a.expert_lo);
-        if (le >= 0 && static_cast<uint32_t>(le) < a.e_local)
-            atomicAdd(&s_cnt[le], 1u);
-    }
-    __syncthreads();
-
-    const uint32_t cnt = (static_cast<uint32_t>(tid) < a.e_local) ? s_cnt[tid] : 0u;
-    const uint32_t ng = (cnt > 0u) ? ((cnt + a.max_group - 1u) / a.max_group) : 0u;
-
-    uint32_t scan_c = cnt;
-    uint32_t scan_g = ng;
-#pragma unroll
-    for (int off = 1; off < 32; off <<= 1) {
-        const uint32_t up_c = __shfl_up(scan_c, off, 32);
-        const uint32_t up_g = __shfl_up(scan_g, off, 32);
-        if (lane >= off) {
-            scan_c += up_c;
-            scan_g += up_g;
-        }
-    }
-    if (lane == 31) {
-        s_wave_c[wave] = scan_c;
-        s_wave_g[wave] = scan_g;
-    }
-    __syncthreads();
-
-    if (wave == 0) {
-        uint32_t wc = (lane < 16) ? s_wave_c[lane] : 0u;
-        uint32_t wg = (lane < 16) ? s_wave_g[lane] : 0u;
-#pragma unroll
-        for (int off = 1; off < 16; off <<= 1) {
-            const uint32_t up_c = __shfl_up(wc, off, 32);
-            const uint32_t up_g = __shfl_up(wg, off, 32);
-            if (lane >= off) {
-                wc += up_c;
-                wg += up_g;
-            }
-        }
-        if (lane < 16) {
-            s_wave_c[lane] = wc;
-            s_wave_g[lane] = wg;
-        }
-    }
-    __syncthreads();
-
-    const uint32_t c_excl = ((wave > 0) ? s_wave_c[wave - 1] : 0u) + scan_c - cnt;
-    const uint32_t g_excl = ((wave > 0) ? s_wave_g[wave - 1] : 0u) + scan_g - ng;
-    s_off[tid] = c_excl;
-    s_cnt[tid] = 0u;
-    if (tid == 511) {
-        counters[0] = s_wave_g[15];
-        counters[1] = s_wave_c[15];
-    }
-
-    for (uint32_t k = 0; k < ng; ++k) {
-        const uint32_t off = k * a.max_group;
-        const uint32_t m = min(a.max_group, cnt - off);
-        groups[g_excl + k] = {static_cast<uint32_t>(tid) | (m << 16), c_excl + off};
-    }
-    __syncthreads();
-
-    for (uint32_t s = static_cast<uint32_t>(tid); s < total_slots; s += 512u) {
-        const uint32_t r = s / a.top_k;
-        const uint32_t k = s - r * a.top_k;
-        const int32_t le = pick[r * a.pick_stride + k] - static_cast<int32_t>(a.expert_lo);
-        if (le >= 0 && static_cast<uint32_t>(le) < a.e_local) {
-            const uint32_t pos = s_off[le] + atomicAdd(&s_cnt[le], 1u);
-            rows_token[pos] = static_cast<int32_t>(r);
-            rows_expert[pos] = le;
-            slot_to_pos[s] = static_cast<int32_t>(pos);
-        }
-    }
+    FitqRouteBlock<false, false>(a, s_cnt, s_off, s_wave_c, s_wave_g);
 }
 
 /* 4. Prefill Routing, Bounds & 64-Row Tile Builder (max e_local <= 512: supports EP2=192 and TP2=384).
  * Grid: (1, 1, 1), Block: 512. */
 extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_prefill_route(tf_ds_fitq_moe_args a) {
-    const int tid = threadIdx.x;
-    const int wave = tid >> 5;
-    const int lane = tid & 31;
-    const uint32_t total_slots = a.rows * a.top_k;
-    tf_ds_cgptr_t<int32_t> pick = tf_ds_gconst<int32_t>(a.pick);
-    tf_ds_gptr_t<int32_t> rows_token = tf_ds_gmut<int32_t>(a.rows_token);
-    tf_ds_gptr_t<int32_t> rows_expert = tf_ds_gmut<int32_t>(a.rows_expert);
-    tf_ds_gptr_t<int32_t> slot_to_pos = tf_ds_gmut<int32_t>(a.slot_to_pos);
-    tf_ds_gptr_t<int32_t> tiles = tf_ds_gmut<int32_t>(a.groups);
-    tf_ds_gptr_t<int32_t> bounds = tf_ds_gmut<int32_t>(a.bounds);
-    tf_ds_gptr_t<uint32_t> counters = tf_ds_gmut<uint32_t>(a.counters);
-
     __shared__ uint32_t s_cnt[512];
     __shared__ uint32_t s_off[512];
     __shared__ uint32_t s_wave_c[16];
     __shared__ uint32_t s_wave_t[16];
-
-    s_cnt[tid] = 0u;
-    __syncthreads();
-
-    for (uint32_t s = static_cast<uint32_t>(tid); s < total_slots; s += 512u) {
-        slot_to_pos[s] = -1;
-        const uint32_t r = s / a.top_k;
-        const uint32_t k = s - r * a.top_k;
-        const int32_t le = pick[r * a.pick_stride + k] - static_cast<int32_t>(a.expert_lo);
-        if (le >= 0 && static_cast<uint32_t>(le) < a.e_local)
-            atomicAdd(&s_cnt[le], 1u);
-    }
-    __syncthreads();
-
-    const uint32_t cnt = (static_cast<uint32_t>(tid) < a.e_local) ? s_cnt[tid] : 0u;
-    const uint32_t nt = (cnt > 0u) ? ((cnt + kPrefillTileRows - 1u) / kPrefillTileRows) : 0u;
-
-    uint32_t scan_c = cnt;
-    uint32_t scan_t = nt;
-#pragma unroll
-    for (int off = 1; off < 32; off <<= 1) {
-        const uint32_t up_c = __shfl_up(scan_c, off, 32);
-        const uint32_t up_t = __shfl_up(scan_t, off, 32);
-        if (lane >= off) {
-            scan_c += up_c;
-            scan_t += up_t;
-        }
-    }
-    if (lane == 31) {
-        s_wave_c[wave] = scan_c;
-        s_wave_t[wave] = scan_t;
-    }
-    __syncthreads();
-
-    if (wave == 0) {
-        uint32_t wc = (lane < 16) ? s_wave_c[lane] : 0u;
-        uint32_t wt = (lane < 16) ? s_wave_t[lane] : 0u;
-#pragma unroll
-        for (int off = 1; off < 16; off <<= 1) {
-            const uint32_t up_c = __shfl_up(wc, off, 32);
-            const uint32_t up_t = __shfl_up(wt, off, 32);
-            if (lane >= off) {
-                wc += up_c;
-                wt += up_t;
-            }
-        }
-        if (lane < 16) {
-            s_wave_c[lane] = wc;
-            s_wave_t[lane] = wt;
-        }
-    }
-    __syncthreads();
-
-    const uint32_t c_excl = ((wave > 0) ? s_wave_c[wave - 1] : 0u) + scan_c - cnt;
-    const uint32_t t_excl = ((wave > 0) ? s_wave_t[wave - 1] : 0u) + scan_t - nt;
-    s_off[tid] = c_excl;
-    s_cnt[tid] = 0u;
-    if (static_cast<uint32_t>(tid) < a.e_local) {
-        bounds[tid] = static_cast<int32_t>(c_excl);
-    } else if (static_cast<uint32_t>(tid) == a.e_local) {
-        bounds[a.e_local] = static_cast<int32_t>(s_wave_c[15]);
-    }
-    if (tid == 511) {
-        counters[0] = s_wave_t[15];
-        counters[1] = s_wave_c[15];
-    }
-
-    for (uint32_t k = 0; k < nt; ++k) {
-        tiles[t_excl + k] = static_cast<int32_t>(static_cast<uint32_t>(tid) | (k << 16));
-    }
-    __syncthreads();
-
-    for (uint32_t s = static_cast<uint32_t>(tid); s < total_slots; s += 512u) {
-        const uint32_t r = s / a.top_k;
-        const uint32_t k = s - r * a.top_k;
-        const int32_t le = pick[r * a.pick_stride + k] - static_cast<int32_t>(a.expert_lo);
-        if (le >= 0 && static_cast<uint32_t>(le) < a.e_local) {
-            const uint32_t pos = s_off[le] + atomicAdd(&s_cnt[le], 1u);
-            rows_token[pos] = static_cast<int32_t>(r);
-            rows_expert[pos] = le;
-            slot_to_pos[s] = static_cast<int32_t>(pos);
-        }
-    }
+    FitqRouteBlock<true, false>(a, s_cnt, s_off, s_wave_c, s_wave_t);
 }
 
 /* 5. Grouped Decode Gate+Up 128-row KSplit4 2-Pass (t3, MaxGroup=8, K=5120, DirectB64 + s_load_b128).

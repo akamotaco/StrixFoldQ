@@ -26,8 +26,8 @@ from protocol import (  # noqa: E402
     ProtocolError,
     graceful_early_close,
     open_upstream_connection as open_upstream,
+    race_body_and_response_head,
     read_http_head,
-    read_http_response_head,
     strip_hop_headers,
 )
 
@@ -134,8 +134,6 @@ class ProxyServer:
 
     async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         up_writer: asyncio.StreamWriter | None = None
-        body_task: asyncio.Task | None = None
-        resp_head_task: asyncio.Task | None = None
         sent_headers = False
         try:
             try:
@@ -250,43 +248,16 @@ class ProxyServer:
             # Read upstream response head concurrently with body upload so early rejections
             # (e.g. 400 body/image limit / 429 queue full) stop body writes immediately and deliver
             # the backend's exact HTTP JSON error to the client without TCP RST data loss.
-            resp_head_task = asyncio.create_task(read_http_response_head(up_reader))
-            body_complete = not has_req_body
-
+            body_coro = None
             if has_req_body:
                 body_coro = (
                     relay_chunked_body(reader, up_writer)
                     if "chunked" in te
                     else relay_fixed_body(reader, up_writer, cl_int)
                 )
-                body_task = asyncio.create_task(body_coro)
-                done, _ = await asyncio.wait({body_task, resp_head_task}, return_when=asyncio.FIRST_COMPLETED)
-                if resp_head_task in done:
-                    if not body_task.done():
-                        body_task.cancel()
-                        try:
-                            await body_task
-                        except (asyncio.CancelledError, BrokenPipeError, ConnectionResetError, EOFError):
-                            pass
-                    elif not body_task.cancelled() and body_task.exception() is None:
-                        body_complete = True
-                    up_head = resp_head_task.result()
-                else:
-                    body_exc = body_task.exception()
-                    if body_exc is None:
-                        body_complete = True
-                        up_head = await asyncio.wait_for(resp_head_task, timeout=UPSTREAM_TIMEOUT)
-                    elif isinstance(body_exc, (BrokenPipeError, ConnectionResetError)):
-                        up_head = await asyncio.wait_for(resp_head_task, timeout=10.0)
-                    else:
-                        resp_head_task.cancel()
-                        try:
-                            await resp_head_task
-                        except BaseException:
-                            pass
-                        raise body_exc
-            else:
-                up_head = await asyncio.wait_for(resp_head_task, timeout=UPSTREAM_TIMEOUT)
+            up_head, body_complete = await race_body_and_response_head(
+                up_reader, up_writer, body_coro, timeout_s=UPSTREAM_TIMEOUT
+            )
 
             # Forward response headers with Connection: close so pooled clients (Node undici/fetch) never hit stale-socket races
             if up_head is None:
@@ -295,10 +266,6 @@ class ProxyServer:
                     await graceful_early_close(reader, writer)
                 return
             resp_line, resp_headers, resp_hdr_map = up_head
-            if body_complete and hasattr(up_writer.transport, "get_protocol"):
-                proto = up_writer.transport.get_protocol()
-                if hasattr(proto, "allow_reset"):
-                    proto.allow_reset = False
             out_resp = [resp_line]
             has_cors = False
             for k, v in strip_hop_headers(resp_headers):
@@ -355,13 +322,6 @@ class ProxyServer:
         except Exception as e:
             print(f"[https-proxy] error: {e}", file=sys.stderr, flush=True)
         finally:
-            for t in (body_task, resp_head_task):
-                if t is not None and not t.done():
-                    t.cancel()
-                    try:
-                        await t
-                    except BaseException:
-                        pass
             if up_writer is not None:
                 try:
                     up_writer.close()

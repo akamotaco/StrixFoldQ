@@ -453,7 +453,8 @@ def odirect_probe(path, length=16 << 20, align=4096):
         r["status"] = f"error: {e}"
     return r
 od_files = [p for p in (os.environ.get("PREFLIGHT_ODIRECT_FILES") or "").split(":") if p] or \
-           [g[0] for g in (sorted(glob.glob(os.path.expanduser("~/models/tf-port/inputs-tp2-*/rank*/rank-cache/rank*of2-*.bin"))),
+           [g[0] for g in (sorted(glob.glob(os.path.expanduser("~/models/tf-port/fitq-*/rank*/rank-cache/rank*of2-*.bin"))),
+                           sorted(glob.glob(os.path.expanduser("~/models/tf-port/fitq-*/engram/engram_*.bin"))),
                            sorted(glob.glob(os.path.expanduser("~/models/tf-port/ds1017-*/model-00048-of-00048.safetensors")))) if g]
 R["disk"]["odirect_probe"] = [odirect_probe(p) for p in od_files] or "no rank cache or Engram shard found on this box"
 
@@ -495,7 +496,7 @@ R["network"] = {"interfaces": ifs, "routes": json.loads(ipr) if ipr else None, "
 # ---- rdma (TRANSPORT=rdma: rdma_proxy.zig's device; the same checks serve_lib.sh makes before a rank starts)
 from rdma_check import inventory as rdma_inventory  # noqa: E402
 R["rdma"] = rdma_inventory(os.environ.get("PREFLIGHT_RDMA_DEV") or None, os.environ.get("PREFLIGHT_RDMA_IFNAME") or None,
-                           int(os.environ.get("PREFLIGHT_RDMA_GID", "3")), int(os.environ.get("PREFLIGHT_RDMA_MEMLOCK_MIB", "256")))
+                           int(os.environ.get("PREFLIGHT_RDMA_GID", "1")), int(os.environ.get("PREFLIGHT_RDMA_MEMLOCK_MIB", "641")))
 
 # ---- clocks, power, temperatures
 govs, epps, drivers = {}, {}, {}

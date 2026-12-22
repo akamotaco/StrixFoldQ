@@ -556,13 +556,6 @@ static __device__ __forceinline__ float tf_ds_v_dpp_half_sum(float v) {
     return v;
 }
 
-static __device__ __forceinline__ uint16_t tf_ds_v_bf16_round_finite(float v) {
-    uint32_t u = __float_as_uint(v);
-    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t)((u >> 16u) | 0x40u);
-    u += 0x7FFFu + ((u >> 16u) & 1u);
-    return (uint16_t)(u >> 16u);
-}
-
 static __device__ __forceinline__ uint32_t tf_ds_v_dpp_xor1_u32(uint32_t v) {
     return (uint32_t)__builtin_amdgcn_update_dpp(0, (int)v, 0x161, 0xF, 0xF, false);
 }
@@ -593,15 +586,8 @@ static __device__ __forceinline__ void tf_ds_vision_linear_wmma_impl(
     const int num_m = (M + 127) >> 7;
     const int num_n = (O + 127) >> 7;
     const int bid = (int)blockIdx.x;
-    constexpr int kGroupM = 8;
-    const int tiles_per_grp = kGroupM * num_n;
-    const int grp = bid / tiles_per_grp;
-    const int first_m = grp * kGroupM;
-    const int gm = min(num_m - first_m, kGroupM);
-    const int rem = bid - grp * tiles_per_grp;
-    const int tile_m = first_m + (rem % gm);
-    const int tile_n = rem / gm;
-    if (tile_m >= num_m || tile_n >= num_n) return;
+    int tile_m, tile_n;
+    if (!tf_ds_tile_swizzle(bid, num_m, num_n, 8, tile_m, tile_n)) return;
 
     const int bm = tile_m * 128;
     const int bn = tile_n * 128;
@@ -900,10 +886,10 @@ tf_ds_vision_attention_wmma(const uint16_t* __restrict__ qkv, uint16_t* __restri
             // Store bf16(P) into conflict-free swizzled LDS scratch (branchless; r_swz separates l_hi=0/1 bank halves).
             const int r_loc = 2 * i + l_hi;
             const int r_swz = (r_loc & 7) ^ ((r_loc & 1) << 2);
-            sP[wave][r_loc][(((0 + l16_hi) ^ r_swz) << 3) | col_lo] = tf_ds_v_bf16_round_finite(p0);
-            sP[wave][r_loc][(((2 + l16_hi) ^ r_swz) << 3) | col_lo] = tf_ds_v_bf16_round_finite(p1);
-            sP[wave][r_loc][(((4 + l16_hi) ^ r_swz) << 3) | col_lo] = tf_ds_v_bf16_round_finite(p2);
-            sP[wave][r_loc][(((6 + l16_hi) ^ r_swz) << 3) | col_lo] = tf_ds_v_bf16_round_finite(p3);
+            sP[wave][r_loc][(((0 + l16_hi) ^ r_swz) << 3) | col_lo] = tf_ds_v_bf16_round(p0);
+            sP[wave][r_loc][(((2 + l16_hi) ^ r_swz) << 3) | col_lo] = tf_ds_v_bf16_round(p1);
+            sP[wave][r_loc][(((4 + l16_hi) ^ r_swz) << 3) | col_lo] = tf_ds_v_bf16_round(p2);
+            sP[wave][r_loc][(((6 + l16_hi) ^ r_swz) << 3) | col_lo] = tf_ds_v_bf16_round(p3);
         }
         tf_ds_v_lds_wait_wave();  // intra-wave LDS completion (each wave reads only sP[wave])
 
@@ -932,7 +918,7 @@ tf_ds_vision_attention_wmma(const uint16_t* __restrict__ qkv, uint16_t* __restri
         uint16_t* dst = attn + (int64_t)qr * D + head_off;
 #pragma unroll
         for (int dj = 0; dj < 4; ++dj) {
-            const uint32_t b_me = (uint32_t)tf_ds_v_bf16_round_finite(o[dj][i] * inv_l);
+            const uint32_t b_me = (uint32_t)tf_ds_v_bf16_round(o[dj][i] * inv_l);
             const uint32_t b_nb = tf_ds_v_dpp_xor1_u32(b_me);
             if (even_l16) *reinterpret_cast<uint32_t*>(dst + dj * 16 + l16) = b_me | (b_nb << 16u);
         }

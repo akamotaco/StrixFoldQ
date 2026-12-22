@@ -20,6 +20,8 @@ NODE0_SSH="node0-lan"
 STATE_DIR="${HOME}/.config/strixfold"
 NODE0_IP_FILE="${STATE_DIR}/node0_ip"
 SCRIPT_REAL_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+# shellcheck source=usb4_lib.sh
+source "${SCRIPT_REAL_DIR}/usb4_lib.sh"
 SET_NODE0_IP_SCRIPT="${SCRIPT_REAL_DIR}/set_node0_ip.sh"
 CLUSTER_POWER_SCRIPT="${SCRIPT_REAL_DIR}/cluster_power.sh"
 THERMAL_CTL_SCRIPT="${SCRIPT_REAL_DIR}/../thermal/thermal_ctl.sh"
@@ -52,7 +54,7 @@ refresh_node0_urls() {
   else
     NODE0_LAN_IP=$(ssh -G "$NODE0_SSH" 2>/dev/null | awk '/^hostname / {print $2; exit}')
   fi
-  NODE0_LAN_IP="${NODE0_LAN_IP:-192.168.1.157}"
+  NODE0_LAN_IP="${NODE0_LAN_IP:-10.42.0.1}"
   HTTP_BASE="http://${NODE0_LAN_IP}:${HTTP_PORT}"
   HTTPS_BASE="https://${NODE0_LAN_IP}:${HTTPS_PORT}"
 }
@@ -122,51 +124,13 @@ detect_transport() {
 }
 
 find_rdma_pair() {
-  local peer_desc local_desc
-  peer_desc=$(ssh "$NODE0_SSH" 'for d in /sys/class/infiniband/usb4_rdma*; do [ -e "$d" ] && echo "$(basename "$d") $(cat "$d/node_desc")"; done' 2>/dev/null || true)
-  local_desc=$(for d in /sys/class/infiniband/usb4_rdma*; do [ -e "$d" ] && echo "$(basename "$d") $(cat "$d/node_desc")"; done 2>/dev/null || true)
-  python3 - "$peer_desc" "$local_desc" <<'PY'
-import sys, re
-def parse(txt):
-    out = []
-    for line in txt.splitlines():
-        m = re.match(r'(\S+)\s+tbv\s+l=(\S+)\s+r=(\S+)\s+lane=(\d+)', line.strip())
-        if m:
-            out.append((m.group(1), m.group(2), m.group(3), int(m.group(4))))
-    return out
-peer, loc = parse(sys.argv[1]), parse(sys.argv[2])
-for pd, pl, pr, plane in peer:
-    if plane != 0:
-        continue
-    for ld, ll, lr, llane in loc:
-        if llane == 0 and pl == lr and pr == ll:
-            print(f"{pd} {ld}")
-            sys.exit(0)
-if peer and loc:
-    print(f"{peer[0][0]} {loc[0][0]}")
-PY
+  usb4_find_rdma_pair "$NODE0_SSH"
 }
 
 show_usb4_speeds() {
-  local cmd='cnt=0; ok40=0; out=""
-  for d in /sys/bus/thunderbolt/devices/*-*; do
-    [ -f "$d/rx_speed" ] || continue
-    cnt=$((cnt + 1))
-    rx=$(cat "$d/rx_speed" 2>/dev/null || echo "?")
-    rxl=$(cat "$d/rx_lanes" 2>/dev/null || echo "?")
-    tx=$(cat "$d/tx_speed" 2>/dev/null || echo "?")
-    txl=$(cat "$d/tx_lanes" 2>/dev/null || echo "?")
-    if [ "$rx" = "20.0 Gb/s" ] && [ "$rxl" = "2" ] && [ "$tx" = "20.0 Gb/s" ] && [ "$txl" = "2" ]; then
-      ok40=$((ok40 + 1))
-      out="${out}$(basename "$d")(40G) "
-    else
-      out="${out}$(basename "$d")(WARN:${rx}x${rxl}/${tx}x${txl}) "
-    fi
-  done
-  printf "%d|%d|%s\n" "$cnt" "$ok40" "${out% }"'
   local r1 r0 c1 ok1 s1 c0 ok0 s0
-  r1=$(bash -c "$cmd" 2>/dev/null || echo "0|0|")
-  r0=$(ssh "$NODE0_SSH" "$cmd" 2>/dev/null || echo "0|0|")
+  r1=$(usb4_scan_local_speeds 2>/dev/null || echo "0|0|")
+  r0=$(ssh "$NODE0_SSH" "$USB4_SPEED_SCAN_CMD" 2>/dev/null || echo "0|0|")
   IFS='|' read -r c1 ok1 s1 <<< "$r1"
   IFS='|' read -r c0 ok0 s0 <<< "$r0"
   echo "  링크 속도: node1=[${s1:-없음}] | node0=[${s0:-없음}]"
@@ -177,11 +141,13 @@ show_usb4_speeds() {
 }
 
 apply_transport_to_conf() {
-  local conf=$1 mode=$2
+  local conf=$1 mode=$2 dev0=${3:-} dev1=${4:-}
   if [ "$mode" = "rdma" ]; then
-    local pair dev0 dev1
-    pair=$(find_rdma_pair)
-    read -r dev0 dev1 <<< "$pair"
+    if [ -z "$dev0" ] || [ -z "$dev1" ]; then
+      local pair
+      pair=$(find_rdma_pair)
+      read -r dev0 dev1 <<< "$pair"
+    fi
     dev0="${dev0:-usb4_rdma0}"
     dev1="${dev1:-usb4_rdma0}"
     upsert_conf_key "$conf" "RANK0_HOST" "${NODE0_SSH}"
@@ -222,7 +188,8 @@ upsert_conf_key() {
   if grep -qE "^${key}=" "$conf" 2>/dev/null; then
     sed -i "s|^${key}=.*|${key}=${val}|" "$conf"
   else
-    printf '\n%s=%s\n' "$key" "$val" >> "$conf"
+    [ -s "$conf" ] && [ "$(tail -c 1 "$conf" | wc -l)" -eq 0 ] && printf '\n' >> "$conf"
+    printf '%s=%s\n' "$key" "$val" >> "$conf"
   fi
 }
 
@@ -320,7 +287,7 @@ cmd_status() {
     prx=$(systemctl --user is-active strixfold-https-proxy.service 2>/dev/null || echo inactive)
     iommu=$(grep -qw amd_iommu=off /proc/cmdline && echo off || echo on)
     h2h=$([ -f /run/gtr9-usb4-h2h.applied ] && echo 1 || echo 0)
-    mem=$(awk "/^MemAvailable:/ {a=\$2} /^CmaFree:/ {c=\$2} END {printf \"%.2f|%.2f\", (a-c)/1048576, c/1048576}" /proc/meminfo)
+    mem=$(awk "/^MemAvailable:/ {a=\$2} /^CmaFree:/ {c=\$2} END {u=a-c; if(u<0) u=0; printf \"%.2f|%.2f\", u/1048576, c/1048576}" /proc/meminfo)
     gtt=$(cat /sys/class/drm/card*/device/mem_info_gtt_used 2>/dev/null | head -n1 | awk "{printf \"%.2f\", \$1/1073741824}")
     cnt=0; ok40=0; us=""
     for d in /sys/bus/thunderbolt/devices/*-*; do
@@ -434,23 +401,7 @@ cmd_status() {
     ping -c1 -W1 10.42.0.1 >/dev/null 2>&1 && ctrl_ok="OK (10.42.0.1)"
     peer_desc=$(printf '%s' "$r_rdma" | tr ';' '\n')
     local_desc=$(for d in /sys/class/infiniband/usb4_rdma*; do [ -e "$d" ] && echo "$(basename "$d") $(cat "$d/node_desc")"; done 2>/dev/null || true)
-    pair=$(python3 - "$peer_desc" "$local_desc" <<'PY'
-import sys, re
-def parse(txt):
-    out = []
-    for line in txt.splitlines():
-        m = re.match(r'(\S+)\s+tbv\s+l=(\S+)\s+r=(\S+)\s+lane=(\d+)', line.strip())
-        if m: out.append((m.group(1), m.group(2), m.group(3), int(m.group(4))))
-    return out
-peer, loc = parse(sys.argv[1]), parse(sys.argv[2])
-for pd, pl, pr, plane in peer:
-    if plane != 0: continue
-    for ld, ll, lr, llane in loc:
-        if llane == 0 and pl == lr and pr == ll:
-            print(f"{pd} {ld}"); sys.exit(0)
-if peer and loc: print(f"{peer[0][0]} {loc[0][0]}")
-PY
-)
+    pair=$(usb4_match_rdma_pair "$peer_desc" "$local_desc")
     read -r dev0 dev1 <<< "$pair"
     iommu1=$(grep -qw 'amd_iommu=off' /proc/cmdline && echo "off" || echo "on")
     echo "  전송 방식: USB4-over-RDMA (donnerkeule) | 10GbE 제어망: ${ctrl_ok}"
@@ -462,18 +413,8 @@ PY
     echo "  전송 방식: USB4 Dual TCP (thunderbolt_net)"
     echo "  thunderbolt0: ${p0_ok} | thunderbolt1: ${p1_ok}"
   fi
-  local c1=0 ok1=0 s1="" rx rxl tx txl c0 ok0 s0
-  for d in /sys/bus/thunderbolt/devices/*-*; do
-    [ -f "$d/rx_speed" ] || continue
-    c1=$((c1 + 1))
-    rx=$(cat "$d/rx_speed" 2>/dev/null || echo "?"); rxl=$(cat "$d/rx_lanes" 2>/dev/null || echo "?")
-    tx=$(cat "$d/tx_speed" 2>/dev/null || echo "?"); txl=$(cat "$d/tx_lanes" 2>/dev/null || echo "?")
-    if [ "$rx" = "20.0 Gb/s" ] && [ "$rxl" = "2" ] && [ "$tx" = "20.0 Gb/s" ] && [ "$txl" = "2" ]; then
-      ok1=$((ok1 + 1)); s1="${s1}$(basename "$d")(40G) "
-    else
-      s1="${s1}$(basename "$d")(WARN:${rx}x${rxl}/${tx}x${txl}) "
-    fi
-  done
+  local c1 ok1 s1 c0 ok0 s0
+  IFS='|' read -r c1 ok1 s1 <<< "$(usb4_scan_local_speeds)"
   IFS='|' read -r c0 ok0 s0 <<< "$r_usb"
   echo "  링크 속도: node1=[${s1% }] | node0=[${s0:-없음}]"
   if [ "${c1:-0}" -lt 2 ] || [ "${ok1:-0}" -lt 2 ] || [ "${c0:-0}" -lt 2 ] || [ "${ok0:-0}" -lt 2 ]; then
@@ -484,7 +425,7 @@ PY
   echo "  node0 H2H: $([ "$r_h2h" = "1" ] && echo "적용됨" || echo "미적용")"
 
   echo "[4] 노드별 메모리 · GPU GTT:"
-  awk '/^MemAvailable:/ {a=$2} /^CmaFree:/ {c=$2} END {printf "  node1: 실가용 %6.2f GiB (CmaFree %.2f GiB)\n", (a-c)/1048576, c/1048576}' /proc/meminfo
+  awk '/^MemAvailable:/ {a=$2} /^CmaFree:/ {c=$2} END {u=a-c; if(u<0) u=0; printf "  node1: 실가용 %6.2f GiB (CmaFree %.2f GiB)\n", u/1048576, c/1048576}' /proc/meminfo
   cat /sys/class/drm/card*/device/mem_info_gtt_used 2>/dev/null | head -n1 | awk '{printf "  node1 GTT: %6.2f GiB\n", $1/1073741824}'
   local r_noncma r_cma
   IFS='|' read -r r_noncma r_cma <<< "$r_mem"
@@ -829,13 +770,13 @@ cmd_start() {
         pi_ctx=524288
         ;;
       1m)
-        conf="${CONF_DIR}/fitq1214-dspark-1m-2mcache-vision${suffix}.conf"
+        conf="${CONF_DIR}/fitq1214-dspark-1m-active${suffix}.conf"
         build_profile_conf "$base_conf" "1m" "$conf" || return 1
         desc="${v_label} · 1M 풀스펙 (1M / 2M 풀 / 4동시성 / 이미지 128장·${img_k} / 캐시 0.5G)"
         pi_ctx=1046528
         ;;
       wide)
-        conf="${CONF_DIR}/fitq1214-dspark-wide-2mcache-vision${suffix}.conf"
+        conf="${CONF_DIR}/fitq1214-dspark-wide-active${suffix}.conf"
         build_profile_conf "$base_conf" "wide" "$conf" || return 1
         desc="${v_label} · 넓게 4세션 (524K / 2M 풀 / 3~4명 최적화 / 이미지 128장·${img_k} / 캐시 1.0G)"
         pi_ctx=524288
@@ -860,7 +801,9 @@ cmd_start() {
     info "Thinking 예산: 요청별 지정 · 모드=${thinking_budget_mode} · 자동 안전컷=$([ "$thinking_budget_auto" = "1" ] && echo "ON (미지정 시 max_tokens 여유 최대 2048t 확보 후 자동 컷)" || echo "OFF")"
   fi
   info "HTTP 요청 본문 상한: ${body_limit_mib} MiB (--body-mib=32|128 변경 가능)"
-  info "이미지 상한: ${max_image_tokens} 토큰 ($((max_image_tokens / 1024))K) · $((max_image_pixels / 1048576)) Mi 픽셀 | IMAGE_MEMO=${DEFAULT_IMAGE_MEMO} | ViT 행 캐시=${DEFAULT_IMAGE_ROWS_CACHE_MIB} MiB | 인코더 RAM 예산=${DEFAULT_IMAGE_ROWS_BUDGET_MIB} MiB (--image-tokens=64k|96k --max-pixels=128m|256m|512m)"
+  if [ "$profile" != "16k" ]; then
+    info "이미지 상한: ${max_image_tokens} 토큰 ($((max_image_tokens / 1024))K) · $((max_image_pixels / 1048576)) Mi 픽셀 | IMAGE_MEMO=${DEFAULT_IMAGE_MEMO} | ViT 행 캐시=${DEFAULT_IMAGE_ROWS_CACHE_MIB} MiB | 인코더 RAM 예산=${DEFAULT_IMAGE_ROWS_BUDGET_MIB} MiB (--image-tokens=64k|96k --max-pixels=128m|256m|512m)"
+  fi
   wait_node0 || return 1
 
   # 0. 동적 전력/팬 제어 ON 요청 시 Beelink GTR9 Pro 하드웨어 필터링 + 데몬 준비 사전 검증
@@ -897,7 +840,7 @@ cmd_start() {
       err "양 노드에서 usb4_rdma* 페어를 찾을 수 없습니다! USB4 케이블 및 thunderbolt_ibverbs 모듈을 확인하세요."
       return 1
     fi
-    apply_transport_to_conf "$conf" "rdma"
+    apply_transport_to_conf "$conf" "rdma" "$dev0" "$dev1"
     ok "USB4-over-RDMA 정상 (제어망 10.42.0.1, 페어 node0=${dev0} <-> node1=${dev1})"
   elif [ "$tr_mode" = "tcp" ]; then
     if ! ping -c1 -W2 10.40.0.1 >/dev/null 2>&1; then
@@ -922,14 +865,17 @@ cmd_start() {
     warn "최대 대역폭을 위해 필요 시 양 노드에서 'sudo gtr9-usb4-h2h apply'를 실행하세요. (기동은 계속 진행)"
   fi
 
-  # 3. OOM 방지: 양 노드 실가용 RAM 체크
+  # 3. OOM 방지: 양 노드 실가용 RAM 체크 (serve_lib.sh의 PEAK_GIB + 8 기준과 일치)
   info "양 노드 실가용 메모리 확인 중 (OOM 방지)..."
-  local m1 m0
-  m1=$(awk '/^MemAvailable:/ {a=$2} /^CmaFree:/ {c=$2} END {print int((a-c)/1048576)}' /proc/meminfo)
-  m0=$(ssh "$NODE0_SSH" "awk '/^MemAvailable:/ {a=\$2} /^CmaFree:/ {c=\$2} END {print int((a-c)/1048576)}' /proc/meminfo")
-  echo "  node0 실가용: ${m0} GiB | node1 실가용: ${m1} GiB"
-  if [ "$m0" -lt 114 ] || [ "$m1" -lt 114 ]; then
-    err "실가용 메모리가 부족합니다 (최소 114 GiB 이상 필요). 다른 메모리 점유 프로세스를 종료하세요."
+  local m1 m0 peak_gib min_gib
+  peak_gib=$(awk -F= '/^PEAK_GIB=/{print $2; exit}' "$conf")
+  [[ "${peak_gib:-}" =~ ^[0-9]+$ ]] || peak_gib=108
+  min_gib=$((peak_gib + 8))
+  m1=$(awk '/^MemAvailable:/ {a=$2} /^CmaFree:/ {c=$2} END {u=a-c; if(u<0) u=0; print int(u/1048576)}' /proc/meminfo)
+  m0=$(ssh "$NODE0_SSH" "awk '/^MemAvailable:/ {a=\$2} /^CmaFree:/ {c=\$2} END {u=a-c; if(u<0) u=0; print int(u/1048576)}' /proc/meminfo")
+  echo "  node0 실가용: ${m0} GiB | node1 실가용: ${m1} GiB (필요: ${min_gib} GiB = PEAK ${peak_gib} + 8)"
+  if [ "$m0" -lt "$min_gib" ] || [ "$m1" -lt "$min_gib" ]; then
+    err "실가용 메모리가 부족합니다 (최소 ${min_gib} GiB 이상 필요). 다른 메모리 점유 프로세스를 종료하세요."
     return 1
   fi
   ok "메모리 여유 충분 (OOM 안전)"

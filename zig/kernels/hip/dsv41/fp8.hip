@@ -8,12 +8,10 @@
  * with 0-bit mathematical loss (every E4M3fn * 2^(sc-127) value is exact in both FP32 and BF16).
  *
  * Decode / verify projections (100% row-invariant; 0 spills):
- *   - Scalar K-staggered GEMV (Pass=1..3, WCols=1, 8 cols/block, 256 threads) for R=1..3:
- *       tf_ds_fp8_gemv / tf_ds_fp8_gemv_bf16 / tf_ds_fp8_shared_swiglu.
  *   - Coalesced KSplit LDS-WMMA decode (BN=16, KSplit=4 BK=128 or KSplit=8 BK=256, 2-barrier
- *     SeparateW3 for SwiGLU) for verify windows / parallel batches (2.2x-2.7x faster at R=16):
- *       tf_ds_fp8_gemv_wmma_ks{4,8} / tf_ds_fp8_gemv_bf16_wmma_ks{4,8} /
- *       tf_ds_fp8_shared_swiglu_wmma_ks{4,8}.
+ *     SeparateW3 for SwiGLU):
+ *       tf_ds_fp8_gemv_wmma_ks{4,8} / tf_ds_fp8_gemv_bf16_wmma_ks8 /
+ *       tf_ds_fp8_gemv_multi_wmma_ks8 / tf_ds_fp8_shared_swiglu_wmma_ks8.
  *
  * Prefill GEMM (BF16 x in, FP8 E4M3 + UE8M0 w in, FP32 compute, FP32 or BF16 out; unified template):
  *   - tf_ds_fp8_gemm_wmma_128_f32 / tf_ds_fp8_gemm_wmma_128_bf16 (BM=128, BN=128, BK=64, 2x4 waves = 256 threads, 32 KiB XOR LDS)
@@ -25,28 +23,6 @@
 #include <stdint.h>
 #include "abi.h"
 #include "fitq_common.cuh"
-
-#define TF_DS_FP8_WAVES 8
-#define TF_DS_FP8_SCALAR_PASS 3
-
-// Exact branchless E4M3fn (0..255, no NaN/Inf in verified weights) -> unscaled FP32.
-// Normal (mag >= 8): exp_f32 = exp_e4 + 120 -> (mag << 20) + 0x3C000000.
-// Subnormal (mag 0..7): (1 + mag/8) * 2^-6 - 2^-6 = mag * 2^-9 (exact by Sterbenz's Lemma).
-static __device__ __forceinline__ float tf_ds_e4m3_to_f32(uint32_t b) {
-    const uint32_t mag = b & 0x7Fu;
-    const uint32_t m20 = mag << 20;
-    const uint32_t norm = m20 + 0x3C000000u;
-    const uint32_t sub = __float_as_uint(__uint_as_float(m20 | 0x3C800000u) - 0.015625f);
-    const uint32_t abs_v = (mag >= 8u) ? norm : sub;
-    return __uint_as_float(abs_v | ((b & 0x80u) << 24));
-}
-
-static __device__ __forceinline__ void tf_ds_fp8_decode4(uint32_t w4, float fw[4]) {
-    fw[0] = tf_ds_e4m3_to_f32(w4 & 0xFFu);
-    fw[1] = tf_ds_e4m3_to_f32((w4 >> 8) & 0xFFu);
-    fw[2] = tf_ds_e4m3_to_f32((w4 >> 16) & 0xFFu);
-    fw[3] = tf_ds_e4m3_to_f32(w4 >> 24);
-}
 
 static __device__ __forceinline__ float tf_ds_fp8_dot4_bf16(const float w[4], uint2 x4, float acc) {
     acc = fmaf(w[0], __uint_as_float(x4.x << 16),         acc);
@@ -82,246 +58,10 @@ static __device__ __forceinline__ uint4 tf_ds_fp8_u2_to_bf16_u4(uint2 w8, uint32
     return make_uint4(lo.x, lo.y, hi.x, hi.y);
 }
 
-template <int Pass, bool Exact = false>
-static __device__ __forceinline__ void tf_ds_fp8_accum16(
-    uint4 wv, float bs, const uint16_t* __restrict__ x, int64_t ldx,
-    int r0, int rr, int t, int lane, float a[Pass]) {
-    float fw[16];
-    tf_ds_fp8_decode4(wv.x, fw + 0);
-    tf_ds_fp8_decode4(wv.y, fw + 4);
-    tf_ds_fp8_decode4(wv.z, fw + 8);
-    tf_ds_fp8_decode4(wv.w, fw + 12);
-#pragma unroll
-    for (int r = 0; r < Pass; ++r) {
-        if (Exact || r < rr) {
-            const uint4* xp = reinterpret_cast<const uint4*>(x + int64_t(r0 + r) * ldx + t + lane * 16);
-            const uint4 xa = xp[0];
-            const uint4 xb = xp[1];
-            float d = tf_ds_fp8_dot4_bf16(fw + 0, make_uint2(xa.x, xa.y), 0.0f);
-            d = tf_ds_fp8_dot4_bf16(fw + 4, make_uint2(xa.z, xa.w), d);
-            d = tf_ds_fp8_dot4_bf16(fw + 8, make_uint2(xb.x, xb.y), d);
-            d = tf_ds_fp8_dot4_bf16(fw + 12, make_uint2(xb.z, xb.w), d);
-            a[r] = fmaf(d, bs, a[r]);
-        }
-    }
-}
-
-template <int Pass, bool Exact = false>
-static __device__ __forceinline__ void tf_ds_fp8_tail8(
-    const uint8_t* __restrict__ pw, const uint8_t* __restrict__ ps,
-    const uint16_t* __restrict__ x, int64_t ldx,
-    int r0, int rr, int off, int lane, float a[Pass]) {
-    const uint2 wv = *reinterpret_cast<const uint2*>(pw + off + lane * 8);
-    const float bs = __uint_as_float(static_cast<uint32_t>(ps[(off >> 5) + (lane >> 2)]) << 23);
-    float fw0[4], fw1[4];
-    tf_ds_fp8_decode4(wv.x, fw0);
-    tf_ds_fp8_decode4(wv.y, fw1);
-#pragma unroll
-    for (int r = 0; r < Pass; ++r) {
-        if (Exact || r < rr) {
-            const uint4 xa = *reinterpret_cast<const uint4*>(x + int64_t(r0 + r) * ldx + off + lane * 8);
-            float d = tf_ds_fp8_dot4_bf16(fw0, make_uint2(xa.x, xa.y), 0.0f);
-            d = tf_ds_fp8_dot4_bf16(fw1, make_uint2(xa.z, xa.w), d);
-            a[r] = fmaf(d, bs, a[r]);
-        }
-    }
-}
-
-template <int Pass, bool Exact = false>
-static __device__ __forceinline__ void tf_ds_fp8_tail4(
-    const uint8_t* __restrict__ pw, const uint8_t* __restrict__ ps,
-    const uint16_t* __restrict__ x, int64_t ldx,
-    int r0, int rr, int off, int lane, float a[Pass]) {
-    const uint32_t wv = *reinterpret_cast<const uint32_t*>(pw + off + lane * 4);
-    const float bs = __uint_as_float(static_cast<uint32_t>(ps[(off >> 5) + (lane >> 3)]) << 23);
-    float fw[4];
-    tf_ds_fp8_decode4(wv, fw);
-#pragma unroll
-    for (int r = 0; r < Pass; ++r) {
-        if (Exact || r < rr) {
-            const uint2 xa = *reinterpret_cast<const uint2*>(x + int64_t(r0 + r) * ldx + off + lane * 4);
-            a[r] = fmaf(tf_ds_fp8_dot4_bf16(fw, xa, 0.0f), bs, a[r]);
-        }
-    }
-}
-
-template <int Pass, bool OutBf16, bool Exact = false>
-static __device__ __forceinline__ void tf_ds_fp8_gemv_pass(
-    const uint8_t* __restrict__ wc, const uint8_t* __restrict__ sc_row,
-    const uint16_t* __restrict__ x, void* __restrict__ y,
-    int k, int col, int64_t ldx, int64_t ldy, int accumulate,
-    int ntiles, int t0, int k512, int r0, int rr, int lane) {
-    float a[Pass];
-#pragma unroll
-    for (int r = 0; r < Pass; ++r) a[r] = 0.0f;
-
-    for (int step = 0; step < ntiles; ++step) {
-        int ti = t0 + step;
-        if (ti >= ntiles) ti -= ntiles;
-        const int t = ti << 9;
-        const uint4 wv = *reinterpret_cast<const uint4*>(wc + t + lane * 16);
-        const float bs = __uint_as_float(static_cast<uint32_t>(sc_row[(t >> 5) + (lane >> 1)]) << 23);
-        tf_ds_fp8_accum16<Pass, Exact>(wv, bs, x, ldx, r0, rr, t, lane, a);
-    }
-    int rem = k - k512;
-    int off = k512;
-    if (rem >= 256) {
-        tf_ds_fp8_tail8<Pass, Exact>(wc, sc_row, x, ldx, r0, rr, off, lane, a);
-        off += 256;
-        rem -= 256;
-    }
-    if (rem >= 128) {
-        tf_ds_fp8_tail4<Pass, Exact>(wc, sc_row, x, ldx, r0, rr, off, lane, a);
-    }
-#pragma unroll
-    for (int r = 0; r < Pass; ++r) {
-        if (Exact || r < rr) {
-            const float v = tf_ds_wave_sum(a[r]);
-            if (lane == 0) {
-                if constexpr (OutBf16) {
-                    reinterpret_cast<__hip_bfloat16*>(y)[int64_t(r0 + r) * ldy + col] = __float2bfloat16(v);
-                } else {
-                    float* out = reinterpret_cast<float*>(y) + int64_t(r0 + r) * ldy + col;
-                    *out = accumulate ? (*out + v) : v;
-                }
-            }
-        }
-    }
-}
-
-template <bool OutBf16>
-static __device__ void tf_ds_fp8_gemv_body(const uint8_t* __restrict__ w, const uint8_t* __restrict__ scales,
-                                           const uint16_t* __restrict__ x, void* __restrict__ y,
-                                           int32_t k, int32_t n, int32_t rows,
-                                           int64_t ldx, int64_t ldy, int32_t accumulate) {
-    const int lane = threadIdx.x & 31;
-    const int wave = threadIdx.x >> 5;
-    const int col = blockIdx.x * TF_DS_FP8_WAVES + wave;
-    if (col >= n) return;
-    const int ks = k >> 5;
-    const uint8_t* wc = w + int64_t(col) * k;
-    const uint8_t* sc_row = scales + int64_t(col) * ks;
-
-    const int ntiles = k >> 9;
-    const int t0 = (ntiles > 0) ? ((col * 3) % ntiles) : 0;
-    const int k512 = ntiles << 9;
-
-    if (rows == 1) {
-        tf_ds_fp8_gemv_pass<1, OutBf16, true>(wc, sc_row, x, y, k, col, ldx, ldy, accumulate, ntiles, t0, k512, 0, 1, lane);
-    } else if (rows == 2) {
-        tf_ds_fp8_gemv_pass<2, OutBf16, true>(wc, sc_row, x, y, k, col, ldx, ldy, accumulate, ntiles, t0, k512, 0, 2, lane);
-    } else if (rows == 3) {
-        tf_ds_fp8_gemv_pass<3, OutBf16, true>(wc, sc_row, x, y, k, col, ldx, ldy, accumulate, ntiles, t0, k512, 0, 3, lane);
-    } else {
-        for (int r0 = 0; r0 < rows; r0 += TF_DS_FP8_SCALAR_PASS) {
-            const int rr = min(TF_DS_FP8_SCALAR_PASS, rows - r0);
-            tf_ds_fp8_gemv_pass<TF_DS_FP8_SCALAR_PASS, OutBf16, false>(wc, sc_row, x, y, k, col, ldx, ldy, accumulate, ntiles, t0, k512, r0, rr, lane);
-        }
-    }
-}
-
-// y [rows, n] fp32 (rows ldy apart) = (y +) x [rows, k] bf16 (rows ldx apart) . w^T, w fp8 [n, k] + scales [n, k/32].
-extern "C" __global__ void __launch_bounds__(256) tf_ds_fp8_gemv(const uint8_t* w, const uint8_t* scales,
-                                                                 const uint16_t* x, float* y, int32_t k, int32_t n,
-                                                                 int32_t rows, int64_t ldx, int64_t ldy, int32_t accumulate) {
-    tf_ds_fp8_gemv_body<false>(w, scales, x, y, k, n, rows, ldx, ldy, accumulate);
-}
-
-// y [rows, n] bf16 (rows ldy apart) = x [rows, k] bf16 (rows ldx apart) . w^T, w fp8 [n, k] + scales [n, k/32].
-extern "C" __global__ void __launch_bounds__(256) tf_ds_fp8_gemv_bf16(const uint8_t* w, const uint8_t* scales,
-                                                                      const uint16_t* x, __hip_bfloat16* y, int32_t k,
-                                                                      int32_t n, int32_t rows, int64_t ldx, int64_t ldy) {
-    tf_ds_fp8_gemv_body<true>(w, scales, x, y, k, n, rows, ldx, ldy, 0);
-}
-
-template <int Pass, bool Exact = false>
-static __device__ __forceinline__ void tf_ds_fp8_shared_swiglu_pass(
-    const uint8_t* __restrict__ p1, const uint8_t* __restrict__ ps1,
-    const uint8_t* __restrict__ p3, const uint8_t* __restrict__ ps3,
-    const uint16_t* __restrict__ x, __hip_bfloat16* __restrict__ h,
-    int k, int col, int64_t ldx, int64_t ldh, float limit,
-    int ntiles, int t0, int shift, int k512, int r0, int rr, int lane) {
-    float ag[Pass];
-    float au[Pass];
-#pragma unroll
-    for (int r = 0; r < Pass; ++r) {
-        ag[r] = 0.0f;
-        au[r] = 0.0f;
-    }
-
-    for (int step = 0; step < ntiles; ++step) {
-        int ti1 = t0 + step;
-        if (ti1 >= ntiles) ti1 -= ntiles;
-        int ti3 = ti1 + shift;
-        if (ti3 >= ntiles) ti3 -= ntiles;
-        const int t1 = ti1 << 9;
-        const int t3 = ti3 << 9;
-        const uint4 v1 = *reinterpret_cast<const uint4*>(p1 + t1 + lane * 16);
-        const float bs1 = __uint_as_float(static_cast<uint32_t>(ps1[(t1 >> 5) + (lane >> 1)]) << 23);
-        const uint4 v3 = *reinterpret_cast<const uint4*>(p3 + t3 + lane * 16);
-        const float bs3 = __uint_as_float(static_cast<uint32_t>(ps3[(t3 >> 5) + (lane >> 1)]) << 23);
-        tf_ds_fp8_accum16<Pass, Exact>(v1, bs1, x, ldx, r0, rr, t1, lane, ag);
-        tf_ds_fp8_accum16<Pass, Exact>(v3, bs3, x, ldx, r0, rr, t3, lane, au);
-    }
-    int rem = k - k512;
-    int off = k512;
-    if (rem >= 256) {
-        tf_ds_fp8_tail8<Pass, Exact>(p1, ps1, x, ldx, r0, rr, off, lane, ag);
-        tf_ds_fp8_tail8<Pass, Exact>(p3, ps3, x, ldx, r0, rr, off, lane, au);
-        off += 256;
-        rem -= 256;
-    }
-    if (rem >= 128) {
-        tf_ds_fp8_tail4<Pass, Exact>(p1, ps1, x, ldx, r0, rr, off, lane, ag);
-        tf_ds_fp8_tail4<Pass, Exact>(p3, ps3, x, ldx, r0, rr, off, lane, au);
-    }
-#pragma unroll
-    for (int r = 0; r < Pass; ++r) {
-        if (Exact || r < rr) {
-            const float gv = tf_ds_wave_sum(ag[r]);
-            const float uv = tf_ds_wave_sum(au[r]);
-            if (lane == 0) {
-                h[int64_t(r0 + r) * ldh + col] = __float2bfloat16(tf_ds_act_swiglu_clamp(gv, uv, limit));
-            }
-        }
-    }
-}
-
-// Fused FP8 shared-expert gate (w1, s1) + staggered up (w3, s3) + SwiGLU -> h [rows, n] bf16 (8 cols/block).
-extern "C" __global__ void __launch_bounds__(256) tf_ds_fp8_shared_swiglu(
-    const uint8_t* __restrict__ w1, const uint8_t* __restrict__ s1,
-    const uint8_t* __restrict__ w3, const uint8_t* __restrict__ s3,
-    const uint16_t* __restrict__ x, __hip_bfloat16* __restrict__ h,
-    int32_t k, int32_t n, int32_t rows, int64_t ldx, int64_t ldh, float limit) {
-    const int lane = threadIdx.x & 31;
-    const int col = blockIdx.x * TF_DS_FP8_WAVES + (threadIdx.x >> 5);
-    if (col >= n) return;
-    const int ks = k >> 5;
-    const uint8_t* p1 = w1 + int64_t(col) * k;
-    const uint8_t* ps1 = s1 + int64_t(col) * ks;
-    const uint8_t* p3 = w3 + int64_t(col) * k;
-    const uint8_t* ps3 = s3 + int64_t(col) * ks;
-    const int ntiles = k >> 9;
-    const int t0 = (ntiles > 0) ? ((col * 3) % ntiles) : 0;
-    const int shift = (ntiles > 5) ? 5 : (ntiles >> 1);
-    const int k512 = ntiles << 9;
-
-    if (rows == 1) {
-        tf_ds_fp8_shared_swiglu_pass<1, true>(p1, ps1, p3, ps3, x, h, k, col, ldx, ldh, limit, ntiles, t0, shift, k512, 0, 1, lane);
-    } else if (rows == 2) {
-        tf_ds_fp8_shared_swiglu_pass<2, true>(p1, ps1, p3, ps3, x, h, k, col, ldx, ldh, limit, ntiles, t0, shift, k512, 0, 2, lane);
-    } else if (rows == 3) {
-        tf_ds_fp8_shared_swiglu_pass<3, true>(p1, ps1, p3, ps3, x, h, k, col, ldx, ldh, limit, ntiles, t0, shift, k512, 0, 3, lane);
-    } else {
-        for (int r0 = 0; r0 < rows; r0 += TF_DS_FP8_SCALAR_PASS) {
-            const int rr = min(TF_DS_FP8_SCALAR_PASS, rows - r0);
-            tf_ds_fp8_shared_swiglu_pass<TF_DS_FP8_SCALAR_PASS, false>(p1, ps1, p3, ps3, x, h, k, col, ldx, ldh, limit, ntiles, t0, shift, k512, r0, rr, lane);
-        }
-    }
-}
-
 // Native gfx1151 WMMA vector types (BF16x16 operands -> FP32x8 accumulators).
 using tf_ds_fp8_bf16x16_t = __attribute__((__vector_size__(16 * sizeof(short)))) short;
+// 16B-aligned alias for bank-padded StrideK = BK + 8 rows where odd rows are 16B-aligned (16 mod 32).
+using tf_ds_fp8_bf16x16_a16_t = __attribute__((__vector_size__(16 * sizeof(short)), __aligned__(16))) short;
 using tf_ds_fp8_f32x8_t   = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
 // Coalesced KSplit LDS-WMMA decode for FP8 GEMV / fused Shared SwiGLU (BN=16, 100% row-invariant).
@@ -369,7 +109,7 @@ static __device__ void tf_ds_fp8_wmma_dec_body(
             float u[SwiGLU ? KSplit : 1][16][BN];
         } red;
     };
-    __shared__ SharedMem sh;
+    __shared__ alignas(16) SharedMem sh;
 
     const int w_col = bn + lr;
     const bool vw = (w_col < n);
@@ -445,15 +185,15 @@ static __device__ void tf_ds_fp8_wmma_dec_body(
                 }
             }
 
-            const tf_ds_fp8_bf16x16_t a0 = *reinterpret_cast<const tf_ds_fp8_bf16x16_t*>(&sh.tile.sX[l16][wave * 32 + 0]);
-            const tf_ds_fp8_bf16x16_t a1 = *reinterpret_cast<const tf_ds_fp8_bf16x16_t*>(&sh.tile.sX[l16][wave * 32 + 16]);
-            const tf_ds_fp8_bf16x16_t b0 = *reinterpret_cast<const tf_ds_fp8_bf16x16_t*>(&sh.tile.sW1[l16][wave * 32 + 0]);
-            const tf_ds_fp8_bf16x16_t b1 = *reinterpret_cast<const tf_ds_fp8_bf16x16_t*>(&sh.tile.sW1[l16][wave * 32 + 16]);
+            const tf_ds_fp8_bf16x16_t a0 = *reinterpret_cast<const tf_ds_fp8_bf16x16_a16_t*>(&sh.tile.sX[l16][wave * 32 + 0]);
+            const tf_ds_fp8_bf16x16_t a1 = *reinterpret_cast<const tf_ds_fp8_bf16x16_a16_t*>(&sh.tile.sX[l16][wave * 32 + 16]);
+            const tf_ds_fp8_bf16x16_t b0 = *reinterpret_cast<const tf_ds_fp8_bf16x16_a16_t*>(&sh.tile.sW1[l16][wave * 32 + 0]);
+            const tf_ds_fp8_bf16x16_t b1 = *reinterpret_cast<const tf_ds_fp8_bf16x16_a16_t*>(&sh.tile.sW1[l16][wave * 32 + 16]);
             ag = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b0, ag);
             ag = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b1, ag);
             if constexpr (SwiGLU) {
-                const tf_ds_fp8_bf16x16_t u0 = *reinterpret_cast<const tf_ds_fp8_bf16x16_t*>(&sh.tile.sW3[l16][wave * 32 + 0]);
-                const tf_ds_fp8_bf16x16_t u1 = *reinterpret_cast<const tf_ds_fp8_bf16x16_t*>(&sh.tile.sW3[l16][wave * 32 + 16]);
+                const tf_ds_fp8_bf16x16_t u0 = *reinterpret_cast<const tf_ds_fp8_bf16x16_a16_t*>(&sh.tile.sW3[l16][wave * 32 + 0]);
+                const tf_ds_fp8_bf16x16_t u1 = *reinterpret_cast<const tf_ds_fp8_bf16x16_a16_t*>(&sh.tile.sW3[l16][wave * 32 + 16]);
                 au = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, u0, au);
                 au = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, u1, au);
             }
@@ -543,16 +283,6 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fp8_gemv_wmma_ks8(
         k, n, rows, ldx, ldy, accumulate, 0.0f);
 }
 
-extern "C" __global__ void __launch_bounds__(128) tf_ds_fp8_gemv_bf16_wmma_ks4(
-    const uint8_t* w, const uint8_t* scales, const uint16_t* x, __hip_bfloat16* y,
-    int32_t k, int32_t n, int32_t rows, int64_t ldx, int64_t ldy) {
-    tf_ds_fp8_wmma_dec_body<4, false, true>(
-        (tf_ds_cgptr_t<uint8_t>)w, (tf_ds_cgptr_t<uint8_t>)scales,
-        tf_ds_gconst<uint8_t>(0), tf_ds_gconst<uint8_t>(0),
-        (tf_ds_cgptr_t<uint16_t>)x, (tf_ds_gptr_t<uint8_t>)y,
-        k, n, rows, ldx, ldy, 0, 0.0f);
-}
-
 extern "C" __global__ void __launch_bounds__(256) tf_ds_fp8_gemv_bf16_wmma_ks8(
     const uint8_t* w, const uint8_t* scales, const uint16_t* x, __hip_bfloat16* y,
     int32_t k, int32_t n, int32_t rows, int64_t ldx, int64_t ldy) {
@@ -561,17 +291,6 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fp8_gemv_bf16_wmma_ks8(
         tf_ds_gconst<uint8_t>(0), tf_ds_gconst<uint8_t>(0),
         (tf_ds_cgptr_t<uint16_t>)x, (tf_ds_gptr_t<uint8_t>)y,
         k, n, rows, ldx, ldy, 0, 0.0f);
-}
-
-extern "C" __global__ void __launch_bounds__(128) tf_ds_fp8_shared_swiglu_wmma_ks4(
-    const uint8_t* w1, const uint8_t* s1, const uint8_t* w3, const uint8_t* s3,
-    const uint16_t* x, __hip_bfloat16* h, int32_t k, int32_t n, int32_t rows,
-    int64_t ldx, int64_t ldh, float limit) {
-    tf_ds_fp8_wmma_dec_body<4, true, true>(
-        (tf_ds_cgptr_t<uint8_t>)w1, (tf_ds_cgptr_t<uint8_t>)s1,
-        (tf_ds_cgptr_t<uint8_t>)w3, (tf_ds_cgptr_t<uint8_t>)s3,
-        (tf_ds_cgptr_t<uint16_t>)x, (tf_ds_gptr_t<uint8_t>)h,
-        k, n, rows, ldx, ldh, 0, limit);
 }
 
 extern "C" __global__ void __launch_bounds__(256) tf_ds_fp8_shared_swiglu_wmma_ks8(
@@ -621,15 +340,8 @@ static __device__ void tf_ds_fp8_gemm_wmma_body(
     const int num_m = (m + BM - 1) / BM;
     const int num_n = (n + BN - 1) / BN;
     const int bid = blockIdx.x;
-    constexpr int kGroupM = 8;
-    const int tiles_per_grp = kGroupM * num_n;
-    const int grp = bid / tiles_per_grp;
-    const int first_m = grp * kGroupM;
-    const int gm = min(num_m - first_m, kGroupM);
-    const int rem = bid - grp * tiles_per_grp;
-    const int tile_m = first_m + (rem % gm);
-    const int tile_n = rem / gm;
-    if (tile_m >= num_m || tile_n >= num_n) return;
+    int tile_m, tile_n;
+    if (!tf_ds_tile_swizzle(bid, num_m, num_n, 8, tile_m, tile_n)) return;
 
     const int bm = tile_m * BM;
     const int bn = tile_n * BN;
@@ -863,17 +575,11 @@ static __device__ __forceinline__ void tf_ds_q4_decode4(uint32_t packed16, float
     fw[3] = static_cast<float>(static_cast<int>((packed16 >> 12) & 0xFu) - 8);
 }
 
-static __device__ __forceinline__ uint32_t tf_ds_q4_bf16_rne(float f) {
-    const uint32_t u = __float_as_uint(f);
-    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (u >> 16u) | 0x40u;
-    return (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
-}
-
 static __device__ __forceinline__ tf_ds_u32x4_t tf_ds_q4_u32_to_bf16_u4(uint32_t packed32, float bs, float neg8_bs) {
     auto c2 = [&](uint32_t p) -> uint32_t {
         const float f0 = fmaf(static_cast<float>(p & 0xFu), bs, neg8_bs);
         const float f1 = fmaf(static_cast<float>((p >> 4) & 0xFu), bs, neg8_bs);
-        return tf_ds_q4_bf16_rne(f0) | (tf_ds_q4_bf16_rne(f1) << 16);
+        return tf_ds_bf16_rne(f0) | (tf_ds_bf16_rne(f1) << 16);
     };
     return tf_ds_u32x4_t{c2(packed32), c2(packed32 >> 8), c2(packed32 >> 16), c2(packed32 >> 24)};
 }
@@ -970,7 +676,7 @@ static __device__ __forceinline__ void tf_ds_q4_gu_scalar_m(
         const float uv = tf_ds_wave_sum(au[r]);
         if (lane == 0) {
             mid[int64_t(pos_base + static_cast<uint32_t>(r)) * inter + col] =
-                static_cast<uint16_t>(tf_ds_q4_bf16_rne(tf_ds_act_swiglu_clamp(gv, uv, limit)));
+                tf_ds_bf16_rne_u16(tf_ds_act_swiglu_clamp(gv, uv, limit));
         }
     }
 }
@@ -1242,15 +948,15 @@ static __device__ void tf_ds_q4_moe_hybrid16_body(const tf_ds_fitq_moe_args& a) 
             }
         }
 
-        const tf_ds_fp8_bf16x16_t a0 = *reinterpret_cast<const tf_ds_fp8_bf16x16_t*>(&sh.tile.sX[l16][wave * 32 + 0]);
-        const tf_ds_fp8_bf16x16_t a1 = *reinterpret_cast<const tf_ds_fp8_bf16x16_t*>(&sh.tile.sX[l16][wave * 32 + 16]);
-        const tf_ds_fp8_bf16x16_t b0 = *reinterpret_cast<const tf_ds_fp8_bf16x16_t*>(&sh.tile.sW1[l16][wave * 32 + 0]);
-        const tf_ds_fp8_bf16x16_t b1 = *reinterpret_cast<const tf_ds_fp8_bf16x16_t*>(&sh.tile.sW1[l16][wave * 32 + 16]);
+        const tf_ds_fp8_bf16x16_t a0 = *reinterpret_cast<const tf_ds_fp8_bf16x16_a16_t*>(&sh.tile.sX[l16][wave * 32 + 0]);
+        const tf_ds_fp8_bf16x16_t a1 = *reinterpret_cast<const tf_ds_fp8_bf16x16_a16_t*>(&sh.tile.sX[l16][wave * 32 + 16]);
+        const tf_ds_fp8_bf16x16_t b0 = *reinterpret_cast<const tf_ds_fp8_bf16x16_a16_t*>(&sh.tile.sW1[l16][wave * 32 + 0]);
+        const tf_ds_fp8_bf16x16_t b1 = *reinterpret_cast<const tf_ds_fp8_bf16x16_a16_t*>(&sh.tile.sW1[l16][wave * 32 + 16]);
         ag = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b0, ag);
         ag = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b1, ag);
         if constexpr (IsGateUp) {
-            const tf_ds_fp8_bf16x16_t u0 = *reinterpret_cast<const tf_ds_fp8_bf16x16_t*>(&sh.tile.sW3[l16][wave * 32 + 0]);
-            const tf_ds_fp8_bf16x16_t u1 = *reinterpret_cast<const tf_ds_fp8_bf16x16_t*>(&sh.tile.sW3[l16][wave * 32 + 16]);
+            const tf_ds_fp8_bf16x16_t u0 = *reinterpret_cast<const tf_ds_fp8_bf16x16_a16_t*>(&sh.tile.sW3[l16][wave * 32 + 0]);
+            const tf_ds_fp8_bf16x16_t u1 = *reinterpret_cast<const tf_ds_fp8_bf16x16_a16_t*>(&sh.tile.sW3[l16][wave * 32 + 16]);
             au = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, u0, au);
             au = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, u1, au);
         }
@@ -1278,7 +984,7 @@ static __device__ void tf_ds_q4_moe_hybrid16_body(const tf_ds_fitq_moe_args& a) 
             }
             if constexpr (IsGateUp) {
                 tf_ds_gmut<uint16_t>(a.mid)[int64_t(pos0 + static_cast<uint32_t>(r)) * inter + col] =
-                    static_cast<uint16_t>(tf_ds_q4_bf16_rne(tf_ds_act_swiglu_clamp(vg, vu, a.swiglu_limit)));
+                    tf_ds_bf16_rne_u16(tf_ds_act_swiglu_clamp(vg, vu, a.swiglu_limit));
             } else {
                 tf_ds_gmut<float>(a.down_out)[int64_t(pos0 + static_cast<uint32_t>(r)) * d + col] = vg;
             }

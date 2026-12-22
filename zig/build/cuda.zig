@@ -138,11 +138,6 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     ds_vit.addImport("dsv41", dsv41_mod);
     ds_vit.addImport("cuda", cuda);
     b.installArtifact(b.addExecutable(.{ .name = "tf-dsv41-vit", .root_module = ds_vit }));
-    // the 2D split's decode-size exchanges over the RDMA rings on four nodes, word for word against Comm2D's layout
-    const ds_ring2d = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/ring2d_check_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
-    ds_ring2d.addImport("dsv41", dsv41_mod);
-    ds_ring2d.addImport("cuda", cuda);
-    b.installArtifact(b.addExecutable(.{ .name = "tf-dsv41-ring2d-check", .root_module = ds_ring2d }));
     // the lane gate: TensorFold 1.0s round loop serving recorded requests through the ports Backend on both ranks
     const ds_lanes = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/lanes_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
     ds_lanes.addImport("dsv41", dsv41_mod);
@@ -225,10 +220,11 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, step: *std.Build.S
     const cuda = runtime(b, host, .debug, &.{});
     const mods = family(b, host, .debug, cuda, draft_ids);
     const eng = engines(b, host, .debug, cuda, mods.lanes, mods.nemotron, mods.core);
-    for ([_]*std.Build.Module{ cuda, mods.core, mods.lanes, mods.nemotron, eng.api, eng.engines, eng.dsv41, stagger(b, host, .debug) }) |m| step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m })).step);
+    const template = b.createModule(.{ .root_source_file = b.path("zig/src/core/template/template.zig"), .target = host, .optimize = .debug, .link_libc = true });
+    for ([_]*std.Build.Module{ cuda, mods.core, mods.tokenizer, template, mods.lanes, mods.nemotron, eng.api, eng.engines, eng.dsv41, stagger(b, host, .debug) }) |m| step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m })).step);
     // every dsv41 tool compiled (not run) against the kernel-less runtime, so a family change that breaks a CUDA-only
     // tool fails here too (the AMD hosts have no nvcc to build them for real)
-    for ([_][]const u8{ "load_main", "comm_main", "layer_main", "rdma_bench_main", "engram_check_main", "picture_main", "vit_main", "ring2d_check_main", "lanes_main" }) |name| {
+    for ([_][]const u8{ "load_main", "comm_main", "layer_main", "rdma_bench_main", "engram_check_main", "picture_main", "vit_main", "lanes_main" }) |name| {
         const m = b.createModule(.{ .root_source_file = b.path(b.fmt("zig/src/families/dsv41/{s}.zig", .{name})), .target = host, .optimize = .debug, .link_libc = true });
         m.addImport("dsv41", eng.dsv41);
         m.addImport("cuda", cuda);
@@ -243,7 +239,6 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, step: *std.Build.S
     cli.addImport("nemotron", mods.nemotron);
     step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cli })).step);
     // the server's own unit tests (zig/src/server/root.zig), which the Metal build's test step runs: on this host too
-    const template = b.createModule(.{ .root_source_file = b.path("zig/src/core/template/template.zig"), .target = host, .optimize = .debug, .link_libc = true });
     const server = b.createModule(.{
         .root_source_file = b.path("zig/src/server/root.zig"),
         .target = host,

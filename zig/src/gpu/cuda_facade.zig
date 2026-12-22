@@ -9,7 +9,7 @@ const cuda = @import("cuda");
 pub const Backend = enum { cuda, hip };
 pub const backend: Backend = .cuda;
 
-pub const features = .{ .pdl = true, .clusters = true, .vision = true, .verbs_rdma = true, .l2_prefetch = true, .world4 = true };
+pub const features = .{ .pdl = true, .clusters = true, .vision = true, .verbs_rdma = true, .l2_prefetch = true };
 
 pub const abi = cuda.abi;
 pub const Driver = cuda.Driver;

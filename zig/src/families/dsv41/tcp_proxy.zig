@@ -290,23 +290,206 @@ pub const Second = struct {
     }
 };
 
+/// Shared coherent-slab + kernel-launch state used by both `TcpProxy` and `RdmaProxy`.
+pub const ProxySlab = struct {
+    slab: gpu.HostBuffer,
+    shared: *Shared,
+    dev: u64,
+    tx_off: u64,
+    rx_off: u64,
+    nslot: u32,
+    slot_bytes: u64,
+    max_payload: u64,
+    deadline_ticks: u64,
+    stage: StageK,
+    collect: CollectK,
+    allgather: ?AllGatherK = null,
+    begun: ?Begun = null,
+
+    pub const Begun = struct { host: bool, recv: u64, bytes: usize, stream: gpu.Stream };
+    pub const PoisonFn = *const fn (*anyopaque, u32) void;
+
+    pub fn init(d: *const gpu.Driver, ctx: *const gpu.Context, kit: *const gpu.Kit, nslot: u32, slot_bytes: u64, max_payload: u64, gpu_wait_ns: u64) !ProxySlab {
+        const stage = try StageK.bind(kit, &.{});
+        const collect = try CollectK.bind(kit, &.{});
+        const allgather: ?AllGatherK = if (kit.find("coll.allgather", &.{}) != null) try AllGatherK.bind(kit, &.{}) else null;
+        const caps = try ctx.caps();
+        const tx_off: u64 = 4096;
+        const rx_off: u64 = tx_off + nslot * slot_bytes;
+        var slab = try gpu.HostBuffer.allocFlags(d, rx_off + nslot * slot_bytes, .{ .mapped = true, .coherent = true });
+        errdefer slab.free();
+        @memset(slab.bytes[0..@sizeOf(Shared)], 0);
+        return .{
+            .slab = slab,
+            .shared = @ptrCast(@alignCast(slab.bytes.ptr)),
+            .dev = try slab.device(),
+            .tx_off = tx_off,
+            .rx_off = rx_off,
+            .nslot = nslot,
+            .slot_bytes = slot_bytes,
+            .max_payload = max_payload,
+            .deadline_ticks = deadlineTicks(caps.wall_clock_hz, gpu_wait_ns),
+            .stage = stage,
+            .collect = collect,
+            .allgather = allgather,
+        };
+    }
+
+    pub fn txSlice(ps: *const ProxySlab) []u8 {
+        return ps.slab.bytes[ps.tx_off..][0 .. ps.nslot * ps.slot_bytes];
+    }
+
+    pub fn rxSlice(ps: *const ProxySlab) []u8 {
+        return ps.slab.bytes[ps.rx_off..][0 .. ps.nslot * ps.slot_bytes];
+    }
+
+    pub fn status(ps: *const ProxySlab, failed: *const std.atomic.Value(u32)) ?coll.Error {
+        const f = failed.load(.acquire);
+        if (f != 0) return switch (f) {
+            1 => error.PeerLost,
+            2 => error.Timeout,
+            3 => error.Mismatch,
+            4 => error.Aborted,
+            else => error.CollectiveFailed,
+        };
+        if (@atomicLoad(u32, &ps.shared.abort, .acquire) != 0) return error.Timeout; // a device wait gave up
+        return null;
+    }
+
+    fn misuse(poison_ctx: *anyopaque, poison_fn: PoisonFn, what: []const u8) coll.Error {
+        std.log.err("collectives: {s}", .{what});
+        poison_fn(poison_ctx, 5);
+        return error.CollectiveFailed;
+    }
+
+    pub fn allGather(
+        ps: *ProxySlab,
+        rank: u32,
+        host: *tcp_coll.TcpColl,
+        failed: *const std.atomic.Value(u32),
+        poison_ctx: *anyopaque,
+        poison_fn: PoisonFn,
+        stream: gpu.Stream,
+        site: coll.Site,
+        send: u64,
+        recv: u64,
+        bytes: usize,
+    ) coll.Error!void {
+        if (ps.status(failed)) |e| return e;
+        if (ps.begun != null) return misuse(poison_ctx, poison_fn, "an all-gather while a begun gather is pending");
+        if (bytes == 0) return;
+        if (ps.allgather) |ag| if (bytes <= ps.max_payload and bytes <= fused_allgather_max_bytes) {
+            const site_word = (@as(u32, @intFromEnum(site.phase)) << 16) | site.layer;
+            const peer: u64 = 1 - rank;
+            const gx: u32 = @min(TcpProxy.blocks(bytes), 16);
+            const cfg: gpu.Config = .{ .grid = .{ .x = gx, .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
+            ag.launch(stream, cfg, .{
+                .s = ps.dev,
+                .send = send,
+                .tx = ps.dev + ps.tx_off,
+                .own = recv + @as(u64, rank) * bytes,
+                .rx = ps.dev + ps.rx_off,
+                .peer = recv + peer * bytes,
+                .bytes = bytes,
+                .slot_bytes = ps.slot_bytes,
+                .nslot = ps.nslot,
+                .site = site_word,
+                .deadline = ps.deadline_ticks,
+            }) catch {
+                poison_fn(poison_ctx, 5);
+                return error.CollectiveFailed;
+            };
+            return;
+        };
+        try ps.gatherBegin(rank, host, failed, poison_ctx, poison_fn, stream, site, send, recv, bytes);
+        return ps.gatherEnd(rank, host, failed, poison_ctx, poison_fn, stream);
+    }
+
+    pub fn gatherBegin(
+        ps: *ProxySlab,
+        rank: u32,
+        host: *tcp_coll.TcpColl,
+        failed: *const std.atomic.Value(u32),
+        poison_ctx: *anyopaque,
+        poison_fn: PoisonFn,
+        stream: gpu.Stream,
+        site: coll.Site,
+        send: u64,
+        recv: u64,
+        bytes: usize,
+    ) coll.Error!void {
+        if (ps.status(failed)) |e| return e;
+        if (ps.begun != null) return misuse(poison_ctx, poison_fn, "a gather begun while another is pending");
+        if (bytes > ps.max_payload) {
+            const capturing = stream.capturing() catch return error.CollectiveFailed;
+            if (capturing) {
+                std.log.err("collectives: a {d}-byte gather inside a graph exceeds what a {d}-byte slot carries (TF_COLL_SLOT_KIB)", .{ bytes, ps.slot_bytes });
+                poison_fn(poison_ctx, 5);
+                return error.CollectiveFailed;
+            }
+            try host.coll_().vtable.gather_begin.?(host, stream, site, send, recv, bytes);
+            ps.begun = .{ .host = true, .recv = recv, .bytes = bytes, .stream = stream };
+            return;
+        }
+        ps.begun = .{ .host = false, .recv = recv, .bytes = bytes, .stream = stream };
+        if (bytes == 0) return;
+        const site_word = (@as(u32, @intFromEnum(site.phase)) << 16) | site.layer;
+        const cfg: gpu.Config = .{ .grid = .{ .x = TcpProxy.blocks(bytes), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
+        ps.stage.launch(stream, cfg, .{
+            .s = ps.dev,
+            .send = send,
+            .tx = ps.dev + ps.tx_off,
+            .own = recv + @as(u64, rank) * bytes,
+            .bytes = bytes,
+            .slot_bytes = ps.slot_bytes,
+            .nslot = ps.nslot,
+            .site = site_word,
+            .deadline = ps.deadline_ticks,
+        }) catch {
+            poison_fn(poison_ctx, 5);
+            return error.CollectiveFailed;
+        };
+    }
+
+    pub fn gatherEnd(
+        ps: *ProxySlab,
+        rank: u32,
+        host: *tcp_coll.TcpColl,
+        failed: *const std.atomic.Value(u32),
+        poison_ctx: *anyopaque,
+        poison_fn: PoisonFn,
+        stream: gpu.Stream,
+    ) coll.Error!void {
+        const b = ps.begun orelse return misuse(poison_ctx, poison_fn, "a gather ended that was never begun");
+        ps.begun = null;
+        if (b.stream.handle != stream.handle) return misuse(poison_ctx, poison_fn, "a gather ended on a different stream from its begin");
+        if (b.host) return host.coll_().vtable.gather_end.?(host, stream);
+        if (ps.status(failed)) |e| return e;
+        if (b.bytes == 0) return;
+        const peer: u64 = 1 - rank;
+        const cfg: gpu.Config = .{ .grid = .{ .x = TcpProxy.blocks(b.bytes), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
+        ps.collect.launch(stream, cfg, .{
+            .s = ps.dev,
+            .rx = ps.dev + ps.rx_off,
+            .peer = b.recv + peer * b.bytes,
+            .bytes = b.bytes,
+            .slot_bytes = ps.slot_bytes,
+            .nslot = ps.nslot,
+            .deadline = ps.deadline_ticks,
+        }) catch {
+            poison_fn(poison_ctx, 5);
+            return error.CollectiveFailed;
+        };
+    }
+};
+
 pub const TcpProxy = struct {
     gpa: std.mem.Allocator,
     d: *const gpu.Driver,
     rank: u32,
     host: *tcp_coll.TcpColl,
     w: wire.Wire,
-    slab: gpu.HostBuffer,
-    shared: *Shared,
-    dev: u64, // the slab's device address
-    tx_off: u64,
-    rx_off: u64,
-    nslot: u32,
-    slot_bytes: u64,
-    deadline_ticks: u64,
-    stage: StageK,
-    collect: CollectK,
-    allgather: ?AllGatherK = null,
+    ps: ProxySlab,
     proxy_cpu: i32,
     thread: ?std.Thread = null,
     /// split gathers (TF_COLL_PROXY_STRIPE_KIB > 0 with a second cable): the second cable's wire and thread
@@ -320,43 +503,32 @@ pub const TcpProxy = struct {
     failed: std.atomic.Value(u32) = .init(0),
     /// gathers the proxy has completed (diagnostics)
     exchanged: std.atomic.Value(u64) = .init(0),
-    /// the gather begun by gatherBegin: staged into a slot (collected at the end), or tcp_host's when it is larger
-    begun: ?Begun = null,
 
-    const Begun = struct { host: bool, recv: u64, bytes: usize, stream: gpu.Stream };
     const vtable: coll.Coll.VTable = .{ .all_gather = allGather, .abort = abort, .close = close, .gather_begin = gatherBegin, .gather_end = gatherEnd, .check = check, .counts = counts };
 
     /// (read after the stream synchronized: the proxy threads' wire counts are then settled)
     fn counts(ptr: *anyopaque) coll.Coll.Counts {
         const t: *TcpProxy = @ptrCast(@alignCast(ptr));
-        return .{ .staged = @atomicLoad(u64, &t.shared.seq, .acquire), .cable1 = t.w.seq, .cable2 = if (t.w2) |w2| w2.seq else 0, .host = t.host.w.seq };
+        return .{ .staged = @atomicLoad(u64, &t.ps.shared.seq, .acquire), .cable1 = t.w.seq, .cable2 = if (t.w2) |w2| w2.seq else 0, .host = t.host.w.seq };
     }
 
     fn check(ptr: *anyopaque) coll.Error!void {
         const t: *TcpProxy = @ptrCast(@alignCast(ptr));
-        if (t.status()) |e| return e;
+        if (t.ps.status(&t.failed)) |e| return e;
     }
 
     fn coll_(t: *TcpProxy) coll.Coll {
         return .{ .ptr = t, .vtable = &vtable, .rank = t.rank, .world = 2, .capturable = true };
     }
 
-    fn status(t: *TcpProxy) ?coll.Error {
-        const f = t.failed.load(.acquire);
-        if (f != 0) return switch (f) {
-            1 => error.PeerLost,
-            2 => error.Timeout,
-            3 => error.Mismatch,
-            4 => error.Aborted,
-            else => error.CollectiveFailed,
-        };
-        if (@atomicLoad(u32, &t.shared.abort, .acquire) != 0) return error.Timeout; // a device wait gave up
-        return null;
+    fn poisonOpaque(ptr: *anyopaque, code: u32) void {
+        const t: *TcpProxy = @ptrCast(@alignCast(ptr));
+        t.poison(code);
     }
 
     fn poison(t: *TcpProxy, code: u32) void {
         _ = t.failed.cmpxchgStrong(0, code, .acq_rel, .acquire);
-        raiseAbort(t.shared);
+        raiseAbort(t.ps.shared);
         t.w.abort();
         if (t.w2) |*w2| w2.abort();
         t.host.w.abort();
@@ -373,11 +545,11 @@ pub const TcpProxy = struct {
     fn proxyLoop(t: *TcpProxy) void {
         pin(t.proxy_cpu);
         const core: Core = .{
-            .shared = t.shared,
-            .tx = t.slab.bytes[t.tx_off..][0 .. t.nslot * t.slot_bytes],
-            .rx = t.slab.bytes[t.rx_off..][0 .. t.nslot * t.slot_bytes],
-            .nslot = t.nslot,
-            .slot_bytes = t.slot_bytes,
+            .shared = t.ps.shared,
+            .tx = t.ps.txSlice(),
+            .rx = t.ps.rxSlice(),
+            .nslot = t.ps.nslot,
+            .slot_bytes = t.ps.slot_bytes,
             .w = &t.w,
             .stop = &t.stop,
             .exchanged = &t.exchanged,
@@ -406,84 +578,17 @@ pub const TcpProxy = struct {
 
     fn allGather(ptr: *anyopaque, stream: gpu.Stream, site: coll.Site, send: u64, recv: u64, bytes: usize) coll.Error!void {
         const t: *TcpProxy = @ptrCast(@alignCast(ptr));
-        if (t.status()) |e| return e;
-        if (t.begun != null) return t.misuse("an all-gather while a begun gather is pending");
-        if (bytes == 0) return;
-        if (t.allgather) |ag| if (bytes <= t.slot_bytes and bytes <= fused_allgather_max_bytes) {
-            const site_word = (@as(u32, @intFromEnum(site.phase)) << 16) | site.layer;
-            const peer: u64 = 1 - t.rank;
-            const gx: u32 = @min(blocks(bytes), 16);
-            const cfg: gpu.Config = .{ .grid = .{ .x = gx, .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
-            ag.launch(stream, cfg, .{
-                .s = t.dev,
-                .send = send,
-                .tx = t.dev + t.tx_off,
-                .own = recv + @as(u64, t.rank) * bytes,
-                .rx = t.dev + t.rx_off,
-                .peer = recv + peer * bytes,
-                .bytes = bytes,
-                .slot_bytes = t.slot_bytes,
-                .nslot = t.nslot,
-                .site = site_word,
-                .deadline = t.deadline_ticks,
-            }) catch {
-                t.poison(5);
-                return error.CollectiveFailed;
-            };
-            return;
-        };
-        try gatherBegin(ptr, stream, site, send, recv, bytes);
-        return gatherEnd(ptr, stream);
+        return t.ps.allGather(t.rank, t.host, &t.failed, t, poisonOpaque, stream, site, send, recv, bytes);
     }
 
-    fn misuse(t: *TcpProxy, what: []const u8) coll.Error {
-        std.log.err("collectives: {s}", .{what});
-        t.poison(5);
-        return error.CollectiveFailed;
-    }
-
-    /// The stage kernel (this rank's block into its slot, the proxy sends it as soon as it lands) or, for a gather
-    /// larger than a slot, tcp_host's begin.
     fn gatherBegin(ptr: *anyopaque, stream: gpu.Stream, site: coll.Site, send: u64, recv: u64, bytes: usize) coll.Error!void {
         const t: *TcpProxy = @ptrCast(@alignCast(ptr));
-        if (t.status()) |e| return e;
-        if (t.begun != null) return t.misuse("a gather begun while another is pending");
-        if (bytes > t.slot_bytes) {
-            const capturing = stream.capturing() catch return error.CollectiveFailed;
-            if (capturing) {
-                std.log.err("collectives: a {d}-byte gather inside a graph exceeds the {d}-byte slots (TF_COLL_SLOT_KIB)", .{ bytes, t.slot_bytes });
-                t.poison(5);
-                return error.CollectiveFailed;
-            }
-            try t.host.coll_().vtable.gather_begin.?(t.host, stream, site, send, recv, bytes);
-            t.begun = .{ .host = true, .recv = recv, .bytes = bytes, .stream = stream };
-            return;
-        }
-        t.begun = .{ .host = false, .recv = recv, .bytes = bytes, .stream = stream };
-        if (bytes == 0) return;
-        const site_word = (@as(u32, @intFromEnum(site.phase)) << 16) | site.layer;
-        const cfg: gpu.Config = .{ .grid = .{ .x = blocks(bytes), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
-        t.stage.launch(stream, cfg, .{ .s = t.dev, .send = send, .tx = t.dev + t.tx_off, .own = recv + @as(u64, t.rank) * bytes, .bytes = bytes, .slot_bytes = t.slot_bytes, .nslot = t.nslot, .site = site_word, .deadline = t.deadline_ticks }) catch {
-            t.poison(5);
-            return error.CollectiveFailed;
-        };
+        return t.ps.gatherBegin(t.rank, t.host, &t.failed, t, poisonOpaque, stream, site, send, recv, bytes);
     }
 
-    /// The collect kernel (waits for the proxy, then the peer's block into `recv`), or tcp_host's end.
     fn gatherEnd(ptr: *anyopaque, stream: gpu.Stream) coll.Error!void {
         const t: *TcpProxy = @ptrCast(@alignCast(ptr));
-        const b = t.begun orelse return t.misuse("a gather ended that was never begun");
-        t.begun = null;
-        if (b.stream.handle != stream.handle) return t.misuse("a gather ended on a different stream from its begin");
-        if (b.host) return t.host.coll_().vtable.gather_end.?(t.host, stream);
-        if (t.status()) |e| return e;
-        if (b.bytes == 0) return;
-        const peer: u64 = 1 - t.rank;
-        const cfg: gpu.Config = .{ .grid = .{ .x = blocks(b.bytes), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
-        t.collect.launch(stream, cfg, .{ .s = t.dev, .rx = t.dev + t.rx_off, .peer = b.recv + peer * b.bytes, .bytes = b.bytes, .slot_bytes = t.slot_bytes, .nslot = t.nslot, .deadline = t.deadline_ticks }) catch {
-            t.poison(5);
-            return error.CollectiveFailed;
-        };
+        return t.ps.gatherEnd(t.rank, t.host, &t.failed, t, poisonOpaque, stream);
     }
 
     fn abort(ptr: *anyopaque, reason: coll.Reason) void {
@@ -496,14 +601,14 @@ pub const TcpProxy = struct {
     fn close(ptr: *anyopaque) void {
         const t: *TcpProxy = @ptrCast(@alignCast(ptr));
         t.stop.store(1, .release);
-        @atomicStore(u32, &t.shared.abort, 1, .release); // ends any device wait
+        @atomicStore(u32, &t.ps.shared.abort, 1, .release); // ends any device wait
         t.w.close(std.time.ns_per_s);
         if (t.w2) |*w2| w2.close(std.time.ns_per_s);
         if (t.thread) |th| th.join();
         if (t.thread2) |th| th.join();
         // kernels still queued see the abort word and return without touching the slab's data
         _ = t.d.api.hipDeviceSynchronize();
-        t.slab.free();
+        t.ps.slab.free();
         t.host.coll_().vtable.close(t.host);
         const gpa = t.gpa;
         gpa.destroy(t);
@@ -550,15 +655,8 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     errdefer if (w2) |*x| x.close(std.time.ns_per_s);
     const host = try tcp_coll.openHost(gpa, d, id.rank, se, 0);
     errdefer host.coll_().vtable.close(host);
-    const stage = try StageK.bind(kit, &.{});
-    const collect = try CollectK.bind(kit, &.{});
-    const allgather: ?AllGatherK = AllGatherK.bind(kit, &.{}) catch null;
-    const caps = try ctx.caps();
-    const tx_off: u64 = 4096;
-    const rx_off: u64 = tx_off + nslot * slot_bytes;
-    var slab = try gpu.HostBuffer.allocFlags(d, rx_off + nslot * slot_bytes, .{ .mapped = true, .coherent = true });
-    errdefer slab.free();
-    @memset(slab.bytes[0..@sizeOf(Shared)], 0);
+    var ps = try ProxySlab.init(d, ctx, kit, nslot, slot_bytes, slot_bytes, se.settings.gpu_wait_ns);
+    errdefer ps.slab.free();
     const t = try gpa.create(TcpProxy);
     errdefer gpa.destroy(t);
     t.* = .{
@@ -567,24 +665,14 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
         .rank = id.rank,
         .host = host,
         .w = w,
-        .slab = slab,
-        .shared = @ptrCast(@alignCast(slab.bytes.ptr)),
-        .dev = try slab.device(),
-        .tx_off = tx_off,
-        .rx_off = rx_off,
-        .nslot = nslot,
-        .slot_bytes = slot_bytes,
-        .deadline_ticks = deadlineTicks(caps.wall_clock_hz, se.settings.gpu_wait_ns),
-        .stage = stage,
-        .collect = collect,
-        .allgather = allgather,
+        .ps = ps,
         .proxy_cpu = proxy_cpu,
         .w2 = w2,
         .stripe_min = if (w2 != null) stripe_kib << 10 else std.math.maxInt(u64),
         .proxy_cpu2 = proxy_cpu2,
     };
     if (t.w2) |*x| {
-        t.second = .{ .w = x, .tx = t.slab.bytes[tx_off..][0 .. nslot * slot_bytes], .rx = t.slab.bytes[rx_off..][0 .. nslot * slot_bytes], .shared = t.shared, .stop = &t.stop, .rank = id.rank, .warn_ns = se.settings.gpu_warn_ns, .nslot = nslot };
+        t.second = .{ .w = x, .tx = t.ps.txSlice(), .rx = t.ps.rxSlice(), .shared = t.ps.shared, .stop = &t.stop, .rank = id.rank, .warn_ns = se.settings.gpu_warn_ns, .nslot = nslot };
         t.thread2 = try std.Thread.spawn(.{}, TcpProxy.secondLoop, .{t});
     }
     errdefer if (t.thread2) |th| {
@@ -593,9 +681,9 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     };
     t.thread = try std.Thread.spawn(.{}, TcpProxy.proxyLoop, .{t});
     if (t.w2 != null) {
-        std.log.info("collectives: tcp_proxy with {d} slots of {d} KiB (coherent slab {d} MiB), proxy threads on CPUs {d} and {d}, gathers of {d} KiB and more split over both cables; larger gathers through tcp_host", .{ nslot, slot_bytes >> 10, slab.bytes.len >> 20, proxy_cpu, proxy_cpu2, stripe_kib });
+        std.log.info("collectives: tcp_proxy with {d} slots of {d} KiB (coherent slab {d} MiB), proxy threads on CPUs {d} and {d}, gathers of {d} KiB and more split over both cables; larger gathers through tcp_host", .{ nslot, slot_bytes >> 10, t.ps.slab.bytes.len >> 20, proxy_cpu, proxy_cpu2, stripe_kib });
     } else {
-        std.log.info("collectives: tcp_proxy with {d} slots of {d} KiB (coherent slab {d} MiB), proxy thread on CPU {d}; larger gathers through tcp_host", .{ nslot, slot_bytes >> 10, slab.bytes.len >> 20, proxy_cpu });
+        std.log.info("collectives: tcp_proxy with {d} slots of {d} KiB (coherent slab {d} MiB), proxy thread on CPU {d}; larger gathers through tcp_host", .{ nslot, slot_bytes >> 10, t.ps.slab.bytes.len >> 20, proxy_cpu });
     }
     return t.coll_();
 }
@@ -606,7 +694,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
 
 const testing = std.testing;
 
-const FakeGpu = struct {
+pub const FakeGpu = struct {
     shared: *Shared,
     tx: []u8,
     rx: []u8,
@@ -617,17 +705,29 @@ const FakeGpu = struct {
     bad: usize = 0,
     /// stage only, never collect (the peer's slots then fill up and its stage must wait)
     hold_collect_from: usize = std.math.maxInt(usize),
+    /// a slow collector: this long between done and consumed
+    collect_delay_ns: u64 = 0,
+    /// at this gather, a different site (or bytes) from the peer's
+    wrong_site_at: usize = 0,
+    wrong_bytes_at: usize = 0,
+    fixed_bytes: ?usize = null,
     timed_out: bool = false,
+    /// ready -> done per gather (ns), for the timing test
+    rtt: ?[]u64 = null,
 
     fn pattern(q: u64, rank: u32, i: usize) u8 {
         return @truncate((q *% 131) ^ (@as(u64, rank) << 7) ^ i);
     }
 
-    fn run(f: *FakeGpu) void {
+    fn bytesOf(f: *const FakeGpu, q: u64) usize {
+        return f.fixed_bytes orelse 1000 + (q % 7) * 4096;
+    }
+
+    pub fn run(f: *FakeGpu) void {
         for (1..f.gathers + 1) |qi| {
             const q: u64 = qi;
             const slot: usize = @intCast(q % f.nslot);
-            const bytes: usize = 1000 + (q % 7) * 4096;
+            const bytes: usize = f.bytesOf(q) + @as(usize, if (qi == f.wrong_bytes_at) 64 else 0);
             // stage: the slot is free once gather q - nslot was consumed
             const t0 = wire.monotonicNs();
             while (q > f.nslot and @atomicLoad(u64, &f.shared.slot[slot].consumed, .acquire) + f.nslot < q) {
@@ -640,13 +740,19 @@ const FakeGpu = struct {
             const tx = f.tx[slot * f.slot_bytes ..][0..bytes];
             for (tx, 0..) |*b, i| b.* = pattern(q, f.rank, i);
             f.shared.slot[slot].bytes = bytes;
-            f.shared.slot[slot].site = 7;
+            f.shared.slot[slot].site = if (qi == f.wrong_site_at) 9 else 7;
+            const t1 = wire.monotonicNs();
             @atomicStore(u64, &f.shared.slot[slot].ready, q, .release);
             if (qi >= f.hold_collect_from) continue;
             // collect
             while (@atomicLoad(u64, &f.shared.slot[slot].done, .acquire) != q) {
                 if (@atomicLoad(u32, &f.shared.abort, .acquire) != 0) return;
                 std.atomic.spinLoopHint();
+            }
+            if (f.rtt) |r| r[qi - 1] = wire.monotonicNs() - t1;
+            if (f.collect_delay_ns > 0) {
+                const t2 = wire.monotonicNs();
+                while (wire.monotonicNs() - t2 < f.collect_delay_ns) std.atomic.spinLoopHint();
             }
             const rx = f.rx[slot * f.slot_bytes ..][0..bytes];
             for (rx, 0..) |b, i| f.bad += @intFromBool(b != pattern(q, 1 - f.rank, i));

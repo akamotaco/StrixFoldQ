@@ -24,6 +24,12 @@
 
 typedef __hip_bfloat16 tf_ds_bf16;
 
+// A device address as a global (address space 1) pointer so loads stay global_load (vmcnt only, not flat_load).
+template <typename T>
+__device__ __forceinline__ const __attribute__((address_space(1))) T* gl(const T* p) {
+    return (const __attribute__((address_space(1))) T*)p;
+}
+
 // `.float()` of bf16 values (exact): the high half of the float's bits, as __bfloat162float on CUDA (a NaN's payload
 // is kept bit for bit). Vectorized 8 elements/thread when 16B-aligned.
 extern "C" __global__ void __launch_bounds__(256) tf_ds_glue_bf16_to_f32(const uint16_t* __restrict__ input, float* __restrict__ output, uint64_t count) {
@@ -183,83 +189,12 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_glue_copy_rows16(const u
     if (i < n16) dst[r * dst_ld + i] = src[r * src_ld + i];
 }
 
-// A greedy row's token as sampling.argmax takes it on the host (best = 0; best = i where row[i] > row[best]): the
-// first index of the largest value, a NaN never larger, and 0 when the row's first value is NaN. logits [rows, n] fp32
-// (row stride ld), out [rows] u32; a row a block (1024 threads, 32 waves of 32).
-extern "C" __global__ void __launch_bounds__(1024) tf_ds_glue_argmax_rows(const float* logits, uint64_t ld, int32_t n,
-                                                                          uint32_t* out) {
-    const float* row = logits + (uint64_t)blockIdx.x * ld;
+static __device__ __forceinline__ bool tf_ds_argmax_row_reduce(
+    const __attribute__((address_space(1))) float* row, int32_t n, float& out_bv, int& out_bi) {
     const float ninf = -__int_as_float(0x7f800000);
     float bv = ninf;
     int bi = 0x7fffffff;
-    if ((n & 3) == 0 && (ld & 3u) == 0 && (((uintptr_t)logits) & 15u) == 0) {
-        const float4* row4 = reinterpret_cast<const float4*>(row);
-        const int n4 = n >> 2;
-        for (int i4 = threadIdx.x; i4 < n4; i4 += blockDim.x) {
-            const float4 v4 = row4[i4];
-            const int base = i4 << 2;
-            const float vs[4] = { v4.x, v4.y, v4.z, v4.w };
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const float v = vs[k];
-                const int idx = base + k;
-                if (v == v && (v > bv || (v == bv && idx < bi))) {
-                    bv = v;
-                    bi = idx;
-                }
-            }
-        }
-    } else {
-        for (int i = threadIdx.x; i < n; i += blockDim.x) {
-            const float v = row[i];
-            if (v == v && (v > bv || (v == bv && i < bi))) {
-                bv = v;
-                bi = i;
-            }
-        }
-    }
-    for (int off = 16; off > 0; off >>= 1) {
-        const float ov = __shfl_down(bv, off, 32);
-        const int oi = __shfl_down(bi, off, 32);
-        if (ov > bv || (ov == bv && oi < bi)) {
-            bv = ov;
-            bi = oi;
-        }
-    }
-    __shared__ float sv[32];
-    __shared__ int si[32];
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    if (lane == 0) {
-        sv[warp] = bv;
-        si[warp] = bi;
-    }
-    __syncthreads();
-    if (warp != 0) return;
-    const int nw = (blockDim.x + 31) >> 5;
-    bv = lane < nw ? sv[lane] : ninf;
-    bi = lane < nw ? si[lane] : 0x7fffffff;
-    for (int off = 16; off > 0; off >>= 1) {
-        const float ov = __shfl_down(bv, off, 32);
-        const int oi = __shfl_down(bi, off, 32);
-        if (ov > bv || (ov == bv && oi < bi)) {
-            bv = ov;
-            bi = oi;
-        }
-    }
-    if (lane == 0) out[blockIdx.x] = row[0] != row[0] ? 0u : (uint32_t)bi;
-}
-
-// Phase 9B (D1.3/D3.2): Local-shard argmax per row -> out [rows, 4] u32 = {val_bits, global_id, 0, 0} (16 B/row for
-// 16B-aligned RDMA gather). Exact tie-break (lowest id) and NaN semantics matching tf_ds_glue_argmax_rows / sampling.argmax.
-extern "C" __global__ void __launch_bounds__(1024) tf_ds_glue_head_argmax_local(
-    const float* logits, uint64_t ld, int32_t n, uint32_t id_base, uint32_t* out) {
-    const __attribute__((address_space(1))) float* row =
-        (const __attribute__((address_space(1))) float*)logits + (uint64_t)blockIdx.x * ld;
-    const float ninf = -__int_as_float(0x7f800000);
-    float bv = ninf;
-    int bi = 0x7fffffff;
-    if ((n & 3) == 0 && (ld & 3u) == 0 && (((uintptr_t)logits) & 15u) == 0) {
+    if ((n & 3) == 0 && (((uintptr_t)row) & 15u) == 0u) {
         const __attribute__((address_space(1))) float4* row4 =
             reinterpret_cast<const __attribute__((address_space(1))) float4*>(row);
         const int n4 = n >> 2;
@@ -303,7 +238,7 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ds_glue_head_argmax_local(
         si[warp] = bi;
     }
     __syncthreads();
-    if (warp != 0) return;
+    if (warp != 0) return false;
     const int nw = (blockDim.x + 31) >> 5;
     bv = lane < nw ? sv[lane] : ninf;
     bi = lane < nw ? si[lane] : 0x7fffffff;
@@ -315,7 +250,32 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ds_glue_head_argmax_local(
             bi = oi;
         }
     }
-    if (lane == 0) {
+    out_bv = bv;
+    out_bi = bi;
+    return lane == 0;
+}
+
+// A greedy row's token as sampling.argmax takes it on the host (best = 0; best = i where row[i] > row[best]): the
+// first index of the largest value, a NaN never larger, and 0 when the row's first value is NaN. logits [rows, n] fp32
+// (row stride ld), out [rows] u32; a row a block (1024 threads, 32 waves of 32).
+extern "C" __global__ void __launch_bounds__(1024) tf_ds_glue_argmax_rows(const float* logits, uint64_t ld, int32_t n,
+                                                                          uint32_t* out) {
+    const __attribute__((address_space(1))) float* row = gl(logits) + (uint64_t)blockIdx.x * ld;
+    float bv;
+    int bi;
+    if (tf_ds_argmax_row_reduce(row, n, bv, bi))
+        out[blockIdx.x] = row[0] != row[0] ? 0u : (uint32_t)bi;
+}
+
+// Phase 9B (D1.3/D3.2): Local-shard argmax per row -> out [rows, 4] u32 = {val_bits, global_id, 0, 0} (16 B/row for
+// 16B-aligned RDMA gather). Exact tie-break (lowest id) and NaN semantics matching tf_ds_glue_argmax_rows / sampling.argmax.
+extern "C" __global__ void __launch_bounds__(1024) tf_ds_glue_head_argmax_local(
+    const float* logits, uint64_t ld, int32_t n, uint32_t id_base, uint32_t* out) {
+    const __attribute__((address_space(1))) float* row = gl(logits) + (uint64_t)blockIdx.x * ld;
+    float bv;
+    int bi;
+    if (tf_ds_argmax_row_reduce(row, n, bv, bi)) {
+        const float ninf = -__int_as_float(0x7f800000);
         __attribute__((address_space(1))) uint4* dst =
             reinterpret_cast<__attribute__((address_space(1))) uint4*>(
                 (__attribute__((address_space(1))) uint32_t*)out + (uint64_t)blockIdx.x * 4u);
@@ -639,12 +599,6 @@ extern "C" __global__ void __launch_bounds__(32) tf_ds_glue_clock(uint64_t* buf,
             buf[0] = i + 1;
         }
     }
-}
-
-// A device address as a global (address space 1) pointer so loads stay global_load (vmcnt only, not flat_load).
-template <typename T>
-__device__ __forceinline__ const __attribute__((address_space(1))) T* gl(const T* p) {
-    return (const __attribute__((address_space(1))) T*)p;
 }
 
 // ==== glue.l2_prefetch: the next kernels' weights into gfx1151's memory-side cache (ops.zig l2Prefetch) ===========

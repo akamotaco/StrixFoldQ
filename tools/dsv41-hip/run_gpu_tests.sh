@@ -54,7 +54,11 @@ for p in "${programs[@]}"; do
   [ $rc -ne 0 ] && status=1
   [ $first -eq 1 ] || echo "," >> "$out/run.json"
   first=0
-  printf '    {"program": "%s", "exit": %d, "seconds": %.1f, "receipt": "%s.json"}' "$p" $rc "$(echo "$end - $start" | bc)" "$p" >> "$out/run.json"
+  if [ "$p" = tf-dsv41-vision-check ]; then
+    printf '    {"program": "%s", "exit": %d, "seconds": %.1f, "log": "%s.log"}' "$p" $rc "$(echo "$end - $start" | bc)" "$p" >> "$out/run.json"
+  else
+    printf '    {"program": "%s", "exit": %d, "seconds": %.1f, "receipt": "%s.json"}' "$p" $rc "$(echo "$end - $start" | bc)" "$p" >> "$out/run.json"
+  fi
   echo "$p exit $rc"
 done
 flock -u 9

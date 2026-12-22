@@ -202,7 +202,7 @@ def perf_attn():
     pm = lambda r: (Buf(r * Hh * 8 * 4), Buf(r * Hh * 8 * 4), Buf(r * Hh * 8 * HD * 4))
     kpart = pick("_sparse_attn_part", lambda c, k: k["RING"] and k["HAS_COMP"] and k["PACKED"] and k["HAS_BASE"]
                  and not k["FINAL"] and k["NBLK"] == 20)
-    kmerge = k_of("_sparse_attn_merge_rot2", 1)
+    kmerge = k_of("_sparse_attn_merge", 0)
     for rows in (1, 2, 4, 6, 16):
         q, out = bf((rows, Hh, HD), 0.3), Buf(rows * Hh * HD * 2)
         wsrc = bf((576, HD))
@@ -221,13 +221,9 @@ def perf_attn():
         timeit("_sparse_attn_part", "decode: window 128 + 512 FP4 picks, 8 splits",
                lambda: C.KIT.run("_sparse_attn_part", (rows, 2, 8), a, kpart), rows)
         if rows == 16 or rows == 1:
-            km = kmerge if rows == 16 else k_of("_sparse_attn_merge_rot2", 0)
-            cos = Buf.of(np.zeros((70000, 32), np.float32))
-            a2 = dict(PM=P(p0, "*fp32"), PL=P(p1, "*fp32"), PO=P(p2, "*fp32"), SINK=a["SINK"], OUT=P(out, "*bf16"),
-                      COS=P(cos, "*fp32"), SIN=P(cos, "*fp32"), POS=P(pos, "*i64"),
-                      SUH=P(Buf.of(np.ones(Hh * HD, np.float16)), "*fp16"), XH=P(Buf(rows * Hh * HD * 2), "*fp16"), rows=rows)
-            timeit("_sparse_attn_merge_rot2", "merge + inverse rope + wo_a rotation",
-                   lambda: C.KIT.run("_sparse_attn_merge_rot2", (rows, Hh, 1), a2, km), rows)
+            a2 = dict(PM=P(p0, "*fp32"), PL=P(p1, "*fp32"), PO=P(p2, "*fp32"), SINK=a["SINK"], OUT=P(out, "*bf16"))
+            timeit("_sparse_attn_merge", "merge split partials",
+                   lambda: C.KIT.run("_sparse_attn_merge", (rows, Hh // 4, 1), a2, kmerge), rows)
     kfin = pick("_sparse_attn_part", lambda c, k: k["FINAL"] and k["PACKED"] and k["NBLK"] == 20)
     for rows in (512, 2048):
         q, out = bf((rows, Hh, HD), 0.3), Buf(rows * Hh * HD * 2)

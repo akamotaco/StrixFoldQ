@@ -148,15 +148,10 @@ pub fn dense(kit: *const gpu.Kit) !?dense_mod.Kernels {
         .gemv_bf16 = try optional(kit, "dense.gemv_bf16", params.DenseGemvBf16),
         .gemm_wmma_128_f32 = try optional(kit, "dense.gemm_wmma_128_f32", params.DenseGemmWmmaF32),
         .gemm_wmma_64_f32 = try optional(kit, "dense.gemm_wmma_64_f32", params.DenseGemmWmmaF32),
-        .fp8_gemv = try optional(kit, "fp8.gemv", params.Fp8Gemv),
-        .fp8_gemv_bf16 = try optional(kit, "fp8.gemv_bf16", params.Fp8GemvBf16),
-        .fp8_shared_swiglu = try optional(kit, "fp8.shared_swiglu", params.Fp8SharedSwiglu),
         .fp8_gemv_wmma_ks4 = try optional(kit, "fp8.gemv_wmma_ks4", params.Fp8Gemv),
         .fp8_gemv_wmma_ks8 = try optional(kit, "fp8.gemv_wmma_ks8", params.Fp8Gemv),
-        .fp8_gemv_bf16_wmma_ks4 = try optional(kit, "fp8.gemv_bf16_wmma_ks4", params.Fp8GemvBf16),
         .fp8_gemv_bf16_wmma_ks8 = try optional(kit, "fp8.gemv_bf16_wmma_ks8", params.Fp8GemvBf16),
         .fp8_gemv_multi_wmma_ks8 = try optional(kit, "fp8.gemv_multi_wmma_ks8", params.Fp8Multi),
-        .fp8_shared_swiglu_wmma_ks4 = try optional(kit, "fp8.shared_swiglu_wmma_ks4", params.Fp8SharedSwiglu),
         .fp8_shared_swiglu_wmma_ks8 = try optional(kit, "fp8.shared_swiglu_wmma_ks8", params.Fp8SharedSwiglu),
         .fp8_gemm_wmma_128_f32 = try optional(kit, "fp8.gemm_wmma_128_f32", params.Fp8GemmWmmaF32),
         .fp8_gemm_wmma_128_bf16 = try optional(kit, "fp8.gemm_wmma_128_bf16", params.Fp8GemmWmmaBf16),
@@ -523,10 +518,9 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     const dk: dense_mod.Kernels = .{
         .gemv = fake(&n), .swiglu = fake(&n), .gemv_bf16 = fake(&n),
         .gemm_wmma_128_f32 = fake(&n), .gemm_wmma_64_f32 = fake(&n),
-        .fp8_gemv = fake(&n), .fp8_gemv_bf16 = fake(&n), .fp8_shared_swiglu = fake(&n),
         .fp8_gemv_wmma_ks4 = fake(&n), .fp8_gemv_wmma_ks8 = fake(&n),
-        .fp8_gemv_bf16_wmma_ks4 = fake(&n), .fp8_gemv_bf16_wmma_ks8 = fake(&n), .fp8_gemv_multi_wmma_ks8 = fake(&n),
-        .fp8_shared_swiglu_wmma_ks4 = fake(&n), .fp8_shared_swiglu_wmma_ks8 = fake(&n),
+        .fp8_gemv_bf16_wmma_ks8 = fake(&n), .fp8_gemv_multi_wmma_ks8 = fake(&n),
+        .fp8_shared_swiglu_wmma_ks8 = fake(&n),
         .fp8_gemm_wmma_128_f32 = fake(&n), .fp8_gemm_wmma_128_bf16 = fake(&n),
         .fp8_gemm_wmma_64_f32 = fake(&n), .fp8_gemm_wmma_64_bf16 = fake(&n),
         .fp8_moe_q4_gateup = fake(&n), .fp8_moe_q4_down = fake(&n),
@@ -538,20 +532,15 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     const fake_blas: @import("blas.zig").Blas = undefined;
     try expectPacked(dense_mod.gemm(&dk, s, &fake_blas, dl, 0x1000, 4096, 0x2000, 5120, 256, false), .{.{ dk.gemm_wmma_128_f32.?, p.DenseGemmWmmaF32 }});
     try expectPacked(dense_mod.gemm(&dk, s, &fake_blas, dl_sh, 0x1000, 5120, 0x2000, 1152, 256, true), .{.{ dk.gemm_wmma_64_f32.?, p.DenseGemmWmmaF32 }});
-    // fp8.hip native FP8 E4M3fn + UE8M0 dispatch through dense.zig (WMMA ks4/ks8 for all aligned rows + scalar fallback when x%16!=0)
+    // fp8.hip native FP8 E4M3fn + UE8M0 WMMA decode & prefill dispatch through dense.zig
     const fp8_lg: @import("weights.zig").Linear = .{ .k = 3072, .n = 12800, .dense = 0x80000, .fp8_scales = 0x88000 };
     const fp8_sh: @import("weights.zig").Linear = .{ .k = 5120, .n = 1152, .dense = 0x90000, .fp8_scales = 0x98000 };
     const fp8_w2: @import("weights.zig").Linear = .{ .k = 1152, .n = 5120, .dense = 0xa0000, .fp8_scales = 0xa8000 };
-    try expectPacked(dense_mod.gemv(&dk, s, fp8_w2, 0x1008, 1152, 0x2000, 5120, 1, true), .{.{ dk.fp8_gemv.?, p.Fp8Gemv }});
-    try expectPacked(dense_mod.gemvBf16(&dk, s, fp8_sh, 0x1008, 5120, 0x2000, 1152, 1), .{.{ dk.fp8_gemv_bf16.?, p.Fp8GemvBf16 }});
-    try expectPacked(dense_mod.sharedSwiglu(&dk, s, fp8_sh, fp8_sh, 0x1008, 5120, 0x2000, 1152, 1, 10.0), .{.{ dk.fp8_shared_swiglu.?, p.Fp8SharedSwiglu }});
     try expectPacked(dense_mod.gemv(&dk, s, fp8_lg, 0x1000, 3072, 0x2000, 12800, 1, true), .{.{ dk.fp8_gemv_wmma_ks8.?, p.Fp8Gemv }});
     try expectPacked(dense_mod.gemv(&dk, s, fp8_w2, 0x1000, 1152, 0x2000, 5120, 4, true), .{.{ dk.fp8_gemv_wmma_ks4.?, p.Fp8Gemv }});
     try expectPacked(dense_mod.gemvBf16(&dk, s, fp8_sh, 0x1000, 5120, 0x2000, 1152, 1), .{.{ dk.fp8_gemv_bf16_wmma_ks8.?, p.Fp8GemvBf16 }});
     try expectPacked(dense_mod.gemvMulti(&dk, s, &.{ fp8_sh, fp8_sh }, &.{ 0x1000, 0x1000 }, &.{ 5120, 5120 }, &.{ 0x2000, 0x3000 }, &.{ 1152, 1152 }, &.{ true, false }, 4), .{.{ dk.fp8_gemv_multi_wmma_ks8.?, p.Fp8Multi }});
-    try expectPacked(dense_mod.gemvBf16(&dk, s, fp8_w2, 0x1000, 1152, 0x2000, 5120, 4), .{.{ dk.fp8_gemv_bf16_wmma_ks4.?, p.Fp8GemvBf16 }});
     try expectPacked(dense_mod.sharedSwiglu(&dk, s, fp8_sh, fp8_sh, 0x1000, 5120, 0x2000, 1152, 1, 10.0), .{.{ dk.fp8_shared_swiglu_wmma_ks8.?, p.Fp8SharedSwiglu }});
-    try expectPacked(dense_mod.sharedSwiglu(&dk, s, fp8_w2, fp8_w2, 0x1000, 1152, 0x2000, 5120, 4, 10.0), .{.{ dk.fp8_shared_swiglu_wmma_ks4.?, p.Fp8SharedSwiglu }});
     try expectPacked(dense_mod.gemmOut(&dk, s, &fake_blas, fp8_lg, 0x1000, 3072, 0x2000, 12800, 256, false, false), .{.{ dk.fp8_gemm_wmma_128_f32.?, p.Fp8GemmWmmaF32 }});
     try expectPacked(dense_mod.gemmOut(&dk, s, &fake_blas, fp8_lg, 0x1000, 3072, 0x2000, 12800, 256, false, true), .{.{ dk.fp8_gemm_wmma_128_bf16.?, p.Fp8GemmWmmaBf16 }});
     try expectPacked(dense_mod.gemmOut(&dk, s, &fake_blas, fp8_sh, 0x1000, 5120, 0x2000, 1152, 64, true, false), .{.{ dk.fp8_gemm_wmma_64_f32.?, p.Fp8GemmWmmaF32 }});
@@ -590,11 +579,11 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
         .{ fk.rot_quant_in, F }, .{ fk.decode_route, F }, .{ fk.gateup_dec_ks4, F }, .{ fk.rot_quant_mid, F }, .{ fk.down_dec, F }, .{ fk.combine, F },
     });
     // Native Q4_0 grouped MoE (DSpark TP=2 shape: e_local=128, inter=1152, top_k=3)
-    const q4_ex: weights.Fp8Experts = .{
+    const q4_ex: weights.Q4Experts = .{
         .gu_data = 0x180000, .gu_scales = 0x190000, .down_data = 0x1a0000, .down_scales = 0x1b0000,
-        .expert_lo = 0, .e_local = 128, .d = 5120, .inter = 1152, .is_q4 = true,
+        .expert_lo = 0, .e_local = 128, .d = 5120, .inter = 1152,
     };
-    try expectPacked(fitq_experts.decodeFp8(&dk, &fk, s, q4_ex, fsc, 0x1000, 5120, 0x2000, 0x3000, 4, 0x4000, 5120, 5, 3, 10.0), .{
+    try expectPacked(fitq_experts.decodeQ4(&dk, &fk, s, q4_ex, fsc, 0x1000, 5120, 0x2000, 0x3000, 4, 0x4000, 5120, 5, 3, 10.0), .{
         .{ fk.decode_route, F }, .{ dk.fp8_moe_q4_gateup.?, F }, .{ dk.fp8_moe_q4_down.?, F }, .{ fk.combine, F },
     });
     // fitq_linear.hip: native FITQ t4 (wo_b, wq_b, wo_a) + plain8 head

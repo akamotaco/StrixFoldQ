@@ -34,7 +34,6 @@ pub const prompt = @import("prompt.zig");
 pub const exact = @import("exact.zig");
 pub const rdma_seq = @import("rdma_seq.zig");
 pub const rdma = @import("rdma.zig");
-pub const ring2d = @import("ring2d.zig");
 pub const text = @import("text.zig");
 pub const round = @import("round.zig");
 pub const markov_tokens = @import("markov_tokens.zig");
@@ -85,7 +84,6 @@ test {
     refAll(exact);
     refAll(rdma_seq);
     refAll(rdma);
-    refAll(ring2d);
     refAll(text);
     refAll(round);
     refAll(markov_tokens);

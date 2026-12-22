@@ -247,7 +247,7 @@ run_stale_cache() {
   # rank 1's real cache file under another content key's name, rank1of2-<20 hex>.bin, as a REGULAR file (the engine
   # skips symbolic links): a hard link (same btrfs volume; no data copied), else a reflink copy
   local real dir stale
-  real=$(ls "$HOME"/models/tf-port/inputs-tp2-c178a012/rank1/rank-cache/rank1of2-*.bin | head -1)
+  real=$(ls "$HOME"/models/tf-port/fitq-1214/rank1/rank-cache/rank1of2-*.bin | head -1)
   dir=$HOME/tfp/qual/stale-cache/rank1/rank-cache
   stale=$dir/rank1of2-00000000000000000000.bin
   mkdir -p "$dir"; rm -f "$dir"/*

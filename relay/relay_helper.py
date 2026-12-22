@@ -35,6 +35,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+from protocol import is_truthy, parse_env_file  # noqa: E402
 from relay_server import _prompt, detect_lan_ip, find_openssl, generate_self_signed, run_init_wizard  # noqa: E402
 
 DEFAULT_ENV = HERE / ".env"
@@ -60,20 +61,7 @@ def _ps_quote(s: str) -> str:
 # ---------------------------------------------------------------------------
 
 def read_env_dict(env_path: Path) -> dict[str, str]:
-    data: dict[str, str] = {}
-    if not env_path.is_file():
-        return data
-    for raw in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        k = k.strip()
-        v = v.strip()
-        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
-            v = v[1:-1]
-        data[k] = v
-    return data
+    return parse_env_file(env_path)
 
 
 def update_env_values(env_path: Path, updates: dict[str, str]) -> None:
@@ -385,14 +373,14 @@ def cmd_status(env_path: Path) -> int:
     env = read_env_dict(env_path)
     scheme, port, host = env_scheme_and_port(env)
     lan_ip = detect_lan_ip()
-    pid = read_running_pid()
+    pid = read_running_pid(env_path)
     code, body, err = http_probe(f"{scheme}://127.0.0.1:{port}/health", timeout=2.0)
 
     print(f"  설정 파일 : {env_path}")
     print(f"  리슨 주소 : {scheme}://{host}:{port}  (LAN: {scheme}://{lan_ip}:{port})")
     print(f"  업스트림  : {env.get('UPSTREAM_URL', '(미설정)')}")
     print(f"  TLS 인증서: {'ON (' + env.get('TLS_CERT', '') + ')' if scheme == 'https' else 'OFF (HTTP)'}")
-    ui_on = env.get("ENABLE_CHAT_UI", "1").strip() not in ("0", "false", "no")
+    ui_on = is_truthy(env.get("ENABLE_CHAT_UI"), default=True)
     print(f"  웹 채팅 UI: {'ON (/)' if ui_on else 'OFF (순수 API /v1/* 전용)'}")
     if code == 200:
         pid_txt = f"PID={pid}" if pid else "외부/서비스 실행 중"
@@ -561,7 +549,7 @@ def _extract_cert_domain(cert_path: Path) -> str:
     # Prefer SAN DNS entries first
     for m in re.finditer(r"DNS:([^,\s]+)", info):
         cand = m.group(1).strip()
-        if cand and cand.lower() not in ("localhost", "mimnas") and "." in cand:
+        if cand and cand.lower() != "localhost" and "." in cand:
             return cand
     # Fallback to CN=...
     m_cn = re.search(r"CN\s*=\s*([^,\n/]+)", info)
@@ -664,7 +652,7 @@ def build_share_bundle(env: dict[str, str], *, api_key: str | None = None, model
     base = f"{scheme}://{host}{port_part}"
     key = api_key if api_key is not None else primary_api_key(env)
     model = model_id or _detect_live_model(env)
-    ui_on = env.get("ENABLE_CHAT_UI", "1").strip() not in ("0", "false", "no")
+    ui_on = is_truthy(env.get("ENABLE_CHAT_UI"), default=True)
     k_flag = "" if is_pub else ("-k " if scheme == "https" else "")
 
     card_lines = [
@@ -799,7 +787,7 @@ def cmd_cert(env_path: Path) -> int:
 
     if sel == "3":
         dom_default = env.get("PUBLIC_DOMAIN", "").strip() or "ai.example.com"
-        dom = _prompt("공인 도메인 입력 (예: ai.tuever.net)", dom_default)
+        dom = _prompt("공인 도메인 입력 (예: ai.example.com)", dom_default)
         certs_dir.mkdir(parents=True, exist_ok=True)
         sub_part = dom.split(".")[0] if "." in dom else dom
         print("")
@@ -996,7 +984,7 @@ def cmd_info(env_path: Path, interactive: bool = False) -> int:
         print("  [2] pi agent (models.json) 전체 템플릿 출력")
         print("  [3] Chat API 호출 코드 템플릿 (curl / Python)")
         print("  [4] 전체 한 번에 보기 & share_info.txt 파일로 저장")
-        print("  [5] 표시할 공인 도메인 설정 (예: ai.tuever.net)")
+        print("  [5] 표시할 공인 도메인 설정 (예: ai.example.com)")
         print("  [6] 상대방 전용 새 API Key 추가 발급 (개별 회수 가능)")
         print("  [0] 돌아가기")
         sel = _prompt("선택", "1")
@@ -1036,7 +1024,7 @@ def cmd_info(env_path: Path, interactive: bool = False) -> int:
                     pass
                 print(f"[ OK ] 저장 완료: {out_f}  (메모장으로 열어 그대로 복사·전달 가능, gitignore 처리됨)")
         elif sel == "5":
-            dom = _prompt("공인 도메인 (예: ai.tuever.net, 비우면 자동 감지)", env.get("PUBLIC_DOMAIN", ""))
+            dom = _prompt("공인 도메인 (예: ai.example.com, 비우면 자동 감지)", env.get("PUBLIC_DOMAIN", ""))
             update_env_values(env_path, {"PUBLIC_DOMAIN": dom})
             print(f"[ OK ] PUBLIC_DOMAIN={dom or '(자동 감지)'} 적용 완료!")
         elif sel == "6":
@@ -1078,7 +1066,7 @@ def run_menu(env_path: Path) -> int:
             scheme, port, host = env_scheme_and_port(env)
             code, _, _ = http_probe(f"{scheme}://127.0.0.1:{port}/health", timeout=1.0)
             st = "실행 중 (OK)" if code == 200 else "중지됨"
-            ui_txt = "API+웹채팅" if env.get("ENABLE_CHAT_UI", "1") != "0" else "API전용"
+            ui_txt = "API+웹채팅" if env.get("ENABLE_CHAT_UI", "1").strip().lower() not in ("0", "false", "no", "off") else "API전용"
             print(f"  상태: [{st}] | {scheme.upper()} {host}:{port} | {ui_txt} | LAN {detect_lan_ip()}")
         else:
             print("  상태: [.env 미설정] -> 먼저 [1] 초기 설정 마법사를 실행하세요")

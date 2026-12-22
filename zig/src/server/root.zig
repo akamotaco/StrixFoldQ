@@ -58,4 +58,7 @@ test {
     _ = @import("queue_cap.zig");
     _ = @import("queue_cap_test.zig");
     _ = @import("thinking_budget_test.zig");
+    _ = @import("tool_parse_test.zig");
+    _ = @import("dashboard_test.zig");
+    _ = @import("image_memo_test.zig");
 }

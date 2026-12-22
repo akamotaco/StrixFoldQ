@@ -53,6 +53,8 @@ while (( $# > 0 )); do
   esac
 done
 PEER_HOST="${PEER_HOST:-node0-lan}"
+# shellcheck source=usb4_lib.sh
+source "$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/usb4_lib.sh"
 
 cleanup_remote() {
   if [ -n "$PEER_HOST" ]; then
@@ -142,30 +144,7 @@ snapshot_rdma_lost() {
 
 find_rdma_pair() {
   # Pair local & peer usb4_rdma lane=0 devices on the same physical cable via node_desc UUIDs.
-  local peer_desc local_desc
-  peer_desc=$(run_peer 'for d in /sys/class/infiniband/usb4_rdma*; do [ -e "$d" ] && echo "$(basename "$d") $(cat "$d/node_desc")"; done')
-  local_desc=$(for d in /sys/class/infiniband/usb4_rdma*; do [ -e "$d" ] && echo "$(basename "$d") $(cat "$d/node_desc")"; done)
-  python3 - "$peer_desc" "$local_desc" <<'EOF'
-import sys, re
-def parse(txt):
-    out = []
-    for line in txt.splitlines():
-        m = re.match(r'(\S+)\s+tbv\s+l=(\S+)\s+r=(\S+)\s+lane=(\d+)', line.strip())
-        if m:
-            out.append((m.group(1), m.group(2), m.group(3), int(m.group(4))))
-    return out
-peer = parse(sys.argv[1])
-loc  = parse(sys.argv[2])
-for pd, pl, pr, plane in peer:
-    if plane != 0:
-        continue
-    for ld, ll, lr, llane in loc:
-        if llane == 0 and pl == lr and pr == ll:
-            print(f"{pd} {ld}")
-            sys.exit(0)
-if peer and loc:
-    print(f"{peer[0][0]} {loc[0][0]}")
-EOF
+  usb4_find_rdma_pair "$PEER_HOST"
 }
 
 test_rdma() {

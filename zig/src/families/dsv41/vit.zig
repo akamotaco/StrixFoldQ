@@ -111,7 +111,6 @@ pub const Tower = struct {
     fmha: fmha_mod.Fmha,
     // the workspace for the largest image so far
     work: ?gpu.DeviceBuffer = null,
-    work_rows: usize = 0,
 
     const names = [_][]const u8{ "attn.wqkv.weight", "attn.wqkv.bias", "attn.wo.weight", "attn.wo.bias", "norm1.weight", "norm2.weight", "mlp.w1.weight", "mlp.w2.weight" };
 
@@ -184,7 +183,6 @@ pub const Tower = struct {
         tw.lt = try cublaslt.Lt.open(blas, stream, blas_workspace);
         tw.fmha = try fmha_mod.Fmha.load(d, fmha_cubin);
         tw.work = null;
-        tw.work_rows = 0;
         return tw;
     }
 

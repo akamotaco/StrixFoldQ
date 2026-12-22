@@ -432,7 +432,7 @@ async def test_init_wizard() -> None:
     with tempfile.TemporaryDirectory() as td:
         env_file = Path(td) / ".env"
         # Mode 1 (direct), HTTPS 3 (self-signed), port 8443, multi-SAN IP+DNS, UI=1 (API+chat), title, custom pw
-        answers = "1\nhttp://127.0.0.1:9\nnode0-internal-key\n3\n8443\n192.168.1.22,mimnas\n1\n우리집 AI\nmom-pw\n"
+        answers = "1\nhttp://127.0.0.1:9\nnode0-internal-key\n3\n8443\n192.168.1.22,relayhost\n1\n우리집 AI\nmom-pw\n"
         res = subprocess.run(
             [sys.executable, relay_py, "--init", "--env", str(env_file)],
             input=answers,
@@ -456,7 +456,7 @@ async def test_init_wizard() -> None:
                 ["openssl", "x509", "-in", str(cpath), "-noout", "-ext", "subjectAltName"],
                 text=True,
             )
-            assert "192.168.1.22" in x509 and "mimnas" in x509
+            assert "192.168.1.22" in x509 and "relayhost" in x509
 
         # API-only mode (ui_sel=2 -> ENABLE_CHAT_UI=0, no CHAT_PASSWORD prompt)
         env_api = Path(td) / ".env.api"

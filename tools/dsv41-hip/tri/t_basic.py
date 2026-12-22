@@ -1,5 +1,5 @@
-"""Row kernels around the layers: _rmsnorm, _rmsnorm_rot, _kv_norm_rope, _q_kv_norm, _rope_heads, _embed_init, _tap,
-_collapse, _collapse_norm, _engram_gate, _hc_post -- every recorded variant, on the AOT kit, against refs.py."""
+"""Row kernels around the layers: _rmsnorm, _kv_norm_rope, _rope_heads, _embed_init, _tap, _collapse, _collapse_norm,
+_engram_gate, _hc_post -- every recorded variant, on the AOT kit, against refs.py."""
 
 import copy
 import json
@@ -54,39 +54,6 @@ def t_rmsnorm():
             exact = ws * xs / np.sqrt(np.mean(xs * xs, -1, keepdims=True) + EPS)
             m = C.cmp_rounded(got, exact, R.bf16(exact), C.ulp_bf16)
             C.record(kernel="_rmsnorm", case=f"rec{ci} D={D} rows={rows}", **m)
-
-
-# ---- _rmsnorm_rot / _q_kv_norm (rotations) ------------------------------------------------------------------------
-def t_rmsnorm_rot():
-    for ci, c in enumerate(LAUNCHES["_rmsnorm_rot"]):
-        k = consts_of(c)
-        D, nrot = k["D"], k["NROT"]
-        for rows in (1, c["tensors"]["X"][1][0]):
-            x = C.rand_bf16(rng, (rows, D), 1.0)
-            w = C.rand_bf16(rng, (D,), 0.3)
-            suh = [np.sign(rng.standard_normal(D)).astype(np.float16) * np.float16(1.0) for _ in range(2)]
-            xb, wb, out = Buf.of(x), Buf.of(w), Buf(rows * D * 2)
-            sb = [Buf.of(s) for s in suh]
-            hb = [Buf(rows * D * 2) for _ in range(2)]
-            args = dict(X=P(xb, "*bf16"), xs=D, W=P(wb, "*bf16"), OUT=P(out, "*bf16"), os_=D, eps=EPS)
-            for i in range(2):
-                if i < nrot:
-                    args[f"S{i}"], args[f"H{i}"] = P(sb[i], "*fp16"), P(hb[i], "*fp16")
-                else:
-                    args[f"S{i}"], args[f"H{i}"] = P(out, "*bf16"), P(out, "*bf16")
-            C.KIT.run("_rmsnorm_rot", (rows, 1, 1), args, k)
-            got = C.from_bf16_bits(out.download((rows, D), np.uint16))
-            xs, ws = C.from_bf16_bits(x), C.from_bf16_bits(w)
-            exact = ws * xs / np.sqrt(np.mean(xs * xs, -1, keepdims=True) + EPS)
-            m = C.cmp_rounded(got, exact, R.bf16(exact), C.ulp_bf16)
-            C.record(kernel="_rmsnorm_rot", case=f"rec{ci} norm rows={rows}", **m)
-            # the rotation of the kernel's own bf16 row (the definition: rot of the stored normed row)
-            for i in range(nrot):
-                gh = hb[i].download((rows, D), np.float16).astype(np.float64)
-                ex = (got * suh[i].astype(np.float64)).reshape(rows, D // 128, 128) @ R.H128.T / np.sqrt(128)
-                ex = ex.reshape(rows, D)
-                m = C.cmp_rounded(gh, ex, R.f16(ex), C.ulp_f16)
-                C.record(kernel="_rmsnorm_rot", case=f"rec{ci} rot{i} rows={rows}", **m)
 
 
 def kv_inputs(rows, DK, ring_rows):
@@ -158,54 +125,6 @@ def t_kv_norm_rope():
                 continue
             check_kv("_kv_norm_rope", tag, outs[True][0], outs[False][0], outs[True][1],
                      C.from_bf16_bits(ring_init), y, wk, pos, rd, slots, True)
-
-
-def t_q_kv_norm():
-    for ci, c in enumerate(LAUNCHES["_q_kv_norm"]):
-        k = consts_of(c)
-        D, DK, rd, nrot, split = k["D"], k["DK"], k["RD"], k["NROT"], bool(k["SPLIT"])
-        ring_rows = c["scalars"]["ring_size"]
-        for rows in (1, 6, 16):
-            x = C.rand_bf16(rng, (rows, D), 1.0)
-            w = C.rand_bf16(rng, (D,), 0.3)
-            suh = [np.sign(rng.standard_normal(D)).astype(np.float16) for _ in range(2)]
-            y, wk, pos, slots = kv_inputs(rows, DK, ring_rows)
-            ring_init = C.rand_bf16(rng, (ring_rows, DK))
-            xb, wb, out = Buf.of(x), Buf.of(w), Buf(rows * D * 2)
-            sb = [Buf.of(s) for s in suh]
-            hb = [Buf(rows * D * 2) for _ in range(2)]
-            yb, wkb, pb, slb = Buf.of(y), Buf.of(wk), Buf.of(pos), Buf.of(slots)
-            ringb, kout = Buf.of(ring_init), Buf(rows * DK * 2)
-            args = dict(X=P(xb, "*bf16"), xs=D, W=P(wb, "*bf16"), OUT=P(out, "*bf16"), os_=D, eps=EPS,
-                        Y=P(yb, "*bf16"), WK=P(wkb, "*bf16"), COS=P(cos_b, "*fp32"), SIN=P(sin_b, "*fp32"),
-                        POS=P(pb, "*i64"), KOUT=P(kout, "*bf16"), RING=P(ringb, "*bf16"), SLOT_OF=P(slb, "*i64"),
-                        ring_size=ring_rows)
-            for i in range(2):
-                if i < nrot:
-                    args[f"S{i}"], args[f"H{i}"] = P(sb[i], "*fp16"), P(hb[i], "*fp16")
-                else:
-                    args[f"S{i}"], args[f"H{i}"] = P(out, "*bf16"), P(out, "*bf16")
-            progs = 2 + (nrot if split else 0)
-            C.KIT.run("_q_kv_norm", (rows, progs, 1), args, k)
-            got = C.from_bf16_bits(out.download((rows, D), np.uint16))
-            xs, ws = C.from_bf16_bits(x), C.from_bf16_bits(w)
-            exact = ws * xs / np.sqrt(np.mean(xs * xs, -1, keepdims=True) + EPS)
-            m = C.cmp_rounded(got, exact, R.bf16(exact), C.ulp_bf16)
-            C.record(kernel="_q_kv_norm", case=f"rec{ci} q-norm rows={rows}", **m)
-            for i in range(nrot):
-                gh = hb[i].download((rows, D), np.float16).astype(np.float64)
-                ex = ((got * suh[i].astype(np.float64)).reshape(rows, D // 128, 128) @ R.H128.T / np.sqrt(128)).reshape(rows, D)
-                m = C.cmp_rounded(gh, ex, R.f16(ex), C.ulp_f16)
-                C.record(kernel="_q_kv_norm", case=f"rec{ci} rot{i} rows={rows}", **m)
-            gk = C.from_bf16_bits(kout.download((rows, DK), np.uint16))
-            ring_got = C.from_bf16_bits(ringb.download((ring_rows, DK), np.uint16))
-            # the pre-quant row from the QUANT=0 variant of this kernel on the same inputs
-            ring2, kout2 = Buf.of(ring_init), Buf(rows * DK * 2)
-            args2 = dict(args, KOUT=P(kout2, "*bf16"), RING=P(ring2, "*bf16"))
-            C.run_variant(C.extra_variant("_q_kv_norm", c, QUANT=False), (rows, progs, 1), args2)
-            gplain = C.from_bf16_bits(kout2.download((rows, DK), np.uint16))
-            check_kv("_q_kv_norm", f"rec{ci} kv rows={rows}", gk, gplain, ring_got, C.from_bf16_bits(ring_init),
-                     y, wk, pos, rd, slots, bool(k["QUANT"]))
 
 
 # ---- _rope_heads ------------------------------------------------------------------------------------------------
@@ -385,7 +304,7 @@ def t_hc_post():
 
 if __name__ == "__main__":
     only = sys.argv[1:] or None
-    for t in (t_rmsnorm, t_rmsnorm_rot, t_kv_norm_rope, t_q_kv_norm, t_rope_heads, t_small, t_engram_gate, t_hc_post):
+    for t in (t_rmsnorm, t_kv_norm_rope, t_rope_heads, t_small, t_engram_gate, t_hc_post):
         if only and t.__name__ not in only:
             continue
         t()

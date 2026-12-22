@@ -74,14 +74,6 @@ def hadamard128():
 H128 = hadamard128()
 
 
-def exl3_rot(y, suh):
-    """EXL3's input rotation of rows y [R, D] (D a multiple of 128): each 128 block (y * suh) @ H / sqrt(128), fp16."""
-    y = np.asarray(y, np.float64)
-    R, D = y.shape
-    v = (y * np.asarray(suh, np.float64)).reshape(R, D // 128, 128)
-    return f16((v @ H128.T) / np.sqrt(128.0)).reshape(R, D)
-
-
 def rope_pairs(x, cos, sin, inverse=False):
     """apply_rotary_emb on adjacent pairs of x [..., 2n] with cos/sin [..., n] (fp64 arithmetic, no rounding)."""
     x = np.asarray(x, np.float64)

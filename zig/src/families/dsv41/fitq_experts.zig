@@ -97,8 +97,8 @@ pub const Scratch = struct {
         };
     }
 
-    /// Compact scratch sizes for native FP8 grouped MoE (no A8 rotation buffers; BF16 mid).
-    pub fn fp8Sizes(cap: usize, top_k: usize, d: usize, inter: usize, e_local: usize) [11]usize {
+    /// Compact scratch sizes for native Q4_0 grouped MoE (no A8 rotation buffers; BF16 mid).
+    pub fn q4Sizes(cap: usize, top_k: usize, d: usize, inter: usize, e_local: usize) [11]usize {
         const max_slots = cap * top_k;
         return .{
             0, // act_i8 (unused)
@@ -197,12 +197,12 @@ pub fn prompt(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, sc: Scr
     try launchOne(k.combine, s, ((ex.d / 4) + 255) / 256, @intCast(rows), 256, args);
 }
 
-/// Native 0-bit lossless FP8 E4M3fn + UE8M0 grouped MoE decode path (graph-capturable, zero host sync, row-invariant).
-pub fn decodeFp8(
+/// Native Q4_0 grouped MoE decode path (DSpark; graph-capturable, zero host sync, row-invariant).
+pub fn decodeQ4(
     dk: *const dense.Kernels,
     fk: *const Kernels,
     s: gpu.Stream,
-    ex: weights.Fp8Experts,
+    ex: weights.Q4Experts,
     sc: Scratch,
     x: u64,
     ldx: usize,
@@ -216,7 +216,7 @@ pub fn decodeFp8(
     limit: f32,
 ) !void {
     if (rows == 0) return;
-    if (!ex.is_q4 or rows > sc.cap or top_k > sc.top_k or ex.d % 128 != 0 or ex.inter % 128 != 0 or ex.e_local > 512 or (ldo & 3) != 0) return error.UnsupportedShape;
+    if (rows > sc.cap or top_k > sc.top_k or ex.d % 128 != 0 or ex.inter % 128 != 0 or ex.e_local > 512 or (ldo & 3) != 0) return error.UnsupportedShape;
     const gu_fn = dk.fp8_moe_q4_gateup orelse return error.MissingKernel;
     const dn_fn = dk.fp8_moe_q4_down orelse return error.MissingKernel;
     const args: Args = .{

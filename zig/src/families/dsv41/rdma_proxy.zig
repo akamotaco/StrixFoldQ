@@ -14,9 +14,7 @@ const Nic = nic.Nic;
 pub const Shared = tcp_proxy.Shared;
 pub const max_slots = tcp_proxy.max_slots;
 pub const Error = nic.Error;
-const StageK = gpu.Kernel("coll.stage", tcp_proxy.params.Stage);
-const CollectK = gpu.Kernel("coll.collect", tcp_proxy.params.Collect);
-const AllGatherK = gpu.Kernel("coll.allgather", tcp_proxy.params.AllGather);
+const ProxySlab = tcp_proxy.ProxySlab;
 
 /// The same slab, kernels, generation protocol and fault contract as tcp_proxy; graph capture is unchanged.
 pub const RdmaProxy = struct {
@@ -28,18 +26,8 @@ pub const RdmaProxy = struct {
     nic: Nic,
     peer: nic.Info,
     epoch: [16]u8,
-    slab: gpu.HostBuffer,
-    shared: *Shared,
-    dev: u64, // the slab's device address
-    tx_off: u64,
-    rx_off: u64,
-    nslot: u32,
-    slot_bytes: u64,
-    deadline_ticks: u64,
+    ps: ProxySlab,
     progress_ns: u64,
-    stage: StageK,
-    collect: CollectK,
-    allgather: ?AllGatherK = null,
     proxy_cpu: i32,
     thread: ?std.Thread = null,
     stop: std.atomic.Value(u32) = .init(0),
@@ -47,42 +35,31 @@ pub const RdmaProxy = struct {
     failed: std.atomic.Value(u32) = .init(0),
     /// gathers the proxy has completed (diagnostics)
     exchanged: std.atomic.Value(u64) = .init(0),
-    begun: ?Begun = null,
 
-    /// `stream` is the begin's; the end must be on it (see gatherEnd)
-    const Begun = struct { host: bool, recv: u64, bytes: usize, stream: gpu.Stream };
     const vtable: coll.Coll.VTable = .{ .all_gather = allGather, .abort = abort, .close = close, .gather_begin = gatherBegin, .gather_end = gatherEnd, .check = check, .counts = counts };
 
     fn counts(ptr: *anyopaque) coll.Coll.Counts {
         const t: *RdmaProxy = @ptrCast(@alignCast(ptr));
-        return .{ .staged = @atomicLoad(u64, &t.shared.seq, .acquire), .cable1 = t.exchanged.load(.acquire), .host = t.host.w.seq };
+        return .{ .staged = @atomicLoad(u64, &t.ps.shared.seq, .acquire), .cable1 = t.exchanged.load(.acquire), .host = t.host.w.seq };
     }
 
     fn check(ptr: *anyopaque) coll.Error!void {
         const t: *RdmaProxy = @ptrCast(@alignCast(ptr));
-        if (t.status()) |e| return e;
+        if (t.ps.status(&t.failed)) |e| return e;
     }
 
     fn coll_(t: *RdmaProxy) coll.Coll {
         return .{ .ptr = t, .vtable = &vtable, .rank = t.rank, .world = 2, .capturable = true };
     }
 
-    fn status(t: *RdmaProxy) ?coll.Error {
-        const f = t.failed.load(.acquire);
-        if (f != 0) return switch (f) {
-            1 => error.PeerLost,
-            2 => error.Timeout,
-            3 => error.Mismatch,
-            4 => error.Aborted,
-            else => error.CollectiveFailed,
-        };
-        if (@atomicLoad(u32, &t.shared.abort, .acquire) != 0) return error.Timeout; // a device wait gave up
-        return null;
+    fn poisonOpaque(ptr: *anyopaque, code: u32) void {
+        const t: *RdmaProxy = @ptrCast(@alignCast(ptr));
+        t.poison(code);
     }
 
     fn poison(t: *RdmaProxy, code: u32) void {
         _ = t.failed.cmpxchgStrong(0, code, .acq_rel, .acquire);
-        tcp_proxy.raiseAbort(t.shared);
+        tcp_proxy.raiseAbort(t.ps.shared);
         t.nic.toErr();
         t.host.w.abort();
     }
@@ -90,11 +67,11 @@ pub const RdmaProxy = struct {
     fn proxyLoop(t: *RdmaProxy) void {
         tcp_proxy.TcpProxy.pin(t.proxy_cpu);
         var core: Core = .{
-            .shared = t.shared,
-            .tx = t.slab.bytes[t.tx_off..][0 .. t.nslot * t.slot_bytes],
-            .rx = t.slab.bytes[t.rx_off..][0 .. t.nslot * t.slot_bytes],
-            .nslot = t.nslot,
-            .slot_bytes = t.slot_bytes,
+            .shared = t.ps.shared,
+            .tx = t.ps.txSlice(),
+            .rx = t.ps.rxSlice(),
+            .nslot = t.ps.nslot,
+            .slot_bytes = t.ps.slot_bytes,
             .nic = &t.nic,
             .peer_rx = t.peer.rx_base,
             .peer_rkey = t.peer.rkey,
@@ -112,84 +89,17 @@ pub const RdmaProxy = struct {
 
     fn allGather(ptr: *anyopaque, stream: gpu.Stream, site: coll.Site, send: u64, recv: u64, bytes: usize) coll.Error!void {
         const t: *RdmaProxy = @ptrCast(@alignCast(ptr));
-        if (t.status()) |e| return e;
-        if (t.begun != null) return t.misuse("an all-gather while a begun gather is pending");
-        if (bytes == 0) return;
-        if (t.allgather) |ag| if (bytes <= nic.capacity(t.slot_bytes) and bytes <= tcp_proxy.fused_allgather_max_bytes) {
-            const site_word = (@as(u32, @intFromEnum(site.phase)) << 16) | site.layer;
-            const peer: u64 = 1 - t.rank;
-            const gx: u32 = @min(tcp_proxy.TcpProxy.blocks(bytes), 16);
-            const cfg: gpu.Config = .{ .grid = .{ .x = gx, .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
-            ag.launch(stream, cfg, .{
-                .s = t.dev,
-                .send = send,
-                .tx = t.dev + t.tx_off,
-                .own = recv + @as(u64, t.rank) * bytes,
-                .rx = t.dev + t.rx_off,
-                .peer = recv + peer * bytes,
-                .bytes = bytes,
-                .slot_bytes = t.slot_bytes,
-                .nslot = t.nslot,
-                .site = site_word,
-                .deadline = t.deadline_ticks,
-            }) catch {
-                t.poison(5);
-                return error.CollectiveFailed;
-            };
-            return;
-        };
-        try gatherBegin(ptr, stream, site, send, recv, bytes);
-        return gatherEnd(ptr, stream);
+        return t.ps.allGather(t.rank, t.host, &t.failed, t, poisonOpaque, stream, site, send, recv, bytes);
     }
 
-    fn misuse(t: *RdmaProxy, what: []const u8) coll.Error {
-        std.log.err("collectives: {s}", .{what});
-        t.poison(5);
-        return error.CollectiveFailed;
-    }
-
-    /// The stage kernel (this rank's block into its slot) or, for a gather larger than a slot, tcp_host's begin.
     fn gatherBegin(ptr: *anyopaque, stream: gpu.Stream, site: coll.Site, send: u64, recv: u64, bytes: usize) coll.Error!void {
         const t: *RdmaProxy = @ptrCast(@alignCast(ptr));
-        if (t.status()) |e| return e;
-        if (t.begun != null) return t.misuse("a gather begun while another is pending");
-        if (bytes > nic.capacity(t.slot_bytes)) {
-            const capturing = stream.capturing() catch return error.CollectiveFailed;
-            if (capturing) {
-                std.log.err("collectives: a {d}-byte gather inside a graph exceeds what a {d}-byte slot carries (TF_COLL_SLOT_KIB)", .{ bytes, t.slot_bytes });
-                t.poison(5);
-                return error.CollectiveFailed;
-            }
-            try t.host.coll_().vtable.gather_begin.?(t.host, stream, site, send, recv, bytes);
-            t.begun = .{ .host = true, .recv = recv, .bytes = bytes, .stream = stream };
-            return;
-        }
-        t.begun = .{ .host = false, .recv = recv, .bytes = bytes, .stream = stream };
-        if (bytes == 0) return;
-        const site_word = (@as(u32, @intFromEnum(site.phase)) << 16) | site.layer;
-        const cfg: gpu.Config = .{ .grid = .{ .x = tcp_proxy.TcpProxy.blocks(bytes), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
-        t.stage.launch(stream, cfg, .{ .s = t.dev, .send = send, .tx = t.dev + t.tx_off, .own = recv + @as(u64, t.rank) * bytes, .bytes = bytes, .slot_bytes = t.slot_bytes, .nslot = t.nslot, .site = site_word, .deadline = t.deadline_ticks }) catch {
-            t.poison(5);
-            return error.CollectiveFailed;
-        };
+        return t.ps.gatherBegin(t.rank, t.host, &t.failed, t, poisonOpaque, stream, site, send, recv, bytes);
     }
 
-    /// The collect kernel (waits for the proxy, then the peer's block into `recv`), or tcp_host's end.
     fn gatherEnd(ptr: *anyopaque, stream: gpu.Stream) coll.Error!void {
         const t: *RdmaProxy = @ptrCast(@alignCast(ptr));
-        const b = t.begun orelse return t.misuse("a gather ended that was never begun");
-        t.begun = null;
-        // RX[s] reuse needs collect(q) ahead of stage(q + nslot - 1) in stream order (COLLECTIVES-DESIGN 3.6)
-        if (b.stream.handle != stream.handle) return t.misuse("a gather ended on a different stream from its begin");
-        if (b.host) return t.host.coll_().vtable.gather_end.?(t.host, stream);
-        if (t.status()) |e| return e;
-        if (b.bytes == 0) return;
-        const peer: u64 = 1 - t.rank;
-        const cfg: gpu.Config = .{ .grid = .{ .x = tcp_proxy.TcpProxy.blocks(b.bytes), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
-        t.collect.launch(stream, cfg, .{ .s = t.dev, .rx = t.dev + t.rx_off, .peer = b.recv + peer * b.bytes, .bytes = b.bytes, .slot_bytes = t.slot_bytes, .nslot = t.nslot, .deadline = t.deadline_ticks }) catch {
-            t.poison(5);
-            return error.CollectiveFailed;
-        };
+        return t.ps.gatherEnd(t.rank, t.host, &t.failed, t, poisonOpaque, stream);
     }
 
     fn abort(ptr: *anyopaque, reason: coll.Reason) void {
@@ -202,14 +112,14 @@ pub const RdmaProxy = struct {
     fn close(ptr: *anyopaque) void {
         const t: *RdmaProxy = @ptrCast(@alignCast(ptr));
         t.stop.store(1, .release);
-        @atomicStore(u32, &t.shared.abort, 1, .release); // ends any device wait
+        @atomicStore(u32, &t.ps.shared.abort, 1, .release); // ends any device wait
         t.nic.toErr(); // posted work flushes; the loop leaves
         if (t.thread) |th| th.join();
         // queued kernels see the abort word and leave the slab alone; the MRs go after they drained and the QP is gone
         _ = t.d.api.hipDeviceSynchronize();
         t.nic.close();
         t.verbs.close();
-        t.slab.free();
+        t.ps.slab.free();
         t.host.coll_().vtable.close(t.host);
         const gpa = t.gpa;
         gpa.destroy(t);
@@ -250,15 +160,8 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     const se = try tcp_coll.handshake(fan, id, extra);
     const host = try tcp_coll.openHost(gpa, d, id.rank, se, 0);
     errdefer host.coll_().vtable.close(host);
-    const stage = try StageK.bind(kit, &.{});
-    const collect = try CollectK.bind(kit, &.{});
-    const allgather: ?AllGatherK = AllGatherK.bind(kit, &.{}) catch null;
-    const caps = try ctx.caps();
-    const tx_off: u64 = 4096;
-    const rx_off: u64 = tx_off + nslot * slot_bytes;
-    var slab = try gpu.HostBuffer.allocFlags(d, rx_off + nslot * slot_bytes, .{ .mapped = true, .coherent = true });
-    errdefer slab.free();
-    @memset(slab.bytes[0..@sizeOf(Shared)], 0);
+    var ps = try ProxySlab.init(d, ctx, kit, nslot, slot_bytes, nic.capacity(slot_bytes), se.settings.gpu_wait_ns);
+    errdefer ps.slab.free();
     const t = try gpa.create(RdmaProxy);
     errdefer gpa.destroy(t);
     t.* = .{
@@ -270,28 +173,18 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
         .nic = undefined,
         .peer = undefined,
         .epoch = se.epoch,
-        .slab = slab,
-        .shared = @ptrCast(@alignCast(slab.bytes.ptr)),
-        .dev = try slab.device(),
-        .tx_off = tx_off,
-        .rx_off = rx_off,
-        .nslot = nslot,
-        .slot_bytes = slot_bytes,
-        .deadline_ticks = tcp_proxy.deadlineTicks(caps.wall_clock_hz, se.settings.gpu_wait_ns),
+        .ps = ps,
         .progress_ns = @max(se.settings.opt.progress_ns, se.settings.opt.arrival_ns),
-        .stage = stage,
-        .collect = collect,
-        .allgather = allgather,
         .proxy_cpu = proxy_cpu,
     };
-    t.nic = try Nic.open(&t.verbs, dev_name, gid_index, slab.bytes[tx_off..][0 .. nslot * slot_bytes], slab.bytes[rx_off..][0 .. nslot * slot_bytes]);
+    t.nic = try Nic.open(&t.verbs, dev_name, gid_index, t.ps.txSlice(), t.ps.rxSlice());
     errdefer t.nic.close();
     t.peer = try nic.exchangeInfo(fan, t.nic.info(nslot, slot_bytes));
     try t.nic.connect(t.peer);
     try nic.startBarrier(fan);
     t.thread = try std.Thread.spawn(.{}, RdmaProxy.proxyLoop, .{t});
     std.log.info("collectives: rdma_proxy on {s} gid={d} (mtu {d}, qp {d} -> peer qp {d}, rkey {x}) with {d} slots of {d} KiB (coherent slab {d} MiB, {d}-byte trailer), proxy thread on CPU {d}, progress deadline {d} ms; larger gathers through tcp_host", .{
-        dev_name, gid_index, t.nic.active_mtu, t.nic.qp.qp_num, t.peer.qpn, t.peer.rkey, nslot, slot_bytes >> 10, slab.bytes.len >> 20, nic.trailer_bytes, proxy_cpu, t.progress_ns / std.time.ns_per_ms,
+        dev_name, gid_index, t.nic.active_mtu, t.nic.qp.qp_num, t.peer.qpn, t.peer.rkey, nslot, slot_bytes >> 10, t.ps.slab.bytes.len >> 20, nic.trailer_bytes, proxy_cpu, t.progress_ns / std.time.ns_per_ms,
     });
     return t.coll_();
 }

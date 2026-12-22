@@ -25,7 +25,7 @@
 # tracked files. Small (tools: a few MB): no link lock needed.
 set -euo pipefail
 usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 2; }
-HOST=node0 DEST='~/tfp/deploy' BIN= BIN_COMMIT= NATIVE= DSKIT= INTEG=main
+HOST=${RANK0_HOST:-node0-lan} DEST='~/tfp/deploy' BIN= BIN_COMMIT= NATIVE= DSKIT= INTEG=main
 while [ $# -gt 0 ]; do
   case $1 in
     --host) HOST=$2; shift 2 ;;

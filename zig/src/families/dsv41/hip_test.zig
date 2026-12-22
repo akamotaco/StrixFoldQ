@@ -8,7 +8,7 @@ const native = @import("native.zig");
 const model = @import("model.zig");
 
 test "a HIP rank's serving path, vision included, compiles without CUDA, NCCL or verbs RDMA" {
-    comptime std.debug.assert(gpu.backend == .hip and gpu.features.vision and !gpu.features.verbs_rdma and !gpu.features.world4);
+    comptime std.debug.assert(gpu.backend == .hip and gpu.features.vision and !gpu.features.verbs_rdma);
     _ = &native.open;
     _ = &native.explain;
     _ = &native.weightBytes;

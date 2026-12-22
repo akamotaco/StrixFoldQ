@@ -96,12 +96,14 @@ fn sampling(a: std.mem.Allocator, io: std.Io, dir: []const u8, args: cli.Args) !
     const out = try json.newObject(a);
     const path = try std.fs.path.join(a, &.{ dir, "generation_config.json" });
     if (std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20))) |bytes| {
-        if ((try json.parse(a, bytes)) == .ok) {
-            const cfg = (try json.parse(a, bytes)).ok;
-            for ([_][]const u8{ "temperature", "top_k", "top_p", "min_p" }) |k| if (cfg.field(k)) |v| try out.put(a, k, v);
-            if (cfg.get("do_sample")) |d| if (d == .bool) {
-                if (!d.bool) try out.put(a, "temperature", .{ .float = 0 }) else if (out.get("temperature") == null) try out.put(a, "temperature", .{ .float = 1 });
-            };
+        switch (try json.parse(a, bytes)) {
+            .ok => |cfg| {
+                for ([_][]const u8{ "temperature", "top_k", "top_p", "min_p" }) |k| if (cfg.field(k)) |v| try out.put(a, k, v);
+                if (cfg.get("do_sample")) |d| if (d == .bool) {
+                    if (!d.bool) try out.put(a, "temperature", .{ .float = 0 }) else if (out.get("temperature") == null) try out.put(a, "temperature", .{ .float = 1 });
+                };
+            },
+            .err => {},
         }
     } else |_| {}
     if (args.temperature) |t| try out.put(a, "temperature", .{ .float = t });

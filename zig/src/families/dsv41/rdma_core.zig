@@ -87,8 +87,10 @@ pub const Core = struct {
             @atomicStore(u64, &k.shared.slot[slot].done, q, .release);
             _ = k.exchanged.fetchAdd(1, .monotonic);
             if (k.warn_ns > 0 and wire.monotonicNs() -| t0 > k.warn_ns) k.logExchange(q, site, bytes, t0, "done (this rank's coll.collect waited for it)");
+            if (k.stop.load(.acquire) != 0) return 0;
             // Replenish RQ off the critical path (recv_depth=256 keeps 255 pre-posted), then drain TX ACK.
             k.nic.postRecv() catch {
+                if (k.stop.load(.acquire) != 0) return 0;
                 k.logExchange(q, site, bytes, t0, "ibv_post_recv failed");
                 return k.fail(5);
             };
@@ -110,9 +112,10 @@ pub const Core = struct {
         while (true) {
             {
                 const n = k.nic.poll(k.nic.cq_recv, wc);
-                if (n < 0) return k.fail(5);
+                if (n < 0) return if (k.stop.load(.acquire) != 0) 0 else k.fail(5);
                 for (wc[0..@intCast(n)]) |w| {
                     if (w.status != vabi.wc_success) {
+                        if (k.stop.load(.acquire) != 0) return 0;
                         k.logExchange(q, site, bytes, t0, k.nic.statusText(w.status));
                         return k.fail(nic.statusCode(w.status));
                     }
@@ -131,9 +134,10 @@ pub const Core = struct {
             if (spins % 256 == 0) {
                 if (!have_send.*) {
                     const ns = k.nic.poll(k.nic.cq_send, wc);
-                    if (ns < 0) return k.fail(5);
+                    if (ns < 0) return if (k.stop.load(.acquire) != 0) 0 else k.fail(5);
                     for (wc[0..@intCast(ns)]) |w| {
                         if (w.status != vabi.wc_success) {
+                            if (k.stop.load(.acquire) != 0) return 0;
                             k.logExchange(q, site, bytes, t0, k.nic.statusText(w.status));
                             return k.fail(nic.statusCode(w.status));
                         }
@@ -166,10 +170,12 @@ pub const Core = struct {
         var last: u64 = 0;
         var spins: u32 = 0;
         while (true) {
+            if (k.stop.load(.acquire) != 0) return 0;
             const n = k.nic.poll(k.nic.cq_send, wc);
-            if (n < 0) return k.fail(5);
+            if (n < 0) return if (k.stop.load(.acquire) != 0) 0 else k.fail(5);
             for (wc[0..@intCast(n)]) |w| {
                 if (w.status != vabi.wc_success) {
+                    if (k.stop.load(.acquire) != 0) return 0;
                     k.logExchange(q, site, bytes, t0, k.nic.statusText(w.status));
                     return k.fail(nic.statusCode(w.status));
                 }

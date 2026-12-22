@@ -73,8 +73,7 @@ pub const Phase = enum(u16) {
     draft_moe, // draft.Point.moe_gather
     draft_markov, // the Markov steps' bests (layer: the step)
     ring_setup, // CUDA: the RDMA rings' queue-pair infos and their start barrier
-    two_parts, // CUDA world 4: prompt2d's parts
-    two_pair, // CUDA world 4: prompt2d's pair exchanges
+    two_pair, // point-to-point exchange phase
     test_only = 0xffff,
 };
 
