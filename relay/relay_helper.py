@@ -632,7 +632,6 @@ def _build_pi_models_json(base_url: str, api_key: str, primary_model: str) -> st
     ]
     if primary_model == "dsv41-fitq":
         models_oai.reverse()
-    models_ant = [{k: v for k, v in m.items() if k != "compat"} for m in models_oai]
     doc = {
         "providers": {
             "strixfold": {
@@ -641,19 +640,13 @@ def _build_pi_models_json(base_url: str, api_key: str, primary_model: str) -> st
                 "apiKey": api_key,
                 "models": models_oai,
             },
-            "strixfold-anthropic": {
-                "baseUrl": base_url,
-                "api": "anthropic-messages",
-                "apiKey": api_key,
-                "models": models_ant,
-            },
         }
     }
     return json.dumps(doc, indent=2, ensure_ascii=False)
 
 
 def build_share_bundle(env: dict[str, str], *, api_key: str | None = None, model_id: str | None = None) -> dict[str, str]:
-    """Generate copy-pasteable share templates (messenger card, pi models.json, curl/Python/Anthropic)."""
+    """Generate copy-pasteable share templates (messenger card, pi models.json, curl/Python)."""
     scheme, port, _ = env_scheme_and_port(env)
     host, is_pub = _resolve_share_host(env)
     port_part = "" if (scheme == "https" and port == 443) or (scheme == "http" and port == 80) else f":{port}"
@@ -669,7 +662,6 @@ def build_share_bundle(env: dict[str, str], *, api_key: str | None = None, model
         "============================================================",
         f"  OpenAI 호환 Base URL : {base}/v1",
         f"  Chat Completions URL : {base}/v1/chat/completions",
-        f"  Anthropic Base URL   : {base}",
         f"  API Key              : {key or '(미설정)'}",
         f"  Model ID             : {model}",
         "  지원 기능            : 524K 컨텍스트 · 스트리밍 · 비전(이미지) · Reasoning",
@@ -710,10 +702,6 @@ def build_share_bundle(env: dict[str, str], *, api_key: str | None = None, model
         ")",
         "for chunk in resp:",
         "    print(chunk.choices[0].delta.content or '', end='', flush=True)",
-        "",
-        "# 3) Anthropic 호환 클라이언트 (Claude Code / Anthropic SDK)",
-        f'export ANTHROPIC_BASE_URL="{base}"',
-        f'export ANTHROPIC_API_KEY="{key}"',
     ]
     code_tmpl = "\n".join(code_lines)
 
@@ -973,7 +961,7 @@ def cmd_info(env_path: Path, interactive: bool = False) -> int:
         print("  [pi agent (~/.pi/agent/models.json) 복붙용 템플릿]")
         print(bundle["pi_json"])
         print("")
-        print("  [Chat API 호출 코드 템플릿 (curl / Python / Anthropic)]")
+        print("  [Chat API 호출 코드 템플릿 (curl / Python)]")
         print(bundle["code"])
         return 0
 
@@ -990,7 +978,7 @@ def cmd_info(env_path: Path, interactive: bool = False) -> int:
         print("------------------------------------------------------------")
         print("  [1] 상대방 전달용 요약 카드 (카톡/메신저 복붙)")
         print("  [2] pi agent (models.json) 전체 템플릿 출력")
-        print("  [3] Chat API 호출 코드 템플릿 (curl / Python / Anthropic)")
+        print("  [3] Chat API 호출 코드 템플릿 (curl / Python)")
         print("  [4] 전체 한 번에 보기 & share_info.txt 파일로 저장")
         print("  [5] 표시할 공인 도메인 설정 (예: ai.tuever.net)")
         print("  [6] 상대방 전용 새 API Key 추가 발급 (개별 회수 가능)")

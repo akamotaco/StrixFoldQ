@@ -528,7 +528,6 @@ cmd_info() {
   echo "============================================================"
   echo "  LAN HTTP Base URL (권장, 인증서 불필요)"
   echo "    - OpenAI 호환      : ${HTTP_BASE}/v1"
-  echo "    - Anthropic 호환   : ${HTTP_BASE}"
   echo "  HTTPS Base URL (선택, ca.crt 필요)"
   echo "    - OpenAI 호환      : ${HTTPS_BASE}/v1"
   echo "    - Root CA 인증서   : ${CA_CERT}"
@@ -608,10 +607,7 @@ for pname, prov in data.get("providers", {}).items():
     if not pname.startswith("strixfold"):
         continue
     prov["apiKey"] = api_key
-    if prov.get("api") == "anthropic-messages":
-        prov["baseUrl"] = base
-    else:
-        prov["baseUrl"] = f"{base}/v1"
+    prov["baseUrl"] = f"{base}/v1"
     for m in prov.get("models", []):
         m["contextWindow"] = usable
         m["input"] = inputs

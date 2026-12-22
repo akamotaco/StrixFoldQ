@@ -40,41 +40,6 @@
           }
         }
       ]
-    },
-    "strixfold-anthropic": {
-      "baseUrl": "http://192.168.1.157:8080",
-      "api": "anthropic-messages",
-      "apiKey": "YOUR_STRIXFOLD_API_KEY",
-      "models": [
-        {
-          "id": "dsv41-fitq",
-          "name": "DeepSeek-V4.1-Flash 1214 [Anthropic API]",
-          "reasoning": true,
-          "input": [
-            "text",
-            "image"
-          ],
-          "contextWindow": 524270,
-          "maxTokens": 65536,
-          "cost": {
-            "input": 0,
-            "output": 0,
-            "cacheRead": 0,
-            "cacheWrite": 0
-          },
-          "thinkingLevelMap": {
-            "minimal": null,
-            "medium": null,
-            "xhigh": null,
-            "low": "low",
-            "high": "high",
-            "max": "max"
-          },
-          "compat": {
-            "forceAdaptiveThinking": true
-          }
-        }
-      ]
     }
   }
 }
