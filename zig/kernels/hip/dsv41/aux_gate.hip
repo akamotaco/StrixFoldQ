@@ -65,7 +65,8 @@ __device__ inline void gate_logits(const tf_ds_aux_gate_args& a) {
     __shared__ __attribute__((aligned(16))) __bf16 wl[2][BN][PITCH];
 
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
-    const int r0 = blockIdx.x * BM, e0 = blockIdx.y * BN, rows = a.rows, ne = a.ne;
+    const int lin = (int)blockIdx.y * (int)gridDim.x + (int)blockIdx.x;
+    const int r0 = (lin / (int)gridDim.y) * BM, e0 = (lin % (int)gridDim.y) * BN, rows = a.rows, ne = a.ne;
     const int wm = w % WM, wn = w / WM;
 
     // staging: piece p of x: row p / 4, k 8 (p % 4) .. + 8; piece p of w: expert p / 4, k 8 (p % 4) .. + 8

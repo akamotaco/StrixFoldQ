@@ -49,7 +49,7 @@ pub const RdmaProxy = struct {
     }
 
     fn coll_(t: *RdmaProxy) coll.Coll {
-        return .{ .ptr = t, .vtable = &vtable, .rank = t.rank, .world = 2, .capturable = true };
+        return .{ .ptr = t, .vtable = &vtable, .rank = t.rank, .world = 2, .capturable = true, .slot_cap = @intCast(nic.capacity(t.ps.slot_bytes)) };
     }
 
     fn poisonOpaque(ptr: *anyopaque, code: u32) void {

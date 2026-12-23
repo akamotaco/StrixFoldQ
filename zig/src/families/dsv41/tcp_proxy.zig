@@ -518,7 +518,7 @@ pub const TcpProxy = struct {
     }
 
     fn coll_(t: *TcpProxy) coll.Coll {
-        return .{ .ptr = t, .vtable = &vtable, .rank = t.rank, .world = 2, .capturable = true };
+        return .{ .ptr = t, .vtable = &vtable, .rank = t.rank, .world = 2, .capturable = true, .slot_cap = @intCast(t.ps.slot_bytes) };
     }
 
     fn poisonOpaque(ptr: *anyopaque, code: u32) void {

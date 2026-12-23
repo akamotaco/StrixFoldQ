@@ -94,6 +94,8 @@ pub const Coll = struct {
     /// Its all-gather may be captured into a graph (NCCL, or a device-proxy transport); a host-staged transport is not,
     /// so the rounds run eagerly with it (TF_DS_GRAPHS=1 is refused at open).
     capturable: bool,
+    /// Maximum per-rank payload bytes handled on the fast slot path (0: unknown/unbounded).
+    slot_cap: usize = 0,
     /// TF_DS_COLL_TIME's per-kind wall time (Timer; null, the default: the calls go straight to the transport).
     timer: ?*Timer = null,
 

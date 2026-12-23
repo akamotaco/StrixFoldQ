@@ -93,7 +93,21 @@ pub fn gateLogits(t: Tri, x: u64, w: u64, out: u64, rows: usize, k: usize, n: us
     }
     if (n % tri_aux.gate_bn != 0) return false;
     const f = ax.gate orelse return false;
-    try t.runHip("aux.gate_logits", f, tri_aux.gateGrid(rows, n), a);
+    // Keep active WG working set <= 48 WGs (10 MiB x + 3.75 MiB w) inside L2/MALL on gfx1151:
+    // slicing >1024-row chunks into 1024-row launches avoids 2x L2 thrash with bit-identical output.
+    const max_slice: usize = 1024;
+    var r0: usize = 0;
+    while (r0 < rows) : (r0 += max_slice) {
+        const m = @min(max_slice, rows - r0);
+        const sa: tri_aux.GateArgs = .{
+            .x = x + r0 * k * 2,
+            .w = w,
+            .out = out + r0 * n * 4,
+            .rows = @intCast(m),
+            .ne = @intCast(n),
+        };
+        try t.runHip("aux.gate_logits", f, tri_aux.gateGrid(m, n), sa);
+    }
     return true;
 }
 
@@ -312,6 +326,12 @@ test "gateLogits: the router build past 64-wide expert sets, the n32 build for 3
     try std.testing.expect(!try gateLogits(.{ .log = &log, .aux = &only32 }, 0x1000, 0x2000, 0x3000, 24, 5120, 384));
     try std.testing.expect(!try gateLogits(.{ .log = &log }, 0x1000, 0x2000, 0x3000, 24, 5120, 32));
     try std.testing.expectEqual(@as(usize, 2), log.items.items.len);
+    // >1024 rows on the router build slices cleanly into 1024-row launches (bit-identical, L2/MALL friendly)
+    try std.testing.expect(try gateLogits(t, 0x1000, 0x2000, 0x3000, 2048, 5120, 384));
+    try std.testing.expectEqual(@as(usize, 4), log.items.items.len);
+    try std.testing.expectEqual([3]u32{ 8, 6, 1 }, log.items.items[2].grid);
+    try std.testing.expectEqual(tri_aux.GateArgs{ .x = 0x1000, .w = 0x2000, .out = 0x3000, .rows = 1024, .ne = 384 }, log.hipArgs(tri_aux.GateArgs, 2));
+    try std.testing.expectEqual(tri_aux.GateArgs{ .x = 0x1000 + 1024 * 5120 * 2, .w = 0x2000, .out = 0x3000 + 1024 * 384 * 4, .rows = 1024, .ne = 384 }, log.hipArgs(tri_aux.GateArgs, 3));
 }
 
 test "route (logits) launches _route as recorded" {

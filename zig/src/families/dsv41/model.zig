@@ -1412,7 +1412,8 @@ pub const Model = struct {
             // ~0.1 s at 2,048 rows: that layer keeps them at its own start, where the layer before has covered more)
             const early = halves and li + 1 < cut and e.w.layers[li + 1].engram_wkv != null and
                 (pre_read or li + 1 != c.engram_layers.slice()[0]);
-            const chunked_p1 = halves and lay.engram_wkv != null and (@max(hs[0].n, hs[1].n) * (lay.engram_wkv.?.n / 2) * 2 > 36 * 1024 * 1024);
+            const p1_limit: usize = if (e.comm.slot_cap > 0) e.comm.slot_cap else 36 * 1024 * 1024;
+            const chunked_p1 = halves and lay.engram_wkv != null and (@max(hs[0].n, hs[1].n) * (lay.engram_wkv.?.n / 2) * 2 > p1_limit);
             if (lay.engram_wkv) |ew| {
                 const eh = if (m.eh) |*x| x else return error.NoEngramTables;
                 if (early_rows != li) {
@@ -1431,15 +1432,25 @@ pub const Model = struct {
                     try m.engramAheadNext(li, seq, start, n, &ahead);
                 }
                 // halves: each half's bf16 sums once its phase-0 gather has ended, then their gather.
-                // When a half's Phase-1 exceeds the 40 MiB RDMA slot (e.g. 2048 rows -> 50 MiB), finish any pending
-                // gather, run engramSum for both halves, and exchange Phase-1 via <=25 MiB chunked RDMA before each gate.
+                // When Phase-1 exceeds the transport's slot capacity (e.g. 2048 rows = 50 MiB on a 40 MiB slot),
+                // overlap two <=25 MiB row-half gathers per chunk via Zip.next without ever draining `pend` early.
                 if (halves) {
                     if (chunked_p1) {
-                        if (pend) |q| {
-                            try e.comm.gatherEnd(q, e.s);
-                            pend = null;
+                        for (hs) |ch| {
+                            try prompt.engramSum(e, ch, li);
+                            const x0 = try prompt.engramPhase1StagePart(e, ch, li, 0);
+                            try Zip.next(e, &pend, .at(.prompt_engram, li), x0.send, x0.recv, x0.count, x0.dtype);
                         }
-                        for (hs) |ch| try prompt.engramSum(e, ch, li);
+                        for (hs) |ch| {
+                            try prompt.engramPost(e, ch);
+                            const x1 = try prompt.engramPhase1StagePart(e, ch, li, 1);
+                            if (x1.count > 0) {
+                                try Zip.next(e, &pend, .at(.prompt_engram, li), x1.send, x1.recv, x1.count, x1.dtype);
+                            } else if (pend) |q| {
+                                try e.comm.gatherEnd(q, e.s);
+                                pend = null;
+                            }
+                        }
                     } else {
                         for (hs) |ch| {
                             try prompt.engramSum(e, ch, li);
@@ -1452,13 +1463,10 @@ pub const Model = struct {
             for (hs, &sh, &tq) |ch, *shh, *t| {
                 if (lay.engram_wkv != null) {
                     if (chunked_p1) {
-                        if (pend) |q| {
-                            try e.comm.gatherEnd(q, e.s);
-                            pend = null;
-                        }
-                        try prompt.engramPhase1Chunked(e, ch, li);
+                        try prompt.engramPhase1Unpack(e, ch, li);
+                    } else if (halves) {
+                        try prompt.engramPost(e, ch); // (the early rows left the pending MoE post for here)
                     }
-                    if (halves) try prompt.engramPost(e, ch); // (the early rows left the pending MoE post for here)
                     try prompt.engramGate(e, ch, &m.eh.?, li, if (chunked_p1) .summed else if (halves) .halves else .whole, t);
                 }
                 try prompt.attnMixes(e, ch, li);

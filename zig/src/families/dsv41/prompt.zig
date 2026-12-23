@@ -1518,7 +1518,8 @@ pub fn engramApply(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq
         try e.comm.allGather(.at(.prompt_engram, li), x0.send, x0.recv, x0.count, x0.dtype, e.s);
         try engramSum(e, ch, li);
         const x1 = engramXchg(e, ch, li, 1);
-        if (x1.count * 2 > 36 * 1024 * 1024) {
+        const p1_limit: usize = if (e.comm.slot_cap > 0) e.comm.slot_cap else 36 * 1024 * 1024;
+        if (x1.count * 2 > p1_limit) {
             try engramPhase1Chunked(e, ch, li);
             if (prof) eh.p_x += lap(e, eh, &tq);
             try engramGate(e, ch, eh, li, .summed, &tq);
@@ -1536,25 +1537,49 @@ pub fn engramApply(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq
     try engramGate(e, ch, eh, li, .whole, &tq);
 }
 
-/// Chunked RDMA-safe Phase-1 gather for engramHalves when `ch.n * (ew.n / 2) * 2 > 36 MiB` (e.g. n=2048 -> 50 MiB):
-/// splits into two <= 25 MiB row-halves inside `ch.ekg` (free after engramSum) and assembles bf16 directly into `ch.kv`.
-pub fn engramPhase1Chunked(e: *const Engine, ch: *const Chunk, li: usize) !void {
+/// Stage row-half `part` (0 or 1) of engramHalves Phase-1 into non-overlapping slots in `ch.ekg`
+/// (`part 0` at `ch.ekg`, `part 1` at `ch.ekg + 2 * sub0 * hb`, total `<= 2 * n * en <= n * en * 4`),
+/// returning the `EngramXchg` descriptor for `Zip.next` overlapped gather.
+pub fn engramPhase1StagePart(e: *const Engine, ch: *const Chunk, li: usize, part: u1) !EngramXchg {
     const ew = e.w.layers[li].engram_wkv orelse return error.NotAnEngramLayer;
     const n = ch.n;
     const en = ew.n;
     const h = en / 2;
     const hb = h * 2;
     const r: usize = e.comm.rank;
+    const sub0 = (n + 1) / 2;
+    const row_off: usize = if (part == 0) 0 else sub0;
+    const sub: usize = if (part == 0) sub0 else n - sub0;
+    const recv: u64 = ch.ekg + (if (part == 0) @as(usize, 0) else 2 * sub0 * hb);
+    const sub_b = sub * hb;
+    const send = recv + r * sub_b;
     const own_base = halvesSums(ch, en) + r * n * hb;
-    var row_off: usize = 0;
-    while (row_off < n) {
-        const sub = @min(n - row_off, (n + 1) / 2);
-        const sub_b = sub * hb;
-        try gpu.copyD2DAsync(e.d, e.s.handle, ch.ekg + r * sub_b, own_base + row_off * hb, sub_b);
-        try e.comm.allGather(.at(.prompt_engram, li), ch.ekg + r * sub_b, ch.ekg, sub * h, .bf16, e.s);
-        for (0..2) |q| try e.ops.copyRows(e.s, ch.ekg + q * sub_b, hb, ch.kv + row_off * en * 2 + q * hb, en * 2, hb, sub);
-        row_off += sub;
+    if (sub > 0) try gpu.copyD2DAsync(e.d, e.s.handle, send, own_base + row_off * hb, sub_b);
+    return .{ .send = send, .recv = recv, .count = sub * h, .dtype = .bf16 };
+}
+
+/// Unpack both gathered Phase-1 row-halves from `ch.ekg` into `ch.kv` right before `engramGate(.summed)`.
+pub fn engramPhase1Unpack(e: *const Engine, ch: *const Chunk, li: usize) !void {
+    const ew = e.w.layers[li].engram_wkv orelse return error.NotAnEngramLayer;
+    const n = ch.n;
+    const en = ew.n;
+    const hb = (en / 2) * 2;
+    const sub0 = (n + 1) / 2;
+    const sub1 = n - sub0;
+    for (0..2) |q| try e.ops.copyRows(e.s, ch.ekg + q * sub0 * hb, hb, ch.kv + q * hb, en * 2, hb, sub0);
+    if (sub1 > 0) {
+        const base1 = ch.ekg + 2 * sub0 * hb;
+        for (0..2) |q| try e.ops.copyRows(e.s, base1 + q * sub1 * hb, hb, ch.kv + sub0 * en * 2 + q * hb, en * 2, hb, sub1);
     }
+}
+
+/// Chunked RDMA-safe Phase-1 gather for engramHalves in fillWhole when Phase-1 exceeds the RDMA slot.
+pub fn engramPhase1Chunked(e: *const Engine, ch: *const Chunk, li: usize) !void {
+    for ([_]u1{ 0, 1 }) |part| {
+        const x = try engramPhase1StagePart(e, ch, li, part);
+        if (x.count > 0) try e.comm.allGather(.at(.prompt_engram, li), x.send, x.recv, x.count, x.dtype, e.s);
+    }
+    try engramPhase1Unpack(e, ch, li);
 }
 
 /// engramApply up to its gather: the pending MoE post, the rows (read ahead when fillChunk's thread has them: a
