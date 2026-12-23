@@ -19,6 +19,7 @@
 typedef __hip_bfloat16 tf_ds_bf16;
 #define __float2bfloat16_rn(x) __float2bfloat16(x)
 typedef uint32_t tf_u32x4 __attribute__((ext_vector_type(4)));
+typedef uint32_t tf_u32x2 __attribute__((ext_vector_type(2)));
 #ifndef TF_GLOBAL
 #define TF_GLOBAL __attribute__((address_space(1)))
 #endif
@@ -682,11 +683,12 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ds_aux_topk_i64(const int6
     }
 }
 
-// OPT-3: Single-kernel fused pruned top-k selection (BN = 64, 1 <= k <= 512, arbitrary nt >= k), replacing the
-// 5-kernel pipeline (topk_i64(tmax) -> _topk_finish(tpos) -> gather_tiles(cand) -> topk_i64(cand) -> _topk_finish(out))
-// bit-for-bit (0-bit exact). Eliminates intermediate cand DRAM write + read completely (~3x less DRAM traffic).
-// Grid (rows, 1, 1), block 1024.
-extern "C" __global__ void __launch_bounds__(1024) tf_ds_aux_topk_pruned(tf_ds_aux_topk_pruned_args a) {
+// OPT-3 + Long-Context F32: Single-kernel fused pruned top-k selection (BN = 64, 1 <= k <= 512, arbitrary nt >= k),
+// replacing the 5-kernel pipeline bit-for-bit (0-bit exact). F32_SCORES = false reads int64 keys (256 KiB/row);
+// F32_SCORES = true reads 4B fp32 scores from aux.index_rows_st (128 KiB/row, 2x less DRAM read traffic via b128
+// half-wave tile loads) and synthesizes exact int64 score keys in registers. Grid (rows, 1, 1), block 1024.
+template <bool F32_SCORES>
+__device__ __forceinline__ void topk_pruned_body(tf_ds_aux_topk_pruned_args a) {
     const int r = blockIdx.x;
     const int32_t n = a.n;
     const int32_t nt = a.nt;
@@ -720,54 +722,114 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ds_aux_topk_pruned(tf_ds_a
     }
     __syncthreads();
 
-    const TF_GLOBAL int64_t* krow = reinterpret_cast<const TF_GLOBAL int64_t*>((uintptr_t)a.keys) + (int64_t)r * a.ks;
-    const bool aligned16 = ((((uint64_t)(uintptr_t)krow) & 15ull) == 0ull);
-    const bool fast_k512 = aligned16 && (k == 512) && (((int64_t)(tpos_s[511] & ~63u) + 64) <= (int64_t)n);
     uint64_t kr[TOPK_REG];
-
-    if (fast_k512) {
-        tf_u32x4 vbuf[16];
+    if constexpr (F32_SCORES) {
+        const TF_GLOBAL float* srow = reinterpret_cast<const TF_GLOBAL float*>((uintptr_t)a.keys) + (int64_t)r * a.ks;
+        const bool aligned16 = ((((uint64_t)(uintptr_t)srow) & 15ull) == 0ull);
+        const bool aligned8 = ((((uint64_t)(uintptr_t)srow) & 7ull) == 0ull);
+        const bool fast_k512 = aligned16 && (k == 512) && (((int64_t)(tpos_s[511] & ~63u) + 64) <= (int64_t)n);
+        if (fast_k512) {
+            // 16 lanes x 4 floats (16B global_load_b128) = 64 floats (1 full tile); 2 tiles/wave x 8 iters.
+            const int sub = lane >> 4;
+            const int l16 = lane & 15;
+            tf_u32x4 vbuf[8];
+            uint32_t bt_arr[8];
 #pragma unroll
-        for (int it = 0; it < 16; ++it) {
-            const int64_t bt0 = (int64_t)(tpos_s[wave + it * 32] & ~63u);
-            vbuf[it] = *reinterpret_cast<const TF_GLOBAL tf_u32x4*>(krow + bt0 + lane * 2);
-        }
+            for (int it = 0; it < 8; ++it) {
+                const uint32_t bt0 = tpos_s[(wave * 2 + sub) + it * 64] & ~63u;
+                bt_arr[it] = bt0 + (uint32_t)(l16 * 4);
+                vbuf[it] = *reinterpret_cast<const TF_GLOBAL tf_u32x4*>(srow + bt0 + l16 * 4);
+            }
 #pragma unroll
-        for (int it = 0; it < 16; ++it) {
-            uint64_t pair[2];
-            __builtin_memcpy(pair, &vbuf[it], 16);
-            const uint64_t u0 = pair[0] ^ TOPK_SIGN_BIT;
-            const uint64_t u1 = pair[1] ^ TOPK_SIGN_BIT;
-            kr[2 * it] = u0;
-            kr[2 * it + 1] = u1;
-            atomicAdd(&histW[(uint32_t)(u0 >> SHIFT0)], 1u);
-            atomicAdd(&histW[(uint32_t)(u1 >> SHIFT0)], 1u);
+            for (int it = 0; it < 8; ++it) {
+                const uint32_t c = bt_arr[it];
+                const uint64_t u0 = tf_ds_score_key(__uint_as_float(vbuf[it].x), (int32_t)c);
+                const uint64_t u1 = tf_ds_score_key(__uint_as_float(vbuf[it].y), (int32_t)(c + 1u));
+                const uint64_t u2 = tf_ds_score_key(__uint_as_float(vbuf[it].z), (int32_t)(c + 2u));
+                const uint64_t u3 = tf_ds_score_key(__uint_as_float(vbuf[it].w), (int32_t)(c + 3u));
+                kr[4 * it + 0] = u0;
+                kr[4 * it + 1] = u1;
+                kr[4 * it + 2] = u2;
+                kr[4 * it + 3] = u3;
+                atomicAdd(&histW[(uint32_t)(u0 >> SHIFT0)], 1u);
+                atomicAdd(&histW[(uint32_t)(u1 >> SHIFT0)], 1u);
+                atomicAdd(&histW[(uint32_t)(u2 >> SHIFT0)], 1u);
+                atomicAdd(&histW[(uint32_t)(u3 >> SHIFT0)], 1u);
+            }
+        } else {
+#pragma unroll
+            for (int it = 0; it < 16; ++it) {
+                if (wave + it * 32 < k) {
+                    const uint32_t bt0 = tpos_s[wave + it * 32] & ~63u;
+                    const uint32_t c0 = bt0 + (uint32_t)(lane * 2);
+                    uint64_t u0, u1;
+                    if ((int64_t)bt0 + 64 <= (int64_t)n && aligned8) {
+                        const tf_u32x2 v = *reinterpret_cast<const TF_GLOBAL tf_u32x2*>(srow + c0);
+                        u0 = tf_ds_score_key(__uint_as_float(v.x), (int32_t)c0);
+                        u1 = tf_ds_score_key(__uint_as_float(v.y), (int32_t)(c0 + 1u));
+                    } else {
+                        u0 = ((int64_t)c0 < (int64_t)n) ? tf_ds_score_key(srow[c0], (int32_t)c0) : 0ull;
+                        u1 = ((int64_t)(c0 + 1u) < (int64_t)n) ? tf_ds_score_key(srow[c0 + 1u], (int32_t)(c0 + 1u)) : 0ull;
+                    }
+                    kr[2 * it] = u0;
+                    kr[2 * it + 1] = u1;
+                    atomicAdd(&histW[(uint32_t)(u0 >> SHIFT0)], 1u);
+                    atomicAdd(&histW[(uint32_t)(u1 >> SHIFT0)], 1u);
+                } else {
+                    kr[2 * it] = 0ull;
+                    kr[2 * it + 1] = 0ull;
+                }
+            }
         }
     } else {
+        const TF_GLOBAL int64_t* krow = reinterpret_cast<const TF_GLOBAL int64_t*>((uintptr_t)a.keys) + (int64_t)r * a.ks;
+        const bool aligned16 = ((((uint64_t)(uintptr_t)krow) & 15ull) == 0ull);
+        const bool fast_k512 = aligned16 && (k == 512) && (((int64_t)(tpos_s[511] & ~63u) + 64) <= (int64_t)n);
+
+        if (fast_k512) {
+            tf_u32x4 vbuf[16];
 #pragma unroll
-        for (int it = 0; it < 16; ++it) {
-            if (wave + it * 32 < k) {
-                const uint32_t pos = tpos_s[wave + it * 32];
-                const int64_t bt0 = (int64_t)(pos & ~63u);
-                uint64_t u0, u1;
-                if (bt0 + 64 <= (int64_t)n && aligned16) {
-                    const tf_u32x4 v = *reinterpret_cast<const TF_GLOBAL tf_u32x4*>(krow + bt0 + lane * 2);
-                    uint64_t pair[2];
-                    __builtin_memcpy(pair, &v, 16);
-                    u0 = pair[0] ^ TOPK_SIGN_BIT;
-                    u1 = pair[1] ^ TOPK_SIGN_BIT;
-                } else {
-                    const int64_t bt = bt0 + lane * 2;
-                    u0 = (uint64_t)((bt < (int64_t)n) ? krow[bt] : TOPK_PAD_KEY) ^ TOPK_SIGN_BIT;
-                    u1 = (uint64_t)((bt + 1 < (int64_t)n) ? krow[bt + 1] : TOPK_PAD_KEY) ^ TOPK_SIGN_BIT;
-                }
+            for (int it = 0; it < 16; ++it) {
+                const int64_t bt0 = (int64_t)(tpos_s[wave + it * 32] & ~63u);
+                vbuf[it] = *reinterpret_cast<const TF_GLOBAL tf_u32x4*>(krow + bt0 + lane * 2);
+            }
+#pragma unroll
+            for (int it = 0; it < 16; ++it) {
+                uint64_t pair[2];
+                __builtin_memcpy(pair, &vbuf[it], 16);
+                const uint64_t u0 = pair[0] ^ TOPK_SIGN_BIT;
+                const uint64_t u1 = pair[1] ^ TOPK_SIGN_BIT;
                 kr[2 * it] = u0;
                 kr[2 * it + 1] = u1;
                 atomicAdd(&histW[(uint32_t)(u0 >> SHIFT0)], 1u);
                 atomicAdd(&histW[(uint32_t)(u1 >> SHIFT0)], 1u);
-            } else {
-                kr[2 * it] = 0ull;
-                kr[2 * it + 1] = 0ull;
+            }
+        } else {
+#pragma unroll
+            for (int it = 0; it < 16; ++it) {
+                if (wave + it * 32 < k) {
+                    const uint32_t pos = tpos_s[wave + it * 32];
+                    const int64_t bt0 = (int64_t)(pos & ~63u);
+                    uint64_t u0, u1;
+                    if (bt0 + 64 <= (int64_t)n && aligned16) {
+                        const tf_u32x4 v = *reinterpret_cast<const TF_GLOBAL tf_u32x4*>(krow + bt0 + lane * 2);
+                        uint64_t pair[2];
+                        __builtin_memcpy(pair, &v, 16);
+                        u0 = pair[0] ^ TOPK_SIGN_BIT;
+                        u1 = pair[1] ^ TOPK_SIGN_BIT;
+                    } else {
+                        const int64_t bt = bt0 + lane * 2;
+                        u0 = (uint64_t)((bt < (int64_t)n) ? krow[bt] : TOPK_PAD_KEY) ^ TOPK_SIGN_BIT;
+                        u1 = (uint64_t)((bt + 1 < (int64_t)n) ? krow[bt + 1] : TOPK_PAD_KEY) ^ TOPK_SIGN_BIT;
+                    }
+                    kr[2 * it] = u0;
+                    kr[2 * it + 1] = u1;
+                    atomicAdd(&histW[(uint32_t)(u0 >> SHIFT0)], 1u);
+                    atomicAdd(&histW[(uint32_t)(u1 >> SHIFT0)], 1u);
+                } else {
+                    kr[2 * it] = 0ull;
+                    kr[2 * it + 1] = 0ull;
+                }
             }
         }
     }
@@ -908,6 +970,14 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ds_aux_topk_pruned(tf_ds_a
         const int64_t idx = (int64_t)cols_s[tid];
         orow[tid] = idx < v ? idx : -1LL;
     }
+}
+
+extern "C" __global__ void __launch_bounds__(1024) tf_ds_aux_topk_pruned(tf_ds_aux_topk_pruned_args a) {
+    topk_pruned_body<false>(a);
+}
+
+extern "C" __global__ void __launch_bounds__(1024) tf_ds_aux_topk_pruned_f32(tf_ds_aux_topk_pruned_args a) {
+    topk_pruned_body<true>(a);
 }
 
 // kernels.topk_indices(score, k), then torch.where(top < vis, top, -1) (model.py attention_k, the candidate pool's

@@ -62,6 +62,39 @@ pub const IndexK = union(enum) {
 /// index_keys' cand: the candidate pool's block mask (bool [R, >= cdiv(n, cand_block)], read as u8) and its row stride.
 pub const Cand = struct { mask: u64, stride: usize };
 
+/// True when the long-context fp32-scores + int64-tmax pruned pipeline (`aux.index_rows_st` + `aux.topk_pruned_f32`)
+/// can run (halving ch.keys DRAM traffic and doubling row-block size rb with 0-bit exact output).
+pub fn canPruneF32(t: Tri, k: IndexK, n: usize, kk: usize, ih: usize, id: usize) bool {
+    const x = t.aux orelse return false;
+    return x.index_st != null and x.topk_pruned_f32 != null and prunes(n, kk) and k == .fp4 and
+        ih == tri_aux.index_heads and id == tri_aux.index_dim and
+        tile == tri_aux.topk_pruned_bn and kk <= tri_aux.topk_pruned_max_k;
+}
+
+/// Long-context prompt indexer: writes 4B fp32 scores to `out` [rows, n] and 8B int64 tile maxima to `tmax` [rows, nt].
+pub fn indexScoreTmaxF32(t: Tri, q: u64, k: IndexK, w: u64, vis: u64, n: usize, out: u64, tmax: u64, rows: usize, ih: usize, id: usize) !void {
+    const x = t.aux orelse return error.MissingKernel;
+    const f = x.index_st orelse return error.MissingKernel;
+    std.debug.assert(k == .fp4 and ih == tri_aux.index_heads and id == tri_aux.index_dim);
+    const nt = tri.cdiv(n, tile);
+    try t.runHip("aux.index_rows_st", f, tri_aux.indexGrid(rows, nt), tri_aux.IndexArgs{
+        .q = q, .k = k.codes(), .ks = k.scales(), .w = w, .vis = vis, .out = out, .tmax = tmax,
+        .rows = @intCast(rows), .n = @intCast(n), .nt = @intCast(nt), .flags = 0,
+    });
+}
+
+/// Fused pruned top-k reading 4B fp32 scores from `scores` [rows, ks] + int64 `tmax` [rows, ceil(n/64)].
+pub fn topkSelectPrunedF32(t: Tri, scores: u64, ks: usize, tmax: u64, k: usize, vis: u64, out: u64, rows: usize, n: usize) !void {
+    const x = t.aux orelse return error.MissingKernel;
+    const f = x.topk_pruned_f32 orelse return error.MissingKernel;
+    std.debug.assert(tile == tri_aux.topk_pruned_bn and k <= tri_aux.topk_pruned_max_k and scores % 4 == 0 and tmax % 8 == 0 and vis % 8 == 0 and out % 8 == 0);
+    const nt = tri.cdiv(n, tile);
+    try t.runHipBlock("aux.topk_pruned_f32", f, tri_aux.topkPrunedGrid(rows), tri_aux.topk_pruned_block, tri_aux.TopkPrunedArgs{
+        .keys = scores, .tmax = tmax, .vis = vis, .out = out, .ks = @intCast(ks),
+        .rows = @intCast(rows), .n = @intCast(n), .nt = @intCast(nt), .k = @intCast(k),
+    });
+}
+
 /// Phase 9C (P2): Prompt-chunk indexer scores with fused candidate pool mask skip (flags bit 2).
 /// Skips FP4 loads, decodes, and WMMAs for tiles/subtiles masked out by `pool` (`u8 [rows, pool_ms]`, block size `cb`),
 /// writing `-inf` directly and eliminating the separate `applyPool` launch. Returns false if unsupported (caller falls back).
@@ -411,4 +444,25 @@ test "aux.topk_pruned fuses pruned selection when bound and k <= 512, falling ba
     try std.testing.expectEqualStrings("aux.gather_tiles", it[3].name);
     try std.testing.expectEqualStrings("_topk_finish", it[4].name);
     try std.testing.expectEqualStrings("_topk_finish", it[5].name);
+}
+
+test "canPruneF32 and fp32 pruned pipeline launch aux.index_rows_st and aux.topk_pruned_f32" {
+    var log: tri.Log = .{ .gpa = std.testing.allocator };
+    defer log.deinit();
+    const f: gpu.Function = undefined;
+    const k: IndexK = .{ .fp4 = .{ .codes = 0x200, .scales = 0x300 } };
+    const aux_f32: tri_aux.Aux = .{ .index_st = f, .topk_pruned_f32 = f };
+    const t_f32: Tri = .{ .log = &log, .aux = &aux_f32 };
+    try std.testing.expect(canPruneF32(t_f32, k, 65536, 512, 32, 128));
+    try std.testing.expect(!canPruneF32(t_f32, k, 16384, 512, 32, 128)); // nt <= k (not pruned)
+    try std.testing.expect(!canPruneF32(t_f32, k, 65536, 1024, 32, 128)); // k > 512
+    try indexScoreTmaxF32(t_f32, 0x100, k, 0x400, 0x500, 216164, 0x600, 0x700, 152, 32, 128);
+    try topkSelectPrunedF32(t_f32, 0x600, 216164, 0x700, 512, 0x500, 0x800, 152, 216164);
+    try std.testing.expectEqual(@as(usize, 2), log.items.items.len);
+    try std.testing.expectEqualStrings("aux.index_rows_st", log.items.items[0].name);
+    try std.testing.expectEqualStrings("aux.topk_pruned_f32", log.items.items[1].name);
+    const a0 = log.hipArgs(tri_aux.IndexArgs, 0);
+    try std.testing.expect(a0.flags == 0 and a0.out == 0x600 and a0.tmax == 0x700 and a0.rows == 152 and a0.n == 216164);
+    const a1 = log.hipArgs(tri_aux.TopkPrunedArgs, 1);
+    try std.testing.expect(a1.keys == 0x600 and a1.tmax == 0x700 and a1.out == 0x800 and a1.rows == 152 and a1.k == 512);
 }

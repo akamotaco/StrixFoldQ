@@ -252,11 +252,11 @@ pub const attn_window = 128;
 pub const attn_max_idx = 512;
 pub const index_heads = 32;
 pub const index_dim = 128;
-/// aux.index_rows: rows a workgroup, base WG target (240) for small-nt saturation, and wide WG target (512)
-/// whenever each split still holds >= 32 key tiles (2048 keys) to eliminate large-row tail-wave quantization.
+/// aux.index_rows: rows a workgroup, base WG target (240) for small-nt saturation, and wide WG target (600)
+/// whenever each split still holds >= 32 key tiles (2048 keys), selecting splits to maximize 60-WG wave occupancy.
 pub const index_rows_wg = 8;
 pub const index_target_wgs = 240;
-pub const index_wide_target_wgs = 512;
+pub const index_wide_target_wgs = 600;
 pub const index_wide_min_tiles = 32;
 /// aux.gather_tiles: BN=64 int64s/tile, 8 tiles (8 wave32s) per 256-thread workgroup.
 pub const gather_tiles_bn = 64;
@@ -359,10 +359,12 @@ pub const Aux = struct {
     attn: ?gpu.Function = null,
     index: ?gpu.Function = null,
     index_kt: ?gpu.Function = null,
+    index_st: ?gpu.Function = null,
     index_pooled: ?gpu.Function = null,
     index_dec: ?gpu.Function = null,
     gather_tiles: ?gpu.Function = null,
     topk_pruned: ?gpu.Function = null,
+    topk_pruned_f32: ?gpu.Function = null,
     hc_mix: ?gpu.Function = null,
     hc_mix_dec: ?gpu.Function = null,
     hc_finish: ?gpu.Function = null,
@@ -380,13 +382,29 @@ pub const Aux = struct {
     markov_bias: ?gpu.Function = null, // DSpark Markov bias rows (0-spill FP16 WMMA replacing Triton _bias)
 };
 
-/// aux.index_rows' grid: groups of 8 rows by key-tile ranges (240 WGs baseline; up to 512 WGs when each split
-/// still holds >= 32 tiles so 512..2048-row prefill chunks avoid tail-wave stalls across GPU CU counts).
+/// aux.index_rows' grid: groups of 8 rows by key-tile ranges (240 WGs baseline; up to 600 WGs when each split
+/// still holds >= 32 tiles, choosing splits that maximize 60-WG full-wave occupancy on gfx1151).
 pub fn indexGrid(rows: usize, nt: usize) [3]u32 {
     const groups = (rows + index_rows_wg - 1) / index_rows_wg;
-    const base_splits = @max(1, @min(nt, index_target_wgs / groups));
-    const wide_splits = @min(nt / index_wide_min_tiles, index_wide_target_wgs / groups);
-    return .{ @intCast(groups), @intCast(@max(base_splits, wide_splits)), 1 };
+    const lo = @max(@as(usize, 1), @min(nt, index_target_wgs / groups));
+    const hi = @max(lo, @min(nt / index_wide_min_tiles, index_wide_target_wgs / groups));
+    var best_s = lo;
+    var best_num: usize = 0;
+    var best_den: usize = 1;
+    var s = lo;
+    while (s <= hi) : (s += 1) {
+        const wgs = groups * s;
+        const waves = (wgs + 59) / 60;
+        const den = waves * 60;
+        if (wgs * 1000 * best_den > (best_num * 1000 + 5 * best_den) * den or
+            (wgs * 1000 * best_den + 2 * best_den * den >= best_num * 1000 * den and wgs * 100 >= 96 * den and wgs > groups * best_s))
+        {
+            best_s = s;
+            best_num = wgs;
+            best_den = den;
+        }
+    }
+    return .{ @intCast(groups), @intCast(best_s), 1 };
 }
 
 /// aux.index_dec's grid: 1 row a workgroup by key-tile ranges, about 240 workgroups in all.

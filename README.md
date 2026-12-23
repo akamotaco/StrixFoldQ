@@ -34,11 +34,12 @@ Measured on **2 × Beelink GTR9 Pro** (Ryzen AI Max+ 395 / Radeon 8060S `gfx1151
 | **2-Stream Parallel (`2 × 200t`, MTP)** | **`78.12 agg` (`105.76 sum`) tok/s** | `400` tokens in `5.12 s` |
 | **4-Stream Parallel (`4 × 200t`, MTP)** | **`88.71 agg` (`127.49 sum`) tok/s** | `800` tokens in `9.02 s`, **`4/4` `B4==B1`** 0-bit match |
 | **Cold Prefill (`16K`–`140K`, Real Code)** | **`2,047` – `2,099 tok/s`** *(140W: **`2,165` – `2,211`**)* | `4K` split-zip + zero-copy RDMA, **`+16.9%–+17.9%`** vs `2K` (`cached=0`) |
+| **Long-Context Cold Prefill (`290K` / `432K`)** | **`1,967` / `1,860 tok/s`** *(120W)* | FP32-score `aux.index_rows_st` + `aux.topk_pruned_f32` (`-192 MiB/node` Arena, `0-bit SHA`) |
 | **Cold Prefill (`59K`, Synthetic Log)** | **`2,205 tok/s`** *(140W: **`2,329 tok/s`**)* | **`+13.8%`** @ 120W / **`+20.2%`** @ 140W (`cached=0`) |
 | **Short-Request Cut-In (during `81.5K` Prefill)** | **`2.13 s` TTFT** | Interrupt-driven (`<= 8192t`, `0%` solo overhead) |
 | **Vision 32L ViT (`1680×1050` / `1302×1302`)** | **`675.0 ms` / `717.7 ms`** | WMMA v3 (`4.25×` / `4.33×` vs scalar, `cos=0.9997`) |
 | **Vision E2E (`1×` Cold / Cache-Hit / `3×` Burst)** | **`1.55 s` / `0.79 s` / `4.01 s` (`1.34 s/img`)** | `1680×1050` PNG, `IMAGE_ROWS_CACHE_MIB=512` |
-| **Build, Memory & Link Health** | **`112/112` HIP kernels `0` spills** | Arena `4.50 / 4.55 GiB` (`-160 MiB`), RDMA `51264 KiB + 4×80 MiB` direct (`host=0`, `rx_lost Δ = 0`) |
+| **Build, Memory & Link Health** | **`114/114` HIP kernels `0` spills** | Arena `-192 MiB/node` (`R0` Engram `512 MiB`, `-29.5%` disk reads), RDMA `host=0` |
 
 ### Cold Prefill Scaling (`8K` → `140K`, `d6d8e8c56161`, `cached=0`)
 

@@ -29,6 +29,7 @@ const engram_aio = @import("engram_aio.zig");
 const engram_cache = @import("engram_cache.zig");
 const exact = @import("exact.zig");
 const tri_index = @import("tri_index.zig");
+const tri_aux = @import("tri_aux.zig");
 const dense = @import("dense.zig");
 const fitq_experts = @import("fitq_experts.zig");
 const fitq_linear = @import("fitq_linear.zig");
@@ -605,9 +606,11 @@ pub fn allocSharedScratch(e: *const Engine, a: *Arena, cap: usize, tokens: usize
         sh.wl = try a.take(cap * c.index_heads * 4);
         sh.iw = try a.take(cap * c.index_heads * 2);
         const ke: usize = @min(cap * max_comp, key_elems);
+        // sh.keys (ke * 8 B = 128 MiB) holds either ke int64 keys or 2 * ke fp32 scores (aux.index_rows_st);
+        // sh.score aliases sh.keys since keyed and non-keyed indexer layers never execute concurrently (-64 MiB VRAM).
         sh.keys = try a.take(ke * 8);
-        sh.score = try a.take(ke * 4);
-        sh.tmax = try a.take((ke / tri_index.tile + cap) * 8);
+        sh.score = sh.keys;
+        sh.tmax = try a.take(((2 * ke) / tri_index.tile + cap) * 8);
         sh.ktop = try a.take(cap * c.index_topk * 8);
         const cb = c.candidate_block;
         const pool_ms = (max_comp + cb - 1) / cb;
@@ -624,7 +627,13 @@ pub fn allocSharedScratch(e: *const Engine, a: *Arena, cap: usize, tokens: usize
             try e.s.synchronize();
         }
         if (tri_index.prunes(max_comp, c.index_topk)) {
-            sh.pbufs = .{ .tpos = try a.take(pruned_rows * c.index_topk * 8), .cand = try a.take(pruned_rows * c.index_topk * tri_index.tile * 8), .every = sh.every };
+            const fused_pruned = e.t.aux != null and e.t.aux.?.topk_pruned != null and c.index_topk <= tri_aux.topk_pruned_max_k;
+            // Fused aux.topk_pruned / aux.topk_pruned_f32 never touch tpos or cand (-130 MiB VRAM).
+            sh.pbufs = .{
+                .tpos = if (fused_pruned) 0 else try a.take(pruned_rows * c.index_topk * 8),
+                .cand = if (fused_pruned) 0 else try a.take(pruned_rows * c.index_topk * tri_index.tile * 8),
+                .every = sh.every,
+            };
         }
     }
     for (e.w.layers) |lay| {
@@ -1202,13 +1211,18 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
     }
     try e.exact.bf16Scale(e.s, ch.wl, ch.iw, n * ih, exact.indexScale(id, ih));
     const kk = @min(c.index_topk, n_comp_end);
-    // rows in blocks so the [rows, n_comp] keys stay bounded at long contexts
-    const rb = @max(16, @min(n, (@as(usize, 1) << 26) / (4 * @max(n_comp_end, 1))));
-    if (rb * n_comp_end > key_elems) return error.ChunkTooLong;
     const keyed = li != c.candidate_source and !(c.candidate_source < li) and kk & (kk - 1) == 0;
     const k: tri_index.IndexK = .{ .fp4 = .{ .codes = cs.idx_codes[src], .scales = cs.idx_scales[src] } };
+    const f32_pruned = keyed and tri_index.canPruneF32(e.t, k, n_comp_end, kk, ih, id);
+    const elem_cap: usize = if (f32_pruned) 2 * key_elems else key_elems;
+    // Rows in blocks so [rows, n_comp] fits in the 128 MiB key/score buffer (2x rows when storing 4B fp32 scores),
+    // rounded down to a multiple of aux_index's RT=8 workgroup height when splitting to eliminate idle tail waves.
+    const raw_rb = @min(n, elem_cap / @max(n_comp_end, 1));
+    const rb = if (raw_rb < n) @max(@as(usize, 16), raw_rb & ~@as(usize, 7)) else @max(@as(usize, 16), raw_rb);
+    if (rb * n_comp_end > elem_cap) return error.ChunkTooLong;
     const torch_topk: tri_index.TopK = .{ .top = ch.ktop, .ctx = @ptrCast(@constCast(e)), .run = torchTopk };
-    if (keyed and tri_index.prunes(n_comp_end, kk) and (rb > pruned_rows or ch.pbufs.cand == 0)) return error.ChunkTooLong;
+    const uses_fused_pruned = f32_pruned or (e.t.aux != null and e.t.aux.?.topk_pruned != null and kk <= tri_aux.topk_pruned_max_k);
+    if (keyed and tri_index.prunes(n_comp_end, kk) and !uses_fused_pruned and (rb > pruned_rows or ch.pbufs.cand == 0)) return error.ChunkTooLong;
     // the candidate source and the layers after it: fp32 scores, the pool (_candidates at the source, apply_candidates
     // after it), topk_indices and -1 past vis. While every block of the scores fits in the pool (cand_blocks of them)
     // the pool keeps each block with a finite score (the newest pinned: it holds the row's last visible key) and
@@ -1229,7 +1243,10 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
         const wb = ch.iw + r0 * ih * 2;
         const vr = try visBlock(e, ch, r0, m);
         const out = ch.cidx + r0 * kk * 8;
-        if (keyed) {
+        if (f32_pruned) {
+            try tri_index.indexScoreTmaxF32(e.t, q, k, wb, vr, n_comp_end, ch.score, ch.tmax, m, ih, id);
+            try tri_index.topkSelectPrunedF32(e.t, ch.score, n_comp_end, ch.tmax, kk, vr, out, m, n_comp_end);
+        } else if (keyed) {
             try tri_index.indexScore(e.t, q, k, wb, vr, n_comp_end, ch.keys, null, true, ch.tmax, false, m, ih, id);
             try tri_index.topkSelectPruned(e.t, ch.keys, n_comp_end, ch.tmax, kk, vr, out, ch.pbufs, torch_topk, m, n_comp_end);
         } else {

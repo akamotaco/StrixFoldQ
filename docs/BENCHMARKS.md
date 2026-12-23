@@ -30,6 +30,21 @@ Measured on **`deploy d6d8e8c56161` / `kit b0747fbf0283`** (80G USB4-over-RDMA +
 - **Overlapped `Zip.next` Engram Phase-1, `aux_gate.hip` Swizzle & `fitq_moe.hip` V2 (`d11d7e703de7`)**: Eliminated `+2,378.5 ms` of synchronous Engram Phase-1 stalls (`COLL_SLOT_KIB=51264`), fixed `aux_gate` `R=2048` L2/MALL thrashing (`2.169 → 0.992 ms`, `2.19×`), and added `fitq_moe` V2 WideBK + 2×-pipelined `WmmaChunkT3` (`VGPR 93/95 ≤ 96`, `0` spills).
 - **Runtime Headroom (`wide --unbound`, 524K ctx / 2M pool / 4 streams / ViT / DSpark / Engram R0=256M R1=1536M)**: Arena **`4.50 / 4.55 GiB`** (`-160 MiB`), RDMA `8 × 51264 KiB` slots + `4 × 81920 KiB` direct bufs (`1121 MiB` coherent slab, `host = 0`, `rx_lost_frames Δ = 0`), post-init `NonCmaAvail` **`7.55 GiB`** (`node0`) / **`7.51 GiB`** (`node1`) (`5.57 / 5.14 GiB` post-140K).
 
+### Long-Context (`280K` / `420K`) Cold Prefill & FP32-Score Indexer A/B (`kit 48498e7c6f1c`, 120W)
+
+Measured back-to-back on the exact same `524K ctx / 1M pool / 4 streams` 120W Balanced config (`PREFILL_CHUNK=4096` `2×2048` split-zip, `cached_tokens = 0`, `temperature = 0`, **`3/3` 0-bit SHA-256 parity** vs `d6d8e8c56161`, **`114/114` native HIP kernels `0` spills / `0` flat**, **`10,777` RDMA gathers with `host = 0`**):
+
+| Benchmark | Prompt Tokens | Baseline 120W (`d6d8e8c56161`) | **Optimized 120W (`kit 48498e7c6f1c`)** | Gain (`Δ TTFT` / `%`) | 0-bit SHA Match |
+| --- | ---: | ---: | ---: | ---: | :---: |
+| **`code_280k`** *(Zig/HIP)* | `290,266` | `150.20 s` (`1,932.6 tok/s`) | **`147.59 s` (`1,966.7 tok/s`)** | **`-2.61 s` (`+1.8%`)** | `True` (`50af0df43bc2`) |
+| **`code_420k`** *(Zig/HIP)* | `432,328` | `236.35 s` (`1,829.2 tok/s`) | **`232.45 s` (`1,859.9 tok/s`)** | **`-3.90 s` (`+1.7%`)** | `True` (`f39520a0a1c7`) |
+| ↳ `420K` tail (`393K..432K`) | `39,112` | `1,525.7 tok/s` | **`1,568.9 tok/s`** | **`+2.8%`** | — |
+| **GPU Arena VRAM / node** | — | `3.63 GiB` (`3,978 MB`) | **`3.44 GiB` (`3,777 MB`)** | **`-192.0 MiB / node`** | — |
+| **Rank 0 Engram Disk Reads** | `17.49M` lookups | `3,309,127` (`72.9%` hit, `R0=256M`) | **`2,334,507` (`80.9%` hit, `R0=512M`)** | **`-29.5%` disk I/O (`+8.0%p` hit)** | — |
+
+- **FP32-Score + `int64` `tmax` Pruned Indexer Pipeline (`aux.index_rows_st` + `aux.topk_pruned_f32`)**: Replaces 8B `int64` `ch.keys` NT writes with 4B `fp32` scores (halving indexer+topk DRAM traffic, doubling row-block `rb`, and aligning `rb` to `RT=8`), adds `readfirstlane` SGPR base pointers, full-tile fast path, and DPP/swizzle `max16_i64` (`203 VGPR, 41 SGPR, 34,816 B LDS, 6 waves/SIMD, 0 spills`), paired with `aux.topk_pruned_f32` (`global_load_b128` half-wave tile loads, `120 VGPR, 0 spills`) and 60-WG `eff60`-optimal `indexGrid` (`99.5–100%` CU efficiency). Standalone indexer+topk pipeline gain per 4K chunk (3 encoder layers, 120W): **`-8.7%` at 131K (`186.4 → 171.5 ms`), `-9.9%` at 432K (`605.5 → 551.0 ms`), `-13.9%` at 512K (`735.8 → 645.9 ms`)**, reaching **`41.2 TF/s` (`81%` of 120W `gfx1151` BF16 WMMA peak)**.
+- **Arena & Engram Rebalancing**: Aliasing `sh.score = sh.keys` (`-64 MiB`) and skipping unused `pbufs.tpos`/`cand` (`-130 MiB`, `+2 MiB` `tmax`) saves **`-192 MiB/node`** of GPU Arena VRAM, offsetting the `DEFAULT_ENGRAM_CACHE_R0` bump (`256 → 512 MiB`, `2.03M` slots) so `node0` post-init `NonCmaAvail` stays flat (`8.74 → 8.65 GiB`) while `node1` gains **`+0.24 GiB`** (`8.64 → 8.88 GiB`).
+
 ---
 
 ## 2. Unified 120W Balanced Decode, Parallel & Vision Suite (`33beb4fa9993`)

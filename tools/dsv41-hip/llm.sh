@@ -49,8 +49,8 @@ DEFAULT_IMAGE_ROWS_CACHE_MIB="512"
 DEFAULT_FILL_IMAGES="1"
 DEFAULT_MAX_IMAGE_TOKENS="98304"
 DEFAULT_MAX_IMAGE_PIXELS="268435456"
-# OPT-1: rank 0(2-gram+3-gram, ViT 상주) 256 MiB / rank 1(3-gram+4-gram, ViT 없음) 1536 MiB 비대칭 Engram 행 캐시
-DEFAULT_ENGRAM_CACHE_R0="256"
+# OPT-1 + Long-Context Arena saving (-192 MiB/node): rank 0(2-gram+3-gram, ViT 상주) 512 MiB / rank 1(3-gram+4-gram) 1536 MiB 비대칭 Engram 행 캐시
+DEFAULT_ENGRAM_CACHE_R0="512"
 DEFAULT_ENGRAM_CACHE_R1="1536"
 
 refresh_node0_urls() {

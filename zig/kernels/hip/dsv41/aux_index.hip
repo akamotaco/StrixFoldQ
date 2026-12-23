@@ -102,6 +102,14 @@ __device__ inline tf_bf16x16 frag_g(const TF_GLOBAL __bf16* p) {
     return v;
 }
 
+// topk_indices' unsigned ordered score word (high 32 bits of score_key ^ SIGN_BIT) for 32-bit in-tile comparison
+__device__ inline uint32_t score_ord_u(float s) {
+    uint32_t bits = __float_as_uint(s);
+    if (s == 0.f) bits = 0u;                                   // -0 as +0 (score + 0.0)
+    const int32_t sb = (int32_t)bits;
+    return (uint32_t)(sb < 0 ? (sb ^ 0x7FFFFFFF) : sb) ^ 0x80000000u;
+}
+
 // topk_indices' int64 key of score s at column t
 __device__ inline int64_t score_key(float s, int64_t t) {
     uint32_t bits = __float_as_uint(s);
@@ -109,6 +117,37 @@ __device__ inline int64_t score_key(float s, int64_t t) {
     const int32_t sb = (int32_t)bits;
     const uint32_t ord = (uint32_t)(sb < 0 ? (sb ^ 0x7FFFFFFF) : sb);
     return (int64_t)(((uint64_t)ord << 32) | (uint64_t)(~(uint32_t)t));
+}
+
+template <int M>
+__device__ inline int64_t dpp_xor_i64(int64_t v) {
+    uint32_t lo = (uint32_t)(uint64_t)v;
+    uint32_t hi = (uint32_t)((uint64_t)v >> 32);
+    lo = __builtin_amdgcn_update_dpp(0u, lo, 0x160 | M, 0xF, 0xF, false);
+    hi = __builtin_amdgcn_update_dpp(0u, hi, 0x160 | M, 0xF, 0xF, false);
+    return (int64_t)(((uint64_t)hi << 32) | lo);
+}
+
+template <int M>
+__device__ inline int64_t swz_xor_i64(int64_t v) {
+    uint32_t lo = (uint32_t)(uint64_t)v;
+    uint32_t hi = (uint32_t)((uint64_t)v >> 32);
+    constexpr int pat = (M << 10) | 0x1F;
+    lo = __builtin_amdgcn_ds_swizzle(lo, pat);
+    hi = __builtin_amdgcn_ds_swizzle(hi, pat);
+    return (int64_t)(((uint64_t)hi << 32) | lo);
+}
+
+// 16-lane tile-max int64 reduction via 1-cycle DPP (XOR 1,2) + ds_swizzle (XOR 4,8), replacing 4x ds_bpermute.
+__device__ inline int64_t max16_i64(int64_t best) {
+    const int64_t o1 = dpp_xor_i64<1>(best);
+    best = o1 > best ? o1 : best;
+    const int64_t o2 = dpp_xor_i64<2>(best);
+    best = o2 > best ? o2 : best;
+    const int64_t o4 = swz_xor_i64<4>(best);
+    best = o4 > best ? o4 : best;
+    const int64_t o8 = swz_xor_i64<8>(best);
+    return o8 > best ? o8 : best;
 }
 
 // One staged key quarter of this thread: key t / 4, elements 32 (t % 4) .. + 32 (2 x 16 code bytes, one scale)
@@ -434,6 +473,144 @@ __device__ __forceinline__ void index_rows_body(tf_ds_aux_index_args a) {
             act_buf ^= 1;
         } else {
             act0 = le;
+        }
+        lds_sync();
+    }
+}
+
+// Long-context fp32-scores + int64-tmax specialization (aux.index_rows_st): writes 4B fp32 scores (halving ch.keys DRAM
+// writes and doubling row-block size rb with zero extra VRAM) while producing 0-bit identical int64 tmax[rows, nt]
+// for aux.topk_pruned_f32. Wave-uniform SGPR base pointers, fast interior full-tile branch, and DPP/swizzle max16_i64
+// keep VGPRs at 203 (0 spills, 6 waves/SIMD).
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6)))
+void tf_ds_aux_index_rows_st_h32_d128(tf_ds_aux_index_args a) {
+    __shared__ __attribute__((aligned(32))) __bf16 kc[2][NT][KPAD];
+    const int tid = threadIdx.x;
+    const int w = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
+    const int r0 = blockIdx.x * RT, row = r0 + w;
+    const bool live = row < a.rows;
+    const int n = a.n, nt = a.nt;
+
+    tf_bf16x16 qf[2][8];
+    float wv[2][8];
+    int64_t vis = 0;
+    if (live) {
+#pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            const TF_GLOBAL __bf16* q = gp<const __bf16>(a.q) + ((int64_t)row * IH + g * 16 + l16) * ID;
+#pragma unroll
+            for (int ks = 0; ks < 8; ++ks) qf[g][ks] = frag_g(q + ks * 16);
+            const TF_GLOBAL uint16_t* wr = gp<const uint16_t>(a.w) + (int64_t)row * IH + g * 16;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) wv[g][i] = __uint_as_float((uint32_t)wr[2 * i + hi] << 16);
+        }
+        vis = gp<const int64_t>(a.vis)[row];
+    }
+    int64_t vmax = 0;
+#pragma unroll
+    for (int i = 0; i < RT; ++i)
+        if (r0 + i < a.rows) {
+            const int64_t v = gp<const int64_t>(a.vis)[r0 + i];
+            vmax = v > vmax ? v : vmax;
+        }
+    const int live_tiles = (int)((vmax + NT - 1) / NT) < nt ? (int)((vmax + NT - 1) / NT) : nt;
+
+    const int sk = tid >> 2, sq = tid & 3;
+    auto load = [&](int kt, Quarter& qd) {
+        const int64_t t = (int64_t)kt * NT + sk;
+        if (t >= n) {
+            qd.c0 = qd.c1 = tf_u32x4{0, 0, 0, 0};
+            qd.scale = 0;
+            return;
+        }
+        const TF_GLOBAL tf_u32x4* cp = reinterpret_cast<const TF_GLOBAL tf_u32x4*>(
+            gp<const uint8_t>(a.k) + t * (ID / 2) + (sq & 1) * 32);
+        qd.c0 = cp[0];
+        qd.c1 = cp[1];
+        qd.scale = gp<const uint8_t>(a.ks)[t * (ID / 32) + sq];
+    };
+    auto stage = [&](const Quarter& cur, int b) { stage_quarter(cur, kc, b, sk, sq); };
+
+    const int per = (nt + (int)gridDim.y - 1) / (int)gridDim.y, tb = (int)blockIdx.y * per;
+    const int te = tb + per < nt ? tb + per : nt, le = live_tiles < te ? live_tiles : te;
+    TF_GLOBAL float* out32 = gp<float>(a.out) + (int64_t)row * n;
+    TF_GLOBAL int64_t* tmax_row = gp<int64_t>(a.tmax) + (int64_t)row * nt;
+    const int64_t lim = vis < (int64_t)n ? vis : (int64_t)n;
+
+    Quarter nxt;
+    if (tb < le) {
+        load(tb, nxt);
+        stage(nxt, 0);
+        if (tb + 1 < le) load(tb + 1, nxt);
+    }
+    lds_sync();
+
+    for (int kt = tb; kt < te; ++kt) {
+        const int64_t t0 = (int64_t)kt * NT;
+        if (kt >= le) {
+            if (live) {
+                TF_GLOBAL float* ob = out32 + t0;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int64_t t = t0 + j * 16 + l16;
+                    if (hi == 0 && t < n) __builtin_nontemporal_store(-__builtin_inff(), ob + j * 16 + l16);
+                }
+                if (lane == 0) tmax_row[kt] = score_key(-__builtin_inff(), t0);
+            }
+            continue;
+        }
+        const int b = (kt - tb) & 1;
+        if (live) {
+            TF_GLOBAL float* ob = out32 + t0;
+            const bool full = (t0 + NT <= lim);
+            uint32_t best_ord = 0u, best_invt = 0u;
+            bool has_any = false;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                tf_f32x8 acc0 = tf_f32x8{0, 0, 0, 0, 0, 0, 0, 0}, acc1 = acc0;
+                const __bf16* kp = &kc[b][j * 16 + l16][0];
+#pragma unroll
+                for (int ks = 0; ks < 8; ++ks) {
+                    const tf_bf16x16 kf = frag(kp + ks * 16);
+                    acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qf[0][ks], kf, acc0);
+                    acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qf[1][ks], kf, acc1);
+                }
+                float s = 0.f;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) s += vmax0_f32(acc0[i]) * wv[0][i];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) s += vmax0_f32(acc1[i]) * wv[1][i];
+                s += shfl_xor16_f32(s);
+                const int off = j * 16 + l16;
+                if (__builtin_expect(full, 1)) {
+                    if (hi == 0) __builtin_nontemporal_store(s, ob + off);
+                    const uint32_t ord = score_ord_u(s);
+                    if (j == 0 || ord > best_ord) {
+                        best_ord = ord;
+                        best_invt = ~((uint32_t)t0 + (uint32_t)off);
+                        has_any = true;
+                    }
+                } else {
+                    const int64_t t = t0 + off;
+                    if (t >= vis) s = -__builtin_inff();
+                    if (t < n) {
+                        if (hi == 0) __builtin_nontemporal_store(s, ob + off);
+                        const uint32_t ord = score_ord_u(s);
+                        if (!has_any || ord > best_ord) {
+                            best_ord = ord;
+                            best_invt = ~(uint32_t)t;
+                            has_any = true;
+                        }
+                    }
+                }
+            }
+            const int64_t best = max16_i64(has_any ? (int64_t)(((uint64_t)(best_ord ^ 0x80000000u) << 32) | (uint64_t)best_invt) : INT64_MIN);
+            if (lane == 0) tmax_row[kt] = best;
+        }
+        if (kt + 1 < le) {
+            stage(nxt, b ^ 1);
+            if (kt + 2 < le) load(kt + 2, nxt);
         }
         lds_sync();
     }

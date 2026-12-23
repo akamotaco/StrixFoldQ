@@ -72,6 +72,7 @@
    "kernels": [
     {"id": "aux.topk_i64", "symbol": "tf_ds_aux_topk_i64", "block": [1024, 1, 1], "numerics": "exact"},
     {"id": "aux.topk_pruned", "symbol": "tf_ds_aux_topk_pruned", "spec": {"bn": 64}, "block": [1024, 1, 1], "numerics": "exact"},
+    {"id": "aux.topk_pruned_f32", "symbol": "tf_ds_aux_topk_pruned_f32", "spec": {"bn": 64}, "block": [1024, 1, 1], "numerics": "exact"},
     {"id": "aux.topk_indices", "symbol": "tf_ds_aux_topk_indices", "block": [1024, 1, 1], "numerics": "exact"},
     {"id": "aux.iota_vis", "symbol": "tf_ds_aux_iota_vis", "block": [256, 1, 1], "numerics": "exact"},
     {"id": "aux.cand_fast", "symbol": "tf_ds_aux_cand_fast", "block": [256, 1, 1], "numerics": "exact"},
@@ -100,6 +101,7 @@
    "kernels": [
     {"id": "aux.index_rows", "symbol": "tf_ds_aux_index_rows_h32_d128", "spec": {"heads": 32, "dim": 128}, "block": [256, 1, 1], "numerics": "index_scores_fp32_bound"},
     {"id": "aux.index_rows_kt", "symbol": "tf_ds_aux_index_rows_kt_h32_d128", "spec": {"heads": 32, "dim": 128}, "block": [256, 1, 1], "numerics": "index_scores_fp32_bound"},
+    {"id": "aux.index_rows_st", "symbol": "tf_ds_aux_index_rows_st_h32_d128", "spec": {"heads": 32, "dim": 128}, "block": [256, 1, 1], "numerics": "index_scores_fp32_bound"},
     {"id": "aux.index_rows_pooled", "symbol": "tf_ds_aux_index_rows_pooled_h32_d128", "spec": {"heads": 32, "dim": 128}, "block": [256, 1, 1], "numerics": "index_scores_fp32_bound"},
     {"id": "aux.index_dec", "symbol": "tf_ds_aux_index_dec_h32_d128", "spec": {"heads": 32, "dim": 128}, "block": [256, 1, 1], "numerics": "index_scores_fp32_bound"},
     {"id": "aux.gather_tiles", "symbol": "tf_ds_aux_gather_tiles", "spec": {"bn": 64}, "block": [256, 1, 1], "numerics": "exact"}
