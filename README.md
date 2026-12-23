@@ -40,30 +40,30 @@ Measured on **2 × Beelink GTR9 Pro** (Ryzen AI Max+ 395 / Radeon 8060S `gfx1151
 | **Vision E2E (`1×` Cold / Cache-Hit / `3×` Burst)** | **`1.55 s` / `0.79 s` / `4.01 s` (`1.34 s/img`)** | `1680×1050` PNG, `IMAGE_ROWS_CACHE_MIB=512` |
 | **Build, Memory & Link Health** | **`108/108` HIP kernels `0` spills** | Arena `4.65 / 4.71 GiB` (`2×2048` shared scratch), RDMA `51264 KiB` (`host=0`, `rx_lost Δ = 0`) |
 
-### Cold Prefill 4K Split-Zip Scaling (`8K` → `140K`, `d11d7e703de7`, `cached=0`)
+### Cold Prefill Scaling (`8K` → `140K`, `d11d7e703de7`, `cached=0`)
 
-| Workload | Prompt Tokens | Baseline `2K` (120W) | **`4K` Split-Zip (120W)** | 120W Gain | **`4K` Split-Zip (140W Boost)** | vs Base 120W |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`code_8k`** *(Zig/HIP)* | `8,479` | `1,437.3 tok/s` (`5.90 s`) | **`1,808.3 tok/s`** (`4.69 s`) | **`+25.8%`** | — | — |
-| **`code_16k`** *(Zig/HIP)* | `16,482` | `1,775.8 tok/s` (`9.28 s`) | **`1,951.0 tok/s`** (`8.45 s`) | **`+9.9%`** | **`2,016.0 tok/s`** (`8.18 s`) | **`+13.5%`** |
-| **`code_32k`** *(Zig/HIP)* | `32,436` | `1,796.5 tok/s` (`18.06 s`) | **`1,973.3 tok/s`** (`16.44 s`) | **`+9.8%`** | **`2,049.9 tok/s`** (`15.82 s`) | **`+14.1%`** |
-| **`code_64k`** *(Zig/HIP)* | `67,765` | `1,776.7 tok/s` (`38.14 s`) | **`1,964.3 tok/s`** (`34.50 s`) | **`+10.6%`** | **`2,043.4 tok/s`** (`33.16 s`) | **`+15.0%`** |
-| **`code_128k`** *(Zig/HIP)* | `140,019` | `1,736.5 tok/s` (`80.66 s`) | **`1,922.4 tok/s`** (`72.84 s`) | **`+10.7%`** | **`2,002.0 tok/s`** (`69.94 s`) | **`+15.3%`** |
-| **`synth_64k`** *(Log)* | `59,020` | `1,937.0 tok/s` (`30.47 s`) | **`2,054.2 tok/s`** (`28.73 s`) | **`+6.0%`** | **`2,172.8 tok/s`** (`27.16 s`) | **`+12.2%`** |
+| Context / Corpus | Prompt Tokens | Cold Prefill (120W) | Cold TTFT (120W) | Cold Prefill (140W Boost) | Cold TTFT (140W) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **`8K`** *(Zig/HIP Code)* | `8,479` | **`1,808.3 tok/s`** | `4.69 s` | — | — |
+| **`16K`** *(Zig/HIP Code)* | `16,482` | **`1,951.0 tok/s`** | `8.45 s` | **`2,016.0 tok/s`** | `8.18 s` |
+| **`32K`** *(Zig/HIP Code)* | `32,436` | **`1,973.3 tok/s`** | `16.44 s` | **`2,049.9 tok/s`** | `15.82 s` |
+| **`64K`** *(Zig/HIP Code)* | `67,765` | **`1,964.3 tok/s`** | `34.50 s` | **`2,043.4 tok/s`** | `33.16 s` |
+| **`128K+`** *(Zig/HIP Code)* | **`140,019`** | **`1,922.4 tok/s`** | `72.84 s` | **`2,002.0 tok/s`** | `69.94 s` |
+| **`64K`** *(Synthetic Log)* | `59,020` | **`2,054.2 tok/s`** | `28.73 s` | **`2,172.8 tok/s`** | `27.16 s` |
 
 ### Context Depth Decode & Warm-Hit Scaling (`0K` → `164K`, `33beb4fa9993`, 120W)
 
-| Context Depth | Prompt Tokens (`cached=0`) | Cold Prefill | Cold TTFT | Warm KV-Hit TTFT | Pure AR (`tg128`) | DSpark MTP (`tg128`) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`0K`** | `22` | — | `0.13 s` | — | **`35.79 tok/s`** (`27.9 ms`) | **`62.22 tok/s`** *(400t: `74.12`)* |
-| **`2K`** | `2,545` | `1,376 tok/s` | `1.85 s` | `0.75 s` | **`34.77 tok/s`** (`28.8 ms`) | **`62.93 tok/s`** |
-| **`8K`** | `10,140` | `1,767 tok/s` | `5.74 s` | `1.27 s` | **`34.96 tok/s`** (`28.6 ms`) | **`54.20 tok/s`** |
-| **`16K`** | `20,222` | **`1,786 tok/s`** | `11.34 s` | `1.23 s` | **`34.77 tok/s`** (`28.8 ms`) | **`44.18 tok/s`** |
-| **`32K`** | `39,863` | `1,775 tok/s` | `22.48 s` | `0.88 s` | **`32.64 tok/s`** (`30.6 ms`) | **`45.51 tok/s`** |
-| **`64K`** | `81,517` | `1,757 tok/s` | `46.45 s` | `1.24 s` | **`34.76 tok/s`** (`28.8 ms`) | **`50.15 tok/s`** |
-| **`128K+`** | **`163,970`** | **`1,704 tok/s`** | `96.30 s` | **`0.48 s`** | **`34.88 tok/s`** (`28.7 ms`) | **`50.97 tok/s`** |
+| Context Depth | Prompt Tokens | Warm KV-Hit TTFT | Pure AR (`tg128`) | DSpark MTP (`tg128`) |
+| --- | ---: | ---: | ---: | ---: |
+| **`0K`** | `22` | — | **`35.79 tok/s`** (`27.9 ms`) | **`62.22 tok/s`** *(400t: `74.12`)* |
+| **`2K`** | `2,545` | `0.75 s` | **`34.77 tok/s`** (`28.8 ms`) | **`62.93 tok/s`** |
+| **`8K`** | `10,140` | `1.27 s` | **`34.96 tok/s`** (`28.6 ms`) | **`54.20 tok/s`** |
+| **`16K`** | `20,222` | `1.23 s` | **`34.77 tok/s`** (`28.8 ms`) | **`44.18 tok/s`** |
+| **`32K`** | `39,863` | `0.88 s` | **`32.64 tok/s`** (`30.6 ms`) | **`45.51 tok/s`** |
+| **`64K`** | `81,517` | `1.24 s` | **`34.76 tok/s`** (`28.8 ms`) | **`50.15 tok/s`** |
+| **`128K+`** | **`163,970`** | **`0.48 s`** | **`34.88 tok/s`** (`28.7 ms`) | **`50.97 tok/s`** |
 
-> Full benchmark details — including `280K`/`510K` ultra-long context stress tests, Vision resolution breakdown, Dual USB4 TCP vs. 80G RDMA comparisons, and optional `140W` GTR9 Pro boost reference numbers — are in **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**.
+> Full benchmark details — including the `2K` vs. `4K` split-zip A/B breakdown, `280K`/`510K` ultra-long context stress tests, Vision resolution breakdown, and Dual USB4 TCP vs. 80G RDMA comparisons — are in **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**.
 
 ---
 
