@@ -22,7 +22,7 @@ cd ~/ai/models/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw && sha256sum -c model.fitq.s
 
 ## Verified Performance Summary (120W Balanced)
 
-Measured on **2 × Beelink GTR9 Pro** (Ryzen AI Max+ 395 / Radeon 8060S `gfx1151`, 128 GB LPDDR5X × 2, 80G USB4-over-RDMA, ROCm 10.1 / HIP 7.16, Linux 7.0 `kho=off`, Zig 0.17.0, `wide --unbound` `524K ctx / 2M pool`, **120W Balanced quiet mode**). Cold prefill & memory/link numbers below are from **`deploy d11d7e703de7` / `kit e563e087f993`** (`PREFILL_CHUNK=4096` `2×2048` split-zip, `COLL_SLOT_KIB=51264`); decode, parallel & Vision baseline numbers are from the unchanged decode/ViT path on **`deploy 33beb4fa9993` / `kit ba9143ac7af8`** (`0%` decode regression, 0-bit SHA match):
+Measured on **2 × Beelink GTR9 Pro** (Ryzen AI Max+ 395 / Radeon 8060S `gfx1151`, 128 GB LPDDR5X × 2, 80G USB4-over-RDMA, ROCm 10.1 / HIP 7.16, Linux 7.0 `kho=off`, Zig 0.17.0, `wide --unbound` `524K ctx / 2M pool`, **120W Balanced quiet mode**). Cold prefill & memory/link numbers below are from **`deploy d6d8e8c56161` / `kit b0747fbf0283`** (`PREFILL_CHUNK=4096` `2×2048` split-zip, zero-copy direct RDMA gather `4×80 MiB`, fused prefill FP8 shared SwiGLU & `wq_b` RoPE); decode, parallel & Vision baseline numbers are from the unchanged decode/ViT path on **`deploy 33beb4fa9993` / `kit ba9143ac7af8`** (`0%` decode regression, 0-bit SHA match):
 
 ### Core Throughput & Latency (120W)
 
@@ -33,23 +33,23 @@ Measured on **2 × Beelink GTR9 Pro** (Ryzen AI Max+ 395 / Radeon 8060S `gfx1151
 | **Pure AR Decode (`0K` → `164K`, `draft=off`)** | **`35.80` → `34.88 tok/s`** | `27.9 → 28.7 ms/tok` (**`-2.6%`** at 164K) |
 | **2-Stream Parallel (`2 × 200t`, MTP)** | **`78.12 agg` (`105.76 sum`) tok/s** | `400` tokens in `5.12 s` |
 | **4-Stream Parallel (`4 × 200t`, MTP)** | **`88.71 agg` (`127.49 sum`) tok/s** | `800` tokens in `9.02 s`, **`4/4` `B4==B1`** 0-bit match |
-| **Cold Prefill (`16K`–`140K`, Real Code)** | **`1,922` – `1,973 tok/s`** *(140W: **`2,002` – `2,050`**)* | `4K` split-zip (`2×2048`), **`+9.8%–+10.7%`** vs `2K` (`cached=0`) |
-| **Cold Prefill (`59K`, Synthetic Log)** | **`2,054 tok/s`** *(140W: **`2,173 tok/s`**)* | **`+6.0%`** @ 120W / **`+12.2%`** @ 140W (`cached=0`) |
+| **Cold Prefill (`16K`–`140K`, Real Code)** | **`2,047` – `2,099 tok/s`** *(140W: **`2,165` – `2,211`**)* | `4K` split-zip + zero-copy RDMA, **`+16.9%–+17.9%`** vs `2K` (`cached=0`) |
+| **Cold Prefill (`59K`, Synthetic Log)** | **`2,205 tok/s`** *(140W: **`2,329 tok/s`**)* | **`+13.8%`** @ 120W / **`+20.2%`** @ 140W (`cached=0`) |
 | **Short-Request Cut-In (during `81.5K` Prefill)** | **`2.13 s` TTFT** | Interrupt-driven (`<= 8192t`, `0%` solo overhead) |
 | **Vision 32L ViT (`1680×1050` / `1302×1302`)** | **`675.0 ms` / `717.7 ms`** | WMMA v3 (`4.25×` / `4.33×` vs scalar, `cos=0.9997`) |
 | **Vision E2E (`1×` Cold / Cache-Hit / `3×` Burst)** | **`1.55 s` / `0.79 s` / `4.01 s` (`1.34 s/img`)** | `1680×1050` PNG, `IMAGE_ROWS_CACHE_MIB=512` |
-| **Build, Memory & Link Health** | **`108/108` HIP kernels `0` spills** | Arena `4.65 / 4.71 GiB` (`2×2048` shared scratch), RDMA `51264 KiB` (`host=0`, `rx_lost Δ = 0`) |
+| **Build, Memory & Link Health** | **`112/112` HIP kernels `0` spills** | Arena `4.50 / 4.55 GiB` (`-160 MiB`), RDMA `51264 KiB + 4×80 MiB` direct (`host=0`, `rx_lost Δ = 0`) |
 
-### Cold Prefill Scaling (`8K` → `140K`, `d11d7e703de7`, `cached=0`)
+### Cold Prefill Scaling (`8K` → `140K`, `d6d8e8c56161`, `cached=0`)
 
 | Context / Corpus | Prompt Tokens | Cold Prefill (120W) | Cold TTFT (120W) | Cold Prefill (140W Boost) | Cold TTFT (140W) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **`8K`** *(Zig/HIP Code)* | `8,479` | **`1,808.3 tok/s`** | `4.69 s` | — | — |
-| **`16K`** *(Zig/HIP Code)* | `16,482` | **`1,951.0 tok/s`** | `8.45 s` | **`2,016.0 tok/s`** | `8.18 s` |
-| **`32K`** *(Zig/HIP Code)* | `32,436` | **`1,973.3 tok/s`** | `16.44 s` | **`2,049.9 tok/s`** | `15.82 s` |
-| **`64K`** *(Zig/HIP Code)* | `67,765` | **`1,964.3 tok/s`** | `34.50 s` | **`2,043.4 tok/s`** | `33.16 s` |
-| **`128K+`** *(Zig/HIP Code)* | **`140,019`** | **`1,922.4 tok/s`** | `72.84 s` | **`2,002.0 tok/s`** | `69.94 s` |
-| **`64K`** *(Synthetic Log)* | `59,020` | **`2,054.2 tok/s`** | `28.73 s` | **`2,172.8 tok/s`** | `27.16 s` |
+| **`8K`** *(Zig/HIP Code)* | `8,479` | **`1,867.8 tok/s`** | `4.54 s` | **`2,086.2 tok/s`** | `4.06 s` |
+| **`16K`** *(Zig/HIP Code)* | `16,482` | **`2,081.7 tok/s`** | `7.92 s` | **`2,181.8 tok/s`** | `7.55 s` |
+| **`32K`** *(Zig/HIP Code)* | `32,436` | **`2,099.3 tok/s`** | `15.45 s` | **`2,211.4 tok/s`** | `14.67 s` |
+| **`64K`** *(Zig/HIP Code)* | `67,765` | **`2,092.9 tok/s`** | `32.38 s` | **`2,210.4 tok/s`** | `30.66 s` |
+| **`128K+`** *(Zig/HIP Code)* | **`140,019`** | **`2,046.7 tok/s`** | `68.41 s` | **`2,164.7 tok/s`** | `64.68 s` |
+| **`64K`** *(Synthetic Log)* | `59,020` | **`2,204.9 tok/s`** | `26.77 s` | **`2,328.8 tok/s`** | `25.34 s` |
 
 ### Context Depth Decode & Warm-Hit Scaling (`0K` → `164K`, `33beb4fa9993`, 120W)
 
@@ -63,7 +63,7 @@ Measured on **2 × Beelink GTR9 Pro** (Ryzen AI Max+ 395 / Radeon 8060S `gfx1151
 | **`64K`** | `81,517` | `1.24 s` | **`34.76 tok/s`** (`28.8 ms`) | **`50.15 tok/s`** |
 | **`128K+`** | **`163,970`** | **`0.48 s`** | **`34.88 tok/s`** (`28.7 ms`) | **`50.97 tok/s`** |
 
-> Full benchmark details — including the `2K` vs. `4K` split-zip A/B breakdown, `280K`/`510K` ultra-long context stress tests, Vision resolution breakdown, and Dual USB4 TCP vs. 80G RDMA comparisons — are in **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**.
+> Full benchmark details — including the `2K` → `4K` split-zip → zero-copy direct RDMA A/B breakdown, `280K`/`510K` ultra-long context stress tests, Vision resolution breakdown, and Dual USB4 TCP vs. 80G RDMA comparisons — are in **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**.
 
 ---
 

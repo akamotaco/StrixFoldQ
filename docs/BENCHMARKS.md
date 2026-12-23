@@ -4,30 +4,31 @@ Verified measurements on **2 × Beelink GTR9 Pro** (AMD Ryzen AI Max+ 395 / Rade
 
 ---
 
-## 1. Cold Prefill 4K Split-Zip A/B Suite (`d11d7e703de7`)
+## 1. Cold Prefill 4K Split-Zip + Zero-Copy Direct RDMA A/B Suite (`d6d8e8c56161`)
 
-Measured on **`deploy d11d7e703de7` / `kit e563e087f993`** (80G USB4-over-RDMA + `amd_iommu=off`, `wide --unbound` `524K ctx / 2M pool / 4 streams`, `PREFILL_CHUNK=4096` `2×2048` split-zip, `COLL_SLOT_KIB=51264`, `temperature=0`, `THINKING=0`, **`cached_tokens = 0`** on every case, **`host = 0`** across `33,752` collectives, **`rx_lost_frames Δ = 0`** across all 8 RDMA rails):
+Measured on **`deploy d6d8e8c56161` / `kit b0747fbf0283`** (80G USB4-over-RDMA + `amd_iommu=off`, `wide --unbound` `524K ctx / 2M pool / 4 streams`, `PREFILL_CHUNK=4096` `2×2048` split-zip, `COLL_SLOT_KIB=51264` + `4×80 MiB` zero-copy direct RDMA gather buffers, `temperature=0`, `THINKING=0`, **`cached_tokens = 0`** on every case, **`112/112` native HIP kernels `0` spills**, **`7/7` 0-bit SHA-256 parity** vs `d11d7e703de7`, **`host = 0`** across `38,688` collectives, **`rx_lost_frames Δ = 0`** across all 8 RDMA rails):
 
-### Real Zig/HIP Code & Synthetic Cold Prefill A/B (`f700cec9de0b` 2K vs `d11d7e703de7` 4K)
+### Real Zig/HIP Code & Synthetic Cold Prefill Progression (`2K` → `4K` Split-Zip → `4K` + ZC-RDMA)
 
-| Benchmark | Prompt Tokens | Baseline `2K` 120W (`f700cec9de0b`) | **`4K` Split-Zip 120W (`d11d7e703de7`)** | 120W Gain | **`4K` Split-Zip 140W (`boost-140w`)** | vs Base 120W |
+| Benchmark | Prompt Tokens | Baseline `2K` 120W (`f700cec9de0b`) | `4K` Split-Zip 120W (`d11d7e703de7`) | **`4K` + ZC-RDMA 120W (`d6d8e8c56161`)** | **`4K` + ZC-RDMA 140W (`boost-140w`)** | vs Base 120W (`120W` / `140W`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`code_8k`** *(Zig/HIP)* | `8,479` | `5.90 s` (`1,437.3 tok/s`) | **`4.69 s` (`1,808.3 tok/s`)** | **`+25.8%`** (`-1.21 s`) | — | — |
-| **`code_16k`** *(Zig/HIP)* | `16,482` | `9.28 s` (`1,775.8 tok/s`) | **`8.45 s` (`1,951.0 tok/s`)** | **`+9.9%`** (`-0.83 s`) | **`8.18 s` (`2,016.0 tok/s`)** | **`+13.5%`** |
-| **`code_32k`** *(Zig/HIP)* | `32,436` | `18.06 s` (`1,796.5 tok/s`) | **`16.44 s` (`1,973.3 tok/s`)** | **`+9.8%`** (`-1.62 s`) | **`15.82 s` (`2,049.9 tok/s`)** | **`+14.1%`** |
-| **`code_64k`** *(Zig/HIP)* | `67,765` | `38.14 s` (`1,776.7 tok/s`) | **`34.50 s` (`1,964.3 tok/s`)** | **`+10.6%`** (`-3.64 s`) | **`33.16 s` (`2,043.4 tok/s`)** | **`+15.0%`** |
-| **`code_128k`** *(Zig/HIP)* | `140,019` | `80.66 s` (`1,736.5 tok/s`) | **`72.84 s` (`1,922.4 tok/s`)** | **`+10.7%`** (`-7.82 s`) | **`69.94 s` (`2,002.0 tok/s`)** | **`+15.3%`** (`-10.72 s`) |
-| **`synth_64k`** *(Log)* | `59,020` | `30.47 s` (`1,937.0 tok/s`) | **`28.73 s` (`2,054.2 tok/s`)** | **`+6.0%`** (`-1.74 s`) | **`27.16 s` (`2,172.8 tok/s`)** | **`+12.2%`** (`-3.31 s`) |
-| **Total 324K Cold** | `324,201` | `182.51 s` (`1,776.6 tok/s`) | **`165.64 s` (`1,957.3 tok/s`)** | **`+10.2%`** (`-16.87 s`) | **All `16K`–`140K` code `>2,000 tok/s`** | **`+12.2%–+15.3%`** |
-| **`code_160` Decode** | `52` (+160t) | `67.2 tok/s` | **`67.0 tok/s`** (`0-bit SHA match`) | `0%` reg | **`69.1 tok/s`** | **`+2.8%`** |
+| **`code_8k`** *(Zig/HIP)* | `8,479` | `5.90 s` (`1,437.3 tok/s`) | `4.69 s` (`1,808.3 tok/s`) | **`4.54 s` (`1,867.8 tok/s`)** | **`4.06 s` (`2,086.2 tok/s`)** | **`+29.9%` / `+45.1%`** |
+| **`code_16k`** *(Zig/HIP)* | `16,482` | `9.28 s` (`1,775.8 tok/s`) | `8.45 s` (`1,951.0 tok/s`) | **`7.92 s` (`2,081.7 tok/s`)** | **`7.55 s` (`2,181.8 tok/s`)** | **`+17.2%` / `+22.9%`** |
+| **`code_32k`** *(Zig/HIP)* | `32,436` | `18.06 s` (`1,796.5 tok/s`) | `16.44 s` (`1,973.3 tok/s`) | **`15.45 s` (`2,099.3 tok/s`)** | **`14.67 s` (`2,211.4 tok/s`)** | **`+16.9%` / `+23.1%`** |
+| **`code_64k`** *(Zig/HIP)* | `67,765` | `38.14 s` (`1,776.7 tok/s`) | `34.50 s` (`1,964.3 tok/s`) | **`32.38 s` (`2,092.9 tok/s`)** | **`30.66 s` (`2,210.4 tok/s`)** | **`+17.8%` / `+24.4%`** |
+| **`code_128k`** *(Zig/HIP)* | `140,019` | `80.66 s` (`1,736.5 tok/s`) | `72.84 s` (`1,922.4 tok/s`) | **`68.41 s` (`2,046.7 tok/s`)** | **`64.68 s` (`2,164.7 tok/s`)** | **`+17.9%` / `+24.7%`** (`-12.3 s` / `-16.0 s`) |
+| **`synth_64k`** *(Log)* | `59,020` | `30.47 s` (`1,937.0 tok/s`) | `28.73 s` (`2,054.2 tok/s`) | **`26.77 s` (`2,204.9 tok/s`)** | **`25.34 s` (`2,328.8 tok/s`)** | **`+13.8%` / `+20.2%`** |
+| **Total 324K Cold** | `324,201` | `182.51 s` (`1,776.6 tok/s`) | `165.64 s` (`1,957.3 tok/s`) | **`155.46 s` (`2,085.4 tok/s`)** | **`146.97 s` (`2,205.9 tok/s`)** | **`+17.4%` (`-27.0 s`) / `+24.2%` (`-35.5 s`)** |
+| **`code_160` Decode** | `52` (+160t) | `67.2 tok/s` | `67.0 tok/s` (`0-bit SHA`) | **`66.3` / `69.7` warm** (`0-bit SHA`) | **`71.6 tok/s`** | `0%` reg / **`+6.6%`** |
 
-### Key Cold Prefill Optimizations & Memory/Link Footprint (`d11d7e703de7`)
+### Key Cold Prefill Optimizations & Memory/Link Footprint (`d11d7e703de7` → `d6d8e8c56161`)
 
-- **`4K` Split-Zip (`2×2048`) + Shared Ephemeral `Chunk` Scratch**: Halves per-token MoE LPDDR5X weight sweeps (`47.5 GiB` across 20 encoder layers; `rocprofv3` `-13.4%` `gateup_pre`, `-14.7%` `down_pre`, `-6%` `hc_mix_pf`/`fitq_lin_pre_t4`/`fp8_gemm`) while preserving `2048`-token `sf-disk`/reuse-mark boundaries. Sharing ephemeral scratch across sequential halves + `ch.gm = ch.ga` + exact `ekg` sizing limits net Arena growth to **`+433 MiB` used** (`4.23 → 4.65 GiB`, reserved `4.45 → 4.71 GiB`, `+266 MiB`).
-- **Overlapped `Zip.next` Engram Phase-1 + Dynamic `Coll.slot_cap`**: Eliminated `+2,378.5 ms` of synchronous Engram Phase-1 stalls captured on `rocprofv3` (`50 MiB` at `2048` rows runs as a single overlapped gather with `COLL_SLOT_KIB=51264`, or two overlapped `Zip.next` row-halves on `41024 KiB` slots).
-- **`aux_gate.hip` Swizzle + `1024`-Row Slicing**: Fixed `R=2048` (`96` WGs) L2/MALL thrashing (`2.169 → 0.992 ms` cold, **`2.19×` faster**, 0-bit identical).
-- **`fitq_moe.hip` V2 Prefill**: `sh.flat[1152]`, TP2 `down_pre` `bk2=36`, `LT==3` WideBK `bk3=24/20`, 2×-pipelined `WmmaChunkT3` (`VGPR 93/95 ≤ 96`, `0` spills, `0` flat, **`+2.63%`** standalone at `R=2048`, `0` bit diffs).
-- **Runtime Headroom (`wide --unbound`, 524K ctx / 2M pool / 4 streams / ViT / DSpark / Engram R0=256M R1=1536M)**: Post-init `NonCmaAvail` **`7.88 GiB`** (`node0`) / **`7.57 GiB`** (`node1`); RDMA `8 × 51264 KiB` (`801 MiB` coherent slab, `host = 0`, `rx_lost_frames Δ = 0`).
+- **Zero-Copy Direct RDMA Gather (`d6d8e8c56161`)**: Allocates 4 disjoint `80 MiB` (`320 MiB`) `hipHostMalloc(mapped|coherent)` direct buffers (`ga0`/`gm0`/`ga1`/`gm1`) inside the RDMA `mr_rx` slab and chains unsignaled `IBV_WR_RDMA_WRITE` payload + signaled `IBV_WR_RDMA_WRITE_WITH_IMM` 64B trailer directly between peers, skipping GPU `stage`/`collect` copies (eliminating ~6.4 GiB/chunk LPDDR5X bounce traffic, **`+6.4%–+7.3%`** over `d11d7e703de7`, and shrinking GPU Arena **`-160 MiB`** to **`4.50 / 4.55 GiB`**).
+- **Fused Prefill `fp8_shared_swiglu_pre_128` + Pipelined `fp8_gemm_wmma_128` (`d6d8e8c56161`)**: Fuses dense shared-expert `gate`+`up`+`SiLU` into one `BM=128, BN=64, BK=64` (`4×2` waves, `32 KiB` LDS, inverse-128×128 K-stagger swizzle, `0` bit diffs, `0` spills) kernel and adds LDS software pipelining to `fp8_gemm_wmma_128` (`186 VGPR`, `0` spills).
+- **Fused Prefill `fitq_lin_pre_t4_*_bf16_rope` (`d6d8e8c56161`)**: Fuses forward RoPE into `wq_b` (`pre_t4_bf16_rope`/`128`/`256`, identical VGPRs `91`/`91`/`112`, `0` spills), removing 20 standalone prefill RoPE launches per chunk.
+- **`4K` Split-Zip (`2×2048`) + Shared Ephemeral `Chunk` Scratch (`d11d7e703de7`)**: Halves per-token MoE LPDDR5X weight sweeps (`47.5 GiB` across 20 encoder layers; `rocprofv3` `-13.4%` `gateup_pre`, `-14.7%` `down_pre`, `-6%` `hc_mix_pf`/`fitq_lin_pre_t4`/`fp8_gemm`) while preserving `2048`-token `sf-disk`/reuse-mark boundaries.
+- **Overlapped `Zip.next` Engram Phase-1, `aux_gate.hip` Swizzle & `fitq_moe.hip` V2 (`d11d7e703de7`)**: Eliminated `+2,378.5 ms` of synchronous Engram Phase-1 stalls (`COLL_SLOT_KIB=51264`), fixed `aux_gate` `R=2048` L2/MALL thrashing (`2.169 → 0.992 ms`, `2.19×`), and added `fitq_moe` V2 WideBK + 2×-pipelined `WmmaChunkT3` (`VGPR 93/95 ≤ 96`, `0` spills).
+- **Runtime Headroom (`wide --unbound`, 524K ctx / 2M pool / 4 streams / ViT / DSpark / Engram R0=256M R1=1536M)**: Arena **`4.50 / 4.55 GiB`** (`-160 MiB`), RDMA `8 × 51264 KiB` slots + `4 × 81920 KiB` direct bufs (`1121 MiB` coherent slab, `host = 0`, `rx_lost_frames Δ = 0`), post-init `NonCmaAvail` **`7.55 GiB`** (`node0`) / **`7.51 GiB`** (`node1`) (`5.57 / 5.14 GiB` post-140K).
 
 ---
 
