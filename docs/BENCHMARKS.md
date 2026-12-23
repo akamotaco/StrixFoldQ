@@ -4,7 +4,34 @@ Verified measurements on **2 × Beelink GTR9 Pro** (AMD Ryzen AI Max+ 395 / Rade
 
 ---
 
-## 1. Unified 120W Balanced Benchmark Suite (`33beb4fa9993`)
+## 1. Cold Prefill 4K Split-Zip A/B Suite (`d11d7e703de7`)
+
+Measured on **`deploy d11d7e703de7` / `kit e563e087f993`** (80G USB4-over-RDMA + `amd_iommu=off`, `wide --unbound` `524K ctx / 2M pool / 4 streams`, `PREFILL_CHUNK=4096` `2×2048` split-zip, `COLL_SLOT_KIB=51264`, `temperature=0`, `THINKING=0`, **`cached_tokens = 0`** on every case, **`host = 0`** across `33,752` collectives, **`rx_lost_frames Δ = 0`** across all 8 RDMA rails):
+
+### Real Zig/HIP Code & Synthetic Cold Prefill A/B (`f700cec9de0b` 2K vs `d11d7e703de7` 4K)
+
+| Benchmark | Prompt Tokens | Baseline `2K` 120W (`f700cec9de0b`) | **`4K` Split-Zip 120W (`d11d7e703de7`)** | 120W Gain | **`4K` Split-Zip 140W (`boost-140w`)** | vs Base 120W |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`code_8k`** *(Zig/HIP)* | `8,479` | `5.90 s` (`1,437.3 tok/s`) | **`4.69 s` (`1,808.3 tok/s`)** | **`+25.8%`** (`-1.21 s`) | — | — |
+| **`code_16k`** *(Zig/HIP)* | `16,482` | `9.28 s` (`1,775.8 tok/s`) | **`8.45 s` (`1,951.0 tok/s`)** | **`+9.9%`** (`-0.83 s`) | **`8.18 s` (`2,016.0 tok/s`)** | **`+13.5%`** |
+| **`code_32k`** *(Zig/HIP)* | `32,436` | `18.06 s` (`1,796.5 tok/s`) | **`16.44 s` (`1,973.3 tok/s`)** | **`+9.8%`** (`-1.62 s`) | **`15.82 s` (`2,049.9 tok/s`)** | **`+14.1%`** |
+| **`code_64k`** *(Zig/HIP)* | `67,765` | `38.14 s` (`1,776.7 tok/s`) | **`34.50 s` (`1,964.3 tok/s`)** | **`+10.6%`** (`-3.64 s`) | **`33.16 s` (`2,043.4 tok/s`)** | **`+15.0%`** |
+| **`code_128k`** *(Zig/HIP)* | `140,019` | `80.66 s` (`1,736.5 tok/s`) | **`72.84 s` (`1,922.4 tok/s`)** | **`+10.7%`** (`-7.82 s`) | **`69.94 s` (`2,002.0 tok/s`)** | **`+15.3%`** (`-10.72 s`) |
+| **`synth_64k`** *(Log)* | `59,020` | `30.47 s` (`1,937.0 tok/s`) | **`28.73 s` (`2,054.2 tok/s`)** | **`+6.0%`** (`-1.74 s`) | **`27.16 s` (`2,172.8 tok/s`)** | **`+12.2%`** (`-3.31 s`) |
+| **Total 324K Cold** | `324,201` | `182.51 s` (`1,776.6 tok/s`) | **`165.64 s` (`1,957.3 tok/s`)** | **`+10.2%`** (`-16.87 s`) | **All `16K`–`140K` code `>2,000 tok/s`** | **`+12.2%–+15.3%`** |
+| **`code_160` Decode** | `52` (+160t) | `67.2 tok/s` | **`67.0 tok/s`** (`0-bit SHA match`) | `0%` reg | **`69.1 tok/s`** | **`+2.8%`** |
+
+### Key Cold Prefill Optimizations & Memory/Link Footprint (`d11d7e703de7`)
+
+- **`4K` Split-Zip (`2×2048`) + Shared Ephemeral `Chunk` Scratch**: Halves per-token MoE LPDDR5X weight sweeps (`47.5 GiB` across 20 encoder layers; `rocprofv3` `-13.4%` `gateup_pre`, `-14.7%` `down_pre`, `-6%` `hc_mix_pf`/`fitq_lin_pre_t4`/`fp8_gemm`) while preserving `2048`-token `sf-disk`/reuse-mark boundaries. Sharing ephemeral scratch across sequential halves + `ch.gm = ch.ga` + exact `ekg` sizing limits net Arena growth to **`+433 MiB` used** (`4.23 → 4.65 GiB`, reserved `4.45 → 4.71 GiB`, `+266 MiB`).
+- **Overlapped `Zip.next` Engram Phase-1 + Dynamic `Coll.slot_cap`**: Eliminated `+2,378.5 ms` of synchronous Engram Phase-1 stalls captured on `rocprofv3` (`50 MiB` at `2048` rows runs as a single overlapped gather with `COLL_SLOT_KIB=51264`, or two overlapped `Zip.next` row-halves on `41024 KiB` slots).
+- **`aux_gate.hip` Swizzle + `1024`-Row Slicing**: Fixed `R=2048` (`96` WGs) L2/MALL thrashing (`2.169 → 0.992 ms` cold, **`2.19×` faster**, 0-bit identical).
+- **`fitq_moe.hip` V2 Prefill**: `sh.flat[1152]`, TP2 `down_pre` `bk2=36`, `LT==3` WideBK `bk3=24/20`, 2×-pipelined `WmmaChunkT3` (`VGPR 93/95 ≤ 96`, `0` spills, `0` flat, **`+2.63%`** standalone at `R=2048`, `0` bit diffs).
+- **Runtime Headroom (`wide --unbound`, 524K ctx / 2M pool / 4 streams / ViT / DSpark / Engram R0=256M R1=1536M)**: Post-init `NonCmaAvail` **`7.88 GiB`** (`node0`) / **`7.57 GiB`** (`node1`); RDMA `8 × 51264 KiB` (`801 MiB` coherent slab, `host = 0`, `rx_lost_frames Δ = 0`).
+
+---
+
+## 2. Unified 120W Balanced Decode, Parallel & Vision Suite (`33beb4fa9993`)
 
 Single-session end-to-end measurement at **120W Balanced (quiet)** on **`deploy 33beb4fa9993` / `kit ba9143ac7af8`** (80G USB4-over-RDMA + `amd_iommu=off`, `wide --unbound` `524K ctx / 2M pool / 4 streams`, `temperature=0`, `THINKING=0`, **`108/108` native HIP kernels `0` scratch spills & `0` hot K-loop SGPR spills**, `dec_t4_bf16_rope` `4 blks/MP` occupancy restored, **100% 0-bit SHA parity**, **`rx_lost_frames Δ = 0`** across all 8 RDMA rails):
 
@@ -45,7 +72,7 @@ Single-session end-to-end measurement at **120W Balanced (quiet)** on **`deploy 
 
 ---
 
-## 2. Historical Ultra-Long Context (`70K` → `510K`) & Wave 1/2 Progression (`9b647dd18`)
+## 3. Historical Ultra-Long Context (`70K` → `510K`) & Wave 1/2 Progression (`9b647dd18`)
 
 Measured on **`deploy 9b647dd186cf` / `kit 054bce8eb7f9`** (`OPT-1` through `OPT-10`, **80G USB4-over-RDMA + `amd_iommu=off`**, **`120W` Balanced quiet mode**, `wide --unbound` profile: `524K context / 2M KV pool / 4 streams`, `L2_PREFETCH=1`, `temperature=0`, **`cached_tokens = 0`** on every cold prefill, **100% 0-bit SHA parity**, **`rx_lost_frames Δ = 0 / 0`**):
 
@@ -78,7 +105,7 @@ Measured on **`deploy 9b647dd186cf` / `kit 054bce8eb7f9`** (`OPT-1` through `OPT
 
 ---
 
-## 3. Historical Phase 9D TCP vs. 80G RDMA (`120W` / `140W` GTR9 Boost) Reference Table
+## 4. Historical Phase 9D TCP vs. 80G RDMA (`120W` / `140W` GTR9 Boost) Reference Table
 
 Measured on **Phase 9D (`kit 615eadfdd3ce`)**, production 524K config (same prompts across TCP, RDMA `120W`, and RDMA `140W` GTR9 Boost):
 
@@ -94,7 +121,7 @@ Measured on **Phase 9D (`kit 615eadfdd3ce`)**, production 524K config (same prom
 
 ---
 
-## 4. Historical Context Scaling (`0K`–`153K`, `1032ff889`)
+## 5. Historical Context Scaling (`0K`–`153K`, `1032ff889`)
 
 Measured with `temperature=0`, non-repeating real Zig/HIP source files, unique nonce per prompt (`cached_tokens = 0`), `B=1`, pure Autoregressive (`"draft": false`) and native lossless **DSpark MTP** (`"draft": true`) on **Latest `deploy 1032ff889f51` (`kit f59149a5f2f1`, Wave 1+2 + H2D hoisting + Vision WMMA v2, 80G RDMA + `amd_iommu=off`, 120W Balanced, `wide --unbound`, `THINKING=0`)**:
 
@@ -113,7 +140,7 @@ Measured with `temperature=0`, non-repeating real Zig/HIP source files, unique n
 
 ---
 
-## 5. Vision Tower Acceleration (`gfx1151` BF16 WMMA v3 + CPU Pipeline — `d850bd0ac` → `f177795f9`)
+## 6. Vision Tower Acceleration (`gfx1151` BF16 WMMA v3 + CPU Pipeline — `d850bd0ac` → `f177795f9`)
 
 Native RDNA3.5 BF16 WMMA (`v_wmma_f32_16x16x16_bf16`) kernels (`tf_ds_vision_linear_wmma` 2-stage ping-pong XOR-swizzled LDS + DPP `xor1` 32-bit coalesced epilogue, fused `tf_ds_vision_linear_add_wmma`, `tf_ds_vision_attention_wmma` `QT=128` at `191 VGPRs / 0 spills / 8 waves/SIMD` with conflict-free `ks ^ dj` `sVt` & bijective `sP` LDS swizzles + vectorized auxiliary kernels) + RoPE grid caching + zero double-prepare on `IMAGE_MEMO` miss + 1 MiB image frames + same-request cache dedupe + `IMAGE_ROWS_CACHE_MIB=512` (**0 MiB extra GPU memory**):
 
@@ -152,7 +179,7 @@ Native RDNA3.5 BF16 WMMA (`v_wmma_f32_16x16x16_bf16`) kernels (`tf_ds_vision_lin
 
 ---
 
-## 6. Interconnect Options & Physical Topology
+## 7. Interconnect Options & Physical Topology
 
 All three configurations run from the single `main` branch (zero code fork, identical binary/kernels, auto-detected by [`llm.sh`](../tools/dsv41-hip/llm.sh)):
 

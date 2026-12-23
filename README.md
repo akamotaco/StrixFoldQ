@@ -22,7 +22,7 @@ cd ~/ai/models/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw && sha256sum -c model.fitq.s
 
 ## Verified Performance Summary (120W Balanced)
 
-All numbers below were measured in a single **120W Balanced (quiet)** session on **2 × Beelink GTR9 Pro** (Ryzen AI Max+ 395 / Radeon 8060S `gfx1151`, 128 GB LPDDR5X × 2, 80G USB4-over-RDMA, ROCm 10.1 / HIP 7.16, Linux 7.0 `kho=off`, Zig 0.17.0, `wide --unbound` `524K ctx / 2M pool`, **`deploy 33beb4fa9993` / `kit ba9143ac7af8`**):
+Measured on **2 × Beelink GTR9 Pro** (Ryzen AI Max+ 395 / Radeon 8060S `gfx1151`, 128 GB LPDDR5X × 2, 80G USB4-over-RDMA, ROCm 10.1 / HIP 7.16, Linux 7.0 `kho=off`, Zig 0.17.0, `wide --unbound` `524K ctx / 2M pool`, **120W Balanced quiet mode**). Cold prefill & memory/link numbers below are from **`deploy d11d7e703de7` / `kit e563e087f993`** (`PREFILL_CHUNK=4096` `2×2048` split-zip, `COLL_SLOT_KIB=51264`); decode, parallel & Vision baseline numbers are from the unchanged decode/ViT path on **`deploy 33beb4fa9993` / `kit ba9143ac7af8`** (`0%` decode regression, 0-bit SHA match):
 
 ### Core Throughput & Latency (120W)
 
@@ -33,13 +33,25 @@ All numbers below were measured in a single **120W Balanced (quiet)** session on
 | **Pure AR Decode (`0K` → `164K`, `draft=off`)** | **`35.80` → `34.88 tok/s`** | `27.9 → 28.7 ms/tok` (**`-2.6%`** at 164K) |
 | **2-Stream Parallel (`2 × 200t`, MTP)** | **`78.12 agg` (`105.76 sum`) tok/s** | `400` tokens in `5.12 s` |
 | **4-Stream Parallel (`4 × 200t`, MTP)** | **`88.71 agg` (`127.49 sum`) tok/s** | `800` tokens in `9.02 s`, **`4/4` `B4==B1`** 0-bit match |
-| **Cold Prefill (`10K`–`164K`, Real Code)** | **`1,704` – `1,786 tok/s`** | Non-repeating Zig/HIP/Py corpus (`cached=0`) |
+| **Cold Prefill (`16K`–`140K`, Real Code)** | **`1,922` – `1,973 tok/s`** *(140W: **`2,002` – `2,050`**)* | `4K` split-zip (`2×2048`), **`+9.8%–+10.7%`** vs `2K` (`cached=0`) |
+| **Cold Prefill (`59K`, Synthetic Log)** | **`2,054 tok/s`** *(140W: **`2,173 tok/s`**)* | **`+6.0%`** @ 120W / **`+12.2%`** @ 140W (`cached=0`) |
 | **Short-Request Cut-In (during `81.5K` Prefill)** | **`2.13 s` TTFT** | Interrupt-driven (`<= 8192t`, `0%` solo overhead) |
 | **Vision 32L ViT (`1680×1050` / `1302×1302`)** | **`675.0 ms` / `717.7 ms`** | WMMA v3 (`4.25×` / `4.33×` vs scalar, `cos=0.9997`) |
 | **Vision E2E (`1×` Cold / Cache-Hit / `3×` Burst)** | **`1.55 s` / `0.79 s` / `4.01 s` (`1.34 s/img`)** | `1680×1050` PNG, `IMAGE_ROWS_CACHE_MIB=512` |
-| **Build, Memory & Link Health** | **`108/108` HIP kernels `0` spills** | `0` hot SGPR spills, Arena `4.23 / 4.31 GiB`, RDMA `rx_lost Δ = 0` |
+| **Build, Memory & Link Health** | **`108/108` HIP kernels `0` spills** | Arena `4.65 / 4.71 GiB` (`2×2048` shared scratch), RDMA `51264 KiB` (`host=0`, `rx_lost Δ = 0`) |
 
-### Context Depth Scaling (`0K` → `164K`, Real Code Corpus, 120W)
+### Cold Prefill 4K Split-Zip Scaling (`8K` → `140K`, `d11d7e703de7`, `cached=0`)
+
+| Workload | Prompt Tokens | Baseline `2K` (120W) | **`4K` Split-Zip (120W)** | 120W Gain | **`4K` Split-Zip (140W Boost)** | vs Base 120W |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`code_8k`** *(Zig/HIP)* | `8,479` | `1,437.3 tok/s` (`5.90 s`) | **`1,808.3 tok/s`** (`4.69 s`) | **`+25.8%`** | — | — |
+| **`code_16k`** *(Zig/HIP)* | `16,482` | `1,775.8 tok/s` (`9.28 s`) | **`1,951.0 tok/s`** (`8.45 s`) | **`+9.9%`** | **`2,016.0 tok/s`** (`8.18 s`) | **`+13.5%`** |
+| **`code_32k`** *(Zig/HIP)* | `32,436` | `1,796.5 tok/s` (`18.06 s`) | **`1,973.3 tok/s`** (`16.44 s`) | **`+9.8%`** | **`2,049.9 tok/s`** (`15.82 s`) | **`+14.1%`** |
+| **`code_64k`** *(Zig/HIP)* | `67,765` | `1,776.7 tok/s` (`38.14 s`) | **`1,964.3 tok/s`** (`34.50 s`) | **`+10.6%`** | **`2,043.4 tok/s`** (`33.16 s`) | **`+15.0%`** |
+| **`code_128k`** *(Zig/HIP)* | `140,019` | `1,736.5 tok/s` (`80.66 s`) | **`1,922.4 tok/s`** (`72.84 s`) | **`+10.7%`** | **`2,002.0 tok/s`** (`69.94 s`) | **`+15.3%`** |
+| **`synth_64k`** *(Log)* | `59,020` | `1,937.0 tok/s` (`30.47 s`) | **`2,054.2 tok/s`** (`28.73 s`) | **`+6.0%`** | **`2,172.8 tok/s`** (`27.16 s`) | **`+12.2%`** |
+
+### Context Depth Decode & Warm-Hit Scaling (`0K` → `164K`, `33beb4fa9993`, 120W)
 
 | Context Depth | Prompt Tokens (`cached=0`) | Cold Prefill | Cold TTFT | Warm KV-Hit TTFT | Pure AR (`tg128`) | DSpark MTP (`tg128`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
