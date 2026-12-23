@@ -1047,13 +1047,15 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
  * - 3-barrier fused epilogue (epi[32][128] + FqlUnrotateStore). Handles any K % 16 == 0.
  * Grid: (((m + 63)/64) * (n / 128), 1, 1), Block: 256.
  * ============================================================================ */
-template <bool OutBf16>
+template <bool OutBf16, bool WithRope = false>
 static __device__ __forceinline__ void tf_ds_fitq_lin_pre_t4_body(
     const uint32_t* __restrict__ streams, const __half* __restrict__ s_row,
     const uint32_t* __restrict__ out_signs, const int8_t* __restrict__ act_i8,
     const float* __restrict__ act_scale, const int32_t* __restrict__ act_sum,
     void* __restrict__ y, int32_t m, int32_t n, int32_t k, int64_t ldy,
-    float unit, float c_shift, int32_t accumulate, uint32_t out_col_base) {
+    float unit, float c_shift, int32_t accumulate, uint32_t out_col_base,
+    const float* __restrict__ cos_t = nullptr, const float* __restrict__ sin_t = nullptr,
+    const int64_t* __restrict__ pos = nullptr, int32_t rd = 0) {
     const int tid = threadIdx.x;
     const int wave = tid >> 5;       // 0..7 (16 output rows each)
     const int lane = tid & 31;
@@ -1191,8 +1193,9 @@ static __device__ __forceinline__ void tf_ds_fitq_lin_pre_t4_body(
                 void* dst_row = OutBf16
                     ? static_cast<void*>(reinterpret_cast<__hip_bfloat16*>(y) + row_idx * ldy)
                     : static_cast<void*>(reinterpret_cast<float*>(y) + row_idx * ldy);
-                FqlUnrotateStore<OutBf16>(
-                    sh.epi[epi_r], out_signs, dst_row, static_cast<uint32_t>(tile_n) * 128u, out_col_base, accumulate, lane);
+                FqlUnrotateStore<OutBf16, WithRope>(
+                    sh.epi[epi_r], out_signs, dst_row, static_cast<uint32_t>(tile_n) * 128u, out_col_base, accumulate, lane,
+                    cos_t, sin_t, pos, row_idx, rd);
             }
         }
         if (st == 0 && 32 < m_rows) tf_ds_lds_sync();
@@ -1217,6 +1220,18 @@ tf_ds_fitq_lin_pre_t4_bf16(
     float unit, float c_shift) {
     tf_ds_fitq_lin_pre_t4_body<true>(streams, s_row, out_signs, act_i8, act_scale, act_sum,
                                      y, m, n, k, ldy, unit, c_shift, 0, 0u);
+}
+
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(16, 16)))
+tf_ds_fitq_lin_pre_t4_bf16_rope(
+    const uint32_t* streams, const __half* s_row, const uint32_t* out_signs,
+    const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,
+    __hip_bfloat16* y, const float* cos_t, const float* sin_t, const int64_t* pos,
+    int32_t m, int32_t n, int32_t k, int32_t rd, int64_t ldy,
+    float unit, float c_shift) {
+    tf_ds_fitq_lin_pre_t4_body<true, true>(streams, s_row, out_signs, act_i8, act_scale, act_sum,
+                                           y, m, n, k, ldy, unit, c_shift, 0, 0u,
+                                           cos_t, sin_t, pos, rd);
 }
 
 /* Fused 4-group wo_a short-prefill INT8-WMMA t4 -> BF16 */
@@ -1245,13 +1260,15 @@ tf_ds_fitq_woa_pre_t4_bf16(
  * - BM=256: 32 half-waves decode 32 tiles (1/half-wave) -> 2x less decode & 2x weight reuse (K % 64 == 0).
  * Grid: (((m + BM - 1) / BM) * (n / 128), 1, 1), Block: 512.
  * ============================================================================ */
-template <bool OutBf16, int BM>
+template <bool OutBf16, int BM, bool WithRope = false>
 static __device__ __forceinline__ void tf_ds_fitq_lin_pre_t4_wide_body(
     const uint32_t* __restrict__ streams, const __half* __restrict__ s_row,
     const uint32_t* __restrict__ out_signs, const int8_t* __restrict__ act_i8,
     const float* __restrict__ act_scale, const int32_t* __restrict__ act_sum,
     void* __restrict__ y, int32_t m, int32_t n, int32_t k, int64_t ldy,
-    float unit, float c_shift, int32_t accumulate, uint32_t out_col_base) {
+    float unit, float c_shift, int32_t accumulate, uint32_t out_col_base,
+    const float* __restrict__ cos_t = nullptr, const float* __restrict__ sin_t = nullptr,
+    const int64_t* __restrict__ pos = nullptr, int32_t rd = 0) {
     static_assert(BM == 128 || BM == 256, "BM must be 128 or 256");
     constexpr int WaveM = BM / 4;          // 32 or 64
     constexpr int IM_TILES = WaveM / 16;   // 2 or 4
@@ -1414,8 +1431,9 @@ static __device__ __forceinline__ void tf_ds_fitq_lin_pre_t4_wide_body(
                 void* dst_row = OutBf16
                     ? static_cast<void*>(reinterpret_cast<__hip_bfloat16*>(y) + row_idx * ldy)
                     : static_cast<void*>(reinterpret_cast<float*>(y) + row_idx * ldy);
-                FqlUnrotateStore<OutBf16>(
-                    sh.epi[epi_r], out_signs, dst_row, static_cast<uint32_t>(tile_n) * 128u, out_col_base, accumulate, lane);
+                FqlUnrotateStore<OutBf16, WithRope>(
+                    sh.epi[epi_r], out_signs, dst_row, static_cast<uint32_t>(tile_n) * 128u, out_col_base, accumulate, lane,
+                    cos_t, sin_t, pos, row_idx, rd);
             }
         }
         if (im + 1 < IM_TILES) tf_ds_lds_sync();
@@ -1440,6 +1458,18 @@ tf_ds_fitq_lin_pre_t4_128_bf16(
     float unit, float c_shift) {
     tf_ds_fitq_lin_pre_t4_wide_body<true, 128>(streams, s_row, out_signs, act_i8, act_scale, act_sum,
                                                y, m, n, k, ldy, unit, c_shift, 0, 0u);
+}
+
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16)))
+tf_ds_fitq_lin_pre_t4_128_bf16_rope(
+    const uint32_t* streams, const __half* s_row, const uint32_t* out_signs,
+    const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,
+    __hip_bfloat16* y, const float* cos_t, const float* sin_t, const int64_t* pos,
+    int32_t m, int32_t n, int32_t k, int32_t rd, int64_t ldy,
+    float unit, float c_shift) {
+    tf_ds_fitq_lin_pre_t4_wide_body<true, 128, true>(streams, s_row, out_signs, act_i8, act_scale, act_sum,
+                                                     y, m, n, k, ldy, unit, c_shift, 0, 0u,
+                                                     cos_t, sin_t, pos, rd);
 }
 
 extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16)))
@@ -1478,6 +1508,18 @@ tf_ds_fitq_lin_pre_t4_256_bf16(
     float unit, float c_shift) {
     tf_ds_fitq_lin_pre_t4_wide_body<true, 256>(streams, s_row, out_signs, act_i8, act_scale, act_sum,
                                                y, m, n, k, ldy, unit, c_shift, 0, 0u);
+}
+
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(12, 16)))
+tf_ds_fitq_lin_pre_t4_256_bf16_rope(
+    const uint32_t* streams, const __half* s_row, const uint32_t* out_signs,
+    const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,
+    __hip_bfloat16* y, const float* cos_t, const float* sin_t, const int64_t* pos,
+    int32_t m, int32_t n, int32_t k, int32_t rd, int64_t ldy,
+    float unit, float c_shift) {
+    tf_ds_fitq_lin_pre_t4_wide_body<true, 256, true>(streams, s_row, out_signs, act_i8, act_scale, act_sum,
+                                                     y, m, n, k, ldy, unit, c_shift, 0, 0u,
+                                                     cos_t, sin_t, pos, rd);
 }
 
 extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(12, 16)))

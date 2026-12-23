@@ -297,6 +297,9 @@ pub const ProxySlab = struct {
     dev: u64,
     tx_off: u64,
     rx_off: u64,
+    direct_off: u64 = 0,
+    direct_count: u32 = 0,
+    direct_bytes: u64 = 0,
     nslot: u32,
     slot_bytes: u64,
     max_payload: u64,
@@ -306,17 +309,23 @@ pub const ProxySlab = struct {
     allgather: ?AllGatherK = null,
     begun: ?Begun = null,
 
-    pub const Begun = struct { host: bool, recv: u64, bytes: usize, stream: gpu.Stream };
+    pub const Begun = struct { host: bool, direct: bool = false, recv: u64, bytes: usize, stream: gpu.Stream };
     pub const PoisonFn = *const fn (*anyopaque, u32) void;
 
     pub fn init(d: *const gpu.Driver, ctx: *const gpu.Context, kit: *const gpu.Kit, nslot: u32, slot_bytes: u64, max_payload: u64, gpu_wait_ns: u64) !ProxySlab {
+        return initWithDirect(d, ctx, kit, nslot, slot_bytes, max_payload, gpu_wait_ns, 0, 0);
+    }
+
+    pub fn initWithDirect(d: *const gpu.Driver, ctx: *const gpu.Context, kit: *const gpu.Kit, nslot: u32, slot_bytes: u64, max_payload: u64, gpu_wait_ns: u64, direct_count: u32, direct_bytes: u64) !ProxySlab {
         const stage = try StageK.bind(kit, &.{});
         const collect = try CollectK.bind(kit, &.{});
         const allgather: ?AllGatherK = if (kit.find("coll.allgather", &.{}) != null) try AllGatherK.bind(kit, &.{}) else null;
         const caps = try ctx.caps();
         const tx_off: u64 = 4096;
         const rx_off: u64 = tx_off + nslot * slot_bytes;
-        var slab = try gpu.HostBuffer.allocFlags(d, rx_off + nslot * slot_bytes, .{ .mapped = true, .coherent = true });
+        const direct_off: u64 = rx_off + nslot * slot_bytes;
+        const total_bytes: u64 = direct_off + @as(u64, direct_count) * direct_bytes;
+        var slab = try gpu.HostBuffer.allocFlags(d, total_bytes, .{ .mapped = true, .coherent = true });
         errdefer slab.free();
         @memset(slab.bytes[0..@sizeOf(Shared)], 0);
         return .{
@@ -325,6 +334,9 @@ pub const ProxySlab = struct {
             .dev = try slab.device(),
             .tx_off = tx_off,
             .rx_off = rx_off,
+            .direct_off = direct_off,
+            .direct_count = direct_count,
+            .direct_bytes = direct_bytes,
             .nslot = nslot,
             .slot_bytes = slot_bytes,
             .max_payload = max_payload,
@@ -340,7 +352,23 @@ pub const ProxySlab = struct {
     }
 
     pub fn rxSlice(ps: *const ProxySlab) []u8 {
-        return ps.slab.bytes[ps.rx_off..][0 .. ps.nslot * ps.slot_bytes];
+        return ps.slab.bytes[ps.rx_off..][0 .. ps.nslot * ps.slot_bytes + @as(u64, ps.direct_count) * ps.direct_bytes];
+    }
+
+    pub fn directDev(ps: *const ProxySlab, idx: usize) u64 {
+        if (idx >= ps.direct_count or ps.direct_bytes == 0) return 0;
+        return ps.dev + ps.direct_off + @as(u64, idx) * ps.direct_bytes;
+    }
+
+    pub fn isDirect(ps: *const ProxySlab, rank: u32, send: u64, recv: u64, bytes: usize) bool {
+        if (ps.direct_count == 0 or ps.direct_bytes == 0 or bytes == 0) return false;
+        if (send != recv + @as(u64, rank) * bytes) return false;
+        if (2 * @as(u64, bytes) > ps.direct_bytes) return false;
+        const base = ps.dev + ps.direct_off;
+        if (recv < base) return false;
+        const rel = recv - base;
+        if (rel % ps.direct_bytes != 0) return false;
+        return rel / ps.direct_bytes < ps.direct_count;
     }
 
     pub fn status(ps: *const ProxySlab, failed: *const std.atomic.Value(u32)) ?coll.Error {
@@ -378,17 +406,18 @@ pub const ProxySlab = struct {
         if (ps.status(failed)) |e| return e;
         if (ps.begun != null) return misuse(poison_ctx, poison_fn, "an all-gather while a begun gather is pending");
         if (bytes == 0) return;
-        if (ps.allgather) |ag| if (bytes <= ps.max_payload and bytes <= fused_allgather_max_bytes) {
+        const direct = ps.isDirect(rank, send, recv, bytes);
+        if (ps.allgather) |ag| if (direct or (bytes <= ps.max_payload and bytes <= fused_allgather_max_bytes)) {
             const site_word = (@as(u32, @intFromEnum(site.phase)) << 16) | site.layer;
             const peer: u64 = 1 - rank;
-            const gx: u32 = @min(TcpProxy.blocks(bytes), 16);
+            const gx: u32 = if (direct) 1 else @min(TcpProxy.blocks(bytes), 16);
             const cfg: gpu.Config = .{ .grid = .{ .x = gx, .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
             ag.launch(stream, cfg, .{
                 .s = ps.dev,
                 .send = send,
-                .tx = ps.dev + ps.tx_off,
+                .tx = if (direct) 0 else ps.dev + ps.tx_off,
                 .own = recv + @as(u64, rank) * bytes,
-                .rx = ps.dev + ps.rx_off,
+                .rx = if (direct) 0 else ps.dev + ps.rx_off,
                 .peer = recv + peer * bytes,
                 .bytes = bytes,
                 .slot_bytes = ps.slot_bytes,
@@ -420,7 +449,8 @@ pub const ProxySlab = struct {
     ) coll.Error!void {
         if (ps.status(failed)) |e| return e;
         if (ps.begun != null) return misuse(poison_ctx, poison_fn, "a gather begun while another is pending");
-        if (bytes > ps.max_payload) {
+        const direct = ps.isDirect(rank, send, recv, bytes);
+        if (!direct and bytes > ps.max_payload) {
             const capturing = stream.capturing() catch return error.CollectiveFailed;
             if (capturing) {
                 std.log.err("collectives: a {d}-byte gather inside a graph exceeds what a {d}-byte slot carries (TF_COLL_SLOT_KIB)", .{ bytes, ps.slot_bytes });
@@ -431,14 +461,15 @@ pub const ProxySlab = struct {
             ps.begun = .{ .host = true, .recv = recv, .bytes = bytes, .stream = stream };
             return;
         }
-        ps.begun = .{ .host = false, .recv = recv, .bytes = bytes, .stream = stream };
+        ps.begun = .{ .host = false, .direct = direct, .recv = recv, .bytes = bytes, .stream = stream };
         if (bytes == 0) return;
         const site_word = (@as(u32, @intFromEnum(site.phase)) << 16) | site.layer;
-        const cfg: gpu.Config = .{ .grid = .{ .x = TcpProxy.blocks(bytes), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
+        const gx: u32 = if (direct) 1 else TcpProxy.blocks(bytes);
+        const cfg: gpu.Config = .{ .grid = .{ .x = gx, .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
         ps.stage.launch(stream, cfg, .{
             .s = ps.dev,
             .send = send,
-            .tx = ps.dev + ps.tx_off,
+            .tx = if (direct) 0 else ps.dev + ps.tx_off,
             .own = recv + @as(u64, rank) * bytes,
             .bytes = bytes,
             .slot_bytes = ps.slot_bytes,
@@ -467,10 +498,11 @@ pub const ProxySlab = struct {
         if (ps.status(failed)) |e| return e;
         if (b.bytes == 0) return;
         const peer: u64 = 1 - rank;
-        const cfg: gpu.Config = .{ .grid = .{ .x = TcpProxy.blocks(b.bytes), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
+        const gx: u32 = if (b.direct) 1 else TcpProxy.blocks(b.bytes);
+        const cfg: gpu.Config = .{ .grid = .{ .x = gx, .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
         ps.collect.launch(stream, cfg, .{
             .s = ps.dev,
-            .rx = ps.dev + ps.rx_off,
+            .rx = if (b.direct) 0 else ps.dev + ps.rx_off,
             .peer = b.recv + peer * b.bytes,
             .bytes = b.bytes,
             .slot_bytes = ps.slot_bytes,

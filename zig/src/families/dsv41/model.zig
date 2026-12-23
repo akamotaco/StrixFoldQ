@@ -568,12 +568,20 @@ pub const Model = struct {
         // a chunk's compressed keys are its stream's (to the context); the caches hold every stream's extent (the pool)
         // When split prefill is active, hs[0] and hs[1] run sequentially on one stream so they share ONE ephemeral
         // scratch pool (FITQ/linear/BLAS/attention/indexer/MoE/Engram kv/taps).
+        const ga_bytes_0 = sp.world * caps[0] * c.hidden * 4;
+        const ga_bytes_1 = sp.world * caps[1] * c.hidden * 4;
+        const use_direct = m.coll.direct_bufs[0] != 0 and m.coll.direct_bufs[1] != 0 and
+            m.coll.direct_buf_bytes >= ga_bytes_0 and
+            (caps[1] == 0 or (m.coll.direct_bufs[2] != 0 and m.coll.direct_bufs[3] != 0 and m.coll.direct_buf_bytes >= ga_bytes_1));
         if (caps[1] > 0) {
             const shared = try prompt.allocSharedScratch(&m.eng, &m.arena, @max(caps[0], caps[1]), m.context_cap);
-            m.ch = try prompt.Chunk.initWithShared(&m.eng, &m.arena, caps[0], m.context_cap, shared);
-            m.ch2 = try prompt.Chunk.initWithShared(&m.eng, &m.arena, caps[1], m.context_cap, shared);
+            m.ch = try prompt.Chunk.initWithDirect(&m.eng, &m.arena, caps[0], m.context_cap, shared, if (use_direct) .{ m.coll.direct_bufs[0], m.coll.direct_bufs[1] } else null);
+            m.ch2 = try prompt.Chunk.initWithDirect(&m.eng, &m.arena, caps[1], m.context_cap, shared, if (use_direct) .{ m.coll.direct_bufs[2], m.coll.direct_bufs[3] } else null);
         } else {
-            m.ch = try prompt.Chunk.init(&m.eng, &m.arena, caps[0], m.context_cap);
+            m.ch = try prompt.Chunk.initWithDirect(&m.eng, &m.arena, caps[0], m.context_cap, null, if (use_direct) .{ m.coll.direct_bufs[0], m.coll.direct_bufs[1] } else null);
+        }
+        if (use_direct) {
+            std.log.info("dsv41: rank {d} direct zero-copy RDMA gather enabled ({d} bufs x {d} MiB)", .{ o.rank, if (caps[1] > 0) @as(usize, 4) else @as(usize, 2), m.coll.direct_buf_bytes >> 20 });
         }
         m.caches = try prompt.Caches.init(&m.eng, &m.arena, o.pool, m.streams);
         m.blas = try blas.Blas.open(m.stream, m.ch.blas_ws);

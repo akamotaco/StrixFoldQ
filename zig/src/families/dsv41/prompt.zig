@@ -335,10 +335,14 @@ pub const Chunk = struct {
     }
 
     pub fn init(e: *const Engine, a: *Arena, cap: usize, tokens: usize) !Chunk {
-        return initWithShared(e, a, cap, tokens, null);
+        return initWithDirect(e, a, cap, tokens, null, null);
     }
 
     pub fn initWithShared(e: *const Engine, a: *Arena, cap: usize, tokens: usize, shared: ?SharedScratch) !Chunk {
+        return initWithDirect(e, a, cap, tokens, shared, null);
+    }
+
+    pub fn initWithDirect(e: *const Engine, a: *Arena, cap: usize, tokens: usize, shared: ?SharedScratch, direct_ga_gm: ?[2]u64) !Chunk {
         const c = e.c;
         const d = c.hidden;
         const hc = c.hc;
@@ -372,7 +376,14 @@ pub const Chunk = struct {
         ch.o = sh.o;
         ch.u = sh.u;
         ch.pa = if (gpu.backend == .hip) 0 else try a.take(cap * d * 4);
-        ch.ga = try a.take(e.world * cap * d * 4);
+        if (direct_ga_gm) |dg| {
+            ch.ga = dg[0];
+            ch.gm = dg[1];
+        } else {
+            ch.ga = try a.take(e.world * cap * d * 4);
+            // ga and gm never overlap in lifetime (ffnMixes consumes ga before moe writes gm; next layer consumes gm before attention writes ga).
+            ch.gm = ch.ga;
+        }
         ch.neg = try a.take(cap * 8);
         ch.ring_idx = try a.take((c.window + ring_extra) * 8);
         ch.ring_keep_idx = try a.take((c.window + ring_extra) * 8);
@@ -393,8 +404,6 @@ pub const Chunk = struct {
         ch.pick_vl = sh.pick_vl;
         ch.wts_vl = sh.wts_vl;
         ch.pm = ch.pa;
-        // ga and gm never overlap in lifetime (ffnMixes consumes ga before moe writes gm; next layer consumes gm before attention writes ga).
-        ch.gm = ch.ga;
         // compressed layers: the smallest ratio sets the most compressed entries a row can see
         var min_ratio: usize = 0;
         for (e.w.layers) |lay| {
@@ -919,7 +928,7 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
         try grouped(e, ch, n, &.{ lay.wq_a, lay.wkv }, &.{ ch.x, ch.x }, &.{ c.hidden, c.hidden }, &.{ ch.qa, ch.y }, &.{ lay.wq_a.n, hd }, &.{ .bf16, .bf16 });
     }
     const fused_qnorm = fitq_linear.canFuseRmsnormRot256(e.fql, lay.wq_b, lay.wq_a.n);
-    const fused_q_rope = fused_qnorm and fitq_linear.canFuseDecRope(e.fql, lay.wq_b, n, hd, rd);
+    const fused_q_rope = fused_qnorm and fitq_linear.canFuseRope(e.fql, lay.wq_b, n, hd, rd);
     if (fused_qnorm) {
         const fql = e.fql.?;
         const fsc = ch.fql orelse return error.NoFitqLinearScratch;
@@ -1319,8 +1328,16 @@ pub fn sharedExpert(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x
     const iw: usize = sh.w1.n;
     const dk = e.dk orelse return error.NoDenseKernels;
     const has_fused_sh = sh.w1.fp8_scales != 0 and sh.w3.fp8_scales != 0 and dk.fp8_shared_swiglu_wmma_ks8 != null;
+    const g128 = ((n + 127) / 128) * ((iw + 127) / 128);
+    const has_fused_pre = gpu.backend == .hip and !window and n > 128 and g128 >= 32 and
+        sh.w1.dense != 0 and sh.w3.dense != 0 and sh.w1.fp8_scales != 0 and sh.w3.fp8_scales != 0 and
+        dk.fp8_shared_swiglu_pre_128 != null and
+        sh.w1.k == d and sh.w3.k == d and sh.w1.n == sh.w3.n and d % 32 == 0 and
+        sh.w1.dense % 16 == 0 and sh.w3.dense % 16 == 0 and x % 16 == 0;
     if (window and n <= 20 and sh.w1.dense != 0 and sh.w3.dense != 0 and has_fused_sh) {
         try dense.sharedSwiglu(dk, e.s, sh.w1, sh.w3, x, d, b.h, iw, n, e.c.swiglu_limit);
+    } else if (has_fused_pre) {
+        try dense.sharedSwigluPre(dk, e.s, sh.w1, sh.w3, x, d, b.h, iw, n, e.c.swiglu_limit);
     } else {
         if (n <= 128) {
             try grouped(e, ch, n, &.{ sh.w1, sh.w3 }, &.{ x, x }, &.{ d, d }, &.{ b.g, b.u }, &.{ iw, iw }, &.{ .f32, .f32 });

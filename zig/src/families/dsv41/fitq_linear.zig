@@ -37,12 +37,15 @@ pub const Kernels = struct {
     woa_dec_t4_bf16: gpu.Function,
     pre_t4_f32: gpu.Function,
     pre_t4_bf16: gpu.Function,
+    pre_t4_bf16_rope: ?gpu.Function = null,
     woa_pre_t4_bf16: gpu.Function,
     pre_t4_128_f32: ?gpu.Function = null,
     pre_t4_128_bf16: ?gpu.Function = null,
+    pre_t4_128_bf16_rope: ?gpu.Function = null,
     woa_pre_t4_128_bf16: ?gpu.Function = null,
     pre_t4_256_f32: ?gpu.Function = null,
     pre_t4_256_bf16: ?gpu.Function = null,
+    pre_t4_256_bf16_rope: ?gpu.Function = null,
     woa_pre_t4_256_bf16: ?gpu.Function = null,
     head_plain8: gpu.Function,
 };
@@ -164,6 +167,26 @@ pub fn canFuseDecRope(k: ?*const Kernels, l: weights.Linear, rows: usize, hd: us
         l.n > 0 and l.n % 512 == 0 and l.k > 0 and l.k <= 4096 and l.k % 16 == 0;
 }
 
+/// Whether `wq_b` (decode or prefill, any `rows > 0`) can fuse forward RoPE into the t4 epilogue.
+pub fn canFuseRope(k: ?*const Kernels, l: weights.Linear, rows: usize, hd: usize, rd: usize) bool {
+    if (rows <= 16) return canFuseDecRope(k, l, rows, hd, rd);
+    const fql = k orelse return false;
+    const fl = l.fitq orelse return false;
+    if (fl.kind != .t4 or fl.rot_out != 128 or hd != 512 or rd == 0 or rd > 128 or (rd & 7) != 0 or
+        l.n == 0 or l.n % 512 != 0 or l.k == 0 or l.k > 4096 or l.k % 16 != 0)
+    {
+        return false;
+    }
+    const blocks_256: u32 = ((@as(u32, @intCast(rows)) + 255) / 256) * (l.n / 128);
+    if (rows >= 256 and (l.k % 64 == 0) and blocks_256 >= 80 and fql.pre_t4_256_bf16 != null) {
+        return fql.pre_t4_256_bf16_rope != null;
+    }
+    if (rows > 64 and (l.k % 128 == 0) and fql.pre_t4_128_bf16 != null) {
+        return fql.pre_t4_128_bf16_rope != null;
+    }
+    return fql.pre_t4_bf16_rope != null;
+}
+
 /// Whether prefill `ropeHeads(inv) + wo_a` can fuse inverse RoPE into `rot_q_1024_rope`.
 pub fn canFuseWoaInvRope(k: ?*const Kernels, ws: []const weights.Linear, hd: usize, rd: usize) bool {
     const fql = k orelse return false;
@@ -174,7 +197,7 @@ pub fn canFuseWoaInvRope(k: ?*const Kernels, ws: []const weights.Linear, hd: usi
     return fl0.kind == .t4 and ws[0].k == 4096 and fl0.rot_in == 1024 and fl0.rot_out == 128;
 }
 
-/// Phase 9B (D2.2): FITQ t4 decode (`rows <= 16`) -> BF16 with fused forward RoPE (assumes `sc.act_*` pre-rotated).
+/// FITQ t4 decode or prefill -> BF16 with fused forward RoPE (assumes `sc.act_*` pre-rotated).
 pub fn linearPreRotatedRope(
     k: *const Kernels,
     s: gpu.Stream,
@@ -189,9 +212,8 @@ pub fn linearPreRotatedRope(
     rows: usize,
 ) !void {
     if (rows == 0) return;
-    const f = k.dec_t4_bf16_rope orelse return error.MissingKernel;
     const fl = l.fitq orelse return error.NotFitqLinear;
-    if (fl.kind != .t4 or rows > 16 or rows > sc.cap or l.k == 0 or l.k > 4096 or l.k % 16 != 0 or l.n == 0 or l.n % 512 != 0 or ldy < l.n or ldy % 4 != 0 or fl.rot_out != 128 or rd == 0 or rd > 128 or (rd & 7) != 0) {
+    if (fl.kind != .t4 or rows > sc.cap or l.k == 0 or l.k > 4096 or l.k % 16 != 0 or l.n == 0 or l.n % 512 != 0 or ldy < l.n or ldy % 4 != 0 or fl.rot_out != 128 or rd == 0 or rd > 128 or (rd & 7) != 0) {
         return error.UnsupportedShape;
     }
     var a: gpu.Args = .{};
@@ -205,14 +227,36 @@ pub fn linearPreRotatedRope(
     a.add(cos_t);
     a.add(sin_t);
     a.add(pos);
+    if (rows <= 16) {
+        const f = k.dec_t4_bf16_rope orelse return error.MissingKernel;
+        a.add(@as(i32, @intCast(l.n)));
+        a.add(@as(i32, @intCast(l.k)));
+        a.add(@as(i32, @intCast(rows)));
+        a.add(@as(i32, @intCast(rd)));
+        a.add(@as(i64, @intCast(ldy)));
+        a.add(fl.unit);
+        a.add(fl.c_shift);
+        try gpu.launch.launch(f, .{ .grid = .{ .x = l.n / 128 }, .block = .{ .x = 512 } }, s, &a);
+        return;
+    }
+    a.add(@as(i32, @intCast(rows)));
     a.add(@as(i32, @intCast(l.n)));
     a.add(@as(i32, @intCast(l.k)));
-    a.add(@as(i32, @intCast(rows)));
     a.add(@as(i32, @intCast(rd)));
     a.add(@as(i64, @intCast(ldy)));
     a.add(fl.unit);
     a.add(fl.c_shift);
-    try gpu.launch.launch(f, .{ .grid = .{ .x = l.n / 128 }, .block = .{ .x = 512 } }, s, &a);
+    const blocks_256: u32 = ((@as(u32, @intCast(rows)) + 255) / 256) * (l.n / 128);
+    if (rows >= 256 and (l.k % 64 == 0) and blocks_256 >= 80 and k.pre_t4_256_bf16_rope != null) {
+        try gpu.launch.launch(k.pre_t4_256_bf16_rope.?, .{ .grid = .{ .x = blocks_256 }, .block = .{ .x = 512 } }, s, &a);
+    } else if (rows > 64 and (l.k % 128 == 0) and k.pre_t4_128_bf16_rope != null) {
+        const blocks: u32 = ((@as(u32, @intCast(rows)) + 127) / 128) * (l.n / 128);
+        try gpu.launch.launch(k.pre_t4_128_bf16_rope.?, .{ .grid = .{ .x = blocks }, .block = .{ .x = 512 } }, s, &a);
+    } else {
+        const f = k.pre_t4_bf16_rope orelse return error.MissingKernel;
+        const blocks: u32 = ((@as(u32, @intCast(rows)) + 63) / 64) * (l.n / 128);
+        try gpu.launch.launch(f, .{ .grid = .{ .x = blocks }, .block = .{ .x = 256 } }, s, &a);
+    }
 }
 
 /// Phase 8B: Fused RMSNorm + rot_in=256 A8 quantization (writes BF16 `out_norm` AND `sc.act_*`).

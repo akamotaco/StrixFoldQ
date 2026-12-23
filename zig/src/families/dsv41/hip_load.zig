@@ -66,6 +66,7 @@ pub const params = struct {
     pub const Fp8GemvBf16 = extern struct { w: u64, scales: u64, x: u64, y: u64, k: i32, n: i32, rows: i32, ldx: i64, ldy: i64 };
     pub const Fp8Multi = extern struct { a: dense_mod.Fp8MultiArgs };
     pub const Fp8SharedSwiglu = extern struct { w1: u64, s1: u64, w3: u64, s3: u64, x: u64, h: u64, k: i32, n: i32, rows: i32, ldx: i64, ldh: i64, limit: f32 };
+    pub const Fp8SharedSwigluPre = extern struct { w1: u64, s1: u64, w3: u64, s3: u64, x: u64, h: u64, m: i32, n: i32, k: i32, ldx: i64, ldh: i64, limit: f32 };
     pub const Fp8GemmWmmaF32 = extern struct { w: u64, scales: u64, x: u64, y: u64, m: i32, n: i32, k: i32, ldx: i64, ldy: i64, accumulate: i32 };
     pub const Fp8GemmWmmaBf16 = extern struct { w: u64, scales: u64, x: u64, y: u64, m: i32, n: i32, k: i32, ldx: i64, ldy: i64 };
     pub const DenseSwiglu = extern struct { g: u64, u: u64, ld: i64, h: u64, ldh: i64, rows: i32, width: i32, limit: f32 };
@@ -83,6 +84,7 @@ pub const params = struct {
     pub const FitqWoaDecT4Bf16 = extern struct { st0: u64, st1: u64, st2: u64, st3: u64, sr0: u64, sr1: u64, sr2: u64, sr3: u64, os0: u64, os1: u64, os2: u64, os3: u64, act_i8: u64, act_scale: u64, act_sum: u64, y: u64, n_group: i32, k: i32, groups: i32, rows: i32, ldy: i64, unit: f32, c_shift: f32 };
     pub const FitqLinPreT4F32 = extern struct { streams: u64, s_row: u64, out_signs: u64, act_i8: u64, act_scale: u64, act_sum: u64, y: u64, m: i32, n: i32, k: i32, ldy: i64, unit: f32, c_shift: f32, accumulate: i32 };
     pub const FitqLinPreT4Bf16 = extern struct { streams: u64, s_row: u64, out_signs: u64, act_i8: u64, act_scale: u64, act_sum: u64, y: u64, m: i32, n: i32, k: i32, ldy: i64, unit: f32, c_shift: f32 };
+    pub const FitqLinPreT4Bf16Rope = extern struct { streams: u64, s_row: u64, out_signs: u64, act_i8: u64, act_scale: u64, act_sum: u64, y: u64, cos_t: u64, sin_t: u64, pos: u64, m: i32, n: i32, k: i32, rd: i32, ldy: i64, unit: f32, c_shift: f32 };
     pub const FitqHeadPlain8 = extern struct { q8: u64, s_row: u64, x_rot: u64, y: u64, k: i32, n: i32, rows: i32, ldy: i64 };
 };
 
@@ -153,6 +155,7 @@ pub fn dense(kit: *const gpu.Kit) !?dense_mod.Kernels {
         .fp8_gemv_bf16_wmma_ks8 = try optional(kit, "fp8.gemv_bf16_wmma_ks8", params.Fp8GemvBf16),
         .fp8_gemv_multi_wmma_ks8 = try optional(kit, "fp8.gemv_multi_wmma_ks8", params.Fp8Multi),
         .fp8_shared_swiglu_wmma_ks8 = try optional(kit, "fp8.shared_swiglu_wmma_ks8", params.Fp8SharedSwiglu),
+        .fp8_shared_swiglu_pre_128 = try optional(kit, "fp8.shared_swiglu_pre_128", params.Fp8SharedSwigluPre),
         .fp8_gemm_wmma_128_f32 = try optional(kit, "fp8.gemm_wmma_128_f32", params.Fp8GemmWmmaF32),
         .fp8_gemm_wmma_128_bf16 = try optional(kit, "fp8.gemm_wmma_128_bf16", params.Fp8GemmWmmaBf16),
         .fp8_gemm_wmma_64_f32 = try optional(kit, "fp8.gemm_wmma_64_f32", params.Fp8GemmWmmaF32),
@@ -198,12 +201,15 @@ pub fn fitqLinear(kit: *const gpu.Kit) !?fitq_linear.Kernels {
         .woa_dec_t4_bf16 = try bind(kit, "fitq.lin.woa_dec_t4_bf16", p.FitqWoaDecT4Bf16),
         .pre_t4_f32 = try bind(kit, "fitq.lin.pre_t4_f32", p.FitqLinPreT4F32),
         .pre_t4_bf16 = try bind(kit, "fitq.lin.pre_t4_bf16", p.FitqLinPreT4Bf16),
+        .pre_t4_bf16_rope = try optional(kit, "fitq.lin.pre_t4_bf16_rope", p.FitqLinPreT4Bf16Rope),
         .woa_pre_t4_bf16 = try bind(kit, "fitq.lin.woa_pre_t4_bf16", p.FitqWoaDecT4Bf16),
         .pre_t4_128_f32 = try optional(kit, "fitq.lin.pre_t4_128_f32", p.FitqLinPreT4F32),
         .pre_t4_128_bf16 = try optional(kit, "fitq.lin.pre_t4_128_bf16", p.FitqLinPreT4Bf16),
+        .pre_t4_128_bf16_rope = try optional(kit, "fitq.lin.pre_t4_128_bf16_rope", p.FitqLinPreT4Bf16Rope),
         .woa_pre_t4_128_bf16 = try optional(kit, "fitq.lin.woa_pre_t4_128_bf16", p.FitqWoaDecT4Bf16),
         .pre_t4_256_f32 = try optional(kit, "fitq.lin.pre_t4_256_f32", p.FitqLinPreT4F32),
         .pre_t4_256_bf16 = try optional(kit, "fitq.lin.pre_t4_256_bf16", p.FitqLinPreT4Bf16),
+        .pre_t4_256_bf16_rope = try optional(kit, "fitq.lin.pre_t4_256_bf16_rope", p.FitqLinPreT4Bf16Rope),
         .woa_pre_t4_256_bf16 = try optional(kit, "fitq.lin.woa_pre_t4_256_bf16", p.FitqWoaDecT4Bf16),
         .head_plain8 = try bind(kit, "fitq.lin.head_plain8", p.FitqHeadPlain8),
     };
@@ -521,6 +527,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
         .fp8_gemv_wmma_ks4 = fake(&n), .fp8_gemv_wmma_ks8 = fake(&n),
         .fp8_gemv_bf16_wmma_ks8 = fake(&n), .fp8_gemv_multi_wmma_ks8 = fake(&n),
         .fp8_shared_swiglu_wmma_ks8 = fake(&n),
+        .fp8_shared_swiglu_pre_128 = fake(&n),
         .fp8_gemm_wmma_128_f32 = fake(&n), .fp8_gemm_wmma_128_bf16 = fake(&n),
         .fp8_gemm_wmma_64_f32 = fake(&n), .fp8_gemm_wmma_64_bf16 = fake(&n),
         .fp8_moe_q4_gateup = fake(&n), .fp8_moe_q4_down = fake(&n),
@@ -541,6 +548,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(dense_mod.gemvBf16(&dk, s, fp8_sh, 0x1000, 5120, 0x2000, 1152, 1), .{.{ dk.fp8_gemv_bf16_wmma_ks8.?, p.Fp8GemvBf16 }});
     try expectPacked(dense_mod.gemvMulti(&dk, s, &.{ fp8_sh, fp8_sh }, &.{ 0x1000, 0x1000 }, &.{ 5120, 5120 }, &.{ 0x2000, 0x3000 }, &.{ 1152, 1152 }, &.{ true, false }, 4), .{.{ dk.fp8_gemv_multi_wmma_ks8.?, p.Fp8Multi }});
     try expectPacked(dense_mod.sharedSwiglu(&dk, s, fp8_sh, fp8_sh, 0x1000, 5120, 0x2000, 1152, 1, 10.0), .{.{ dk.fp8_shared_swiglu_wmma_ks8.?, p.Fp8SharedSwiglu }});
+    try expectPacked(dense_mod.sharedSwigluPre(&dk, s, fp8_sh, fp8_sh, 0x1000, 5120, 0x2000, 1152, 512, 10.0), .{.{ dk.fp8_shared_swiglu_pre_128.?, p.Fp8SharedSwigluPre }});
     try expectPacked(dense_mod.gemmOut(&dk, s, &fake_blas, fp8_lg, 0x1000, 3072, 0x2000, 12800, 256, false, false), .{.{ dk.fp8_gemm_wmma_128_f32.?, p.Fp8GemmWmmaF32 }});
     try expectPacked(dense_mod.gemmOut(&dk, s, &fake_blas, fp8_lg, 0x1000, 3072, 0x2000, 12800, 256, false, true), .{.{ dk.fp8_gemm_wmma_128_bf16.?, p.Fp8GemmWmmaBf16 }});
     try expectPacked(dense_mod.gemmOut(&dk, s, &fake_blas, fp8_sh, 0x1000, 5120, 0x2000, 1152, 64, true, false), .{.{ dk.fp8_gemm_wmma_64_f32.?, p.Fp8GemmWmmaF32 }});
@@ -591,9 +599,9 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
         .rot_q_128 = fake(&n), .rot_q_256 = fake(&n), .rmsnorm_rot_q_256 = fake(&n),
         .rot_q_1024 = fake(&n), .rot_q_1024_rope = fake(&n), .attn_merge_rope_rot1024 = fake(&n), .rot_f32_1024 = fake(&n),
         .dec_t4_f32 = fake(&n), .dec_t4_bf16 = fake(&n), .dec_t4_bf16_rope = fake(&n), .woa_dec_t4_bf16 = fake(&n),
-        .pre_t4_f32 = fake(&n), .pre_t4_bf16 = fake(&n), .woa_pre_t4_bf16 = fake(&n),
-        .pre_t4_128_f32 = fake(&n), .pre_t4_128_bf16 = fake(&n), .woa_pre_t4_128_bf16 = fake(&n),
-        .pre_t4_256_f32 = fake(&n), .pre_t4_256_bf16 = fake(&n), .woa_pre_t4_256_bf16 = fake(&n),
+        .pre_t4_f32 = fake(&n), .pre_t4_bf16 = fake(&n), .pre_t4_bf16_rope = fake(&n), .woa_pre_t4_bf16 = fake(&n),
+        .pre_t4_128_f32 = fake(&n), .pre_t4_128_bf16 = fake(&n), .pre_t4_128_bf16_rope = fake(&n), .woa_pre_t4_128_bf16 = fake(&n),
+        .pre_t4_256_f32 = fake(&n), .pre_t4_256_bf16 = fake(&n), .pre_t4_256_bf16_rope = fake(&n), .woa_pre_t4_256_bf16 = fake(&n),
         .head_plain8 = fake(&n),
     };
     const flsc: fitq_linear.Scratch = .{ .cap = 128, .x_rot_cap = 64, .act_i8 = 0x300000, .act_scale = 0x310000, .act_sum = 0x320000, .x_rot = 0x330000 };
@@ -607,6 +615,11 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(fitq_linear.rmsnormRot256(&flk, s, fl_wqb, flsc, 0x1000, 1280, 0x2000, 0x3000, 1280, 1e-6, 4), .{.{ flk.rmsnorm_rot_q_256.?, p.FitqRmsnormRotQ256 }});
     try expectPacked(fitq_linear.linearPreRotated(&flk, s, fl_wqb, flsc, 0x2000, 16384, 4, true, false), .{.{ flk.dec_t4_bf16, p.FitqLinDecT4Bf16 }});
     try expectPacked(fitq_linear.linearPreRotatedRope(&flk, s, fl_wqb, flsc, 0x2000, 16384, 0x3000, 0x4000, 0x5000, 64, 4), .{.{ flk.dec_t4_bf16_rope.?, p.FitqLinDecT4Bf16Rope }});
+    try expectPacked(fitq_linear.linearPreRotatedRope(&flk, s, fl_wqb, flsc, 0x2000, 16384, 0x3000, 0x4000, 0x5000, 64, 64), .{.{ flk.pre_t4_bf16_rope.?, p.FitqLinPreT4Bf16Rope }});
+    try expectPacked(fitq_linear.linearPreRotatedRope(&flk, s, fl_wqb, flsc, 0x2000, 16384, 0x3000, 0x4000, 0x5000, 64, 128), .{.{ flk.pre_t4_128_bf16_rope.?, p.FitqLinPreT4Bf16Rope }});
+    var flsc_512_r = flsc;
+    flsc_512_r.cap = 512;
+    try expectPacked(fitq_linear.linearPreRotatedRope(&flk, s, fl_wqb, flsc_512_r, 0x2000, 16384, 0x3000, 0x4000, 0x5000, 64, 512), .{.{ flk.pre_t4_256_bf16_rope.?, p.FitqLinPreT4Bf16Rope }});
     try expectPacked(fitq_linear.woa(&flk, s, &fl_woa, flsc, 0x1000, 16384, 0x2000, 4096, 4), .{ .{ flk.rot_q_1024, p.FitqRotQ }, .{ flk.woa_dec_t4_bf16, p.FitqWoaDecT4Bf16 } });
     try expectPacked(fitq_linear.woaInvRope(&flk, s, &fl_woa, flsc, 0x1000, 16384, 0x3000, 0x4000, 0x5000, 64, 0x2000, 4096, 64), .{ .{ flk.rot_q_1024_rope.?, p.FitqRotQRope }, .{ flk.woa_pre_t4_bf16, p.FitqWoaDecT4Bf16 } });
     try expectPacked(fitq_linear.woaFromAttnParts(&flk, s, &fl_woa, flsc, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 8, 64, 0x8000, 4096, 4), .{ .{ flk.attn_merge_rope_rot1024.?, p.FitqAttnRot1024 }, .{ flk.woa_dec_t4_bf16, p.FitqWoaDecT4Bf16 } });

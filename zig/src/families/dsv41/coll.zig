@@ -96,6 +96,9 @@ pub const Coll = struct {
     capturable: bool,
     /// Maximum per-rank payload bytes handled on the fast slot path (0: unknown/unbounded).
     slot_cap: usize = 0,
+    /// Optional direct zero-copy gather buffers exposed by a device-proxy transport (ga0, gm0, ga1, gm1).
+    direct_bufs: [4]u64 = .{ 0, 0, 0, 0 },
+    direct_buf_bytes: usize = 0,
     /// TF_DS_COLL_TIME's per-kind wall time (Timer; null, the default: the calls go straight to the transport).
     timer: ?*Timer = null,
 

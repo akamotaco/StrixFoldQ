@@ -49,7 +49,16 @@ pub const RdmaProxy = struct {
     }
 
     fn coll_(t: *RdmaProxy) coll.Coll {
-        return .{ .ptr = t, .vtable = &vtable, .rank = t.rank, .world = 2, .capturable = true, .slot_cap = @intCast(nic.capacity(t.ps.slot_bytes)) };
+        return .{
+            .ptr = t,
+            .vtable = &vtable,
+            .rank = t.rank,
+            .world = 2,
+            .capturable = true,
+            .slot_cap = @intCast(nic.capacity(t.ps.slot_bytes)),
+            .direct_bufs = .{ t.ps.directDev(0), t.ps.directDev(1), t.ps.directDev(2), t.ps.directDev(3) },
+            .direct_buf_bytes = @intCast(t.ps.direct_bytes),
+        };
     }
 
     fn poisonOpaque(ptr: *anyopaque, code: u32) void {
@@ -70,6 +79,7 @@ pub const RdmaProxy = struct {
             .shared = t.ps.shared,
             .tx = t.ps.txSlice(),
             .rx = t.ps.rxSlice(),
+            .rx_dev_base = t.ps.dev + t.ps.rx_off,
             .nslot = t.ps.nslot,
             .slot_bytes = t.ps.slot_bytes,
             .nic = &t.nic,
@@ -140,6 +150,9 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
         std.log.err("collectives: TF_COLL_SLOT_KIB={d}: kind=rdma needs a positive slot larger than the {d}-byte trailer", .{ slot_kib, nic.trailer_bytes });
         return error.BadSetting;
     }
+    const direct_kib = try tcp_proxy.envU("TF_COLL_DIRECT_KIB", if (slot_kib >= 20480) 81920 else 0);
+    const direct_bytes: u64 = if (direct_kib > 0) std.mem.alignForward(u64, direct_kib << 10, 4096) else 0;
+    const direct_count: u32 = if (direct_bytes > 0) 4 else 0;
     const proxy_cpu: i32 = try tcp_proxy.envI("TF_COLL_PROXY_CPU", 6);
     const stripe_kib = try tcp_proxy.envU("TF_COLL_PROXY_STRIPE_KIB", 0);
     if (stripe_kib != 0) {
@@ -155,12 +168,15 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     var name_buf: [64]u8 = undefined;
     const dev_name = try nic.deviceName(&vb, &name_buf, id.rank);
     // the device name is this rank's own (the two boxes may differ), so it is logged, not compared
-    var extra_buf: [128]u8 = undefined;
-    const extra = try std.fmt.bufPrint(&extra_buf, "kind=rdma gid={d} tc=0 slots={d} slot_kib={d} stripe=0", .{ gid_index, nslot, slot_kib });
+    var extra_buf: [160]u8 = undefined;
+    const extra = if (direct_kib > 0)
+        try std.fmt.bufPrint(&extra_buf, "kind=rdma gid={d} tc=0 slots={d} slot_kib={d} direct_kib={d} stripe=0", .{ gid_index, nslot, slot_kib, direct_kib })
+    else
+        try std.fmt.bufPrint(&extra_buf, "kind=rdma gid={d} tc=0 slots={d} slot_kib={d} stripe=0", .{ gid_index, nslot, slot_kib });
     const se = try tcp_coll.handshake(fan, id, extra);
     const host = try tcp_coll.openHost(gpa, d, id.rank, se, 0);
     errdefer host.coll_().vtable.close(host);
-    var ps = try ProxySlab.init(d, ctx, kit, nslot, slot_bytes, nic.capacity(slot_bytes), se.settings.gpu_wait_ns);
+    var ps = try ProxySlab.initWithDirect(d, ctx, kit, nslot, slot_bytes, nic.capacity(slot_bytes), se.settings.gpu_wait_ns, direct_count, direct_bytes);
     errdefer ps.slab.free();
     const t = try gpa.create(RdmaProxy);
     errdefer gpa.destroy(t);
@@ -183,8 +199,8 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     try t.nic.connect(t.peer);
     try nic.startBarrier(fan);
     t.thread = try std.Thread.spawn(.{}, RdmaProxy.proxyLoop, .{t});
-    std.log.info("collectives: rdma_proxy on {s} gid={d} (mtu {d}, qp {d} -> peer qp {d}, rkey {x}) with {d} slots of {d} KiB (coherent slab {d} MiB, {d}-byte trailer), proxy thread on CPU {d}, progress deadline {d} ms; larger gathers through tcp_host", .{
-        dev_name, gid_index, t.nic.active_mtu, t.nic.qp.qp_num, t.peer.qpn, t.peer.rkey, nslot, slot_bytes >> 10, t.ps.slab.bytes.len >> 20, nic.trailer_bytes, proxy_cpu, t.progress_ns / std.time.ns_per_ms,
+    std.log.info("collectives: rdma_proxy on {s} gid={d} (mtu {d}, qp {d} -> peer qp {d}, rkey {x}) with {d} slots of {d} KiB + {d} direct bufs of {d} KiB (coherent slab {d} MiB, {d}-byte trailer), proxy thread on CPU {d}, progress deadline {d} ms; larger gathers through tcp_host", .{
+        dev_name, gid_index, t.nic.active_mtu, t.nic.qp.qp_num, t.peer.qpn, t.peer.rkey, nslot, slot_bytes >> 10, direct_count, direct_bytes >> 10, t.ps.slab.bytes.len >> 20, nic.trailer_bytes, proxy_cpu, t.progress_ns / std.time.ns_per_ms,
     });
     return t.coll_();
 }

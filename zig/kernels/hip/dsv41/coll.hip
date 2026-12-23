@@ -152,9 +152,12 @@ __device__ __forceinline__ bool tf_ds_coll_stage_phase(
     if (!go) return false;
     const uint64_t q = q_s;
     const uint32_t slot = slot_s;
-    const uint64_t off = (uint64_t)slot * slot_bytes;
-    if (own != send) tf_ds_coll_copy_stage_dual(tx + off, own, send, bytes);
-    else tf_ds_coll_copy(tx + off, send, bytes);
+    const bool direct = (tx == nullptr);
+    if (!direct) {
+        const uint64_t off = (uint64_t)slot * slot_bytes;
+        if (own != send) tf_ds_coll_copy_stage_dual(tx + off, own, send, bytes);
+        else tf_ds_coll_copy(tx + off, send, bytes);
+    }
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -164,6 +167,7 @@ __device__ __forceinline__ bool tf_ds_coll_stage_phase(
             if (gridDim.x > 1u) __hip_atomic_store(&s->staged, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
             s->slot[slot].bytes = bytes;
             s->slot[slot].site = site;
+            s->slot[slot].pad[0] = direct ? (uint64_t)(uintptr_t)send : 0ull;
             __hip_atomic_store(&s->seq, q, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
             __hip_atomic_store(&s->slot[slot].ready, q, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
         }
@@ -181,8 +185,10 @@ __device__ __forceinline__ bool tf_ds_coll_stage_phase(
 __device__ __forceinline__ void tf_ds_coll_collect_copy_release(
     tf_ds_coll_shared* s, const uint8_t* rx, uint8_t* peer, uint64_t bytes, uint64_t slot_bytes,
     uint64_t q, uint32_t slot) {
-    tf_ds_coll_copy(peer, rx + (uint64_t)slot * slot_bytes, bytes);
-    __syncthreads();
+    if (rx != nullptr) {
+        tf_ds_coll_copy(peer, rx + (uint64_t)slot * slot_bytes, bytes);
+        __syncthreads();
+    }
     if (threadIdx.x == 0) {
         const bool last = (gridDim.x == 1u) ||
             (__hip_atomic_fetch_add(&s->collected, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u == gridDim.x);

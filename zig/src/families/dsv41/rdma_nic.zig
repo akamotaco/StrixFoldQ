@@ -216,6 +216,18 @@ pub const Nic = struct {
         if (n.ctx.ops.post_send(n.qp, &wr, &bad) != 0) return error.PostFailed;
     }
 
+    /// Direct zero-copy gather: WR1 (unsignaled RDMA_WRITE) moves `payload` from `mr_rx` to peer's `mr_rx`,
+    /// chained to WR2 (signaled RDMA_WRITE_WITH_IMM) moving the 64-byte `trailer` from `mr_tx` to peer's `mr_rx`
+    /// slot with `imm_data = immediate(q)`. RC QP PSN ordering guarantees WR1 lands before WR2's CQE fires.
+    pub fn postWriteDirect(n: *Nic, payload: []const u8, remote_payload: u64, trailer: []const u8, remote_trailer: u64, rkey: u32, q: u64) Error!void {
+        var sge_data: vabi.Sge = .{ .addr = @intFromPtr(payload.ptr), .length = @intCast(payload.len), .lkey = n.mr_rx.lkey };
+        var sge_tr: vabi.Sge = .{ .addr = @intFromPtr(trailer.ptr), .length = @intCast(trailer.len), .lkey = n.mr_tx.lkey };
+        var wr_tr: vabi.SendWr = .{ .wr_id = q, .next = null, .sg_list = @ptrCast(&sge_tr), .num_sge = 1, .opcode = vabi.wr_rdma_write_imm, .send_flags = vabi.send_signaled, .imm_data = immediate(q), .remote_addr = remote_trailer, .rkey = rkey };
+        var wr_data: vabi.SendWr = .{ .wr_id = q, .next = &wr_tr, .sg_list = @ptrCast(&sge_data), .num_sge = 1, .opcode = vabi.wr_rdma_write, .send_flags = 0, .remote_addr = remote_payload, .rkey = rkey };
+        var bad: ?*vabi.SendWr = null;
+        if (n.ctx.ops.post_send(n.qp, &wr_data, &bad) != 0) return error.PostFailed;
+    }
+
     pub fn poll(n: *Nic, cq: *vabi.Cq, wc: []vabi.Wc) c_int {
         return n.ctx.ops.poll_cq(cq, @intCast(wc.len), wc.ptr);
     }

@@ -12,7 +12,8 @@ pub const Shared = tcp_proxy.Shared;
 pub const Core = struct {
     shared: *Shared,
     tx: []u8, // nslot * slot_bytes
-    rx: []u8,
+    rx: []u8, // nslot * slot_bytes (+ optional direct region)
+    rx_dev_base: u64 = 0, // device address of rx.ptr for direct zero-copy gathers (0: disabled)
     nslot: u32,
     slot_bytes: u64,
     nic: *nic.Nic,
@@ -55,28 +56,63 @@ pub const Core = struct {
             idle_since = 0;
             const bytes: u64 = k.shared.slot[slot].bytes;
             const site: u32 = @truncate(k.shared.slot[slot].site);
-            if (nic.wireLen(bytes) > k.slot_bytes) {
-                std.log.warn("collectives: rank {d} proxy: gather {d} says {d} bytes, more than a slot carries ({d})", .{ k.rank, q, bytes, nic.capacity(k.slot_bytes) });
-                return k.fail(3);
-            }
+            const direct_dev: u64 = k.shared.slot[slot].pad[0];
             const base: usize = slot * @as(usize, @intCast(k.slot_bytes));
-            const at: usize = @intCast(nic.trailerAt(bytes));
-            const tr: *nic.Trailer = @ptrCast(@alignCast(k.tx[base + at ..].ptr));
-            tr.* = .{ .magic = nic.trailer_magic, .epoch = k.epoch, .q = q, .bytes = bytes, .site = site, .rank = k.rank };
-            const len: usize = @intCast(nic.wireLen(bytes));
             const t0 = wire.monotonicNs();
-            k.nic.postWrite(k.tx[base..][0..len], k.peer_rx + base, k.peer_rkey, q) catch {
-                k.logExchange(q, site, bytes, t0, "ibv_post_send failed");
-                return k.fail(5);
-            };
+            var expect_rx_len: usize = undefined;
+            var rx_tr_off: usize = undefined;
+            if (direct_dev != 0) {
+                if (k.rx_dev_base == 0 or direct_dev < k.rx_dev_base) {
+                    std.log.warn("collectives: rank {d} proxy: gather {d} invalid direct addr 0x{x} (rx_dev_base 0x{x})", .{ k.rank, q, direct_dev, k.rx_dev_base });
+                    return k.fail(3);
+                }
+                const dir_off: u64 = direct_dev - k.rx_dev_base;
+                const slot_region: u64 = @as(u64, k.nslot) * k.slot_bytes;
+                if (dir_off < slot_region or dir_off + bytes > k.rx.len) {
+                    std.log.warn("collectives: rank {d} proxy: gather {d} direct range [{d}..{d}) outside direct region [{d}..{d})", .{ k.rank, q, dir_off, dir_off + bytes, slot_region, k.rx.len });
+                    return k.fail(3);
+                }
+                const tr: *nic.Trailer = @ptrCast(@alignCast(k.tx[base..].ptr));
+                tr.* = .{ .magic = nic.trailer_magic, .epoch = k.epoch, .q = q, .bytes = bytes, .site = site, .rank = k.rank };
+                const off_usize: usize = @intCast(dir_off);
+                const bytes_usize: usize = @intCast(bytes);
+                k.nic.postWriteDirect(
+                    k.rx[off_usize..][0..bytes_usize],
+                    k.peer_rx + dir_off,
+                    k.tx[base..][0..nic.trailer_bytes],
+                    k.peer_rx + base,
+                    k.peer_rkey,
+                    q,
+                ) catch {
+                    k.logExchange(q, site, bytes, t0, "ibv_post_send (direct) failed");
+                    return k.fail(5);
+                };
+                expect_rx_len = nic.trailer_bytes;
+                rx_tr_off = base;
+            } else {
+                if (nic.wireLen(bytes) > k.slot_bytes) {
+                    std.log.warn("collectives: rank {d} proxy: gather {d} says {d} bytes, more than a slot carries ({d})", .{ k.rank, q, bytes, nic.capacity(k.slot_bytes) });
+                    return k.fail(3);
+                }
+                const at: usize = @intCast(nic.trailerAt(bytes));
+                const tr: *nic.Trailer = @ptrCast(@alignCast(k.tx[base + at ..].ptr));
+                tr.* = .{ .magic = nic.trailer_magic, .epoch = k.epoch, .q = q, .bytes = bytes, .site = site, .rank = k.rank };
+                const len: usize = @intCast(nic.wireLen(bytes));
+                k.nic.postWrite(k.tx[base..][0..len], k.peer_rx + base, k.peer_rkey, q) catch {
+                    k.logExchange(q, site, bytes, t0, "ibv_post_send failed");
+                    return k.fail(5);
+                };
+                expect_rx_len = len;
+                rx_tr_off = base + at;
+            }
             // Wait for peer's RX completion first (polling ONLY cq_recv on the hot path; cq_send is
             // checked periodically for dead-peer errors), verify trailer and publish `done = q` IMMEDIATELY
             // so the GPU wakes up before we pay for `ibv_post_recv`, logging, or our own TX ACK drain.
             var have_send = false;
-            const rx_outcome = k.waitRecv(q, site, bytes, len, t0, &wc, &have_send);
+            const rx_outcome = k.waitRecv(q, site, bytes, expect_rx_len, t0, &wc, &have_send);
             if (rx_outcome != 0) return rx_outcome;
             if (k.stop.load(.acquire) != 0) return 0;
-            const got: *const nic.Trailer = @ptrCast(@alignCast(k.rx[base + at ..].ptr));
+            const got: *const nic.Trailer = @ptrCast(@alignCast(k.rx[rx_tr_off..].ptr));
             if (got.magic != nic.trailer_magic or !std.mem.eql(u8, &got.epoch, &k.epoch) or got.q != q or got.bytes != bytes or got.site != site or got.rank != 1 - k.rank) {
                 std.log.warn("collectives: rank {d} proxy trailer mismatch at gather {d}: this rank's site {d}/{d} bytes {d}, the peer's (rank {d}) gather {d} site {d}/{d} bytes {d}{s}", .{
                     k.rank, q, site >> 16, site & 0xffff, bytes, got.rank, got.q, got.site >> 16, got.site & 0xffff, got.bytes,
