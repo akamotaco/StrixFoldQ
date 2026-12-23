@@ -4,11 +4,12 @@
 #
 # Usage:
 #   ./usb4_rdma_ctl.sh status                        # Read-only diagnostics (modules, links, IOMMU, RDMA)
-#   ./usb4_rdma_ctl.sh build                         # Build donnerkeule + 0001 + Linux 7.0 ringfix (0003/0005) + provider .deb
+#   ./usb4_rdma_ctl.sh build                         # Build donnerkeule + 0001/0006 + Linux 7.0 ringfix (0003/0005) + provider .deb
 #   ./usb4_rdma_ctl.sh sync-node0                    # Rsync staged build artifacts to PEER_SSH (default: node0-lan)
 #   sudo ./usb4_rdma_ctl.sh install <node0|node1>    # Install DKMS + provider + tbv0 + 10GbE ctrl (reboot after both nodes)
 #   sudo ./usb4_rdma_ctl.sh activate <node0|node1>   # Live-switch module/h2h without reboot (after install)
 #   sudo ./usb4_rdma_ctl.sh update-ringfix <node0|node1> # Live-upgrade thunderbolt-ringfix DKMS without reboot
+#   sudo ./usb4_rdma_ctl.sh update-ibverbs <node0|node1> # Live-upgrade thunderbolt-ibverbs DKMS without reboot
 #   sudo ./usb4_rdma_ctl.sh iommu-off                # Add GRUB drop-in amd_iommu=off + update-grub (reboot to apply)
 #   sudo ./usb4_rdma_ctl.sh iommu-on                 # Remove GRUB drop-in + update-grub (reboot to apply)
 #   sudo ./usb4_rdma_ctl.sh rollback <node0|node1>   # Restore stock thunderbolt.ko & thunderbolt_net TCP
@@ -163,20 +164,25 @@ cmd_build() {
 
   mkdir -p "$SRC_DIR" "$OUT_DIR"
 
-  info "=== [2/4] Preparing gufo-org/donnerkeule + 0001 wc.byte_len patch ==="
+  info "=== [2/4] Preparing gufo-org/donnerkeule + 0001/0006 patches ==="
   if [ ! -d "${DONNER_DIR}/.git" ]; then
     git clone --depth 1 "$DONNER_REPO" "$DONNER_DIR"
   else
     info "Using existing clone: ${DONNER_DIR} ($(git -C "$DONNER_DIR" rev-parse --short HEAD))"
   fi
 
-  local ib_patch="${PATCH_DIR}/0001-ibdev-set-byte-len-rdma-write-with-imm.patch"
-  if patch -d "$DONNER_DIR" -p1 -s --dry-run -R -f < "$ib_patch" >/dev/null 2>&1; then
-    ok "0001 wc.byte_len patch already applied"
-  else
-    patch -d "$DONNER_DIR" -p1 -f < "$ib_patch"
-    ok "0001 wc.byte_len patch applied"
-  fi
+  local p pname
+  for p in \
+    "${PATCH_DIR}/0001-ibdev-set-byte-len-rdma-write-with-imm.patch" \
+    "${PATCH_DIR}/0006-donnerkeule-credit-recovery-and-build-job-cancel.patch"; do
+    pname="$(basename "$p")"
+    if patch -d "$DONNER_DIR" -p1 -s --dry-run -R -f < "$p" >/dev/null 2>&1; then
+      ok "${pname} already applied"
+    else
+      patch -d "$DONNER_DIR" -p1 -f < "$p"
+      ok "${pname} applied"
+    fi
+  done
 
   info "Dry-run compiling thunderbolt_ibverbs.ko (${kver})..."
   make -C "${DONNER_DIR}/kernel" KVER="$kver" clean >/dev/null 2>&1 || true
@@ -453,6 +459,40 @@ cmd_update_ringfix() {
   ok "[${node}] thunderbolt-ringfix ${pkgver} live-reloaded."
 }
 
+cmd_update_ibverbs() {
+  local node="${1:-}"
+  validate_node_arg "$node"
+  require_root update-ibverbs "$node"
+  check_llm_stopped
+
+  [ -d "${DONNER_DIR}/kernel" ] || die "Missing donnerkeule staging (${DONNER_DIR})."
+
+  local kver dkms_name dkms_ver
+  kver="$(uname -r)"
+  dkms_name="$(awk -F '"' '/^PACKAGE_NAME=/ { print $2; exit }' "${DONNER_DIR}/dkms.conf")"
+  dkms_ver="$(awk -F '"' '/^PACKAGE_VERSION=/ { print $2; exit }' "${DONNER_DIR}/dkms.conf")"
+
+  dkms status "${dkms_name}/${dkms_ver}" 2>/dev/null | grep -q . && \
+    dkms remove "${dkms_name}/${dkms_ver}" --all >/dev/null || true
+  rm -rf "/usr/src/${dkms_name}-${dkms_ver}"
+  cp -a "$DONNER_DIR" "/usr/src/${dkms_name}-${dkms_ver}"
+  rm -rf "/usr/src/${dkms_name}-${dkms_ver}/.git"
+  chown -R root:root "/usr/src/${dkms_name}-${dkms_ver}"
+  dkms add "${dkms_name}/${dkms_ver}"
+  dkms install "${dkms_name}/${dkms_ver}" -k "$kver"
+  update-initramfs -u -k "$kver"
+
+  rmmod thunderbolt_ibverbs 2>/dev/null || true
+  if [ -x /usr/local/sbin/gtr9-usb4-h2h ]; then
+    /usr/local/sbin/gtr9-usb4-h2h apply --no-wait || { modprobe thunderbolt; modprobe thunderbolt_ibverbs; }
+  else
+    modprobe thunderbolt_ibverbs
+  fi
+  modprobe thunderbolt_ibverbs 2>/dev/null || true
+  sleep 2
+  ok "[${node}] ${dkms_name} ${dkms_ver} live-reloaded."
+}
+
 cmd_iommu_off() {
   require_root iommu-off
   cat > "$IOMMU_GRUB_CFG" <<'EOF'
@@ -545,6 +585,7 @@ case "${1:-}" in
   install)        shift; cmd_install "${1:-}" ;;
   activate)       shift; cmd_activate "${1:-}" ;;
   update-ringfix) shift; cmd_update_ringfix "${1:-}" ;;
+  update-ibverbs) shift; cmd_update_ibverbs "${1:-}" ;;
   iommu-off)      cmd_iommu_off ;;
   iommu-on)       cmd_iommu_on ;;
   rollback)       shift; cmd_rollback "${1:-}" ;;

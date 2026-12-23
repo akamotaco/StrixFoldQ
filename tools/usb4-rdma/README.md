@@ -11,6 +11,7 @@ Optional **Option 2** interconnect setup for two AMD Strix Halo (`gfx1151`) boxe
 1. **`0001-ibdev-set-byte-len-rdma-write-with-imm.patch`**: Fixes `donnerkeule` `IB_WC_RECV_RDMA_WITH_IMM` completion `wc.byte_len` (required by StrixFold `rdma_core.zig`'s exact byte-length verification).
 2. **`0003-thunderbolt-Clear-the-ring-interrupt-status-in-ring_work-linux70.patch`**: Linux 7.0 backport of `thunderbolt-ringfix` v3 (prevents NHI lost interrupts without the v1 bandwidth penalty).
 3. **`0005-thunderbolt-Export-tb_ring_throttling-linux70.patch`**: Backports Linux 7.1+'s `tb_ring_throttling()` helper into Linux 7.0 `nhi.c` so `donnerkeule` disables the hardcoded `128 µs` MSI-X interrupt throttle on RDMA data rings (`ib_write_lat 64 B`: **`65.29 µs → 7.72–8.33 µs`**, **8× faster**).
+4. **`0006-donnerkeule-credit-recovery-and-build-job-cancel.patch`**: Fixes two native-mode stability bugs — (a) cumulative `rx_data_seq_next` reconciliation in `PATH_CREDIT` (bytes 10–11, wire-compatible) plus a 40 ms idle `tx_credit_stall_work` watchdog so dropped `PATH_CREDIT` control frames never permanently starve a rail's 768-credit window, and (b) direct cancellation of deferred `path->build_jobs` on send cancel/error/QP destroy plus an atomic `build_lock` re-check to prevent `QP destroy timed out` ref leaks and reboot hangs.
 
 ---
 
@@ -65,4 +66,4 @@ ssh -t node0-lan "sudo $(pwd)/usb4_rdma_ctl.sh rollback node0"
 ## Credits & Attribution
 
 - **USB4-over-RDMA driver, 4-rail striping, `thunderbolt-ringfix` v3, and Strix Halo `amd_iommu=off` guidance**: [`gufo-org/donnerkeule`](https://github.com/gufo-org/donnerkeule) (Federico Izzo / `gufo-org`, see [`docs/STRIX_HALO_BOARDS.md`](https://github.com/gufo-org/donnerkeule/blob/main/docs/STRIX_HALO_BOARDS.md)), forked from [`hellas-ai/thunderbolt-ibverbs`](https://github.com/hellas-ai/thunderbolt-ibverbs) for [`neuhaus/gufo`](https://github.com/neuhaus/gufo) ([issue #24](https://github.com/neuhaus/gufo/issues/24)).
-- **This toolkit's additions**: `0001` (`wc.byte_len` fix for StrixFold `IB_WC_RECV_RDMA_WITH_IMM`), `0003`/`0005` Linux 7.0 backports (`tb_ring_throttling()`), and the `usb4_rdma_ctl.sh` lifecycle wrapper.
+- **This toolkit's additions**: `0001` (`wc.byte_len` fix for StrixFold `IB_WC_RECV_RDMA_WITH_IMM`), `0003`/`0005` Linux 7.0 backports (`tb_ring_throttling()`), `0006` (`PATH_CREDIT` cumulative recovery + `build_jobs` cancel), and the `usb4_rdma_ctl.sh` lifecycle wrapper.

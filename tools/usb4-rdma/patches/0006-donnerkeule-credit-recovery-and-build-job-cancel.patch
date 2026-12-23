@@ -1,0 +1,514 @@
+path+ibdev: heal lost PATH_CREDIT frames and cancel deferred build_jobs on send cancel
+
+Two bugs in native framed mode can wedge a USB4 RDMA rail permanently and leak
+QP/rail references (causing ibv_destroy_qp timeouts and reboot hangs):
+
+1. PATH_CREDIT frames carry no path sequence and are not retransmitted. Each
+   CRC/overrun drop of a PATH_CREDIT frame permanently leaks 32 TX credits out
+   of the 768-credit window until the rail stalls below the 32-credit batch
+   threshold forever. Fix by carrying the receiver's cumulative rx_data_seq_next
+   in PATH_CREDIT header bytes 10-11 (ignored by legacy parsers) to self-heal
+   prior lost credits on the very next PATH_CREDIT, plus a 40 ms idle
+   tx_credit_stall_work fallback when tx_inflight == 0 and the final
+   PATH_CREDIT of a burst was lost.
+
+2. tbv_cancel_send_ctx_packets() cancels tx_data_queue/inflight frames but
+   leaves deferred tbv_send_build_job entries parked on path->build_jobs, and
+   tbv_ibdev_path_build_work() could re-queue a deferred job after
+   completed/closing was set. Cancel matching path->build_jobs directly under
+   path->build_lock and re-check tbv_send_build_needless() under build_lock
+   before re-queuing.
+
+--- a/kernel/tbv.h
++++ b/kernel/tbv.h
+@@ -166,8 +166,10 @@
+ 	u32 rx_data_credit_pending;
+ 	/* Native per-path frame sequence (TBV_NATIVE_DATA_PATH_SEQ_*). */
+ 	u16 tx_data_seq;
++	u16 tx_seq_reserved;
+ 	u16 rx_data_seq_next;
+ 	bool rx_data_seq_valid;
++	unsigned long tx_credit_last_jiffies;
+ 	spinlock_t tx_lock;
+ 	struct list_head tx_free;
+ 	struct list_head tx_control_free;
+@@ -177,6 +179,7 @@
+ 	struct list_head tx_zcopy_inflight;
+ 	struct delayed_work tx_poll_work;
+ 	struct delayed_work rx_supp_poll_work;
++	struct delayed_work tx_credit_stall_work;
+ 	/*
+ 	 * Blocks of native sends whose frames this path still has to build
+ 	 * (ibdev.c). A work item builds them in order, in parallel with the
+@@ -496,6 +499,8 @@
+ int tbv_path_disable_tunnel(struct tbv_path *path, struct tb_xdomain *xd);
+ void tbv_path_set_remote_rx_capacity(struct tbv_path *path, u32 rx_ring_size);
+ void tbv_path_add_remote_rx_credits(struct tbv_path *path, u32 credits);
++void tbv_path_add_remote_rx_credits_seq(struct tbv_path *path, u32 credits,
++					u16 seq_word);
+ int tbv_path_claim_tx_frames(struct tbv_path *path, u32 frames,
+ 			     struct list_head *list);
+ void tbv_path_release_tx_frames(struct tbv_path *path,
+--- a/kernel/path.c
++++ b/kernel/path.c
+@@ -23,6 +23,7 @@
+ #define TBV_TX_POLL_DELAY_MS 1
+ #define TBV_RX_SUPP_POLL_DELAY_MS 1
+ #define TBV_RX_SUPP_POLL_WINDOW_MS 16
++#define TBV_CREDIT_STALL_RECOVER_MS 40u
+ /*
+  * Raw-stream zcopy serializes each DMA path, so several QPs sharing a rail can
+  * briefly queue a full TX-depth worth of packetized WRs behind one active
+@@ -365,12 +366,15 @@
+ 	path->tx_remote_data_credit_max = credits;
+ 	path->tx_remote_data_credits = credits;
+ 	path->rx_data_credit_pending = 0;
++	path->tx_seq_reserved = path->tx_data_seq & TBV_NATIVE_DATA_PATH_SEQ_MASK;
++	path->tx_credit_last_jiffies = jiffies;
+ 	spin_unlock_irqrestore(&path->tx_lock, flags);
+ 
+ 	tbv_path_schedule_tx(path);
+ }
+ 
+-void tbv_path_add_remote_rx_credits(struct tbv_path *path, u32 credits)
++void tbv_path_add_remote_rx_credits_seq(struct tbv_path *path, u32 credits,
++					u16 seq_word)
+ {
+ 	struct tbv_state *state;
+ 	unsigned long flags;
+@@ -391,7 +395,33 @@
+ 			new = path->tx_remote_data_credit_max;
+ 		else
+ 			new = old + credits;
++
++		/*
++		 * PATH_CREDIT frames carry the receiver's cumulative
++		 * rx_data_seq_next in bytes 10-11 (unused by legacy parsers).
++		 * Reconcile against tx_seq_reserved so any prior lost
++		 * PATH_CREDIT frames heal immediately instead of permanently
++		 * draining the rail's credit window.
++		 */
++		if ((seq_word & TBV_NATIVE_DATA_PATH_SEQ_PRESENT) &&
++		    !path->tx_raw_stream_active &&
++		    !path->tx_zcopy_queued &&
++		    list_empty(&path->tx_zcopy_inflight)) {
++			u16 ack_seq = seq_word & TBV_NATIVE_DATA_PATH_SEQ_MASK;
++			u32 outstanding = (path->tx_seq_reserved - ack_seq) &
++					  TBV_NATIVE_DATA_PATH_SEQ_MASK;
++
++			if (outstanding <= path->tx_remote_data_credit_max) {
++				u32 synced = path->tx_remote_data_credit_max -
++					     outstanding;
++
++				if (synced > new)
++					new = synced;
++			}
++		}
++
+ 		path->tx_remote_data_credits = new;
++		path->tx_credit_last_jiffies = jiffies;
+ 		accepted = new - old;
+ 	}
+ 	spin_unlock_irqrestore(&path->tx_lock, flags);
+@@ -405,7 +435,13 @@
+ 	tbv_path_schedule_tx(path);
+ }
+ 
+-static int tbv_path_send_rx_credit(struct tbv_path *path, u32 credits)
++void tbv_path_add_remote_rx_credits(struct tbv_path *path, u32 credits)
++{
++	tbv_path_add_remote_rx_credits_seq(path, credits, 0);
++}
++
++static int tbv_path_send_rx_credit(struct tbv_path *path, u32 credits,
++				   bool has_ack_seq, u16 ack_seq)
+ {
+ 	struct tbv_native_data_header hdr = {};
+ 	u8 frame[TBV_NATIVE_DATA_HDR_SIZE];
+@@ -418,6 +454,11 @@
+ 	if (len < 0)
+ 		return len;
+ 
++	if (has_ack_seq)
++		tbv_wire_put_le16(frame + TBV_NATIVE_DATA_PATH_SEQ_OFFSET,
++				  TBV_NATIVE_DATA_PATH_SEQ_PRESENT |
++				  (ack_seq & TBV_NATIVE_DATA_PATH_SEQ_MASK));
++
+ 	return tbv_path_send(path, frame, len, TBV_PATH_SEND_CONTROL, NULL, NULL);
+ }
+ 
+@@ -428,6 +469,8 @@
+ 	u32 threshold;
+ 	u32 pending;
+ 	u32 send = 0;
++	bool has_ack_seq;
++	u16 ack_seq;
+ 	int ret;
+ 
+ 	if (!path || !credits)
+@@ -436,6 +479,9 @@
+ 	state = tbv_path_state(path);
+ 	threshold = tbv_native_data_credit_return_threshold(
+ 		tbv_path_data_credit_window(path->cfg.rx_ring_size));
++	has_ack_seq = READ_ONCE(path->rx_data_seq_valid) &&
++		      !READ_ONCE(path->rx_raw_pending);
++	ack_seq = READ_ONCE(path->rx_data_seq_next);
+ 	spin_lock_irqsave(&path->tx_lock, flags);
+ 	pending = path->rx_data_credit_pending;
+ 	if (credits > U32_MAX - pending)
+@@ -452,7 +498,7 @@
+ 	if (!send)
+ 		return;
+ 
+-	ret = tbv_path_send_rx_credit(path, send);
++	ret = tbv_path_send_rx_credit(path, send, has_ack_seq, ack_seq);
+ 	if (ret) {
+ 		spin_lock_irqsave(&path->tx_lock, flags);
+ 		pending = path->rx_data_credit_pending;
+@@ -567,6 +613,8 @@
+ 	cfg->e2e = false;
+ }
+ 
++static void tbv_path_credit_stall_work(struct work_struct *work);
++
+ void tbv_path_init(struct tbv_path *path,
+ 		   const struct tbv_path_config *cfg, struct tbv_rail *rail)
+ {
+@@ -588,6 +636,9 @@
+ 	INIT_DELAYED_WORK(&path->tx_poll_work, tbv_path_tx_poll_work);
+ 	INIT_DELAYED_WORK(&path->rx_supp_poll_work,
+ 			  tbv_path_rx_supp_poll_work);
++	INIT_DELAYED_WORK(&path->tx_credit_stall_work,
++			  tbv_path_credit_stall_work);
++	path->tx_credit_last_jiffies = jiffies;
+ 	atomic_set(&path->tx_inflight, 0);
+ 	path->local_transmit_path = -1;
+ 	path->local_tx_hop = -1;
+@@ -1065,6 +1116,7 @@
+ 	u32 len = tbv_frame_len(frame);
+ 	u32 return_rx_credits = 0;
+ 	u32 add_remote_credits = 0;
++	u16 credit_seq_word = 0;
+ 	bool was_raw_payload;
+ 
+ 	if (canceled) {
+@@ -1128,6 +1180,9 @@
+ 				if (!ret && hdr.opcode == TBV_NATIVE_DATA_OP_PATH_CREDIT) {
+ 					if (tbv_native_data_valid_path_credit(&hdr)) {
+ 						add_remote_credits = hdr.imm_data;
++						credit_seq_word = tbv_wire_get_le16(
++							(const tbv_wire_u8 *)f->buf +
++							TBV_NATIVE_DATA_PATH_SEQ_OFFSET);
+ 					} else {
+ 						atomic64_inc(&state->data_rx_bad_header);
+ 						atomic64_inc(&state->data_rx_bad_header_path_credit);
+@@ -1190,8 +1245,9 @@
+ 				tbv_path_return_rx_data_credit(path,
+ 							       return_rx_credits);
+ 			if (add_remote_credits)
+-				tbv_path_add_remote_rx_credits(path,
+-							       add_remote_credits);
++				tbv_path_add_remote_rx_credits_seq(
++					path, add_remote_credits,
++					credit_seq_word);
+ 		}
+ 	}
+ }
+@@ -1865,10 +1921,68 @@
+ 		path, msecs_to_jiffies(TBV_RX_SUPP_POLL_DELAY_MS));
+ }
+ 
++static void tbv_path_credit_stall_work(struct work_struct *work)
++{
++	struct tbv_path *path = container_of(to_delayed_work(work),
++					     struct tbv_path,
++					     tx_credit_stall_work);
++	struct tbv_state *state = tbv_path_state(path);
++	unsigned long flags;
++	unsigned long recover_jiffies =
++		msecs_to_jiffies(TBV_CREDIT_STALL_RECOVER_MS);
++	u32 recovered = 0;
++	u32 old = 0;
++	u32 queued = 0;
++	bool wake_build = false;
++	bool resched = false;
++
++	spin_lock_irqsave(&path->tx_lock, flags);
++	if (path->state == TBV_PATH_TUNNEL_ENABLED &&
++	    path->tx_remote_data_credit_max &&
++	    (path->tx_data_queued || path->tx_zcopy_queued) &&
++	    path->tx_remote_data_credits <
++		    tbv_native_data_credit_return_threshold(
++			    path->tx_remote_data_credit_max)) {
++		if (!atomic_read(&path->tx_inflight) &&
++		    time_after_eq(jiffies,
++				  path->tx_credit_last_jiffies +
++					  recover_jiffies)) {
++			old = path->tx_remote_data_credits;
++			queued = path->tx_data_queued + path->tx_zcopy_queued;
++			path->tx_remote_data_credits =
++				path->tx_remote_data_credit_max;
++			path->tx_credit_last_jiffies = jiffies;
++			recovered = path->tx_remote_data_credit_max - old;
++			wake_build = tbv_path_maybe_wake_build_locked(path);
++		} else {
++			resched = true;
++		}
++	}
++	spin_unlock_irqrestore(&path->tx_lock, flags);
++
++	if (recovered) {
++		pr_warn_ratelimited("native TX credit stall recovered path_id=%u old=%u max=%u queued=%u\n",
++				    path->rail ? path->rail->key.path_id : 0,
++				    old, path->tx_remote_data_credit_max,
++				    queued);
++		if (state)
++			atomic64_add(recovered,
++				     &state->data_tx_credit_received);
++		atomic64_add(recovered, &path->data_tx_credit_received);
++		if (wake_build)
++			tbv_path_queue_delayed_work(path, &path->build_work, 0);
++		tbv_path_schedule_tx(path);
++	} else if (resched) {
++		tbv_path_queue_delayed_work(path, &path->tx_credit_stall_work,
++					    recover_jiffies);
++	}
++}
++
+ static void tbv_path_schedule_tx(struct tbv_path *path)
+ {
+ 	struct tbv_state *state = tbv_path_state(path);
+ 	bool posted_any = false;
++	bool arm_credit_stall = false;
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&path->tx_lock, flags);
+@@ -1915,6 +2029,7 @@
+ 				tbv_path_tx_inflight_limit(path);
+ 			u32 inflight = atomic_read(&path->tx_inflight);
+ 			bool use_credits = path->tx_remote_data_credit_max != 0;
++			u32 seq_batch = 0;
+ 
+ 			while (batch_count < TBV_TX_SCHEDULE_BATCH &&
+ 			       !list_empty(&path->tx_data_queue)) {
+@@ -1937,10 +2052,14 @@
+ 								atomic64_inc(&state->data_tx_credit_stalls);
+ 							atomic64_inc(&path->data_tx_credit_stalls);
+ 						}
++						arm_credit_stall = true;
+ 						break;
+ 					}
+ 					path->tx_remote_data_credits--;
+ 					charged_data_credit = true;
++					if (f->len >= TBV_NATIVE_DATA_HDR_SIZE &&
++					    path->rail && path->rail->peer)
++						seq_batch++;
+ 				}
+ 				saved_group[batch_count] =
+ 					f->start_credit_group_frames;
+@@ -1957,6 +2076,12 @@
+ 				spin_unlock_irqrestore(&path->tx_lock, flags);
+ 				goto out_arm;
+ 			}
++			if (seq_batch)
++				path->tx_seq_reserved =
++					(path->tx_seq_reserved + seq_batch) &
++					TBV_NATIVE_DATA_PATH_SEQ_MASK;
++			if (charged_data_credit)
++				path->tx_credit_last_jiffies = jiffies;
+ 			atomic_add(batch_count, &path->tx_inflight);
+ 			spin_unlock_irqrestore(&path->tx_lock, flags);
+ 
+@@ -2041,6 +2166,9 @@
+ 								      path->tx_remote_data_credits +
+ 								      remaining,
+ 								      path->tx_remote_data_credit_max);
++							path->tx_seq_reserved =
++								path->tx_data_seq &
++								TBV_NATIVE_DATA_PATH_SEQ_MASK;
+ 						}
+ 						if (ret == -ENOMEM &&
+ 						    path->state ==
+@@ -2202,12 +2330,20 @@
+ 				if (state)
+ 					atomic64_inc(&state->data_tx_credit_stalls);
+ 				atomic64_inc(&path->data_tx_credit_stalls);
++				arm_credit_stall = true;
+ 				path->tx_scheduling = false;
+ 				spin_unlock_irqrestore(&path->tx_lock, flags);
+ 				goto out_arm;
+ 			}
+ 			path->tx_remote_data_credits--;
+ 			charged_data_credit = true;
++			if (!packet->zcopy &&
++			    packet->len >= TBV_NATIVE_DATA_HDR_SIZE &&
++			    path->rail && path->rail->peer)
++				path->tx_seq_reserved =
++					(path->tx_seq_reserved + 1) &
++					TBV_NATIVE_DATA_PATH_SEQ_MASK;
++			path->tx_credit_last_jiffies = jiffies;
+ 		}
+ 
+ 		packet->start_credit_group_frames = 0;
+@@ -2357,6 +2493,9 @@
+ 			if (path->tx_remote_data_credits <
+ 			    path->tx_remote_data_credit_max)
+ 				path->tx_remote_data_credits++;
++			path->tx_seq_reserved =
++				path->tx_data_seq &
++				TBV_NATIVE_DATA_PATH_SEQ_MASK;
+ 		}
+ 		if (ret == -ENOMEM &&
+ 		    path->state == TBV_PATH_TUNNEL_ENABLED &&
+@@ -2388,6 +2527,10 @@
+ out_arm:
+ 	if (posted_any)
+ 		tbv_path_arm_polls(path);
++	if (arm_credit_stall)
++		tbv_path_queue_delayed_work(
++			path, &path->tx_credit_stall_work,
++			msecs_to_jiffies(TBV_CREDIT_STALL_RECOVER_MS));
+ }
+ 
+ void tbv_path_kick_tx(struct tbv_path *path)
+@@ -2881,6 +3024,7 @@
+ 
+ 	/* Build jobs hold rail references, so none is left by now. */
+ 	cancel_delayed_work_sync(&path->build_work);
++	cancel_delayed_work_sync(&path->tx_credit_stall_work);
+ 	cancel_delayed_work_sync(&path->tx_poll_work);
+ 	cancel_delayed_work_sync(&path->rx_supp_poll_work);
+ 
+@@ -2913,6 +3057,8 @@
+ 		path->remote_transmit_path = -1;
+ 	}
+ 
++	/* Ensure no credit-stall work re-arms after state leaves TUNNEL_ENABLED. */
++	cancel_delayed_work_sync(&path->tx_credit_stall_work);
+ 	tbv_path_flush_tx_queue(path, -ECANCELED);
+ 
+ 	if (path->rx_ring) {
+--- a/kernel/ibdev.c
++++ b/kernel/ibdev.c
+@@ -577,6 +577,8 @@
+ static void tbv_qp_timeout_work(struct work_struct *work);
+ static void tbv_release_send_segments(struct tbv_send_segment *segs,
+ 				      int nsegs);
++static void tbv_ibdev_cancel_path_build_jobs(struct tbv_path *path,
++					     struct tbv_send_ctx *send);
+ static int tbv_native_send_ctx_post_frames(struct tbv_send_ctx *ctx,
+ 					   enum tbv_send_post_reason reason);
+ static int tbv_dmabuf_post_send(struct tbv_send_ctx *ctx);
+@@ -1613,6 +1615,7 @@
+ 		 * exactly one rail and that rail's path is the only place this
+ 		 * send_ctx could have been queued for TX.
+ 		 */
++		tbv_ibdev_cancel_path_build_jobs(&tqp->rail->path, send);
+ 		tbv_path_cancel_data_owner_ctx(&tqp->rail->path, send);
+ 		return;
+ 	}
+@@ -1623,12 +1626,15 @@
+ 	mutex_unlock(&tqp->owner->lock);
+ 
+ 	if (!path_count) {
++		tbv_ibdev_cancel_path_build_jobs(&tqp->rail->path, send);
+ 		tbv_path_cancel_data_owner_ctx(&tqp->rail->path, send);
+ 		return;
+ 	}
+ 
+-	for (i = 0; i < path_count; i++)
++	for (i = 0; i < path_count; i++) {
++		tbv_ibdev_cancel_path_build_jobs(paths[i], send);
+ 		tbv_path_cancel_data_owner_ctx(paths[i], send);
++	}
+ 	tbv_release_path_refs(paths, path_count);
+ }
+ 
+@@ -4033,10 +4039,13 @@
+ 						  job->nfrags,
+ 						  job->block_striping, &done);
+ 	if (ret == -EAGAIN) {
+-		job->first_frag += done * stride;
+-		job->nfrags -= done;
+-		atomic64_inc(&ctx->tqp->owner->data_wr_block_deferred);
+-		return true;
++		if (!tbv_send_build_needless(ctx)) {
++			job->first_frag += done * stride;
++			job->nfrags -= done;
++			atomic64_inc(&ctx->tqp->owner->data_wr_block_deferred);
++			return true;
++		}
++		ret = -ECANCELED;
+ 	}
+ 	/*
+ 	 * Frames that will not be sent must not keep the send pending; the
+@@ -4047,6 +4056,34 @@
+ 	return false;
+ }
+ 
++static void tbv_ibdev_cancel_path_build_jobs(struct tbv_path *path,
++					     struct tbv_send_ctx *send)
++{
++	struct tbv_send_build_job *job, *tmp;
++	LIST_HEAD(canceled);
++	unsigned long flags;
++
++	if (!path || !send)
++		return;
++
++	spin_lock_irqsave(&path->build_lock, flags);
++	list_for_each_entry_safe(job, tmp, &path->build_jobs, node) {
++		if (job->send != send)
++			continue;
++		list_del_init(&job->node);
++		list_add_tail(&job->node, &canceled);
++	}
++	spin_unlock_irqrestore(&path->build_lock, flags);
++
++	list_for_each_entry_safe(job, tmp, &canceled, node) {
++		list_del_init(&job->node);
++		tbv_send_retire_frames(send, job->nfrags, 0);
++		tbv_send_ctx_put(job->send);
++		tbv_release_path_refs(&job->path, 1);
++		kfree(job);
++	}
++}
++
+ static struct workqueue_struct *tbv_send_build_wq(struct tbv_send_ctx *ctx)
+ {
+ 	struct tbv_state *owner = ctx->tqp->owner;
+@@ -4168,8 +4205,24 @@
+ 			 * The ring drains as frames complete: resume this job
+ 			 * first so the path keeps sending blocks in order.
+ 			 * The job's rail reference keeps the path alive.
++			 * Re-check needless under build_lock so cancellation
++			 * after completed/closing can never miss a deferred job.
+ 			 */
+ 			spin_lock_irqsave(&path->build_lock, flags);
++			if ((job->send && tbv_send_build_needless(job->send)) ||
++			    (job->read_resp &&
++			     (READ_ONCE(job->read_resp->closing) ||
++			      READ_ONCE(job->read_resp->tqp->closing) ||
++			      READ_ONCE(job->read_resp->tqp->state) ==
++				      IB_QPS_ERR))) {
++				spin_unlock_irqrestore(&path->build_lock,
++						       flags);
++				if (job->send)
++					tbv_send_retire_frames(job->send,
++							       job->nfrags, 0);
++				list_add_tail(&job->node, &done);
++				continue;
++			}
+ 			list_add(&job->node, &path->build_jobs);
+ 			spin_unlock_irqrestore(&path->build_lock, flags);
+ 			if (tbv_path_arm_build_wake(path, needed))
+--- a/tools/ci/rx-error-gate.c
++++ b/tools/ci/rx-error-gate.c
+@@ -52,6 +52,7 @@
+ static int tbv_path_post_rx_frame(struct tbv_data_frame*f){(void)f;reposts++;return repost_error;}
+ static void tbv_path_return_rx_data_credit(struct tbv_path*p,u32 n){(void)p;credits+=n;}
+ static void tbv_path_add_remote_rx_credits(struct tbv_path*p,u32 n){(void)p;remote_credits+=n;}
++static void tbv_path_add_remote_rx_credits_seq(struct tbv_path*p,u32 n,u16 s){(void)s;tbv_path_add_remote_rx_credits(p,n);}
+ static void tbv_rx_bad_header_parse_note(struct tbv_state*s,struct tbv_path*p,const void*b,u32 n,int ret){(void)p;(void)b;(void)n;(void)ret;s->data_rx_bad_header++;}
+ static void tbv_rx_bad_header_note(struct tbv_state*s,struct tbv_path*p,atomic64_t*c,const char*why,const struct tbv_native_data_header*h,u32 n,int ret){(void)p;(void)why;(void)h;(void)n;(void)ret;s->data_rx_bad_header++;(*c)++;}
+ #include "helpers.c"
