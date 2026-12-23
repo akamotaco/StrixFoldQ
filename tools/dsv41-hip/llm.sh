@@ -165,8 +165,9 @@ apply_transport_to_conf() {
     upsert_conf_key "$conf" "COLL_KIND" "rdma"
     upsert_conf_key "$conf" "COLL_PROXY_CPU" "15"
     upsert_conf_key "$conf" "ENGINE_CPUS" "0-14,16-30"
-    upsert_conf_key "$conf" "COLL_SLOT_KIB" "41024"
+    upsert_conf_key "$conf" "COLL_SLOT_KIB" "51264"
     upsert_conf_key "$conf" "COLL_PROXY_STRIPE_KIB" "0"
+    upsert_conf_key "$conf" "PREFILL_CHUNK" "4096"
     upsert_conf_key "$conf" "ROUND_MS" "30.1,37.4,42.3,47.1,51.6,53.9,58.1,62.3,66.4,70.5,74.3,77.9,81.4,84.8,88.1,91.4"
     upsert_conf_key "$conf" "DRAFT_MS" "5.4"
   else
@@ -183,6 +184,7 @@ apply_transport_to_conf() {
     upsert_conf_key "$conf" "ENGINE_CPUS" "0-5,8-21,24-31"
     upsert_conf_key "$conf" "COLL_SLOT_KIB" "4352"
     upsert_conf_key "$conf" "COLL_PROXY_STRIPE_KIB" "16"
+    upsert_conf_key "$conf" "PREFILL_CHUNK" "2048"
     upsert_conf_key "$conf" "ROUND_MS" "30.0,37.9,42.4,47.8,52.3,56.6,60.6,64.6,68.6,72.6,76.5,80.2,83.8,87.3,90.8,94.2"
     upsert_conf_key "$conf" "DRAFT_MS" "5.4"
   fi
