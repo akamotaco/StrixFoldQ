@@ -343,11 +343,7 @@ pub const Chunk = struct {
         const d = c.hidden;
         const hc = c.hc;
         const l0 = e.w.layers[0];
-        const hl = e.heads();
-        const hd = c.head_dim;
-        const groups = l0.groups;
-        const o_lora = l0.wo_a[0].n;
-        const sl = e.slots();
+        const sh = if (shared) |s| s else try allocSharedScratch(e, a, cap, tokens);
         var ch: Chunk = undefined;
         ch.spans = &.{};
         ch.img_rows = 0;
@@ -360,21 +356,21 @@ pub const Chunk = struct {
         ch.pos = ch.pos0;
         ch.h = try a.take(cap * hc * d * 2);
         ch.h_alt = try a.take(cap * hc * d * 2);
-        ch.x = try a.take(cap * d * 2);
-        ch.part = try a.take(cap * tri_basic.hc_blocks * 32 * 4);
+        ch.x = sh.x;
+        ch.part = sh.part;
         ch.pre = try a.take(cap * hc * 4);
         ch.pre_a = try a.take(cap * hc * 4);
         ch.pre_f = try a.take(cap * hc * 4);
         ch.post = try a.take(cap * hc * 4);
         ch.comb = try a.take(cap * hc * hc * 4);
-        ch.qa = try a.take(cap * l0.wq_a.n * 2);
-        ch.y = try a.take(cap * hd * 2);
-        ch.qr = try a.take(cap * l0.wq_a.n * 2);
-        ch.q = try a.take(cap * hl * hd * 2);
-        ch.wsrc = try a.take((c.window - 1 + cap) * hd * 2);
+        ch.qa = sh.qa;
+        ch.y = sh.y;
+        ch.qr = sh.qr;
+        ch.q = sh.q;
+        ch.wsrc = sh.wsrc;
         ch.wlo = try a.take(8);
-        ch.o = try a.take(cap * hl * hd * 2);
-        ch.u = try a.take(cap * groups * o_lora * 2);
+        ch.o = sh.o;
+        ch.u = sh.u;
         ch.pa = if (gpu.backend == .hip) 0 else try a.take(cap * d * 4);
         ch.ga = try a.take(e.world * cap * d * 4);
         ch.neg = try a.take(cap * 8);
@@ -382,122 +378,150 @@ pub const Chunk = struct {
         ch.ring_keep_idx = try a.take((c.window + ring_extra) * 8);
         ch.rslot = try a.take(ring_extra * 8);
         ch.up = .{};
-        ch.pm_ = try a.take(ring_extra * hl * tri_attn.attn_splits * 4);
-        ch.pl_ = try a.take(ring_extra * hl * tri_attn.attn_splits * 4);
-        ch.po_ = try a.take(ring_extra * hl * tri_attn.attn_splits * hd * 4);
+        ch.pm_ = sh.pm_;
+        ch.pl_ = sh.pl_;
+        ch.po_ = sh.po_;
         ch.invalid = try a.take(4);
-        const need_gate_fallback = e.t.aux == null or e.t.aux.?.gate == null or e.t.aux.?.gate32 == null;
-        ch.xf = if (need_gate_fallback) try a.take(cap * d * 4) else 0;
-        ch.gate_f = if (need_gate_fallback) try a.take(c.experts * d * 4) else 0;
-        ch.logits = try a.take(cap * c.experts * 4);
-        ch.pick = try a.take(cap * sl * 4);
-        ch.wts = try a.take(cap * sl * 4);
-        ch.sh_g = 0;
-        ch.sh_u = 0;
-        ch.sh_h = 0;
-        for (e.w.layers) |lay| {
-            const sh = lay.shared orelse continue;
-            ch.sh_g = try a.take(cap * sh.w1.n * 4);
-            ch.sh_u = try a.take(cap * sh.w3.n * 4);
-            ch.sh_h = try a.take(cap * sh.w1.n * 2);
-            break;
-        }
-        ch.pick_vl = try a.take(cap * sl * 4);
-        ch.wts_vl = try a.take(cap * sl * 4);
-        ch.pm = if (gpu.backend == .hip) 0 else try a.take(cap * d * 4);
-        ch.gm = try a.take(e.world * cap * d * 4);
+        ch.xf = sh.xf;
+        ch.gate_f = sh.gate_f;
+        ch.logits = sh.logits;
+        ch.pick = sh.pick;
+        ch.wts = sh.wts;
+        ch.sh_g = sh.sh_g;
+        ch.sh_u = sh.sh_u;
+        ch.sh_h = sh.sh_h;
+        ch.pick_vl = sh.pick_vl;
+        ch.wts_vl = sh.wts_vl;
+        ch.pm = ch.pa;
+        // ga and gm never overlap in lifetime (ffnMixes consumes ga before moe writes gm; next layer consumes gm before attention writes ga).
+        ch.gm = ch.ga;
         // compressed layers: the smallest ratio sets the most compressed entries a row can see
         var min_ratio: usize = 0;
         for (e.w.layers) |lay| {
             if (lay.ratio != 0 and (min_ratio == 0 or lay.ratio < min_ratio)) min_ratio = lay.ratio;
         }
         if (min_ratio != 0) {
-            const ih = c.index_heads * c.index_head_dim;
             ch.max_comp = tokens / min_ratio;
-            ch.kvc = try a.take(cap * c.head_dim * 4);
-            ch.scc = try a.take(cap * c.head_dim * 4);
-            ch.lat = try a.take(cap * c.head_dim * 2);
-            ch.lat2 = try a.take(cap * c.head_dim * 2);
-            ch.ik = try a.take(cap * c.index_head_dim * 2);
+            ch.kvc = sh.kvc;
+            ch.scc = sh.scc;
+            ch.lat = sh.lat;
+            ch.lat2 = sh.lat2;
+            ch.ik = sh.ik;
             ch.groups = try a.take(cap * 8);
             ch.gpos = try a.take(cap * 8);
             ch.raw_idx = try a.take(raw_rows * 8);
-            ch.iq = try a.take(cap * ih * 2);
-            ch.iq4 = try a.take(cap * ih * 2);
-            ch.wl = try a.take(cap * c.index_heads * 4);
-            ch.iw = try a.take(cap * c.index_heads * 2);
+            ch.iq = sh.iq;
+            ch.iq4 = sh.iq4;
+            ch.wl = sh.wl;
+            ch.iw = sh.iw;
             ch.vis = try a.take(cap * 8);
             ch.vis_blk = try a.take(cap * 8);
-            // the indexer's row blocks keep rows * n_comp under 2^24 (model.py rb), so their keys under key_elems
-            const ke: usize = @min(cap * ch.max_comp, key_elems); // (typed: @min with a comptime bound narrows)
-            ch.keys = try a.take(ke * 8);
-            ch.score = try a.take(ke * 4);
-            ch.tmax = try a.take((ke / tri_index.tile + cap) * 8);
+            ch.keys = sh.keys;
+            ch.score = sh.score;
+            ch.tmax = sh.tmax;
             ch.cidx = try a.take(cap * c.index_topk * 8);
-            ch.ktop = try a.take(cap * c.index_topk * 8);
+            ch.ktop = sh.ktop;
             ch.cidxp = try a.take(cap * (c.index_topk + 16) * 8);
-            // the pool: only past candidate_blocks blocks, so a row block holds at most key_elems / 2048 rows there
             const cb = c.candidate_block;
             ch.pool_ms = (ch.max_comp + cb - 1) / cb;
             if (ch.pool_ms > c.candidate_blocks) {
                 ch.pool = try a.take(cap * ch.pool_ms);
-                ch.bmax = try a.take(@max(16 * ch.pool_ms, key_elems / cb + cap) * 4);
-                ch.pidx = try a.take(cap * c.candidate_blocks * 8);
+                ch.bmax = sh.bmax;
+                ch.pidx = sh.pidx;
             }
-            ch.every = try a.take(cap * 8);
-            {
-                const ev = try std.heap.page_allocator.alloc(i64, cap);
-                defer std.heap.page_allocator.free(ev);
-                @memset(ev, tri_index.every_vis);
-                try upload(e, ch.every, ev.ptr, cap * 8);
-                try e.s.synchronize(); // (the host copy is freed next)
-            }
-            if (tri_index.prunes(ch.max_comp, c.index_topk)) {
-                ch.pbufs = .{ .tpos = try a.take(pruned_rows * c.index_topk * 8), .cand = try a.take(pruned_rows * c.index_topk * tri_index.tile * 8), .every = ch.every };
-            }
+            ch.every = sh.every;
+            ch.pbufs = sh.pbufs;
         }
         for (e.w.layers) |lay| {
             const ew = lay.engram_wkv orelse continue;
             const en = ew.n;
-            ch.eb = try a.take(cap * ew.k * 2);
+            ch.eb = sh.eb;
             // On TP2 HIP, engramHalves uses ch.ek strictly for this rank's ew.n/2 column half; non-halves HIP uses ch.ekg in place.
             ch.ek = if (engramHalves(e)) try a.take(cap * (ew.n / 2) * 4) else if (gpu.backend == .hip) 0 else try a.take(cap * ew.n * 4);
-            ch.ekg = try a.take(e.world * cap * en * 4);
-            ch.kv = try a.take(cap * en * 2);
+            // engramHalves uses phase-0 [0..cap*en*4) + phase-1 [cap*en*4..cap*en*6); short non-halves fillWhole (n<=327) fits inside too.
+            const ekg_bytes: usize = if (engramHalves(e)) @max(cap * en * 6, e.world * @min(cap, 350) * en * 4) else e.world * cap * en * 4;
+            ch.ekg = try a.take(ekg_bytes);
+            ch.kv = sh.kv;
             break;
         }
-        if (shared) |sh| {
-            ch.fitq = sh.fitq;
-            ch.fql = sh.fql;
-            ch.blas_ws = sh.blas_ws;
-        } else {
-            const sh = try allocSharedScratch(e, a, cap);
-            ch.fitq = sh.fitq;
-            ch.fql = sh.fql;
-            ch.blas_ws = sh.blas_ws;
-        }
-        ch.gl = try a.take(16 * (d / 256) * c.experts * 4);
-        {
-            const l = e.w.head;
-            ch.head_x = try a.take(d * 2);
-            ch.head_l = if (gpu.backend == .hip) 0 else try a.take(l.n * 4);
-            ch.head_g = try a.take(e.world * l.n * 4);
-        }
-        ch.taps = try a.take(@max(c.dspark_taps.slice().len, 1) * cap * d * 2);
+        ch.fitq = sh.fitq;
+        ch.fql = sh.fql;
+        ch.blas_ws = sh.blas_ws;
+        ch.gl = sh.gl;
+        ch.head_x = sh.head_x;
+        ch.head_l = sh.head_l;
+        ch.head_g = sh.head_g;
+        ch.taps = sh.taps;
+        _ = l0;
         try fill(e, ch.neg, 0xff, cap * 8);
         return ch;
     }
 };
 
 /// Chunk scratch buffers safe to share between split-prefill's sequential halves (`ch` & `ch2`).
+/// All fields here are strictly ephemeral within a single half's step on the single engine stream.
 pub const SharedScratch = struct {
     fitq: ?fitq_experts.Scratch,
     fql: ?fitq_linear.Scratch,
     blas_ws: u64,
+    x: u64,
+    part: u64,
+    qa: u64,
+    y: u64,
+    qr: u64,
+    q: u64,
+    wsrc: u64,
+    o: u64,
+    u: u64,
+    pm_: u64,
+    pl_: u64,
+    po_: u64,
+    xf: u64,
+    gate_f: u64,
+    logits: u64,
+    pick: u64,
+    wts: u64,
+    sh_g: u64,
+    sh_u: u64,
+    sh_h: u64,
+    pick_vl: u64,
+    wts_vl: u64,
+    kvc: u64 = 0,
+    scc: u64 = 0,
+    lat: u64 = 0,
+    lat2: u64 = 0,
+    ik: u64 = 0,
+    iq: u64 = 0,
+    iq4: u64 = 0,
+    wl: u64 = 0,
+    iw: u64 = 0,
+    keys: u64 = 0,
+    score: u64 = 0,
+    tmax: u64 = 0,
+    ktop: u64 = 0,
+    bmax: u64 = 0,
+    pidx: u64 = 0,
+    every: u64 = 0,
+    pbufs: tri_index.PrunedBufs = .{ .tpos = 0, .cand = 0, .every = 0 },
+    eb: u64 = 0,
+    kv: u64 = 0,
+    gl: u64 = 0,
+    head_x: u64 = 0,
+    head_l: u64 = 0,
+    head_g: u64 = 0,
+    taps: u64 = 0,
 };
 
-/// Allocates one FITQ routed-expert scratch, FITQ-linear scratch, and BLAS workspace sized for `cap` rows.
-pub fn allocSharedScratch(e: *const Engine, a: *Arena, cap: usize) !SharedScratch {
+/// Allocates one set of shared ephemeral chunk scratch buffers sized for `cap` rows and `tokens` context.
+pub fn allocSharedScratch(e: *const Engine, a: *Arena, cap: usize, tokens: usize) !SharedScratch {
+    const c = e.c;
+    const d = c.hidden;
+    const l0 = e.w.layers[0];
+    const hl = e.heads();
+    const hd = c.head_dim;
+    const groups = l0.groups;
+    const o_lora = l0.wo_a[0].n;
+    const sl = e.slots();
     var has_fitq_lin = e.w.head.fitq != null;
     if (!has_fitq_lin) {
         for (e.w.layers) |lay| {
@@ -520,11 +544,95 @@ pub fn allocSharedScratch(e: *const Engine, a: *Arena, cap: usize) !SharedScratc
             .x_rot = try a.take(lsz[3]),
         };
     }
-    return .{
+    const need_gate_fallback = e.t.aux == null or e.t.aux.?.gate == null or e.t.aux.?.gate32 == null;
+    var sh: SharedScratch = .{
         .fitq = try allocFitqScratch(e, a, cap),
         .fql = fql,
         .blas_ws = try a.take(blas.Blas.workspace_bytes),
+        .x = try a.take(cap * d * 2),
+        .part = try a.take(cap * tri_basic.hc_blocks * 32 * 4),
+        .qa = try a.take(cap * l0.wq_a.n * 2),
+        .y = try a.take(cap * hd * 2),
+        .qr = try a.take(cap * l0.wq_a.n * 2),
+        .q = try a.take(cap * hl * hd * 2),
+        .wsrc = try a.take((c.window - 1 + cap) * hd * 2),
+        .o = try a.take(cap * hl * hd * 2),
+        .u = try a.take(cap * groups * o_lora * 2),
+        .pm_ = try a.take(ring_extra * hl * tri_attn.attn_splits * 4),
+        .pl_ = try a.take(ring_extra * hl * tri_attn.attn_splits * 4),
+        .po_ = try a.take(ring_extra * hl * tri_attn.attn_splits * hd * 4),
+        .xf = if (need_gate_fallback) try a.take(cap * d * 4) else 0,
+        .gate_f = if (need_gate_fallback) try a.take(c.experts * d * 4) else 0,
+        .logits = try a.take(cap * c.experts * 4),
+        .pick = try a.take(cap * sl * 4),
+        .wts = try a.take(cap * sl * 4),
+        .sh_g = 0,
+        .sh_u = 0,
+        .sh_h = 0,
+        .pick_vl = try a.take(cap * sl * 4),
+        .wts_vl = try a.take(cap * sl * 4),
     };
+    for (e.w.layers) |lay| {
+        const sf = lay.shared orelse continue;
+        sh.sh_g = try a.take(cap * sf.w1.n * 4);
+        sh.sh_u = try a.take(cap * sf.w3.n * 4);
+        sh.sh_h = try a.take(cap * sf.w1.n * 2);
+        break;
+    }
+    var min_ratio: usize = 0;
+    for (e.w.layers) |lay| {
+        if (lay.ratio != 0 and (min_ratio == 0 or lay.ratio < min_ratio)) min_ratio = lay.ratio;
+    }
+    if (min_ratio != 0) {
+        const ih = c.index_heads * c.index_head_dim;
+        const max_comp = tokens / min_ratio;
+        sh.kvc = try a.take(cap * c.head_dim * 4);
+        sh.scc = try a.take(cap * c.head_dim * 4);
+        sh.lat = try a.take(cap * c.head_dim * 2);
+        sh.lat2 = try a.take(cap * c.head_dim * 2);
+        sh.ik = try a.take(cap * c.index_head_dim * 2);
+        sh.iq = try a.take(cap * ih * 2);
+        sh.iq4 = try a.take(cap * ih * 2);
+        sh.wl = try a.take(cap * c.index_heads * 4);
+        sh.iw = try a.take(cap * c.index_heads * 2);
+        const ke: usize = @min(cap * max_comp, key_elems);
+        sh.keys = try a.take(ke * 8);
+        sh.score = try a.take(ke * 4);
+        sh.tmax = try a.take((ke / tri_index.tile + cap) * 8);
+        sh.ktop = try a.take(cap * c.index_topk * 8);
+        const cb = c.candidate_block;
+        const pool_ms = (max_comp + cb - 1) / cb;
+        if (pool_ms > c.candidate_blocks) {
+            sh.bmax = try a.take(@max(16 * pool_ms, key_elems / cb + cap) * 4);
+            sh.pidx = try a.take(cap * c.candidate_blocks * 8);
+        }
+        sh.every = try a.take(cap * 8);
+        {
+            const ev = try std.heap.page_allocator.alloc(i64, cap);
+            defer std.heap.page_allocator.free(ev);
+            @memset(ev, tri_index.every_vis);
+            try upload(e, sh.every, ev.ptr, cap * 8);
+            try e.s.synchronize();
+        }
+        if (tri_index.prunes(max_comp, c.index_topk)) {
+            sh.pbufs = .{ .tpos = try a.take(pruned_rows * c.index_topk * 8), .cand = try a.take(pruned_rows * c.index_topk * tri_index.tile * 8), .every = sh.every };
+        }
+    }
+    for (e.w.layers) |lay| {
+        const ew = lay.engram_wkv orelse continue;
+        sh.eb = try a.take(cap * ew.k * 2);
+        sh.kv = try a.take(cap * ew.n * 2);
+        break;
+    }
+    sh.gl = try a.take(16 * (d / 256) * c.experts * 4);
+    {
+        const l = e.w.head;
+        sh.head_x = try a.take(d * 2);
+        sh.head_l = if (gpu.backend == .hip) 0 else try a.take(l.n * 4);
+        sh.head_g = try a.take(e.world * l.n * 4);
+    }
+    sh.taps = try a.take(@max(c.dspark_taps.slice().len, 1) * cap * d * 2);
+    return sh;
 }
 
 /// Allocates one FITQ routed-expert scratch sized for `cap` rows (or null if no layer has FITQ experts).
@@ -1411,20 +1519,7 @@ pub fn engramApply(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq
         try engramSum(e, ch, li);
         const x1 = engramXchg(e, ch, li, 1);
         if (x1.count * 2 > 36 * 1024 * 1024) {
-            const en = ew.n;
-            const h = en / 2;
-            const hb = h * 2;
-            const r: usize = e.comm.rank;
-            const own_base = halvesSums(ch, en) + r * n * hb;
-            var row_off: usize = 0;
-            while (row_off < n) {
-                const sub = @min(n - row_off, (n + 1) / 2);
-                const sub_b = sub * hb;
-                try gpu.copyD2DAsync(e.d, e.s.handle, ch.ekg + r * sub_b, own_base + row_off * hb, sub_b);
-                try e.comm.allGather(.at(.prompt_engram, li), ch.ekg + r * sub_b, ch.ekg, sub * h, .bf16, e.s);
-                for (0..2) |q| try e.ops.copyRows(e.s, ch.ekg + q * sub_b, hb, ch.kv + row_off * en * 2 + q * hb, en * 2, hb, sub);
-                row_off += sub;
-            }
+            try engramPhase1Chunked(e, ch, li);
             if (prof) eh.p_x += lap(e, eh, &tq);
             try engramGate(e, ch, eh, li, .summed, &tq);
             return;
@@ -1439,6 +1534,27 @@ pub fn engramApply(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq
     try e.comm.allGather(.at(.prompt_engram, li), ek, ch.ekg, n * ew.n, .f32, e.s);
     if (prof) eh.p_x += lap(e, eh, &tq);
     try engramGate(e, ch, eh, li, .whole, &tq);
+}
+
+/// Chunked RDMA-safe Phase-1 gather for engramHalves when `ch.n * (ew.n / 2) * 2 > 36 MiB` (e.g. n=2048 -> 50 MiB):
+/// splits into two <= 25 MiB row-halves inside `ch.ekg` (free after engramSum) and assembles bf16 directly into `ch.kv`.
+pub fn engramPhase1Chunked(e: *const Engine, ch: *const Chunk, li: usize) !void {
+    const ew = e.w.layers[li].engram_wkv orelse return error.NotAnEngramLayer;
+    const n = ch.n;
+    const en = ew.n;
+    const h = en / 2;
+    const hb = h * 2;
+    const r: usize = e.comm.rank;
+    const own_base = halvesSums(ch, en) + r * n * hb;
+    var row_off: usize = 0;
+    while (row_off < n) {
+        const sub = @min(n - row_off, (n + 1) / 2);
+        const sub_b = sub * hb;
+        try gpu.copyD2DAsync(e.d, e.s.handle, ch.ekg + r * sub_b, own_base + row_off * hb, sub_b);
+        try e.comm.allGather(.at(.prompt_engram, li), ch.ekg + r * sub_b, ch.ekg, sub * h, .bf16, e.s);
+        for (0..2) |q| try e.ops.copyRows(e.s, ch.ekg + q * sub_b, hb, ch.kv + row_off * en * 2 + q * hb, en * 2, hb, sub);
+        row_off += sub;
+    }
 }
 
 /// engramApply up to its gather: the pending MoE post, the rows (read ahead when fillChunk's thread has them: a
@@ -1767,7 +1883,7 @@ fn lap(e: *const Engine, eh: *const EngramHost, t: *u64) u64 {
 fn aioGatherOpt(aio: *engram_aio.Aio, t: engram_io.Table, ids: []const i64, out_w: []u8, out_s: ?[]u8) !void {
     if (ids.len == 0) return;
     const per = @max(aio.slots / (if (out_s != null) @as(usize, 4) else @as(usize, 2)), 1);
-    var batch: [64]u64 = undefined;
+    var batch: [256]u64 = undefined;
     var nb: usize = 0;
     var at: usize = 0;
     errdefer for (batch[0..nb]) |id| aio.wait(id) catch {};

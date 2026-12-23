@@ -1247,11 +1247,30 @@ pub const Lanes = struct {
         return true;
     }
 
+    /// Next chunk length for `chunkBegin`, preserving 2048-token `last_end`/`reuse.marks` boundaries and valid split cuts.
+    pub fn nextChunkLen(start: usize, len: usize, last_end: usize, replay: usize, marks: []const u32, prefill_chunk: usize) usize {
+        var n = @min(prefill_chunk, len - start);
+        if (prefill_chunk > model.chunk_rows) {
+            if (start < last_end and start + n > last_end) n = last_end - start;
+            for (marks) |w| {
+                const at = @as(usize, w) / model.chunk_rows * model.chunk_rows;
+                if (at > start and at < start + n and at <= replay) n = at - start;
+            }
+            if (n > model.chunk_rows) {
+                const enc = replay -| start;
+                const half_cap = prefill_chunk / 2;
+                const up = (n -| half_cap + 3) / 4 * 4;
+                if (up > enc) n = model.chunk_rows;
+            }
+        }
+        return n;
+    }
+
     /// The pass's next chunk as rank 1 hears it: after a cut-in fill_resume first, then the chunk's frame.
     fn chunkBegin(self: *Lanes) !ChunkFrame {
         const f = &self.fill.?;
         if (f.away) try self.fillResume();
-        const n = @min(model.chunk_rows, f.len - f.start);
+        const n = nextChunkLen(f.start, f.len, f.last_end, f.replay, f.s.reuse.marks, self.m.prefill_chunk);
         const cf: ChunkFrame = .{ .start = f.start, .n = n, .replay = f.replay, .pre_read = self.m.preRead(f.start, n) };
         if (try self.begin(.fill_chunk)) {
             try cf.write(&self.wire, self.gpa);
@@ -3384,6 +3403,7 @@ fn passModel(m: *Model, cfg: anytype, w: anytype, rings: []u64, ring_view: []u64
     m.ahead_planned = false;
     m.eh = null;
     m.split_min = 256; // (a split chunk orders its Engram gathers on the frame's pre_read)
+    m.prefill_chunk = model.chunk_rows;
     m.gpa = std.testing.allocator; // (setSpans; a test with pictures frees m.spans)
     m.cfg.hidden = 8; // (a picture row: 16 bytes)
     m.image_rows = 1 << 16;
@@ -4058,4 +4078,20 @@ fn failedPairThenServe() noreturn {
 
 test "a failed pair ends rank 0 with status 3 even when an atexit handler never returns" {
     try std.testing.expectEqual(@as(?u8, pair_exit.code), try pair_exit.statusUnderHeldFini(failedPairThenServe, 5000));
+}
+
+test "nextChunkLen preserves 2048-token cache marks, last_end, and splitAt feasibility at prefill_chunk=4096" {
+    const c = model.chunk_rows;
+    // default 2048: unchanged
+    try std.testing.expectEqual(c, Lanes.nextChunkLen(0, 8192, 6144, 8064, &.{}, c));
+    // 4096 inside encoder: full 4096
+    try std.testing.expectEqual(2 * c, Lanes.nextChunkLen(0, 10240, 8192, 10112, &.{}, 2 * c));
+    // stops cleanly at last_end = 6144 when starting at 4096
+    try std.testing.expectEqual(c, Lanes.nextChunkLen(2 * c, 8192, 3 * c, 8064, &.{}, 2 * c));
+    // stops cleanly at a reuse mark at 2048
+    try std.testing.expectEqual(c, Lanes.nextChunkLen(0, 10240, 8192, 10112, &.{2500}, 2 * c));
+    // tail > 2048 with valid split cut (enc=1972 >= up=52)
+    try std.testing.expectEqual(@as(usize, 2100), Lanes.nextChunkLen(3 * c, 3 * c + 2100, 3 * c, 3 * c + 1972, &.{}, 2 * c));
+    // tail > 2048 where splitAt would return null (lo=2 -> up=4 > enc=3) falls back to 2048
+    try std.testing.expectEqual(c, Lanes.nextChunkLen(3 * c, 3 * c + 2050, 3 * c, 3 * c + 3, &.{}, 2 * c));
 }

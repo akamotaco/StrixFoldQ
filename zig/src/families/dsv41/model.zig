@@ -50,9 +50,13 @@ pub const chunk_rows = 2048;
 /// read-ahead plan; 3 since pass carries draft keys; 5 since a pass may pause; 6 fill_begin's pictures; 7 fill_resume.
 pub const frame_protocol = 7;
 
-/// The prompt chunk buffers' rows: one of chunk_rows, or two halves when chunks split (TF_DS_PREFILL_SPLIT).
+/// The prompt chunk buffers' rows: one of prefill_chunk, or two halves when chunks split (TF_DS_PREFILL_SPLIT).
+pub fn chunkCapsFor(split_min: usize, prefill_chunk: usize) [2]usize {
+    return if (split_min > 0) .{ prefill_chunk / 2, prefill_chunk / 2 } else .{ prefill_chunk, 0 };
+}
+
 pub fn chunkCaps(split_min: usize) [2]usize {
-    return if (split_min > 0) .{ chunk_rows / 2, chunk_rows / 2 } else .{ chunk_rows, 0 };
+    return chunkCapsFor(split_min, chunk_rows);
 }
 
 /// The most positions one stream reaches in a pool of `pool` (Options.context; 0: the pool), at most the pool.
@@ -181,6 +185,7 @@ pub const Model = struct {
     // half worth splitting for (0: off)
     ch2: ?prompt.Chunk = null,
     split_min: usize = 0,
+    prefill_chunk: usize = chunk_rows, // TF_DS_PREFILL_CHUNK (2048 default; 4096 with split_min > 0 -> 2x2048 halves)
     // TF_DS_ENGRAM_ROWS=0: fillSplit's Engram phase 0 moves the fp32 projections of the peer's columns, as before the
     // rows exchange (prompt.engramPeerLoad; the same bits either way)
     engram_rows: bool = true,
@@ -316,6 +321,14 @@ pub const Model = struct {
         m.ch2 = null;
         // every rank alike (the plan text carries it)
         m.split_min = if (std.c.getenv("TF_DS_PREFILL_SPLIT")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.BadSetting else 0;
+        m.prefill_chunk = if (std.c.getenv("TF_DS_PREFILL_CHUNK")) |v| blk: {
+            const s = std.mem.span(v);
+            if (s.len == 0) break :blk chunk_rows;
+            const val = std.fmt.parseInt(usize, s, 10) catch return error.BadSetting;
+            if (val != chunk_rows and val != 2 * chunk_rows) return error.BadSetting;
+            break :blk val;
+        } else chunk_rows;
+        if (m.prefill_chunk > chunk_rows and m.split_min == 0) return error.BadSetting;
         m.split_zip = if (std.c.getenv("TF_DS_PREFILL_SPLIT_ZIP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         m.engram_rows = if (std.c.getenv("TF_DS_ENGRAM_ROWS")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         m.engram_shard = try engram.shardSetting(if (std.c.getenv(engram.shard_env)) |v| std.mem.span(v) else null);
@@ -551,12 +564,12 @@ pub const Model = struct {
         if (m.split_min > 0) {
             for (c.engram_layers.slice()) |l| if (l >= c.layers / 2) return error.SplitEngramPastCut;
         }
-        const caps = chunkCaps(m.split_min); // (the handshake's chunk_caps)
+        const caps = chunkCapsFor(m.split_min, m.prefill_chunk); // (the handshake's chunk_caps)
         // a chunk's compressed keys are its stream's (to the context); the caches hold every stream's extent (the pool)
-        // When split prefill is active, hs[0] and hs[1] run sequentially on one stream so they share ONE FITQ scratch,
-        // FITQ-linear scratch, and hipBLAS/cuBLAS workspace (-210 MiB VRAM).
+        // When split prefill is active, hs[0] and hs[1] run sequentially on one stream so they share ONE ephemeral
+        // scratch pool (FITQ/linear/BLAS/attention/indexer/MoE/Engram kv/taps).
         if (caps[1] > 0) {
-            const shared = try prompt.allocSharedScratch(&m.eng, &m.arena, @max(caps[0], caps[1]));
+            const shared = try prompt.allocSharedScratch(&m.eng, &m.arena, @max(caps[0], caps[1]), m.context_cap);
             m.ch = try prompt.Chunk.initWithShared(&m.eng, &m.arena, caps[0], m.context_cap, shared);
             m.ch2 = try prompt.Chunk.initWithShared(&m.eng, &m.arena, caps[1], m.context_cap, shared);
         } else {
@@ -628,7 +641,7 @@ pub const Model = struct {
             };
             m.tables = try engram_io.Tables.open(gpa, io, edir);
             m.epool = try engram_io.Pool.init(gpa, io, 64);
-            m.eh = try prompt.EngramHost.initWithShard(a, c, engram.Hasher.init(c.*, map, mult), &m.tables.?, m.epool.?, sp.rank, sp.world, chunk_rows, m.engram_shard);
+            m.eh = try prompt.EngramHost.initWithShard(a, c, engram.Hasher.init(c.*, map, mult), &m.tables.?, m.epool.?, sp.rank, sp.world, m.prefill_chunk, m.engram_shard);
             if (o.engram_aio) {
                 // a round's reads, 2 x 12 x its rows at most: 1,024 slots for each 16 rows of the round-row setting
                 m.aio = try engram_aio.Aio.init(gpa, io, 1024 * ((o.round_rows + 15) / 16));
@@ -733,7 +746,7 @@ pub const Model = struct {
                 &eh.hasher,
                 cmap,
                 round.max_rows * k,
-                chunk_rows * k,
+                m.prefill_chunk * k,
                 .{ .row_cache_bytes = cache_bytes, .pin_scales = pin_scales },
             );
             eh.cache = m.engram_cache;
@@ -751,8 +764,8 @@ pub const Model = struct {
             });
         }
         errdefer if (m.engram_cache) |x| x.deinit();
-        m.host_pos = try a.alloc(i64, chunk_rows);
-        m.ids64 = try a.alloc(i64, chunk_rows);
+        m.host_pos = try a.alloc(i64, m.prefill_chunk);
+        m.ids64 = try a.alloc(i64, m.prefill_chunk);
         m.vocab = sp.world * m.w.head.n;
         m.logits = try a.alloc(f32, round.max_rows * m.vocab);
         m.head_meta_host = try a.alloc(u32, sp.world * round.max_rows * 128);
@@ -855,7 +868,7 @@ pub const Model = struct {
             .round_rows = o.round_rows,
             .replay_floor = prompt.replay_floor,
             .aux = m.aux_which.name(&nb),
-            .gather = try gatherOrder(&ob, m.split_min, m.split_zip, m.phase_timer),
+            .gather = try gatherOrderFor(&ob, m.split_min, m.split_zip, m.phase_timer, m.prefill_chunk),
             .engram_rows = m.engram_rows,
             .deploy = launchId("TF_DS_DEPLOY"),
             .bundle = launchId("TF_DS_BUNDLE"),
@@ -942,9 +955,13 @@ pub const Model = struct {
     /// would issue the same gathers in different orders, which the wire sees as a stall or a Mismatch only later): the
     /// split, the zip, the chunk buffers' rows, the phase timer (a timed chunk runs its halves apart) and the frames'
     /// protocol.
-    pub fn gatherOrder(buf: []u8, split_min: usize, split_zip: bool, phase_timer: bool) ![]u8 {
-        const caps = chunkCaps(split_min);
+    pub fn gatherOrderFor(buf: []u8, split_min: usize, split_zip: bool, phase_timer: bool, prefill_chunk: usize) ![]u8 {
+        const caps = chunkCapsFor(split_min, prefill_chunk);
         return std.fmt.bufPrint(buf, "prefill_split={d} prefill_zip={} chunk_caps={d}/{d} phase_timer={} frames={d}", .{ split_min, split_zip, caps[0], caps[1], phase_timer, frame_protocol });
+    }
+
+    pub fn gatherOrder(buf: []u8, split_min: usize, split_zip: bool, phase_timer: bool) ![]u8 {
+        return gatherOrderFor(buf, split_min, split_zip, phase_timer, chunk_rows);
     }
 
     /// The KV caches' formats (fixed in this build): the window rings bf16 after an FP8 quant-dequant, the compressed
@@ -1166,7 +1183,7 @@ pub const Model = struct {
     /// drafting, its DSpark taps absorbed into the slot's drafter rings. True when it reached the head. pre_read: rank
     /// 0's preRead for this chunk, which its frame carries to every rank (it orders a split chunk's Engram gathers).
     pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, pre_read: bool) !bool {
-        if (n == 0 or n > chunk_rows or seq.len != start + n) return error.BadChunk;
+        if (n == 0 or n > m.prefill_chunk or seq.len != start + n) return error.BadChunk;
         if (m.split_min > 0) {
             const s = splitAt(n, replay -| start, m.ch.cap, m.ch2.?.cap) orelse 0;
             if (s >= m.split_min or n > m.ch.cap) {
@@ -1303,7 +1320,7 @@ pub const Model = struct {
         m.wakeEngramNvme();
         try prompt.head(e, ch);
         if (pt) |t| try t.mark(m.stream, .head);
-        if (copy_head_to_ch0) {
+        if (copy_head_to_ch0 and m.ch.head_g != ch.head_g) {
             try gpu.copyD2DAsync(e.d, e.s.handle, m.ch.head_g, ch.head_g, e.world * e.w.head.n * 4);
         }
         if (m.dr) |*dr| {
@@ -1324,7 +1341,7 @@ pub const Model = struct {
             if (!eh.ahead_ready[j + 1])
                 ahead.* = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, j + 1 }) catch null;
         } else if (m.fill_seq.len > start + n and m.fill_seq.ptr == seq.ptr) {
-            const nn = @min(chunk_rows, m.fill_seq.len - start - n);
+            const nn = @min(m.prefill_chunk, m.fill_seq.len - start - n);
             eh.ahead_start = start + n;
             eh.ahead_n = nn;
             eh.ahead_ready = .{ false, false };
@@ -1395,6 +1412,7 @@ pub const Model = struct {
             // ~0.1 s at 2,048 rows: that layer keeps them at its own start, where the layer before has covered more)
             const early = halves and li + 1 < cut and e.w.layers[li + 1].engram_wkv != null and
                 (pre_read or li + 1 != c.engram_layers.slice()[0]);
+            const chunked_p1 = halves and lay.engram_wkv != null and (@max(hs[0].n, hs[1].n) * (lay.engram_wkv.?.n / 2) * 2 > 36 * 1024 * 1024);
             if (lay.engram_wkv) |ew| {
                 const eh = if (m.eh) |*x| x else return error.NoEngramTables;
                 if (early_rows != li) {
@@ -1412,17 +1430,36 @@ pub const Model = struct {
                     }
                     try m.engramAheadNext(li, seq, start, n, &ahead);
                 }
-                // halves: each half's bf16 sums once its phase-0 gather has ended, then their gather
-                if (halves) for (hs) |ch| {
-                    try prompt.engramSum(e, ch, li);
-                    const x = prompt.engramXchg(e, ch, li, 1);
-                    try Zip.next(e, &pend, .at(.prompt_engram, li), x.send, x.recv, x.count, x.dtype);
-                };
+                // halves: each half's bf16 sums once its phase-0 gather has ended, then their gather.
+                // When a half's Phase-1 exceeds the 40 MiB RDMA slot (e.g. 2048 rows -> 50 MiB), finish any pending
+                // gather, run engramSum for both halves, and exchange Phase-1 via <=25 MiB chunked RDMA before each gate.
+                if (halves) {
+                    if (chunked_p1) {
+                        if (pend) |q| {
+                            try e.comm.gatherEnd(q, e.s);
+                            pend = null;
+                        }
+                        for (hs) |ch| try prompt.engramSum(e, ch, li);
+                    } else {
+                        for (hs) |ch| {
+                            try prompt.engramSum(e, ch, li);
+                            const x = prompt.engramXchg(e, ch, li, 1);
+                            try Zip.next(e, &pend, .at(.prompt_engram, li), x.send, x.recv, x.count, x.dtype);
+                        }
+                    }
+                }
             }
             for (hs, &sh, &tq) |ch, *shh, *t| {
                 if (lay.engram_wkv != null) {
+                    if (chunked_p1) {
+                        if (pend) |q| {
+                            try e.comm.gatherEnd(q, e.s);
+                            pend = null;
+                        }
+                        try prompt.engramPhase1Chunked(e, ch, li);
+                    }
                     if (halves) try prompt.engramPost(e, ch); // (the early rows left the pending MoE post for here)
-                    try prompt.engramGate(e, ch, &m.eh.?, li, if (halves) .halves else .whole, t);
+                    try prompt.engramGate(e, ch, &m.eh.?, li, if (chunked_p1) .summed else if (halves) .halves else .whole, t);
                 }
                 try prompt.attnMixes(e, ch, li);
                 if (taps) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j); // (after the mixes, U52)
@@ -1710,6 +1747,9 @@ test "the handshake names what orders a prompt chunk's gathers: split, zip, chun
     const frames = std.fmt.comptimePrint("{d}", .{frame_protocol});
     try std.testing.expectEqualStrings("prefill_split=256 prefill_zip=true chunk_caps=1024/1024 phase_timer=false frames=" ++ frames, try Model.gatherOrder(&b, 256, true, false));
     try std.testing.expectEqualStrings("prefill_split=0 prefill_zip=true chunk_caps=2048/0 phase_timer=true frames=" ++ frames, try Model.gatherOrder(&b, 0, true, true));
+    try std.testing.expectEqualStrings("prefill_split=256 prefill_zip=true chunk_caps=2048/2048 phase_timer=false frames=" ++ frames, try Model.gatherOrderFor(&b, 256, true, false, 4096));
+    try std.testing.expectEqual([2]usize{ 2048, 2048 }, chunkCapsFor(256, 4096));
+    try std.testing.expectEqual([2]usize{ 1024, 1024 }, chunkCapsFor(256, 2048));
 }
 
 test "the handshake's plan text is the stock one with sf-disk off, and says disk=1, edit= and image_tokens= only when set" {

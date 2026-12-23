@@ -207,15 +207,11 @@ __device__ __forceinline__ void WmmaChunkT3(
     const uint64_t row_base = static_cast<uint64_t>(ti) * nt_k + tj0;
     const uint32_t my_off = static_cast<uint32_t>(half_id);
     const bool has_t3 = (live_tok_tiles >= 4);
-    TileWordsT3 cur = LoadTileT3(expert_streams + (row_base + my_off) * kW, sub_lane);
-#pragma clang loop unroll(disable)
-    for (uint32_t dt = 0; dt < n_tj; dt += 2u) {
-        uint32_t qm[4];
-        DecodeTileT3(cur, sub_lane, half_base, qm);
-        if (dt + 2u < n_tj) {
-            cur = LoadTileT3(expert_streams + (row_base + dt + 2u + my_off) * kW, sub_lane);
-        }
-        uint32_t qo[4];
+    TileWordsT3 c0 = LoadTileT3(expert_streams + (row_base + my_off) * kW, sub_lane);
+    TileWordsT3 c1 = (n_tj > 2u) ? LoadTileT3(expert_streams + (row_base + 2u + my_off) * kW, sub_lane) : c0;
+    auto step_fb = [&](const TileWordsT3& tw, uint32_t d) {
+        uint32_t qm[4], qo[4];
+        DecodeTileT3(tw, sub_lane, half_base, qm);
 #pragma unroll
         for (int k = 0; k < 4; ++k) qo[k] = tf_ds_xor_lane16_u32(qm[k]);
         int32x4_t a0, a1;
@@ -226,21 +222,34 @@ __device__ __forceinline__ void WmmaChunkT3(
         }
 #pragma unroll
         for (int j = 0; j < 3; ++j) {
-            const int32x4_t b0 = s_b[dt][j][sub_lane];
-            const int32x4_t b1 = s_b[dt + 1u][j][sub_lane];
+            const int32x4_t b0 = s_b[d][j][sub_lane];
+            const int32x4_t b1 = s_b[d + 1u][j][sub_lane];
             __builtin_amdgcn_sched_barrier(0);
             acc[j] = tf_ds_wmma_i8(a0, b0, acc[j]);
             acc[j] = tf_ds_wmma_i8(a1, b1, acc[j]);
             __builtin_amdgcn_sched_barrier(0);
         }
         if (has_t3) {
-            const int32x4_t b0 = s_b[dt][3][sub_lane];
-            const int32x4_t b1 = s_b[dt + 1u][3][sub_lane];
+            const int32x4_t b0 = s_b[d][3][sub_lane];
+            const int32x4_t b1 = s_b[d + 1u][3][sub_lane];
             __builtin_amdgcn_sched_barrier(0);
             acc[3] = tf_ds_wmma_i8(a0, b0, acc[3]);
             acc[3] = tf_ds_wmma_i8(a1, b1, acc[3]);
             __builtin_amdgcn_sched_barrier(0);
         }
+    };
+#pragma clang loop unroll(disable)
+    for (uint32_t dt = 0; dt < n_tj; dt += 4u) {
+        const bool has_next0 = (dt + 4u < n_tj);
+        const bool has_cur1  = (dt + 2u < n_tj);
+        const bool has_next1 = (dt + 6u < n_tj);
+        TileWordsT3 n0 = has_next0 ? LoadTileT3(expert_streams + (row_base + dt + 4u + my_off) * kW, sub_lane) : c0;
+        step_fb(c0, dt);
+        TileWordsT3 n1 = has_next1 ? LoadTileT3(expert_streams + (row_base + dt + 6u + my_off) * kW, sub_lane) : c1;
+        if (has_cur1) step_fb(c1, dt + 2u);
+        c0 = n0;
+        c1 = n1;
+        __builtin_amdgcn_sched_barrier(0);
     }
 }
 
@@ -341,7 +350,7 @@ static __device__ __forceinline__ void FitqPrefillT3Body(tf_ds_fitq_moe_args a) 
 
     __shared__ union {
         int32x4_t b16[kPrefillBkTiles][4][16];
-        int32x4_t flat[1024];
+        int32x4_t flat[1152];
         float epi[2][16][128];
     } sh;
     __shared__ int32_t s_tok[64];
@@ -458,7 +467,7 @@ static __device__ __forceinline__ void FitqPrefillT3Body(tf_ds_fitq_moe_args a) 
         return;
     }
 
-    const uint32_t bk2 = ((nt_k & 31u) == 0u) ? 32u : (((nt_k % 24u) == 0u) ? 24u : 0u);
+    const uint32_t bk2 = ((nt_k % 36u) == 0u) ? 36u : (((nt_k & 31u) == 0u) ? 32u : (((nt_k % 24u) == 0u) ? 24u : 0u));
     if (live_tok_tiles == 2 && bk2 != 0u) {
         const uint32_t n_chunks = nt_k / bk2;
         const uint32_t c0 = (blk * 3u + blockIdx.y) % n_chunks;
@@ -469,7 +478,7 @@ static __device__ __forceinline__ void FitqPrefillT3Body(tf_ds_fitq_moe_args a) 
             if (ci >= n_chunks) ci -= n_chunks;
             const uint32_t tj0 = ci * bk2;
             for (uint32_t idx = static_cast<uint32_t>(tid); idx < total_ld; idx += 512u) {
-                const uint32_t m = (!IsDown) ? (idx >> 5) : ((bk2 == 24u) ? (idx / 24u) : (idx / bk2));
+                const uint32_t m = (!IsDown) ? (idx >> 5) : ((bk2 == 36u) ? (idx / 36u) : ((bk2 == 24u) ? (idx / 24u) : (idx / bk2)));
                 const uint32_t dt = (!IsDown) ? (idx & 31u) : (idx - m * bk2);
                 sh.flat[(dt * 2u + (m >> 4)) * 16u + (m & 15u)] =
                     (static_cast<int>(m) < m_rows)
@@ -483,6 +492,36 @@ static __device__ __forceinline__ void FitqPrefillT3Body(tf_ds_fitq_moe_args a) 
         emit_tile(0, acc2[0]);
         __syncthreads();
         emit_tile(1, acc2[1]);
+        return;
+    }
+
+    const uint32_t bk3 = ((nt_k % 24u) == 0u) ? 24u : (((nt_k % 20u) == 0u) ? 20u : 0u);
+    if (live_tok_tiles == 3 && bk3 != 0u) {
+        const uint32_t n_chunks = nt_k / bk3;
+        const uint32_t c0 = (blk * 3u + blockIdx.y) % n_chunks;
+        int32x8_t acc3[3] = {{0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0}};
+        const uint32_t total_ld = bk3 * 48u;
+        for (uint32_t cs = 0; cs < n_chunks; ++cs) {
+            uint32_t ci = c0 + cs;
+            if (ci >= n_chunks) ci -= n_chunks;
+            const uint32_t tj0 = ci * bk3;
+            for (uint32_t idx = static_cast<uint32_t>(tid); idx < total_ld; idx += 512u) {
+                const uint32_t m = (bk3 == 24u) ? (idx / 24u) : (idx / 20u);
+                const uint32_t dt = idx - m * bk3;
+                sh.flat[(dt * 3u + (m >> 4)) * 16u + (m & 15u)] =
+                    (static_cast<int>(m) < m_rows)
+                        ? act_v4[static_cast<uint64_t>(s_tok[m]) * nt_k + tj0 + dt]
+                        : int32x4_t{0, 0, 0, 0};
+            }
+            __syncthreads();
+            WmmaWidePipe2T3<3>(e_streams, sh.flat, ti, sub_lane, half_id, half_base, nt_k, tj0, bk3, acc3);
+            __syncthreads();
+        }
+        emit_tile(0, acc3[0]);
+        __syncthreads();
+        emit_tile(1, acc3[1]);
+        __syncthreads();
+        emit_tile(2, acc3[2]);
         return;
     }
 
