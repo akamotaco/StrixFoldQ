@@ -116,12 +116,20 @@ def collect_sys() -> dict[str, Any]:
     non_cma_avail_gib = max(0.0, (mem.get("MemAvailable", 0) - mem.get("CmaFree", 0)) / 1048576.0)
 
     gtt_used = gtt_total = 0
+    drm_dev = ""
     for d in sorted(glob.glob("/sys/class/drm/card*/device")):
         u = rtxt(f"{d}/mem_info_gtt_used")
         t = rtxt(f"{d}/mem_info_gtt_total")
         if u and t:
             gtt_used, gtt_total = int(u), int(t)
+            drm_dev = d
             break
+    if not drm_dev:
+        for d in sorted(glob.glob("/sys/class/drm/card*/device")):
+            if os.path.exists(f"{d}/gpu_busy_percent"):
+                drm_dev = d
+                break
+    drm_dev = drm_dev or "/sys/class/drm/card0/device"
 
     cpu_stat: list[int] = []
     for line in rtxt("/proc/stat").splitlines():
@@ -132,6 +140,12 @@ def collect_sys() -> dict[str, Any]:
     uptime_s = float((rtxt("/proc/uptime").split() or ["0"])[0])
     cmdline = rtxt("/proc/cmdline")
 
+    def _read_drm_sclk(dev: str) -> str:
+        for l in rtxt(f"{dev}/pp_dpm_sclk").splitlines():
+            if "*" in l:
+                return l.strip()
+        return ""
+
     tstat: dict[str, Any] = {}
     raw_ts = rtxt("/run/strixfold-thermal/status.json")
     if raw_ts:
@@ -140,10 +154,10 @@ def collect_sys() -> dict[str, Any]:
         except Exception:
             tstat = {}
     if not tstat or (time.time() - float(tstat.get("updated_at", 0) or 0)) > 15:
-        gpu_busy = int(rtxt("/sys/class/drm/card0/device/gpu_busy_percent", "0") or "0")
+        gpu_busy = int(rtxt(f"{drm_dev}/gpu_busy_percent", "0") or "0")
         pwr = 0.0
         gtemp = 0.0
-        for hw in glob.glob("/sys/class/drm/card0/device/hwmon/hwmon*"):
+        for hw in glob.glob(f"{drm_dev}/hwmon/hwmon*"):
             p = rtxt(f"{hw}/power1_average")
             if p:
                 pwr = int(p) / 1e6
@@ -162,16 +176,23 @@ def collect_sys() -> dict[str, Any]:
                 fr = rtxt(f"{hw}/fan2_input")
                 if fr:
                     fan_rpm = int(fr)
-        sclk = ""
-        for l in rtxt("/sys/class/drm/card0/device/pp_dpm_sclk").splitlines():
-            if "*" in l:
-                sclk = l.strip()
-                break
+        sclk = _read_drm_sclk(drm_dev)
         tstat.update({
             "power_w": round(pwr, 1), "gpu_busy": gpu_busy,
             "gpu_temp_c": round(gtemp, 1), "cpu_temp_c": round(ctemp, 1),
             "temp_c": round(max(gtemp, ctemp), 1), "sclk": sclk, "fan_rpm": fan_rpm,
         })
+    elif str(tstat.get("sclk", "")).strip() in ("", "?"):
+        # Older installed thermald may hardcode card0 on a card1 host; backfill gpu_busy and sclk from live drm_dev.
+        live_sclk = _read_drm_sclk(drm_dev)
+        if live_sclk:
+            tstat["sclk"] = live_sclk
+        live_busy = rtxt(f"{drm_dev}/gpu_busy_percent")
+        if live_busy:
+            try:
+                tstat["gpu_busy"] = int(live_busy)
+            except ValueError:
+                pass
     tstat.setdefault("mode", rtxt("/var/lib/strixfold-thermal/mode", "off"))
     tstat.setdefault("bios", rtxt("/sys/class/dmi/id/bios_version", "?"))
 
