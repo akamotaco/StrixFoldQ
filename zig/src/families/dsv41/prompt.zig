@@ -665,7 +665,7 @@ pub fn allocFitqScratch(e: *const Engine, a: *Arena, cap: usize) !?fitq_experts.
         }
     }
     if (!has_fitq) return null;
-    const fsz = fitq_experts.Scratch.sizes(cap, e.c.top_k, fex_proto.d, fex_proto.inter, fex_proto.e_local);
+    const fsz = fitq_experts.Scratch.sizesFor(cap, e.c.top_k, fex_proto.d, fex_proto.inter, fex_proto.e_local, fitq_experts.prefill_down_bf16);
     var fsc: fitq_experts.Scratch = .{
         .cap = cap,
         .top_k = e.c.top_k,

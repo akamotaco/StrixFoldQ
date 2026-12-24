@@ -9,6 +9,11 @@ const dense = @import("dense.zig");
 /// Threshold above which prompt chunks switch from decode group kernels to WMMA prefill tiles.
 pub const prefill_min_rows: usize = 64;
 
+/// TF_DS_MOE_PREFILL_BF16=1: store prefill routed-expert `down_out` in BF16 (accumulated in FP32 by combine_bf16).
+/// Saves 125.8 MiB scratch VRAM per rank at cap=2048 and cuts combine DRAM traffic by 50%.
+/// Decode (< prefill_min_rows) and `mid` stay FP32 0-bit identical.
+pub var prefill_down_bf16: bool = false;
+
 /// Matches `tf_ds_fitq_moe_args` in `zig/kernels/hip/dsv41/abi.h` byte for byte (240 B).
 pub const Args = extern struct {
     gu_streams: u64,
@@ -60,7 +65,9 @@ pub const Kernels = struct {
     down_dec: gpu.Function,
     gateup_pre: gpu.Function,
     down_pre: gpu.Function,
+    down_pre_bf16: ?gpu.Function = null,
     combine: gpu.Function,
+    combine_bf16: ?gpu.Function = null,
 };
 
 /// Scratch buffers for up to `cap` rows (shared across decode rounds and prompt chunks).
@@ -81,13 +88,20 @@ pub const Scratch = struct {
     counters: u64,
 
     pub fn sizes(cap: usize, top_k: usize, d: usize, inter: usize, e_local: usize) [11]usize {
+        return sizesFor(cap, top_k, d, inter, e_local, false);
+    }
+
+    /// Scratch sizes with optional BF16 prefill `down_out` (preserves >= prefill_min_rows FP32 headroom for decode).
+    pub fn sizesFor(cap: usize, top_k: usize, d: usize, inter: usize, e_local: usize, down_bf16: bool) [11]usize {
         const max_slots = cap * top_k;
+        const dec_slots = @min(cap, prefill_min_rows) * top_k;
+        const down_bytes: usize = if (down_bf16) @max(max_slots * d * 2, dec_slots * d * 4) else max_slots * d * 4;
         return .{
             @max(cap * d, max_slots * inter), // act_i8
             max_slots * 4, // act_scale
             max_slots * 4, // act_sum
             max_slots * inter * 4, // mid
-            max_slots * d * 4, // down_out
+            down_bytes, // down_out
             max_slots * 4, // rows_token
             max_slots * 4, // rows_expert
             max_slots * 4, // slot_to_pos
@@ -189,12 +203,13 @@ pub fn prompt(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, sc: Scr
     const args = makeArgs(ex, sc, x, ldx, pick, wts, pick_stride, out, ldo, rows, top_k, 64, limit);
     const slots: u32 = @intCast(rows * top_k);
     const max_tiles: u32 = @min(slots, ex.e_local + (slots + 63) / 64);
+    const use_dn_bf16 = prefill_down_bf16 and k.down_pre_bf16 != null and k.combine_bf16 != null;
     try launchOne(k.rot_quant_in, s, @intCast(rows), 1, 640, args);
     try launchOne(k.prefill_route, s, 1, 1, 512, args);
     try launchOne(k.gateup_pre, s, ex.inter / 128, max_tiles, 512, args);
     try launchOne(k.rot_quant_mid, s, slots, 1, 288, args);
-    try launchOne(k.down_pre, s, ex.d / 256, max_tiles, 512, args);
-    try launchOne(k.combine, s, ((ex.d / 4) + 255) / 256, @intCast(rows), 256, args);
+    try launchOne(if (use_dn_bf16) k.down_pre_bf16.? else k.down_pre, s, ex.d / 256, max_tiles, 512, args);
+    try launchOne(if (use_dn_bf16) k.combine_bf16.? else k.combine, s, ((ex.d / 4) + 255) / 256, @intCast(rows), 256, args);
 }
 
 /// Native Q4_0 grouped MoE decode path (DSpark; graph-capturable, zero host sync, row-invariant).

@@ -268,8 +268,14 @@ pub const Drafter = struct {
         return (r + 1) & ~@as(usize, 1);
     }
 
+    pub const DirectBufs = struct { ga: u64 = 0, gm: u64 = 0 };
+
     /// Same as init, sizing pass buffers to at most `stream_cap` concurrent streams (saves ~195 MiB GTT at streams=4).
     pub fn initMax(e: *const Engine, a: *prompt.Arena, sp: plan.Split, stream_cap: usize) !Drafter {
+        return initMaxWithDirect(e, a, sp, stream_cap, .{});
+    }
+
+    pub fn initMaxWithDirect(e: *const Engine, a: *prompt.Arena, sp: plan.Split, stream_cap: usize, direct: DirectBufs) !Drafter {
         const c = e.c;
         const ds = e.w.dspark orelse return error.NoDrafter;
         if (ds.blocks.len > max_stages or c.dspark_block > max_block or c.dspark_block == 0) return error.DrafterTooLarge;
@@ -314,7 +320,7 @@ pub const Drafter = struct {
         dr.po_ = try a.take(R * hl * tri_attn.attn_splits * hd * 4);
         dr.u = try a.take(R * b0.groups * b0.wo_a[0].n * 2);
         dr.pa = if (gpu.backend == .hip) 0 else try a.take(R * d * 4);
-        dr.ga = try a.take(e.world * R * d * 4);
+        dr.ga = if (direct.ga != 0) direct.ga else try a.take(e.world * R * d * 4);
         const ne: usize = c.draft_experts;
         const use_aux_gate = if (e.t.aux) |ax| ax.gate != null and d == 5120 and ne % 64 == 0 else false;
         dr.gl = try a.take(@max(16 * (d / 256), R) * ne * 4);
@@ -329,7 +335,7 @@ pub const Drafter = struct {
         dr.pick = try a.take(R * dr.slots_moe * 4);
         dr.mw = try a.take(R * dr.slots_moe * 4);
         dr.pm = if (gpu.backend == .hip) 0 else try a.take(R * d * 4);
-        dr.gm = try a.take(e.world * R * d * 4);
+        dr.gm = if (direct.gm != 0) direct.gm else try a.take(e.world * R * d * 4);
         const fex = b0.q4_experts orelse return notPorted(@src());
         const sz = fitq_experts.Scratch.q4Sizes(R, dr.topk, d, fex.inter, fex.e_local);
         dr.q4_sc = .{

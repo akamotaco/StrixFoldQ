@@ -247,7 +247,13 @@ pub const Round = struct {
         return e.sendOf(rd.pm, rd.gm, rd.r * e.c.hidden * 4);
     }
 
+    pub const DirectBufs = struct { ga: u64 = 0, gm: u64 = 0, ekg: u64 = 0, head_meta: u64 = 0 };
+
     pub fn init(e: *const Engine, a: *prompt.Arena, gpa: std.mem.Allocator, context_cap: usize) !Round {
+        return initWithDirect(e, a, gpa, context_cap, .{});
+    }
+
+    pub fn initWithDirect(e: *const Engine, a: *prompt.Arena, gpa: std.mem.Allocator, context_cap: usize, direct: DirectBufs) !Round {
         _ = gpa;
         const c = e.c;
         const w = e.w;
@@ -326,12 +332,12 @@ pub const Round = struct {
         rd.po_ = try a.take(R * hl * tri_attn.attn_splits * hd * 4);
         rd.u = try a.take(R * l0.groups * l0.wo_a[0].n * 2);
         rd.pa = if (gpu.backend == .hip) 0 else try a.take(R * d * 4);
-        rd.ga = try a.take(e.world * R * d * 4);
+        rd.ga = if (direct.ga != 0) direct.ga else try a.take(e.world * R * d * 4);
         rd.gl = try a.take(R * (d / 256) * c.experts * 4);
         rd.pick = try a.take(R * e.slots() * 4);
         rd.mw = try a.take(R * e.slots() * 4);
         rd.pm = if (gpu.backend == .hip) 0 else try a.take(R * d * 4);
-        rd.gm = try a.take(e.world * R * d * 4);
+        rd.gm = if (direct.gm != 0) direct.gm else try a.take(e.world * R * d * 4);
         rd.sh_g = 0;
         rd.sh_u = 0;
         rd.sh_h = 0;
@@ -351,7 +357,7 @@ pub const Round = struct {
             rd.e_in = try a.take(R * ew.k * 2);
             const en = ew.n;
             rd.ek = if (gpu.backend == .hip) 0 else try a.take(R * ew.n * 4);
-            rd.ekg = try a.take(e.world * R * en * 4);
+            rd.ekg = if (direct.ekg != 0) direct.ekg else try a.take(e.world * R * en * 4);
             rd.ekv = try a.take(R * en * 2);
             break;
         }
@@ -361,7 +367,7 @@ pub const Round = struct {
         rd.hg = try a.take(e.world * R * hh * 4);
         rd.logits = try a.take(R * e.world * hh * 4);
         rd.head_meta_send = if (gpu.backend == .hip) 0 else try a.take(R * 512);
-        rd.head_meta = try a.take(e.world * R * 512);
+        rd.head_meta = if (direct.head_meta != 0) direct.head_meta else try a.take(e.world * R * 512);
         rd.taps = try a.take(R * @max(c.dspark_taps.slice().len, 1) * d * 2);
         var ev = try gpu.Event.init(e.d, false);
         errdefer ev.deinit();

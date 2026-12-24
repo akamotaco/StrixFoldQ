@@ -314,12 +314,21 @@ __device__ __forceinline__ void WmmaWidePipe2T3(
     }
 }
 
+static __device__ __forceinline__ tf_ds_u32x2_t PackBf16x4(float v0, float v1, float v2, float v3) {
+    const uint32_t lo = static_cast<uint32_t>(tf_ds_bf16_rne_finite_u16(v0)) |
+                        (static_cast<uint32_t>(tf_ds_bf16_rne_finite_u16(v1)) << 16);
+    const uint32_t hi = static_cast<uint32_t>(tf_ds_bf16_rne_finite_u16(v2)) |
+                        (static_cast<uint32_t>(tf_ds_bf16_rne_finite_u16(v3)) << 16);
+    return tf_ds_u32x2_t{lo, hi};
+}
+
 /* Unified zero-spill Adaptive-WideBK + K-Stagger + 1-barrier wave-fused epilogue prefill body.
  * - LT==1 (m_rows <= 16): BK=64 (GU, 5 chunks) / BK=48 (DN EP2, 3 chunks) / BK=24 (DN TP2) + 2x weight pipeline
  * - LT==2 (m_rows <= 32): BK=32 (GU, 10 chunks) / BK=24 (DN, 6/3 chunks) + 2x weight pipeline
  * - LT==3..4 (m_rows <= 64): BK=16 fallback (0 spills, 16 waves/SIMD)
- * - Epilogue: 16 rows/stage in exact 16 KiB sh.epi union, each of 16 waves unrotates in registers + direct float4 store. */
-template <bool IsDown>
+ * - Epilogue: 16 rows/stage in exact 16 KiB sh.epi union, each of 16 waves unrotates in registers + direct store.
+ * - Bf16Out=true (IsDown): writes BF16 down_out (8 B/lane instead of 16 B/lane, -125.8 MiB VRAM & -35% combine BW). */
+template <bool IsDown, bool Bf16Out = false>
 static __device__ __forceinline__ void FitqPrefillT3Body(tf_ds_fitq_moe_args a) {
     if (blockIdx.y >= __builtin_amdgcn_readfirstlane(tf_ds_gconst<uint32_t>(a.counters)[0])) return;
 
@@ -425,15 +434,23 @@ static __device__ __forceinline__ void FitqPrefillT3Body(tf_ds_fitq_moe_args a) 
             } else {
                 tf_ds_cgptr_t<uint32_t> os_e = tf_ds_gconst<uint32_t>(a.down_out_signs) +
                                                static_cast<uint64_t>(le) * ((a.d + 31u) >> 5);
-                tf_ds_gptr_t<float> down_out = tf_ds_gmut<float>(a.down_out);
                 const uint64_t out_base = static_cast<uint64_t>(row0 + base_m + wave) * a.d + blk * 256u;
                 float v0[4], v1[4];
                 UnrotateOut128Reg(sh.epi[0][wave], os_e, blk * 256u, lane, v0);
-                reinterpret_cast<tf_ds_gptr_t<tf_ds_f32x4_t>>(down_out + out_base)[lane] =
-                    tf_ds_f32x4_t{v0[0], v0[1], v0[2], v0[3]};
                 UnrotateOut128Reg(sh.epi[1][wave], os_e, blk * 256u + 128u, lane, v1);
-                reinterpret_cast<tf_ds_gptr_t<tf_ds_f32x4_t>>(down_out + out_base + 128u)[lane] =
-                    tf_ds_f32x4_t{v1[0], v1[1], v1[2], v1[3]};
+                if constexpr (Bf16Out) {
+                    tf_ds_gptr_t<uint16_t> down_out = tf_ds_gmut<uint16_t>(a.down_out);
+                    reinterpret_cast<tf_ds_gptr_t<tf_ds_u32x2_t>>(down_out + out_base)[lane] =
+                        PackBf16x4(v0[0], v0[1], v0[2], v0[3]);
+                    reinterpret_cast<tf_ds_gptr_t<tf_ds_u32x2_t>>(down_out + out_base + 128u)[lane] =
+                        PackBf16x4(v1[0], v1[1], v1[2], v1[3]);
+                } else {
+                    tf_ds_gptr_t<float> down_out = tf_ds_gmut<float>(a.down_out);
+                    reinterpret_cast<tf_ds_gptr_t<tf_ds_f32x4_t>>(down_out + out_base)[lane] =
+                        tf_ds_f32x4_t{v0[0], v0[1], v0[2], v0[3]};
+                    reinterpret_cast<tf_ds_gptr_t<tf_ds_f32x4_t>>(down_out + out_base + 128u)[lane] =
+                        tf_ds_f32x4_t{v1[0], v1[1], v1[2], v1[3]};
+                }
             }
         }
     };
@@ -1119,13 +1136,18 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_down_dec_t3(tf_ds_f
 /* 7. Prefill Compacted Gate+Up 128-row WMMA (t3, adaptive WideBK=64/32/16 + 2x weight pipeline + 1-barrier wave-fused epilogue).
  * Grid: (inter / 128, max_tiles, 1), Block: 512 (2 WGs/CU = 16 waves/SIMD via waves_per_eu(16, 16)). */
 extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16))) tf_ds_fitq_gateup_pre_t3(tf_ds_fitq_moe_args a) {
-    FitqPrefillT3Body<false>(a);
+    FitqPrefillT3Body<false, false>(a);
 }
 
 /* 8. Prefill Compacted Down 256-row WMMA (t3, adaptive WideBK=48/24/16 + 2x weight pipeline + 1-barrier wave-fused epilogue).
  * Grid: (d / 256 = 20, max_tiles, 1), Block: 512 (2 WGs/CU = 16 waves/SIMD via waves_per_eu(16, 16)). */
 extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16))) tf_ds_fitq_down_pre_t3(tf_ds_fitq_moe_args a) {
-    FitqPrefillT3Body<true>(a);
+    FitqPrefillT3Body<true, false>(a);
+}
+
+/* 8b. Prefill Compacted Down 256-row WMMA writing BF16 down_out (0 spills, 16 waves/SIMD, -125.8 MiB VRAM). */
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16))) tf_ds_fitq_down_pre_bf16_t3(tf_ds_fitq_moe_args a) {
+    FitqPrefillT3Body<true, true>(a);
 }
 
 /* 9. EP=2/TP=2 Vectorized Weighted Combine: out[r, col] = sum_{k=0..top_k-1, local} wts[r, k] * down_out[pos, col].
@@ -1133,7 +1155,7 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
  * Prefill (rows > 256) uses non-temporal streaming loads/stores + unrolled top_k==6 parallel-load MLP to avoid
  * polluting L2 and hide DRAM latency; decode (rows <= 256) stays cached. Exact k=0..top_k-1 FMA order (0-bit).
  * Grid: (((d / 4) + 255) / 256 = 5, rows, 1), Block: 256. */
-template <bool NT>
+template <bool NT, bool Bf16In = false>
 static __device__ __forceinline__ void FitqCombineBody(tf_ds_fitq_moe_args a) {
     const uint32_t r = blockIdx.y;
     const uint32_t col4 = blockIdx.x * 256u + static_cast<uint32_t>(threadIdx.x);
@@ -1142,10 +1164,13 @@ static __device__ __forceinline__ void FitqCombineBody(tf_ds_fitq_moe_args a) {
 
     tf_ds_cgptr_t<int32_t> slot_to_pos = tf_ds_gconst<int32_t>(a.slot_to_pos);
     tf_ds_cgptr_t<float> wts = tf_ds_gconst<float>(a.wts);
-    tf_ds_cgptr_t<tf_ds_f32x4_t> down_out = tf_ds_gconst<tf_ds_f32x4_t>(a.down_out);
     tf_ds_gptr_t<tf_ds_f32x4_t> out = tf_ds_gmut<tf_ds_f32x4_t>(a.out);
 
-    auto ld = [](tf_ds_cgptr_t<tf_ds_f32x4_t> p) -> tf_ds_f32x4_t {
+    auto ld_f32 = [](tf_ds_cgptr_t<tf_ds_f32x4_t> p) -> tf_ds_f32x4_t {
+        if constexpr (NT) return __builtin_nontemporal_load(p);
+        else return *p;
+    };
+    auto ld_bf16 = [](tf_ds_cgptr_t<tf_ds_u32x2_t> p) -> tf_ds_u32x2_t {
         if constexpr (NT) return __builtin_nontemporal_load(p);
         else return *p;
     };
@@ -1155,23 +1180,42 @@ static __device__ __forceinline__ void FitqCombineBody(tf_ds_fitq_moe_args a) {
     if (tk == 6u) {
         int32_t pos[6];
         float w[6];
-        tf_ds_f32x4_t v[6];
 #pragma unroll
         for (int k = 0; k < 6; ++k) {
             pos[k] = __builtin_amdgcn_readfirstlane(slot_to_pos[r * 6u + static_cast<uint32_t>(k)]);
             w[k] = (pos[k] >= 0) ? tf_ds_readfirstlane_f32(wts[r * a.pick_stride + static_cast<uint32_t>(k)]) : 0.0f;
         }
+        if constexpr (Bf16In) {
+            tf_ds_cgptr_t<tf_ds_u32x2_t> down_out = tf_ds_gconst<tf_ds_u32x2_t>(a.down_out);
+            tf_ds_u32x2_t raw[6];
 #pragma unroll
-        for (int k = 0; k < 6; ++k) {
-            v[k] = (pos[k] >= 0) ? ld(down_out + static_cast<uint64_t>(pos[k]) * d4 + col4) : tf_ds_f32x4_t{0.0f, 0.0f, 0.0f, 0.0f};
-        }
+            for (int k = 0; k < 6; ++k) {
+                raw[k] = (pos[k] >= 0) ? ld_bf16(down_out + static_cast<uint64_t>(pos[k]) * d4 + col4) : tf_ds_u32x2_t{0u, 0u};
+            }
 #pragma unroll
-        for (int k = 0; k < 6; ++k) {
-            if (pos[k] >= 0) {
-                acc[0] = fmaf(w[k], v[k][0], acc[0]);
-                acc[1] = fmaf(w[k], v[k][1], acc[1]);
-                acc[2] = fmaf(w[k], v[k][2], acc[2]);
-                acc[3] = fmaf(w[k], v[k][3], acc[3]);
+            for (int k = 0; k < 6; ++k) {
+                if (pos[k] >= 0) {
+                    acc[0] = fmaf(w[k], __uint_as_float(raw[k].x << 16), acc[0]);
+                    acc[1] = fmaf(w[k], __uint_as_float(raw[k].x & 0xFFFF0000u), acc[1]);
+                    acc[2] = fmaf(w[k], __uint_as_float(raw[k].y << 16), acc[2]);
+                    acc[3] = fmaf(w[k], __uint_as_float(raw[k].y & 0xFFFF0000u), acc[3]);
+                }
+            }
+        } else {
+            tf_ds_cgptr_t<tf_ds_f32x4_t> down_out = tf_ds_gconst<tf_ds_f32x4_t>(a.down_out);
+            tf_ds_f32x4_t v[6];
+#pragma unroll
+            for (int k = 0; k < 6; ++k) {
+                v[k] = (pos[k] >= 0) ? ld_f32(down_out + static_cast<uint64_t>(pos[k]) * d4 + col4) : tf_ds_f32x4_t{0.0f, 0.0f, 0.0f, 0.0f};
+            }
+#pragma unroll
+            for (int k = 0; k < 6; ++k) {
+                if (pos[k] >= 0) {
+                    acc[0] = fmaf(w[k], v[k][0], acc[0]);
+                    acc[1] = fmaf(w[k], v[k][1], acc[1]);
+                    acc[2] = fmaf(w[k], v[k][2], acc[2]);
+                    acc[3] = fmaf(w[k], v[k][3], acc[3]);
+                }
             }
         }
     } else {
@@ -1179,11 +1223,19 @@ static __device__ __forceinline__ void FitqCombineBody(tf_ds_fitq_moe_args a) {
             const int32_t pos = __builtin_amdgcn_readfirstlane(slot_to_pos[r * tk + k]);
             if (pos >= 0) {
                 const float w = tf_ds_readfirstlane_f32(wts[r * a.pick_stride + k]);
-                const tf_ds_f32x4_t v = ld(down_out + static_cast<uint64_t>(pos) * d4 + col4);
-                acc[0] = fmaf(w, v[0], acc[0]);
-                acc[1] = fmaf(w, v[1], acc[1]);
-                acc[2] = fmaf(w, v[2], acc[2]);
-                acc[3] = fmaf(w, v[3], acc[3]);
+                if constexpr (Bf16In) {
+                    const tf_ds_u32x2_t raw = ld_bf16(tf_ds_gconst<tf_ds_u32x2_t>(a.down_out) + static_cast<uint64_t>(pos) * d4 + col4);
+                    acc[0] = fmaf(w, __uint_as_float(raw.x << 16), acc[0]);
+                    acc[1] = fmaf(w, __uint_as_float(raw.x & 0xFFFF0000u), acc[1]);
+                    acc[2] = fmaf(w, __uint_as_float(raw.y << 16), acc[2]);
+                    acc[3] = fmaf(w, __uint_as_float(raw.y & 0xFFFF0000u), acc[3]);
+                } else {
+                    const tf_ds_f32x4_t v = ld_f32(tf_ds_gconst<tf_ds_f32x4_t>(a.down_out) + static_cast<uint64_t>(pos) * d4 + col4);
+                    acc[0] = fmaf(w, v[0], acc[0]);
+                    acc[1] = fmaf(w, v[1], acc[1]);
+                    acc[2] = fmaf(w, v[2], acc[2]);
+                    acc[3] = fmaf(w, v[3], acc[3]);
+                }
             }
         }
     }
@@ -1193,6 +1245,11 @@ static __device__ __forceinline__ void FitqCombineBody(tf_ds_fitq_moe_args a) {
 }
 
 extern "C" __global__ void __launch_bounds__(256) tf_ds_fitq_combine(tf_ds_fitq_moe_args a) {
-    if (a.rows > 256u) FitqCombineBody<true>(a);
-    else FitqCombineBody<false>(a);
+    if (a.rows > 256u) FitqCombineBody<true, false>(a);
+    else FitqCombineBody<false, false>(a);
+}
+
+extern "C" __global__ void __launch_bounds__(256) tf_ds_fitq_combine_bf16(tf_ds_fitq_moe_args a) {
+    if (a.rows > 256u) FitqCombineBody<true, true>(a);
+    else FitqCombineBody<false, true>(a);
 }

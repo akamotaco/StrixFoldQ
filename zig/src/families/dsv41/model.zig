@@ -190,6 +190,7 @@ pub const Model = struct {
     // rows exchange (prompt.engramPeerLoad; the same bits either way)
     engram_rows: bool = true,
     engram_shard: engram.Shard = .contiguous, // TF_DS_ENGRAM_SHARD=contiguous|interleaved (OPT-6)
+    decode_direct: bool = true, // TF_DS_DECODE_DIRECT=0|1 (default 1: reuse direct_bufs[0..3] for decode/draft RDMA gathers, 0-bit exact)
     split_zip: bool = true, // TF_DS_PREFILL_SPLIT_ZIP=0: the halves one after the other (fillWhole), to compare with
     // TF_DS_WINDOW_LOGITS=DIR (every rank alike): the replay window's teacher-forced logits of each prompt, written by
     // rank 0 (dumpWindow); the head's columns and their gather for 16 rows, and the prompts dumped so far
@@ -329,6 +330,18 @@ pub const Model = struct {
             break :blk val;
         } else chunk_rows;
         if (m.prefill_chunk > chunk_rows and m.split_min == 0) return error.BadSetting;
+        m.decode_direct = if (std.c.getenv("TF_DS_DECODE_DIRECT")) |v| blk: {
+            const s = std.mem.span(v);
+            if (s.len == 0 or std.mem.eql(u8, s, "1")) break :blk true;
+            if (std.mem.eql(u8, s, "0")) break :blk false;
+            return error.BadSetting;
+        } else true;
+        fitq_experts.prefill_down_bf16 = if (std.c.getenv("TF_DS_MOE_PREFILL_BF16")) |v| blk: {
+            const s = std.mem.span(v);
+            if (s.len == 0 or std.mem.eql(u8, s, "0")) break :blk false;
+            if (std.mem.eql(u8, s, "1")) break :blk true;
+            return error.BadSetting;
+        } else false;
         m.split_zip = if (std.c.getenv("TF_DS_PREFILL_SPLIT_ZIP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         m.engram_rows = if (std.c.getenv("TF_DS_ENGRAM_ROWS")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         m.engram_shard = try engram.shardSetting(if (std.c.getenv(engram.shard_env)) |v| std.mem.span(v) else null);
@@ -593,7 +606,38 @@ pub const Model = struct {
             r.* = try m.arena.take(m.streams * m.eng.ringBytes());
             try gpu.fill8Async(d, m.stream.handle, r.*, 0, m.streams * m.eng.ringBytes());
         }
-        m.rd = try round.Round.init(&m.eng, &m.arena, a, m.context_cap); // buckets to the context
+        const rd_en_max: usize = blk: {
+            var mx: usize = c.hidden;
+            for (m.w.layers) |lay| if (lay.engram_wkv) |ew| {
+                mx = @max(mx, ew.n);
+            };
+            break :blk mx;
+        };
+        const dr_rows_max: usize = if (c.dspark_block > 0) draft.Drafter.rowCapacity(m.streams, c.dspark_block) else 0;
+        const dec_direct_need: usize = @max(
+            @max(sp.world * o.round_rows * rd_en_max * 4, sp.world * o.round_rows * 512),
+            sp.world * dr_rows_max * c.hidden * 4,
+        );
+        const can_dec_direct = gpu.backend == .hip and sp.world == 2 and m.decode_direct and
+            m.coll.direct_bufs[0] != 0 and m.coll.direct_bufs[1] != 0 and
+            m.coll.direct_bufs[2] != 0 and m.coll.direct_bufs[3] != 0 and
+            m.coll.direct_buf_bytes >= dec_direct_need;
+        const db = m.coll.direct_bufs;
+        const rd_direct: round.Round.DirectBufs = if (can_dec_direct)
+            .{ .ga = db[0], .gm = db[1], .ekg = db[2], .head_meta = db[3] }
+        else
+            .{};
+        const dr_direct: draft.Drafter.DirectBufs = if (can_dec_direct)
+            .{ .ga = db[0], .gm = db[1] }
+        else
+            .{};
+        if (can_dec_direct) {
+            std.log.info("dsv41: rank {d} decode/draft direct zero-copy RDMA enabled (reusing direct_bufs[0..3])", .{o.rank});
+        }
+        if (fitq_experts.prefill_down_bf16) {
+            std.log.info("dsv41: rank {d} FITQ MoE prefill BF16 down_out enabled (-125.8 MiB scratch at cap=2048)", .{o.rank});
+        }
+        m.rd = try round.Round.initWithDirect(&m.eng, &m.arena, a, m.context_cap, rd_direct); // buckets to the context
         errdefer m.rd.deinit(&m.eng);
         m.amax = try m.arena.take(round.max_rows * 4);
         if (o.graphs) {
@@ -616,7 +660,7 @@ pub const Model = struct {
                 }
             }
             m.dpool = try draft.Pool.init(&m.eng, &m.arena, m.streams);
-            m.dr = try draft.Drafter.initMax(&m.eng, &m.arena, sp, m.streams);
+            m.dr = try draft.Drafter.initMaxWithDirect(&m.eng, &m.arena, sp, m.streams, dr_direct);
             if (o.graphs) {
                 m.pgraphs = draft.PassGraphs.init(gpa);
                 m.dr.?.graphs = &m.pgraphs.?;
@@ -886,6 +930,8 @@ pub const Model = struct {
             .override = m.override_id,
             .hc_inline = tri_hc.inline_mix,
             .engram_shard = m.engram_shard,
+            .decode_direct = m.decode_direct,
+            .moe_bf16 = fitq_experts.prefill_down_bf16,
             .image_rows = o.image_rows,
         });
         return id;
@@ -939,6 +985,8 @@ pub const Model = struct {
         override: []const u8 = "", // TF_DS_WEIGHT_OVERRIDE (rank-neutral basename): " override=<id>", only when set
         hc_inline: bool = false, // TF_DS_HC_INLINE (tri_hc.inline_mix): " hc_inline=1", only when on
         engram_shard: engram.Shard = .contiguous, // TF_DS_ENGRAM_SHARD: " engram_shard=interleaved" only when interleaved
+        decode_direct: bool = true, // TF_DS_DECODE_DIRECT=0: " decode_direct=0" only when explicitly disabled
+        moe_bf16: bool = false, // TF_DS_MOE_PREFILL_BF16=1: " moe_bf16=1" only when enabled
         image_rows: usize = image_rows_default, // " image_tokens=N" last, only when not the default
     };
 
@@ -948,13 +996,15 @@ pub const Model = struct {
         const ctx = if (p.context != 0 and p.context != p.pool) try std.fmt.bufPrint(&cb, " context={d}", .{p.context}) else "";
         var ib: [32]u8 = undefined;
         const img = if (p.image_rows != image_rows_default) try std.fmt.bufPrint(&ib, " image_tokens={d}", .{p.image_rows}) else "";
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}", .{
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
             kv_format,      p.strict, if (p.disk) " disk=1" else "",
             if (p.override.len > 0) " override=" else "", p.override,
             if (p.hc_inline) " hc_inline=1" else "",
             if (p.engram_shard == .interleaved) " engram_shard=interleaved" else "",
+            if (!p.decode_direct) " decode_direct=0" else "",
+            if (p.moe_bf16) " moe_bf16=1" else "",
             img,
         });
     }

@@ -205,7 +205,9 @@
     {"id": "fitq.moe.down_dec", "symbol": "tf_ds_fitq_down_dec_t3", "block": [512, 1, 1], "numerics": "fitq_t3_down"},
     {"id": "fitq.moe.gateup_pre", "symbol": "tf_ds_fitq_gateup_pre_t3", "block": [512, 1, 1], "numerics": "fitq_t3_swiglu10"},
     {"id": "fitq.moe.down_pre", "symbol": "tf_ds_fitq_down_pre_t3", "block": [512, 1, 1], "numerics": "fitq_t3_down"},
-    {"id": "fitq.moe.combine", "symbol": "tf_ds_fitq_combine", "block": [256, 1, 1], "numerics": "fitq_combine_fp32"}
+    {"id": "fitq.moe.down_pre_bf16", "symbol": "tf_ds_fitq_down_pre_bf16_t3", "block": [512, 1, 1], "numerics": "fitq_t3_down"},
+    {"id": "fitq.moe.combine", "symbol": "tf_ds_fitq_combine", "block": [256, 1, 1], "numerics": "fitq_combine_fp32"},
+    {"id": "fitq.moe.combine_bf16", "symbol": "tf_ds_fitq_combine_bf16", "block": [256, 1, 1], "numerics": "fitq_combine_fp32"}
    ]
   },
   {

@@ -562,6 +562,8 @@ PY
 build_profile_conf() {
   local base_conf=$1 profile=$2 out_conf=$3
   cp -f "$base_conf" "$out_conf"
+  upsert_conf_key "$out_conf" "DECODE_DIRECT" "1"
+  upsert_conf_key "$out_conf" "MOE_PREFILL_BF16" "1"
   case "$profile" in
     524k)
       upsert_conf_key "$out_conf" "CONTEXT" "524288"

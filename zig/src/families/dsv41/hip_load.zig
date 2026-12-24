@@ -179,7 +179,9 @@ pub fn fitqExperts(kit: *const gpu.Kit) !?fitq_experts.Kernels {
         .down_dec = try bind(kit, "fitq.moe.down_dec", p),
         .gateup_pre = try bind(kit, "fitq.moe.gateup_pre", p),
         .down_pre = try bind(kit, "fitq.moe.down_pre", p),
+        .down_pre_bf16 = try optional(kit, "fitq.moe.down_pre_bf16", p),
         .combine = try bind(kit, "fitq.moe.combine", p),
+        .combine_bf16 = try optional(kit, "fitq.moe.combine_bf16", p),
     };
 }
 
