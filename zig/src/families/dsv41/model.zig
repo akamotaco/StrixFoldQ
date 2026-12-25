@@ -342,6 +342,13 @@ pub const Model = struct {
             if (std.mem.eql(u8, s, "1")) break :blk true;
             return error.BadSetting;
         } else false;
+        prompt.index_approx_mode = if (std.c.getenv("TF_DS_INDEX_APPROX")) |v| blk: {
+            const s = std.mem.span(v);
+            if (s.len == 0 or std.mem.eql(u8, s, "0")) break :blk 0;
+            const val = std.fmt.parseInt(u8, s, 10) catch return error.BadSetting;
+            if (val > 5) return error.BadSetting;
+            break :blk val;
+        } else 0;
         m.split_zip = if (std.c.getenv("TF_DS_PREFILL_SPLIT_ZIP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         m.engram_rows = if (std.c.getenv("TF_DS_ENGRAM_ROWS")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         m.engram_shard = try engram.shardSetting(if (std.c.getenv(engram.shard_env)) |v| std.mem.span(v) else null);
@@ -636,6 +643,9 @@ pub const Model = struct {
         }
         if (fitq_experts.prefill_down_bf16) {
             std.log.info("dsv41: rank {d} FITQ MoE prefill BF16 down_out enabled (-125.8 MiB scratch at cap=2048)", .{o.rank});
+        }
+        if (prompt.index_approx_mode != 0) {
+            std.log.info("dsv41: rank {d} 2-stage IU4 coarse-to-fine indexer enabled (mode={d}, n_comp>=32K)", .{ o.rank, prompt.index_approx_mode });
         }
         m.rd = try round.Round.initWithDirect(&m.eng, &m.arena, a, m.context_cap, rd_direct); // buckets to the context
         errdefer m.rd.deinit(&m.eng);
@@ -932,6 +942,7 @@ pub const Model = struct {
             .engram_shard = m.engram_shard,
             .decode_direct = m.decode_direct,
             .moe_bf16 = fitq_experts.prefill_down_bf16,
+            .idx_approx = prompt.index_approx_mode,
             .image_rows = o.image_rows,
         });
         return id;
@@ -987,6 +998,7 @@ pub const Model = struct {
         engram_shard: engram.Shard = .contiguous, // TF_DS_ENGRAM_SHARD: " engram_shard=interleaved" only when interleaved
         decode_direct: bool = true, // TF_DS_DECODE_DIRECT=0: " decode_direct=0" only when explicitly disabled
         moe_bf16: bool = false, // TF_DS_MOE_PREFILL_BF16=1: " moe_bf16=1" only when enabled
+        idx_approx: u8 = 0, // TF_DS_INDEX_APPROX=1..5: " idx_approx=M" only when enabled
         image_rows: usize = image_rows_default, // " image_tokens=N" last, only when not the default
     };
 
@@ -996,7 +1008,9 @@ pub const Model = struct {
         const ctx = if (p.context != 0 and p.context != p.pool) try std.fmt.bufPrint(&cb, " context={d}", .{p.context}) else "";
         var ib: [32]u8 = undefined;
         const img = if (p.image_rows != image_rows_default) try std.fmt.bufPrint(&ib, " image_tokens={d}", .{p.image_rows}) else "";
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        var ab: [24]u8 = undefined;
+        const apx = if (p.idx_approx != 0) try std.fmt.bufPrint(&ab, " idx_approx={d}", .{p.idx_approx}) else "";
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
             kv_format,      p.strict, if (p.disk) " disk=1" else "",
@@ -1005,6 +1019,7 @@ pub const Model = struct {
             if (p.engram_shard == .interleaved) " engram_shard=interleaved" else "",
             if (!p.decode_direct) " decode_direct=0" else "",
             if (p.moe_bf16) " moe_bf16=1" else "",
+            apx,
             img,
         });
     }

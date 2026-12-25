@@ -3,7 +3,7 @@
 #
 # 사용법:
 #   ~/llm.sh                                                                                    (대화형 제어판 — searxng.sh 스타일)
-#   ~/llm.sh start [524k|1m|wide|16k] [--unbound] [--thermal=MODE] [--thinking|--no-thinking] [--thinking-budget=N] [--thinking-budget-mode=hard|soft|--soft-cut|--hard-cut] [--thinking-budget-auto|--no-thinking-budget-auto] [--freq-penalty=X] [--pres-penalty=X] [--rep-penalty=X] [--penalty-window=N] [--no-penalty] [--no-cut-in] [--body-mib=N] [--image-tokens=64k|96k] [--max-pixels=128m|256m|512m]
+#   ~/llm.sh start [524k|1m|wide|16k] [--unbound] [--thermal=MODE] [--index-approx=0..5|off|safe|fast|--no-index-approx] [--thinking|--no-thinking] [--thinking-budget=N] [--thinking-budget-mode=hard|soft|--soft-cut|--hard-cut] [--thinking-budget-auto|--no-thinking-budget-auto] [--freq-penalty=X] [--pres-penalty=X] [--rep-penalty=X] [--penalty-window=N] [--no-penalty] [--no-cut-in] [--body-mib=N] [--image-tokens=64k|96k] [--max-pixels=128m|256m|512m]
 #   ~/llm.sh start [stock|unbound] [524k|1m|wide|16k]                                           (기존 순서도 호환)
 #   ~/llm.sh stop                                                   (안전 종료)
 #   ~/llm.sh status                                                 (USB4 · 메모리 · GPU · HTTPS · 전력/팬 상태)
@@ -52,6 +52,8 @@ DEFAULT_MAX_IMAGE_PIXELS="268435456"
 # OPT-1 + Long-Context Arena saving (-192 MiB/node): rank 0(2-gram+3-gram, ViT 상주) 512 MiB / rank 1(3-gram+4-gram) 1536 MiB 비대칭 Engram 행 캐시
 DEFAULT_ENGRAM_CACHE_R0="512"
 DEFAULT_ENGRAM_CACHE_R1="1536"
+# 64K+ 롱컨텍스트 2-stage IU4 근사 인덱서 기본값: Mode 3 (B=2->4K, 150K/384K HC flip 0건 · NIAH 10/10 · 384K +7% 가속, 0=Exact BF16)
+DEFAULT_INDEX_APPROX="3"
 
 refresh_node0_urls() {
   if [ -s "$NODE0_IP_FILE" ]; then
@@ -201,7 +203,8 @@ upsert_conf_key() {
 }
 
 apply_cut_in_to_conf() {
-  local conf=$1 tokens=$2 body_mib=${3:-$DEFAULT_BODY_LIMIT_MIB} max_pixels=${4:-$DEFAULT_MAX_IMAGE_PIXELS} max_image_tokens=${5:-$DEFAULT_MAX_IMAGE_TOKENS} thinking=${6:-$DEFAULT_THINKING} thinking_budget=${7:-$DEFAULT_THINKING_BUDGET} thinking_budget_mode=${8:-$DEFAULT_THINKING_BUDGET_MODE} thinking_budget_auto=${9:-$DEFAULT_THINKING_BUDGET_AUTO} freq_pen=${10:-$DEFAULT_FREQUENCY_PENALTY} pres_pen=${11:-$DEFAULT_PRESENCE_PENALTY} rep_pen=${12:-$DEFAULT_REPETITION_PENALTY} pen_win=${13:-$DEFAULT_PENALTY_WINDOW}
+  local conf=$1 tokens=$2 body_mib=${3:-$DEFAULT_BODY_LIMIT_MIB} max_pixels=${4:-$DEFAULT_MAX_IMAGE_PIXELS} max_image_tokens=${5:-$DEFAULT_MAX_IMAGE_TOKENS} thinking=${6:-$DEFAULT_THINKING} thinking_budget=${7:-$DEFAULT_THINKING_BUDGET} thinking_budget_mode=${8:-$DEFAULT_THINKING_BUDGET_MODE} thinking_budget_auto=${9:-$DEFAULT_THINKING_BUDGET_AUTO} freq_pen=${10:-$DEFAULT_FREQUENCY_PENALTY} pres_pen=${11:-$DEFAULT_PRESENCE_PENALTY} rep_pen=${12:-$DEFAULT_REPETITION_PENALTY} pen_win=${13:-$DEFAULT_PENALTY_WINDOW} index_approx=${14:-$DEFAULT_INDEX_APPROX}
+  upsert_conf_key "$conf" "INDEX_APPROX" "$index_approx"
   upsert_conf_key "$conf" "THINKING" "$thinking"
   upsert_conf_key "$conf" "THINKING_BUDGET" "$thinking_budget"
   upsert_conf_key "$conf" "THINKING_BUDGET_MODE" "$thinking_budget_mode"
@@ -373,12 +376,14 @@ cmd_status() {
           /^ENGRAM_ROW_CACHE_MIB=/    {ec=$2}
           /^ENGRAM_ROW_CACHE_MIB_R0=/ {ecr0=$2}
           /^ENGRAM_ROW_CACHE_MIB_R1=/ {ecr1=$2}
+          /^INDEX_APPROX=/            {idxa=$2}
           END {
             fimg_s = (fimg == "1") ? "+img" : ""
             ci = (cutin != "" && cutin != "0") ? ("ON(" cutin "t/" (slice?slice:"1000") "ms" fimg_s ")") : ("OFF" fimg_s)
             r0 = (ecr0 != "" ? ecr0 : (ec != "" ? ec : "0"))
             r1 = (ecr1 != "" ? ecr1 : (ec != "" ? ec : "0"))
             ec_s = (r0 == r1) ? (r0 "MiB") : (r0 "/" r1 "MiB")
+            idx_s = (idxa != "" && idxa != "0") ? ("M" idxa) : "OFF"
             px_m = (imgpx != "" && imgpx != "0") ? int(imgpx / 1048576) : 128
             th_s = (think!=""?think:"0")
             tm = (tmode?tmode:"hard")
@@ -391,8 +396,8 @@ cmd_status() {
             if (rpen != "" && (rpen+0) != 1) pen_s = pen_s (pen_s?",":"") "r=" rpen
             if (pen_s == "") pen_s = "OFF"
             else pen_s = pen_s "/w" (pwin?pwin:"128")
-            printf "  프로필: CONTEXT=%s | POOL=%s | PARALLEL=%s | THINKING=%s | PEN=%s | IMG=%sT/%dMP(memo=%s,rc=%sM) | CACHE=%sG | CUT_IN=%s | BODY=%sM | ENGRAM=%s\n",
-              (ctx?ctx:"?"), (pool?pool:"?"), (par?par:"?"), th_s, pen_s, (img?img:"4096"), px_m, (imemo?imemo:"0"), (irc?irc:"0"), (cache?cache:"0.5"), ci, (bmib?bmib:"32"), ec_s
+            printf "  프로필: CONTEXT=%s | POOL=%s | PARALLEL=%s | THINKING=%s | PEN=%s | IDX_APX=%s | IMG=%sT/%dMP(memo=%s,rc=%sM) | CACHE=%sG | CUT_IN=%s | BODY=%sM | ENGRAM=%s\n",
+              (ctx?ctx:"?"), (pool?pool:"?"), (par?par:"?"), th_s, pen_s, idx_s, (img?img:"4096"), px_m, (imemo?imemo:"0"), (irc?irc:"0"), (cache?cache:"0.5"), ci, (bmib?bmib:"32"), ec_s
           }' "$active_conf"
       fi
     else
@@ -564,6 +569,7 @@ build_profile_conf() {
   cp -f "$base_conf" "$out_conf"
   upsert_conf_key "$out_conf" "DECODE_DIRECT" "1"
   upsert_conf_key "$out_conf" "MOE_PREFILL_BF16" "1"
+  upsert_conf_key "$out_conf" "INDEX_APPROX" "$DEFAULT_INDEX_APPROX"
   case "$profile" in
     524k)
       upsert_conf_key "$out_conf" "CONTEXT" "524288"
@@ -638,6 +644,8 @@ cmd_start() {
   local variant="stock"
   local profile="524k"
   local thermal_mode="off"
+  local index_approx_opt="${INDEX_APPROX:-$DEFAULT_INDEX_APPROX}"
+  local index_approx_val="$DEFAULT_INDEX_APPROX"
   local cut_in_opt="on"
   local cut_in_tokens="$DEFAULT_CUT_IN_TOKENS"
   local body_limit_mib="$DEFAULT_BODY_LIMIT_MIB"
@@ -677,6 +685,8 @@ cmd_start() {
       --thermal-off|--quiet)        thermal_mode="off" ;;
       --summer|--summer-120w)       thermal_mode="summer-120w" ;;
       --summer-140w|--summer-boost) thermal_mode="summer-140w" ;;
+      --index-approx=*|--idx-approx=*) index_approx_opt="${arg#*=}" ;;
+      --no-index-approx|--exact-index|--index-exact) index_approx_opt="0" ;;
       --cut-in|--cut-in=on|--cut-in=default) cut_in_opt="on" ;;
       --no-cut-in|--cut-in=off|--cut-in=0|--cut-in-off) cut_in_opt="off" ;;
       --cut-in=*)                   cut_in_opt="${arg#--cut-in=}" ;;
@@ -705,11 +715,24 @@ cmd_start() {
       --no-penalty|--no-penalties)                   freq_penalty="0"; pres_penalty="0"; rep_penalty="1.0" ;;
       "") ;;
       *)
-        err "알 수 없는 옵션/프로필: $arg (사용 가능: [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] [--thinking|--no-thinking] [--thinking-budget=N] [--thinking-budget-mode=hard|soft|--soft-cut|--hard-cut] [--thinking-budget-auto|--no-thinking-budget-auto] [--freq-penalty=X] [--pres-penalty=X] [--rep-penalty=X] [--penalty-window=N] [--no-penalty] [--cut-in=on|off|토큰수 | --no-cut-in] [--body-mib=32|128] [--image-tokens=64k|96k] [--max-pixels=128m|256m|512m])"
+        err "알 수 없는 옵션/프로필: $arg (사용 가능: [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] [--index-approx=0..5|off|safe|fast|--no-index-approx] [--thinking|--no-thinking] [--thinking-budget=N] [--thinking-budget-mode=hard|soft|--soft-cut|--hard-cut] [--thinking-budget-auto|--no-thinking-budget-auto] [--freq-penalty=X] [--pres-penalty=X] [--rep-penalty=X] [--penalty-window=N] [--no-penalty] [--cut-in=on|off|토큰수 | --no-cut-in] [--body-mib=32|128] [--image-tokens=64k|96k] [--max-pixels=128m|256m|512m])"
         return 2
         ;;
     esac
   done
+
+  case "${index_approx_opt,,}" in
+    0|off|none|exact|false|no)          index_approx_val="0" ;;
+    1|safe|hq|b1)                       index_approx_val="1" ;;
+    2|b2-8k)                            index_approx_val="2" ;;
+    3|on|default|fast|b2|b2-4k|true|yes|"") index_approx_val="3" ;;
+    4|max|b4)                           index_approx_val="4" ;;
+    5|hybrid)                           index_approx_val="5" ;;
+    *)
+      err "알 수 없는 --index-approx 값: '${index_approx_opt}' (사용 가능: 0|off [Exact BF16], 1|safe [B=1->4K], 2 [B=2->8K], 3|fast [B=2->4K 기본], 4 [B=4->8K], 5 [하이브리드])"
+      return 2
+      ;;
+  esac
 
   if ! [[ "$freq_penalty" =~ ^-?[0-9]+(\.[0-9]+)?$ ]] || ! awk -v p="$freq_penalty" 'BEGIN { exit !(p >= -2 && p <= 2) }'; then
     err "알 수 없는 --freq-penalty 값: '${freq_penalty}' (사용 가능: -2.0 ~ 2.0, 권장: 0.15 또는 0)"
@@ -840,6 +863,16 @@ cmd_start() {
 
   info "시작 모드: ${desc}"
   info "전력/팬 제어: $([ "$thermal_mode" = "off" ] && echo "OFF (기본 정숙 120W)" || echo "ON (${thermal_mode} — GTR9 Pro 전용)")"
+  local idx_desc
+  case "$index_approx_val" in
+    0) idx_desc="OFF (Exact BF16 — 0-bit 정확)" ;;
+    1) idx_desc="Mode 1 (B=1→4K IU4 · 최고정밀)" ;;
+    2) idx_desc="Mode 2 (B=2→8K IU4)" ;;
+    3) idx_desc="Mode 3 (B=2→4K IU4 · 기본 파레토 최적, 384K +7%)" ;;
+    4) idx_desc="Mode 4 (B=4→8K IU4 · 초고속)" ;;
+    5) idx_desc="Mode 5 (L2:B1→4K + L8/14:B2→8K 하이브리드)" ;;
+  esac
+  info "64K+ 근사 인덱서: ${idx_desc} (--index-approx=0..5 변경 가능)"
   if [ "$cut_in_tokens" -gt 0 ]; then
     info "짧은 요청 새치기: ON (인터럽트 방식 · 단독 시 오버헤드 0% · <=${cut_in_tokens} 신규토큰 · 교대 ${DEFAULT_CUT_IN_SLICE_MS}ms)"
   else
@@ -878,7 +911,7 @@ cmd_start() {
     return 1
   fi
 
-  apply_cut_in_to_conf "$conf" "$cut_in_tokens" "$body_limit_mib" "$max_image_pixels" "$max_image_tokens" "$thinking_val" "$thinking_budget_val" "$thinking_budget_mode" "$thinking_budget_auto" "$freq_penalty" "$pres_penalty" "$rep_penalty" "$penalty_window"
+  apply_cut_in_to_conf "$conf" "$cut_in_tokens" "$body_limit_mib" "$max_image_pixels" "$max_image_tokens" "$thinking_val" "$thinking_budget_val" "$thinking_budget_mode" "$thinking_budget_auto" "$freq_penalty" "$pres_penalty" "$rep_penalty" "$penalty_window" "$index_approx_val"
 
   # 1. USB4 링크 확인 (RDMA / TCP 자동 감지 및 설정 정합)
   local tr_mode
@@ -1206,16 +1239,36 @@ menu_start_profile() {
     esac
   fi
 
+  local idx_arg="3"
+  if [ "$prof" != "16k" ]; then
+    echo ""
+    echo "  64K+ 롱컨텍스트 근사 인덱서 (2-stage IU4 — 디코드 0-bit 무변경):"
+    echo "    1) Mode 3 — B=2→4K (384K +7% 가속 · HC flip 0 · NIAH 10/10) [기본]"
+    echo "    2) Mode 1 — B=1→4K (최고 정밀 · 150K Top-1 100%)"
+    echo "    3) OFF    — Exact BF16 (0-bit 완전 정확)"
+    echo "    0) 취소 (메뉴로 돌아가기)"
+    local ichoice
+    read -r -p "  인덱서 선택 [1-3, 기본 1(Mode 3)]: " ichoice || return 0
+    ichoice="${ichoice:-1}"
+    case "$ichoice" in
+      1|3|fast|on)     idx_arg="3" ;;
+      2|1|safe|hq)     idx_arg="1" ;;
+      3|0|off|exact)   idx_arg="0" ;;
+      0|q|c)           return 0 ;;
+      *) warn "잘못된 선택입니다: $ichoice"; return 0 ;;
+    esac
+  fi
+
   if check_running; then
     local yn
-    read -r -p "  이미 실행 중입니다. 기존 서버를 중지하고 새 설정(${variant}/${prof}/thermal=${tmode}/cut-in=${cut_in_arg}/body=${body_arg}MiB/img=${img_tok_arg}·${px_arg})으로 전환할까요? [y/N]: " yn || return 0
+    read -r -p "  이미 실행 중입니다. 기존 서버를 중지하고 새 설정(${variant}/${prof}/thermal=${tmode}/idx=${idx_arg}/cut-in=${cut_in_arg}/body=${body_arg}MiB/img=${img_tok_arg}·${px_arg})으로 전환할까요? [y/N]: " yn || return 0
     case "$yn" in
       y|Y|yes|YES) cmd_stop || return 0 ;;
       *) info "전환을 취소했습니다."; return 0 ;;
     esac
   fi
 
-  cmd_start "$prof" "--${variant}" "--thermal=${tmode}" "--cut-in=${cut_in_arg}" "--body-mib=${body_arg}" "--image-tokens=${img_tok_arg}" "--max-pixels=${px_arg}" "${th_args[@]}" || true
+  cmd_start "$prof" "--${variant}" "--thermal=${tmode}" "--index-approx=${idx_arg}" "--cut-in=${cut_in_arg}" "--body-mib=${body_arg}" "--image-tokens=${img_tok_arg}" "--max-pixels=${px_arg}" "${th_args[@]}" || true
 }
 
 interactive_menu() {
@@ -1277,7 +1330,7 @@ case "${1:-menu}" in
   poweroff|off|shutdown) shift; exec "$CLUSTER_POWER_SCRIPT" off "$@" ;;
   reboot)  shift; exec "$CLUSTER_POWER_SCRIPT" reboot "$@" ;;
   *)
-    echo "사용법: $0 [start [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] [--thinking|--no-thinking] [--thinking-budget=N] [--thinking-budget-mode=hard|soft|--soft-cut|--hard-cut] [--thinking-budget-auto|--no-thinking-budget-auto] [--freq-penalty=X] [--pres-penalty=X] [--rep-penalty=X] [--penalty-window=N] [--no-penalty] [--cut-in=on|off|8192|--no-cut-in] [--body-mib=32|128] [--image-tokens=64k|96k] [--max-pixels=128m|256m|512m] | stop | status | test | info | models-json [--https] [--text-only] [--ip=192.x.x.x] | ip | thermal [off|boost-140w|summer-120w|summer-140w|status] | dashboard [start|stop|restart|status] | poweroff | reboot]"
+    echo "사용법: $0 [start [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] [--index-approx=0..5|off|safe|fast|--no-index-approx] [--thinking|--no-thinking] [--thinking-budget=N] [--thinking-budget-mode=hard|soft|--soft-cut|--hard-cut] [--thinking-budget-auto|--no-thinking-budget-auto] [--freq-penalty=X] [--pres-penalty=X] [--rep-penalty=X] [--penalty-window=N] [--no-penalty] [--cut-in=on|off|8192|--no-cut-in] [--body-mib=32|128] [--image-tokens=64k|96k] [--max-pixels=128m|256m|512m] | stop | status | test | info | models-json [--https] [--text-only] [--ip=192.x.x.x] | ip | thermal [off|boost-140w|summer-120w|summer-140w|status] | dashboard [start|stop|restart|status] | poweroff | reboot]"
     exit 2
     ;;
 esac

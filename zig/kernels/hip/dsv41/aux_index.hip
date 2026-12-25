@@ -836,3 +836,303 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_gather_tiles(tf_ds_a
     TF_GLOBAL tf_u32x4* dst = reinterpret_cast<TF_GLOBAL tf_u32x4*>(out_row + lane * 2);
     __builtin_nontemporal_store(val, dst);
 }
+
+/* ============================================================================
+ * Long-context 2-stage IU4 (105 TOPS) coarse-to-fine indexer kernels for gfx1151
+ * ============================================================================ */
+namespace {
+typedef int32_t tf_i32x2 __attribute__((ext_vector_type(2)));
+typedef int32_t tf_i32x8 __attribute__((ext_vector_type(8)));
+typedef uint32_t tf_u32x2 __attribute__((ext_vector_type(2)));
+constexpr int KPAD_I4_U32 = 18;
+
+__device__ inline int32_t vmax0_i32(int32_t x) { return x > 0 ? x : 0; }
+
+template <int M> __device__ inline float dpp_max_f32(float v) {
+    const float o = __uint_as_float(__builtin_amdgcn_update_dpp(0u, __float_as_uint(v), 0x160 | M, 0xF, 0xF, false));
+    return o > v ? o : v;
+}
+
+template <int B>
+__device__ __forceinline__ void pack_k_i4_impl(tf_ds_aux_index_approx_args a) {
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    const int ok = (int)blockIdx.x * 8 + w;
+    if (ok >= a.n_p) return;
+    const int d0 = lane * 4;
+    const int q_idx = d0 >> 5;
+    const bool upper = (q_idx >= 2);
+    const int byte_off = d0 & 63;
+    const TF_GLOBAL uint8_t* k_codes = gp<const uint8_t>(a.k);
+    const TF_GLOBAL uint8_t* k_scales = gp<const uint8_t>(a.ks);
+    float vals[4] = {0.f, 0.f, 0.f, 0.f};
+    const int t_start = ok * B;
+    int cnt = 0;
+#pragma unroll
+    for (int bi = 0; bi < B; ++bi) {
+        const int t = t_start + bi;
+        if (t < a.n_in) {
+            const uint32_t word = *reinterpret_cast<const TF_GLOBAL uint32_t*>(k_codes + (int64_t)t * 64 + byte_off);
+            const uint32_t e = k_scales[(int64_t)t * 4 + q_idx];
+            const float sc = (e == 0u) ? 0.f : __uint_as_float(e << 23);
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const uint32_t b = (word >> (u * 8)) & 0xFFu;
+                vals[u] += e2m1(upper ? (b >> 4) : (b & 15u)) * sc;
+            }
+            ++cnt;
+        }
+    }
+    if constexpr (B > 1) {
+        if (cnt > 1) {
+            const float inv_c = 1.0f / (float)cnt;
+#pragma unroll
+            for (int u = 0; u < 4; ++u) vals[u] *= inv_c;
+        }
+    }
+    float am = fmaxf(fmaxf(fabsf(vals[0]), fabsf(vals[1])), fmaxf(fabsf(vals[2]), fabsf(vals[3])));
+    am = fmaxf(am, __shfl_xor(am, 1, 32));
+    am = fmaxf(am, __shfl_xor(am, 2, 32));
+    am = fmaxf(am, __shfl_xor(am, 4, 32));
+    am = fmaxf(am, __shfl_xor(am, 8, 32));
+    am = fmaxf(am, __shfl_xor(am, 16, 32));
+    const float sc0 = fmaxf(am, 1e-12f) * (1.0f / 7.0f);
+    const float inv = 1.0f / sc0;
+    uint32_t nib4 = 0u;
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const int q = __float2int_rn(fminf(fmaxf(vals[u] * inv, -7.0f), 7.0f));
+        nib4 |= ((uint32_t)(q & 0xF) << (u * 4));
+    }
+    const uint32_t hi16 = __shfl_xor(nib4, 1, 32);
+    if ((lane & 1) == 0) gp<uint32_t>(a.out)[(int64_t)ok * 16 + (lane >> 1)] = nib4 | (hi16 << 16);
+    if (lane == 0) gp<float>(a.aux0)[ok] = sc0;
+}
+}  // namespace
+
+/* 1. Pack FP4 K [n_in, 64B] + ks [n_in, 4B] -> pooled int4 K_i4 [n_p, 16 u32] + k_sc0 [n_p] (pool_b in {1, 2, 4}).
+ * Grid (ceil(n_p / 8), 1, 1), block 256 (0 spills, <= 24 VGPR). */
+extern "C" __global__ __launch_bounds__(256)
+void tf_ds_aux_index_pack_k_i4(tf_ds_aux_index_approx_args a) {
+    if (a.pool_b == 1) pack_k_i4_impl<1>(a);
+    else if (a.pool_b == 2) pack_k_i4_impl<2>(a);
+    else pack_k_i4_impl<4>(a);
+}
+
+/* 2. Pack Q [rows, 32, 128] bf16 + W [rows, 32] bf16 -> Q_i4 [rows, 32, 16 u32] + W_eff [rows, 32],
+ * and populate vis_p[r] = ceil(vis[r] / pool_b) and every[r] = n_blks.
+ * Grid (ceil(rows * 32 / 8), 1, 1), block 256 (0 spills, ~16 VGPR). */
+extern "C" __global__ __launch_bounds__(256)
+void tf_ds_aux_index_pack_q_i4(tf_ds_aux_index_approx_args a) {
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    const int gh = (int)blockIdx.x * 8 + w;
+    if (gh >= a.rows * IH) return;
+    const tf_u32x2 raw = reinterpret_cast<const TF_GLOBAL tf_u32x2*>(gp<const uint16_t>(a.q) + (int64_t)gh * ID)[lane];
+    float vals[4] = {
+        __uint_as_float(raw.x << 16), __uint_as_float(raw.x & 0xFFFF0000u),
+        __uint_as_float(raw.y << 16), __uint_as_float(raw.y & 0xFFFF0000u),
+    };
+    float am = fmaxf(fmaxf(fabsf(vals[0]), fabsf(vals[1])), fmaxf(fabsf(vals[2]), fabsf(vals[3])));
+    am = fmaxf(am, __shfl_xor(am, 1, 32));
+    am = fmaxf(am, __shfl_xor(am, 2, 32));
+    am = fmaxf(am, __shfl_xor(am, 4, 32));
+    am = fmaxf(am, __shfl_xor(am, 8, 32));
+    am = fmaxf(am, __shfl_xor(am, 16, 32));
+    const float sc0 = fmaxf(am, 1e-12f) * (1.0f / 7.0f);
+    const float inv = 1.0f / sc0;
+    uint32_t nib4 = 0u;
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const int q = __float2int_rn(fminf(fmaxf(vals[u] * inv, -7.0f), 7.0f));
+        nib4 |= ((uint32_t)(q & 0xF) << (u * 4));
+    }
+    const uint32_t hi16 = __shfl_xor(nib4, 1, 32);
+    if ((lane & 1) == 0) gp<uint32_t>(a.out)[(int64_t)gh * 16 + (lane >> 1)] = nib4 | (hi16 << 16);
+    if (lane == 0) {
+        const float wi = __uint_as_float((uint32_t)gp<const uint16_t>(a.w)[gh] << 16);
+        gp<float>(a.aux0)[gh] = wi * sc0;
+        if ((gh & 31) == 0) {
+            const int r = gh >> 5;
+            const int64_t v = gp<const int64_t>(a.vis)[r];
+            gp<int64_t>(a.aux1)[r] = (v + (int64_t)a.pool_b - 1) / (int64_t)a.pool_b;
+            gp<int64_t>(a.k)[r] = (int64_t)a.n_blks;
+        }
+    }
+}
+
+/* 3. Stage-1 IU4 (105 TOPS) coarse block-max scorer: reduces every (8 / pool_b) pooled keys to 1 block-max via DPP
+ * and writes bmax[rows, n_blks] (8x less DRAM than full scores). RT = 16 (512T = 16 waves/WG), 9.7 KiB LDS, 0 spills. */
+extern "C" __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8)))
+void tf_ds_aux_index_s1_iu4(tf_ds_aux_index_approx_args a) {
+    __shared__ __attribute__((aligned(16))) uint32_t kc[2][NT][KPAD_I4_U32];
+    __shared__ __attribute__((aligned(16))) float ksc0[2][NT];
+
+    const int tid = threadIdx.x;
+    const int w = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
+    const int r0 = (int)blockIdx.x * 16, row = r0 + w;
+    const bool live = row < a.rows;
+    const int n_p = a.n_p, nt_p = a.nt_p, n_blks = a.n_blks;
+    const int pool_b = __builtin_amdgcn_readfirstlane(a.pool_b);
+
+    tf_i32x2 qf[2][8];
+    float we[2][8];
+    int64_t vis = 0;
+    if (live) {
+#pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            const TF_GLOBAL tf_u32x2* qp = reinterpret_cast<const TF_GLOBAL tf_u32x2*>(
+                gp<const uint32_t>(a.q) + ((int64_t)row * IH + g * 16 + l16) * 16);
+#pragma unroll
+            for (int ks = 0; ks < 8; ++ks) {
+                const tf_u32x2 v = qp[ks];
+                qf[g][ks] = tf_i32x2{(int32_t)v.x, (int32_t)v.y};
+            }
+            const TF_GLOBAL float* wp = gp<const float>(a.w) + (int64_t)row * IH + g * 16;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) we[g][i] = wp[2 * i + hi];
+        }
+        vis = gp<const int64_t>(a.vis)[row];
+    }
+    int64_t vmax = 0;
+#pragma unroll
+    for (int i = 0; i < 16; ++i)
+        if (r0 + i < a.rows) {
+            const int64_t v = gp<const int64_t>(a.vis)[r0 + i];
+            vmax = v > vmax ? v : vmax;
+        }
+    const int live_tiles = (int)((vmax + NT - 1) / NT) < nt_p ? (int)((vmax + NT - 1) / NT) : nt_p;
+
+    const bool loader = (tid < 256);
+    const int sk = tid >> 2, sq = tid & 3;
+    tf_u32x4 nxt_k = {0u, 0u, 0u, 0u};
+    float nxt_s0 = 0.f;
+    auto load = [&](int kt) {
+        if (!loader) return;
+        const int64_t t = (int64_t)kt * NT + sk;
+        if (t >= n_p) { nxt_k = tf_u32x4{0u, 0u, 0u, 0u}; nxt_s0 = 0.f; return; }
+        nxt_k = reinterpret_cast<const TF_GLOBAL tf_u32x4*>(gp<const uint32_t>(a.k) + t * 16)[sq];
+        if (sq == 0) nxt_s0 = gp<const float>(a.ks)[t];
+    };
+    auto stage = [&](int b) {
+        if (!loader) return;
+        *reinterpret_cast<tf_u32x4*>(&kc[b][sk][sq * 4]) = nxt_k;
+        if (sq == 0) ksc0[b][sk] = nxt_s0;
+    };
+
+    const int per = (nt_p + (int)gridDim.y - 1) / (int)gridDim.y;
+    const int tb = (int)blockIdx.y * per;
+    const int te = tb + per < nt_p ? tb + per : nt_p;
+    const int le = live_tiles < te ? live_tiles : te;
+    TF_GLOBAL float* bmax_row = gp<float>(a.out) + (int64_t)row * n_blks;
+    const int64_t lim = vis < (int64_t)n_p ? vis : (int64_t)n_p;
+
+    if (tb < le) { load(tb); stage(0); if (tb + 1 < le) load(tb + 1); }
+    lds_sync();
+
+    const int bpt = 8 * pool_b; // blocks per 64-key pooled tile: 8 (B=1), 16 (B=2), 32 (B=4)
+    for (int kt = tb; kt < te; ++kt) {
+        const int64_t t0 = (int64_t)kt * NT;
+        const int blk0 = kt * bpt;
+        if (kt >= le) {
+            if (live) {
+                for (int bi = lane; bi < bpt; bi += 32) {
+                    if (blk0 + bi < n_blks) __builtin_nontemporal_store(-__builtin_inff(), bmax_row + blk0 + bi);
+                }
+            }
+            continue;
+        }
+        const int b = (kt - tb) & 1;
+        if (live) {
+            const bool full = (t0 + NT <= lim);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int kr = j * 16 + l16;
+                const uint32_t* kp = &kc[b][kr][0];
+                tf_i32x8 acc0 = {0, 0, 0, 0, 0, 0, 0, 0}, acc1 = acc0;
+#pragma unroll
+                for (int ks = 0; ks < 8; ++ks) {
+                    const tf_u32x2 raw = *reinterpret_cast<const tf_u32x2*>(kp + ks * 2);
+                    const tf_i32x2 kf = {(int32_t)raw.x, (int32_t)raw.y};
+                    acc0 = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, qf[0][ks], true, kf, acc0, false);
+                    acc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, qf[1][ks], true, kf, acc1, false);
+                }
+                float s = 0.f;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) s += (float)vmax0_i32(acc0[i]) * we[0][i];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) s += (float)vmax0_i32(acc1[i]) * we[1][i];
+                s += shfl_xor16_f32(s);
+                s *= ksc0[b][kr];
+                if (!full && (t0 + kr >= lim)) s = -__builtin_inff();
+
+                s = dpp_max_f32<1>(s);
+                if (pool_b <= 2) s = dpp_max_f32<2>(s);
+                if (pool_b == 1) {
+                    s = dpp_max_f32<4>(s);
+                    if (hi == 0 && (l16 & 7) == 0) {
+                        const int bi = blk0 + j * 2 + (l16 >> 3);
+                        if (bi < n_blks) __builtin_nontemporal_store(s, bmax_row + bi);
+                    }
+                } else if (pool_b == 2) {
+                    if (hi == 0 && (l16 & 3) == 0) {
+                        const int bi = blk0 + j * 4 + (l16 >> 2);
+                        if (bi < n_blks) __builtin_nontemporal_store(s, bmax_row + bi);
+                    }
+                } else {
+                    if (hi == 0 && (l16 & 1) == 0) {
+                        const int bi = blk0 + j * 8 + (l16 >> 1);
+                        if (bi < n_blks) __builtin_nontemporal_store(s, bmax_row + bi);
+                    }
+                }
+            }
+        }
+        if (kt + 1 < le) { stage(b ^ 1); if (kt + 2 < le) load(kt + 2); }
+        lds_sync();
+    }
+}
+
+/* 4. Stage-2 utility kernel (block 512):
+ *   pool_b == 0: cast int64 block IDs q[rows * n_in] -> int32 out[rows * n_in]. Grid (ceil(rows*n_in/512), 1, 1).
+ *   pool_b == 1: extract ~(uint32_t)key from top-512 int64 keys q[rows, 512], bitonic-sort ascending in LDS,
+ *                mask col < vis[r] ? col : -1, write out[rows, 512]. Grid (rows, 1, 1). */
+extern "C" __global__ __launch_bounds__(512)
+void tf_ds_aux_index_s2_finish(tf_ds_aux_index_approx_args a) {
+    if (a.pool_b == 0) {
+        const int64_t total = (int64_t)a.rows * a.n_in;
+        const int64_t idx = (int64_t)blockIdx.x * 512 + threadIdx.x;
+        if (idx < total) gp<int32_t>(a.out)[idx] = (int32_t)gp<const int64_t>(a.q)[idx];
+        return;
+    }
+    __shared__ uint32_t cols[512];
+    const int r = (int)blockIdx.x;
+    const int tid = threadIdx.x;
+    if (r >= a.rows) return;
+    const int kk = a.n_in; // <= 512 (512 in long-context path)
+    static constexpr int64_t PAD_KEY = (-9223372036854775807LL - 1LL);
+    uint32_t col = 0xFFFFFFFFu;
+    if (tid < kk) {
+        const int64_t key = gp<const int64_t>(a.q)[(int64_t)r * kk + tid];
+        if (key != PAD_KEY) col = ~(uint32_t)key;
+    }
+    cols[tid] = col;
+    __syncthreads();
+    for (int sz = 2; sz <= 512; sz <<= 1) {
+        for (int st = sz >> 1; st > 0; st >>= 1) {
+            const int ixj = tid ^ st;
+            if (ixj > tid) {
+                const uint32_t v0 = cols[tid], v1 = cols[ixj];
+                const bool asc = ((tid & sz) == 0);
+                if ((asc && v0 > v1) || (!asc && v0 < v1)) {
+                    cols[tid] = v1;
+                    cols[ixj] = v0;
+                }
+            }
+            __syncthreads();
+        }
+    }
+    if (tid < kk) {
+        const int64_t v = gp<const int64_t>(a.vis)[r];
+        const uint32_t c = cols[tid];
+        gp<int64_t>(a.out)[(int64_t)r * kk + tid] = (c != 0xFFFFFFFFu && (int64_t)c < v) ? (int64_t)c : -1LL;
+    }
+}

@@ -108,6 +108,24 @@ pub const TopkPrunedArgs = extern struct {
     k: i32,
 };
 
+/// tf_ds_aux_index_approx_args: 2-stage IU4 coarse-to-fine indexer kernels.
+pub const IndexApproxArgs = extern struct {
+    q: u64,
+    k: u64,
+    ks: u64,
+    w: u64,
+    vis: u64,
+    out: u64,
+    aux0: u64,
+    aux1: u64,
+    rows: i32,
+    n_in: i32,
+    n_p: i32,
+    nt_p: i32,
+    n_blks: i32,
+    pool_b: i32,
+};
+
 /// tf_ds_aux_hc_mix_args. flags: 1 posted (xo written from x, the gathered g, post and comb).
 pub const HcMixArgs = extern struct { x: u64, xo: u64, g: u64, post: u64, comb: u64, @"fn": u64, part: u64, rs: i64, rows: i32, world: i32, flags: i32, pad0: i32 = 0 };
 
@@ -362,6 +380,10 @@ pub const Aux = struct {
     index_st: ?gpu.Function = null,
     index_pooled: ?gpu.Function = null,
     index_dec: ?gpu.Function = null,
+    index_pack_k_i4: ?gpu.Function = null,
+    index_pack_q_i4: ?gpu.Function = null,
+    index_s1_iu4: ?gpu.Function = null,
+    index_s2_finish: ?gpu.Function = null,
     gather_tiles: ?gpu.Function = null,
     topk_pruned: ?gpu.Function = null,
     topk_pruned_f32: ?gpu.Function = null,
@@ -411,6 +433,30 @@ pub fn indexGrid(rows: usize, nt: usize) [3]u32 {
 pub fn indexDecGrid(rows: usize, nt: usize) [3]u32 {
     const splits = @max(1, @min(nt, index_target_wgs / @max(rows, 1)));
     return .{ @intCast(rows), @intCast(splits), 1 };
+}
+
+/// aux.index_s1_iu4's grid: RT=16 (512T = 16 waves/WG, 2 WGs/WGP = 40 WGs/wave on gfx1151).
+pub fn indexApproxS1Grid(rows: usize, nt: usize) [3]u32 {
+    const groups = (rows + 15) / 16;
+    const lo = @max(@as(usize, 1), @min(nt, 160 / groups));
+    const hi = @max(lo, @min(nt / 32, 400 / groups));
+    var best_s = lo;
+    var best_num: usize = 0;
+    var best_den: usize = 1;
+    var s = lo;
+    while (s <= hi) : (s += 1) {
+        const wgs = groups * s;
+        const waves = (wgs + 39) / 40;
+        const den = waves * 40;
+        if (wgs * 1000 * best_den > (best_num * 1000 + 5 * best_den) * den or
+            (wgs * 1000 * best_den + 2 * best_den * den >= best_num * 1000 * den and wgs * 100 >= 96 * den and wgs > groups * best_s))
+        {
+            best_s = s;
+            best_num = wgs;
+            best_den = den;
+        }
+    }
+    return .{ @intCast(groups), @intCast(best_s), 1 };
 }
 
 /// aux.gather_tiles' grid: 8 tiles per WG along x (row-coherent MALL locality), rows along y.

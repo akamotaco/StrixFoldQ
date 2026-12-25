@@ -43,6 +43,9 @@ pub const Ring = if (gpu.features.verbs_rdma) rdma.Ring else opaque {};
 
 /// The indexer's [rows, n_comp] keys a row block holds at most (model.py: rb * n_comp <= 2^26 / 4 past 16 rows).
 const key_elems: usize = 1 << 24;
+
+/// Experimental TF_DS_INDEX_APPROX (0=off/exact BF16, 1=B1->512x8, 2=B2->1024x8, 3=B2->512x8, 4=B4->1024x8, 5=L2:B1->512x8 + L8/14:B2->1024x8).
+pub var index_approx_mode: u8 = 0;
 /// A row block's rows at most where the layers before the candidate source prune (prunes: n_comp > 32,768, so rb =
 /// 2^26 / (4 n_comp) < 512).
 const pruned_rows: usize = 512;
@@ -1214,6 +1217,22 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
     const keyed = li != c.candidate_source and !(c.candidate_source < li) and kk & (kk - 1) == 0;
     const k: tri_index.IndexK = .{ .fp4 = .{ .codes = cs.idx_codes[src], .scales = cs.idx_scales[src] } };
     const f32_pruned = keyed and tri_index.canPruneF32(e.t, k, n_comp_end, kk, ih, id);
+    if (f32_pruned and index_approx_mode != 0 and n >= 64 and tri_index.canApprox2Stage(e.t, k, n_comp_end, kk, ih, id)) {
+        const cfg: struct { pool_b: usize, m_blks: usize } = switch (index_approx_mode) {
+            1 => .{ .pool_b = 1, .m_blks = 512 },
+            2 => .{ .pool_b = 2, .m_blks = 1024 },
+            3 => .{ .pool_b = 2, .m_blks = 512 },
+            4 => .{ .pool_b = 4, .m_blks = 1024 },
+            5 => if (li <= 2) .{ .pool_b = 1, .m_blks = 512 } else .{ .pool_b = 2, .m_blks = 1024 },
+            else => .{ .pool_b = 2, .m_blks = 1024 },
+        };
+        const n_blks = (n_comp_end + 7) / 8;
+        if (n_blks > cfg.m_blks) {
+            try runApprox2StageIndexer(e, ch, k, n, n_comp_end, n_blks, kk, cfg.pool_b, cfg.m_blks);
+            sh.kk = kk;
+            return;
+        }
+    }
     const elem_cap: usize = if (f32_pruned) 2 * key_elems else key_elems;
     // Rows in blocks so [rows, n_comp] fits in the 128 MiB key/score buffer (2x rows when storing 4B fp32 scores),
     // rounded down to a multiple of aux_index's RT=8 workgroup height when splitting to eliminate idle tail waves.
@@ -1270,6 +1289,82 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
     }
     if (pooled and li == c.candidate_source) sh.pool = true;
     sh.kk = kk;
+}
+
+fn alignUp256(x: usize) usize {
+    return (x + 255) & ~@as(usize, 255);
+}
+
+/// 2-stage IU4 coarse-to-fine indexer reusing ch.score (128 MiB) with ZERO extra arena VRAM.
+fn runApprox2StageIndexer(
+    e: *const Engine,
+    ch: *const Chunk,
+    k: tri_index.IndexK,
+    n: usize,
+    n_comp: usize,
+    n_blks: usize,
+    kk: usize,
+    pool_b: usize,
+    m_blks: usize,
+) !void {
+    const cap_bytes: usize = key_elems * 8; // 128 MiB ch.score/ch.keys buffer
+    const n_p = (n_comp + pool_b - 1) / pool_b;
+    const base = ch.score;
+    var off: usize = 0;
+    const k_i4 = base + off;
+    off += alignUp256(n_p * 64);
+    const k_sc0 = base + off;
+    off += alignUp256(n_p * 4);
+    const q_i4 = base + off;
+    off += alignUp256(n * tri_aux.index_heads * 64);
+    const w_eff = base + off;
+    off += alignUp256(n * tri_aux.index_heads * 4);
+    const vis_p = base + off;
+    off += alignUp256(n * 8);
+    const every = base + off;
+    off += alignUp256(n * 8);
+    if (off >= cap_bytes) return error.ChunkTooLong;
+
+    // Pack K (once for whole chunk) and Q + vis_p + every (once for whole chunk)
+    try tri_index.indexPackKI4(e.t, k, k_i4, k_sc0, n_comp, n_p, pool_b);
+    try tri_index.indexPackQI4(e.t, ch.iq4, ch.iw, ch.vis, q_i4, w_eff, vis_p, every, n, n_blks, pool_b);
+
+    // Remaining space holds pidx64 + cand32 + max(bmax, s2_keys) for a row-block of rb rows
+    const avail = cap_bytes - off;
+    const per_row_work = @max(n_blks * 4, m_blks * 8 * 8);
+    const per_row_tot = m_blks * 12 + per_row_work + 64;
+    const raw_rb = @min(n, avail / @max(per_row_tot, 1));
+    const rb = if (raw_rb < n) @max(@as(usize, 16), raw_rb & ~@as(usize, 15)) else raw_rb;
+    if (rb == 0) return error.ChunkTooLong;
+
+    const pidx64 = base + off;
+    const cand32 = pidx64 + alignUp256(rb * m_blks * 8);
+    const work = cand32 + alignUp256(rb * m_blks * 4);
+    if (work + rb * per_row_work > base + cap_bytes) return error.ChunkTooLong;
+
+    var r0: usize = 0;
+    while (r0 < n) : (r0 += rb) {
+        const m = @min(n, r0 + rb) - r0;
+        const vr = try visBlock(e, ch, r0, m);
+        const vp = vis_p + r0 * 8;
+        const ev = every + r0 * 8;
+        const q_r = ch.iq4 + r0 * tri_aux.index_heads * tri_aux.index_dim * 2;
+        const w_r = ch.iw + r0 * tri_aux.index_heads * 2;
+        const qi_r = q_i4 + r0 * tri_aux.index_heads * 64;
+        const we_r = w_eff + r0 * tri_aux.index_heads * 4;
+        const ktop_r = ch.ktop + r0 * kk * 8;
+        const out_r = ch.cidx + r0 * kk * 8;
+
+        // Stage 1: IU4 coarse block-max -> top M cb=8 blocks
+        try tri_index.indexStage1IU4(e.t, qi_r, we_r, k_i4, k_sc0, vp, work, m, n_p, n_blks, pool_b);
+        try e.ops.topkIndices(e.s, work, n_blks, m, n_blks, m_blks, ev, pidx64);
+        try tri_index.indexStage2CastCand(e.t, pidx64, cand32, m, m_blks);
+
+        // Stage 2: Exact BF16 refinement on M*8 candidate keys (reuses `work` buffer) -> top-512 -> sorted cidx
+        try tri_index.indexStage2Refine(e.t, q_r, k, w_r, vr, cand32, work, m, n_comp, m_blks);
+        try e.ops.topkI64(e.s, work, m_blks * 8, m, m_blks * 8, kk, ktop_r);
+        try tri_index.indexStage2KeysToCidx(e.t, ktop_r, vr, out_r, m, kk);
+    }
 }
 
 /// topk_select's torch step, keys.topk(k).values: the top-k set of the unique int64 keys (ops.topkI64).

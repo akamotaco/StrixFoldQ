@@ -628,4 +628,26 @@ TF_DS_ASSERT(offsetof(tf_ds_fp8_multi_args, rows) == 196, "rows");
 TF_DS_ASSERT(offsetof(tf_ds_fp8_multi_args, n_outs) == 200, "n_outs");
 TF_DS_ASSERT(offsetof(tf_ds_fp8_multi_args, bf16_mask) == 204, "bf16_mask");
 
+/* Long-context 2-stage IU4 coarse-to-fine indexer args (aux_index.hip).
+ * Used by aux.index_pack_k_i4, aux.index_pack_q_i4, aux.index_s1_iu4, and aux.index_s2_finish. */
+typedef struct {
+    uint64_t q, k, ks, w, vis, out, aux0, aux1;
+    int32_t rows, n_in, n_p, nt_p, n_blks, pool_b;
+} tf_ds_aux_index_approx_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_index_approx_args) == 88, "tf_ds_aux_index_approx_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_approx_args, q) == 0, "q");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_approx_args, k) == 8, "k");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_approx_args, ks) == 16, "ks");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_approx_args, w) == 24, "w");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_approx_args, vis) == 32, "vis");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_approx_args, out) == 40, "out");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_approx_args, aux0) == 48, "aux0");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_approx_args, aux1) == 56, "aux1");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_approx_args, rows) == 64, "rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_approx_args, n_in) == 68, "n_in");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_approx_args, n_p) == 72, "n_p");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_approx_args, nt_p) == 76, "nt_p");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_approx_args, n_blks) == 80, "n_blks");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_approx_args, pool_b) == 84, "pool_b");
+
 #endif

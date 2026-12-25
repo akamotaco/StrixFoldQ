@@ -277,6 +277,7 @@ serve_env() {
   if [ "$HC_INLINE" = 1 ]; then SERVE_ENV+=(TF_DS_HC_INLINE=1); fi
   [ "${DECODE_DIRECT:-1}" = 0 ] && SERVE_ENV+=(TF_DS_DECODE_DIRECT=0)
   [ "${MOE_PREFILL_BF16:-0}" != 0 ] && SERVE_ENV+=(TF_DS_MOE_PREFILL_BF16="$MOE_PREFILL_BF16")
+  [ "${INDEX_APPROX:-0}" != 0 ] && SERVE_ENV+=(TF_DS_INDEX_APPROX="$INDEX_APPROX")
   # sf-disk, both ranks alike (the handshake compares " disk=1"); nothing at all when off
   if serve_disk_on; then
     mkdir -p "${PROMPT_DISK_DIR:-$HOME/strixfold-cache/prefix}" && chmod 700 "${PROMPT_DISK_DIR:-$HOME/strixfold-cache/prefix}" ||

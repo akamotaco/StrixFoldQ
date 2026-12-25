@@ -43,6 +43,7 @@ pub const params = struct {
     pub const AuxAttn = extern struct { a: tri_aux.AttnArgs };
     pub const AuxIndex = extern struct { a: tri_aux.IndexArgs };
     pub const AuxIndexDec = extern struct { a: tri_aux.IndexDecArgs };
+    pub const AuxIndexApprox = extern struct { a: tri_aux.IndexApproxArgs };
     pub const AuxGatherTiles = extern struct { a: tri_aux.GatherTilesArgs };
     pub const AuxTopkPruned = extern struct { a: tri_aux.TopkPrunedArgs };
     pub const AuxHcMix = extern struct { a: tri_aux.HcMixArgs };
@@ -103,6 +104,7 @@ comptime {
     sameLayout(tri_aux.AttnArgs, C.tf_ds_aux_attn_args);
     sameLayout(tri_aux.IndexArgs, C.tf_ds_aux_index_args);
     sameLayout(tri_aux.IndexDecArgs, C.tf_ds_aux_index_dec_args);
+    sameLayout(tri_aux.IndexApproxArgs, C.tf_ds_aux_index_approx_args);
     sameLayout(tri_aux.GatherTilesArgs, C.tf_ds_aux_gather_tiles_args);
     sameLayout(tri_aux.TopkPrunedArgs, C.tf_ds_aux_topk_pruned_args);
     sameLayout(fitq_linear.AttnRot1024Args, C.tf_ds_fitq_attn_rot1024_args);
@@ -298,6 +300,10 @@ pub fn aux(kit: *const gpu.Kit, which: tri_aux.Which) !tri_aux.Aux {
         .index_st = if (which.index) try optionalSpec(kit, "aux.index_rows_st", p.AuxIndex, &aux_specs.index) else null,
         .index_pooled = if (which.index) try optionalSpec(kit, "aux.index_rows_pooled", p.AuxIndex, &aux_specs.index) else null,
         .index_dec = if (which.index) try optionalSpec(kit, "aux.index_dec", p.AuxIndexDec, &aux_specs.index) else null,
+        .index_pack_k_i4 = if (which.index) try optionalSpec(kit, "aux.index_pack_k_i4", p.AuxIndexApprox, &aux_specs.index) else null,
+        .index_pack_q_i4 = if (which.index) try optionalSpec(kit, "aux.index_pack_q_i4", p.AuxIndexApprox, &aux_specs.index) else null,
+        .index_s1_iu4 = if (which.index) try optionalSpec(kit, "aux.index_s1_iu4", p.AuxIndexApprox, &aux_specs.index) else null,
+        .index_s2_finish = if (which.index) try optionalSpec(kit, "aux.index_s2_finish", p.AuxIndexApprox, &aux_specs.gather_tiles) else null,
         .gather_tiles = if (which.index) try optionalSpec(kit, "aux.gather_tiles", p.AuxGatherTiles, &aux_specs.gather_tiles) else null,
         .topk_pruned = if (which.index) try optionalSpec(kit, "aux.topk_pruned", p.AuxTopkPruned, &aux_specs.gather_tiles) else null,
         .topk_pruned_f32 = if (which.index) try optionalSpec(kit, "aux.topk_pruned_f32", p.AuxTopkPruned, &aux_specs.gather_tiles) else null,
@@ -342,6 +348,7 @@ test "the aux kernels' specs are registry.json's" {
     const want = [_]struct { []const u8, []const gpu.kit.SpecItem, i64 }{
         .{ "aux.sparse_attn", &aux_specs.attn, 256 },  .{ "aux.index_rows", &aux_specs.index, 256 },
         .{ "aux.index_rows_kt", &aux_specs.index, 256 }, .{ "aux.index_rows_st", &aux_specs.index, 256 }, .{ "aux.index_rows_pooled", &aux_specs.index, 256 }, .{ "aux.index_dec", &aux_specs.index, 256 },
+        .{ "aux.index_pack_k_i4", &aux_specs.index, 256 }, .{ "aux.index_pack_q_i4", &aux_specs.index, 256 }, .{ "aux.index_s1_iu4", &aux_specs.index, 512 }, .{ "aux.index_s2_finish", &aux_specs.gather_tiles, 512 },
         .{ "aux.gather_tiles", &aux_specs.gather_tiles, tri_aux.gather_tiles_block },
         .{ "aux.topk_pruned", &aux_specs.gather_tiles, tri_aux.topk_pruned_block },
         .{ "aux.topk_pruned_f32", &aux_specs.gather_tiles, tri_aux.topk_pruned_block },

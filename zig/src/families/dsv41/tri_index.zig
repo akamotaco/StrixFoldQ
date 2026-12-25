@@ -95,6 +95,69 @@ pub fn topkSelectPrunedF32(t: Tri, scores: u64, ks: usize, tmax: u64, k: usize, 
     });
 }
 
+/// True when the 2-stage IU4 coarse-to-fine indexer kernels are loaded and shape matches.
+pub fn canApprox2Stage(t: Tri, k: IndexK, n: usize, kk: usize, ih: usize, id: usize) bool {
+    const x = t.aux orelse return false;
+    return x.index_pack_k_i4 != null and x.index_pack_q_i4 != null and x.index_s1_iu4 != null and
+        x.index_s2_finish != null and x.index_dec != null and
+        k == .fp4 and ih == tri_aux.index_heads and id == tri_aux.index_dim and
+        kk == tri_aux.topk_pruned_max_k and n >= 32768;
+}
+
+pub fn indexPackKI4(t: Tri, k: IndexK, k_i4: u64, k_sc0: u64, n_in: usize, n_p: usize, pool_b: usize) !void {
+    const f = t.aux.?.index_pack_k_i4.?;
+    try t.runHip("aux.index_pack_k_i4", f, .{ u(tri.cdiv(n_p, 8)), 1, 1 }, tri_aux.IndexApproxArgs{
+        .q = 0, .k = k.codes(), .ks = k.scales(), .w = 0, .vis = 0, .out = k_i4, .aux0 = k_sc0, .aux1 = 0,
+        .rows = 0, .n_in = @intCast(n_in), .n_p = @intCast(n_p), .nt_p = 0, .n_blks = 0, .pool_b = @intCast(pool_b),
+    });
+}
+
+pub fn indexPackQI4(t: Tri, q: u64, w: u64, vis: u64, q_i4: u64, w_eff: u64, vis_p: u64, every: u64, rows: usize, n_blks: usize, pool_b: usize) !void {
+    const f = t.aux.?.index_pack_q_i4.?;
+    try t.runHip("aux.index_pack_q_i4", f, .{ u(tri.cdiv(rows * tri_aux.index_heads, 8)), 1, 1 }, tri_aux.IndexApproxArgs{
+        .q = q, .k = every, .ks = 0, .w = w, .vis = vis, .out = q_i4, .aux0 = w_eff, .aux1 = vis_p,
+        .rows = @intCast(rows), .n_in = 0, .n_p = 0, .nt_p = 0, .n_blks = @intCast(n_blks), .pool_b = @intCast(pool_b),
+    });
+}
+
+pub fn indexStage1IU4(t: Tri, q_i4: u64, w_eff: u64, k_i4: u64, k_sc0: u64, vis_p: u64, bmax: u64, rows: usize, n_p: usize, n_blks: usize, pool_b: usize) !void {
+    const f = t.aux.?.index_s1_iu4.?;
+    const nt_p = tri.cdiv(n_p, tile);
+    try t.runHipBlock("aux.index_s1_iu4", f, tri_aux.indexApproxS1Grid(rows, nt_p), 512, tri_aux.IndexApproxArgs{
+        .q = q_i4, .k = k_i4, .ks = k_sc0, .w = w_eff, .vis = vis_p, .out = bmax, .aux0 = 0, .aux1 = 0,
+        .rows = @intCast(rows), .n_in = 0, .n_p = @intCast(n_p), .nt_p = @intCast(nt_p), .n_blks = @intCast(n_blks), .pool_b = @intCast(pool_b),
+    });
+}
+
+pub fn indexStage2CastCand(t: Tri, pidx64: u64, cand32: u64, rows: usize, m_blks: usize) !void {
+    const f = t.aux.?.index_s2_finish.?;
+    const total = rows * m_blks;
+    try t.runHipBlock("aux.index_s2_finish", f, .{ u(tri.cdiv(total, 512)), 1, 1 }, 512, tri_aux.IndexApproxArgs{
+        .q = pidx64, .k = 0, .ks = 0, .w = 0, .vis = 0, .out = cand32, .aux0 = 0, .aux1 = 0,
+        .rows = @intCast(rows), .n_in = @intCast(m_blks), .n_p = 0, .nt_p = 0, .n_blks = 0, .pool_b = 0,
+    });
+}
+
+pub fn indexStage2Refine(t: Tri, q: u64, k: IndexK, w: u64, vis: u64, cand32: u64, out_keys: u64, rows: usize, n_comp: usize, m_blks: usize) !void {
+    const f = t.aux.?.index_dec.?;
+    const nout = m_blks * 8;
+    const nt = tri.cdiv(nout, tile);
+    // flags: 1 (int64 keys) | 32 (cand_blocks) = 33
+    try t.runHip("aux.index_dec", f, .{ u(rows), 1, 1 }, tri_aux.IndexDecArgs{
+        .q = q, .k = k.codes(), .ks = k.scales(), .w = w, .vis = vis, .kb = 0, .cand = cand32,
+        .out = out_keys, .tmax = 0, .rows = @intCast(rows), .n = @intCast(n_comp), .nout = @intCast(nout),
+        .nt = @intCast(nt), .cs = @intCast(m_blks), .cb = 8, .flags = 33,
+    });
+}
+
+pub fn indexStage2KeysToCidx(t: Tri, ktop: u64, vis: u64, cidx: u64, rows: usize, kk: usize) !void {
+    const f = t.aux.?.index_s2_finish.?;
+    try t.runHipBlock("aux.index_s2_finish", f, .{ u(rows), 1, 1 }, 512, tri_aux.IndexApproxArgs{
+        .q = ktop, .k = 0, .ks = 0, .w = 0, .vis = vis, .out = cidx, .aux0 = 0, .aux1 = 0,
+        .rows = @intCast(rows), .n_in = @intCast(kk), .n_p = 0, .nt_p = 0, .n_blks = 0, .pool_b = 1,
+    });
+}
+
 /// Phase 9C (P2): Prompt-chunk indexer scores with fused candidate pool mask skip (flags bit 2).
 /// Skips FP4 loads, decodes, and WMMAs for tiles/subtiles masked out by `pool` (`u8 [rows, pool_ms]`, block size `cb`),
 /// writing `-inf` directly and eliminating the separate `applyPool` launch. Returns false if unsupported (caller falls back).

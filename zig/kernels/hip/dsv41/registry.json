@@ -104,7 +104,11 @@
     {"id": "aux.index_rows_st", "symbol": "tf_ds_aux_index_rows_st_h32_d128", "spec": {"heads": 32, "dim": 128}, "block": [256, 1, 1], "numerics": "index_scores_fp32_bound"},
     {"id": "aux.index_rows_pooled", "symbol": "tf_ds_aux_index_rows_pooled_h32_d128", "spec": {"heads": 32, "dim": 128}, "block": [256, 1, 1], "numerics": "index_scores_fp32_bound"},
     {"id": "aux.index_dec", "symbol": "tf_ds_aux_index_dec_h32_d128", "spec": {"heads": 32, "dim": 128}, "block": [256, 1, 1], "numerics": "index_scores_fp32_bound"},
-    {"id": "aux.gather_tiles", "symbol": "tf_ds_aux_gather_tiles", "spec": {"bn": 64}, "block": [256, 1, 1], "numerics": "exact"}
+    {"id": "aux.gather_tiles", "symbol": "tf_ds_aux_gather_tiles", "spec": {"bn": 64}, "block": [256, 1, 1], "numerics": "exact"},
+    {"id": "aux.index_pack_k_i4", "symbol": "tf_ds_aux_index_pack_k_i4", "spec": {"heads": 32, "dim": 128}, "block": [256, 1, 1], "numerics": "index_scores_fp32_bound"},
+    {"id": "aux.index_pack_q_i4", "symbol": "tf_ds_aux_index_pack_q_i4", "spec": {"heads": 32, "dim": 128}, "block": [256, 1, 1], "numerics": "index_scores_fp32_bound"},
+    {"id": "aux.index_s1_iu4", "symbol": "tf_ds_aux_index_s1_iu4", "spec": {"heads": 32, "dim": 128}, "block": [512, 1, 1], "numerics": "index_scores_fp32_bound"},
+    {"id": "aux.index_s2_finish", "symbol": "tf_ds_aux_index_s2_finish", "spec": {"bn": 64}, "block": [512, 1, 1], "numerics": "exact"}
    ]
   },
   {
