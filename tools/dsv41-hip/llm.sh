@@ -4,7 +4,7 @@
 # 사용법:
 #   ~/llm.sh                                                                                    (대화형 제어판 — DeepSeek / Mistral 5 Flash 양자 택일)
 #   ~/llm.sh start [deepseek] [524k|1m|wide|16k] [--unbound|--stock] [--thermal=MODE] [...]     (DeepSeek-V4.1-Flash FITQ 1.0, StrixFold)
-#   ~/llm.sh start mistral5 [--orig|--ablit] [--ctx=32k|64k|131k] [--slots=1|2|4] [--chunk=512|1024] [--rdma|--tcp] [--temp=X] [--thinking-budget=N] [--reserve-answer=N] [--thermal=MODE]  (Mistral 5 Flash 422B FITQ 2.0 TP=2, WarpGrid)
+#   ~/llm.sh start mistral5 [--orig|--ablit] [--mtp|--no-mtp|--draft-k=N] [--spec-ngram] [--draft-nvfp4] [--ctx=32k|64k|131k] [--slots=1|2|4] [--chunk=512|1024] [--rdma|--tcp] [--temp=X] [--thinking-budget=N] [--reserve-answer=N] [--thermal=MODE]  (Mistral 5 Flash 422B FITQ 2.0 TP=2, WarpGrid)
 #   ~/llm.sh start [stock|unbound] [524k|1m|wide|16k]                                           (기존 순서도 호환)
 #   ~/llm.sh stop                                                   (안전 종료 — 실행 중인 DeepSeek/Mistral5 자동 감지)
 #   ~/llm.sh status                                                 (USB4 · 메모리 · GPU · HTTPS · 전력/팬 상태)
@@ -397,7 +397,7 @@ cmd_status() {
       # shellcheck disable=SC1090
       source "$MISTRAL5_ACTIVE_ENV"
       ok "실행 중 [Mistral 5 Flash 422B FITQ 2.0 · WarpGrid TP=2]"
-      echo "  프로필: MODEL=${M5_MODEL_ID:-mistral5-flash-fitq2} | VARIANT=${M5_VARIANT:-orig} | CTX=${M5_CTX:-32768} | SLOTS=${M5_SLOTS:-1} | CHUNK=${M5_CHUNK:-512} | TRANSPORT=${M5_TRANSPORT:-rdma} (${M5_RDMA_DEV0:-?} <-> ${M5_RDMA_DEV1:-?}) | THINK_BUDGET=${M5_THINK_BUDGET:-0} | TEMP=${M5_TEMP:-0.0}"
+      echo "  프로필: MODEL=${M5_MODEL_ID:-mistral5-flash-fitq2} | VARIANT=${M5_VARIANT:-orig} | MTP_K=${M5_DRAFT_K:-0} (ngram=${M5_SPEC_NGRAM:-0}, nvfp4=${M5_DRAFT_NVFP4:-0}) | CTX=${M5_CTX:-32768} | SLOTS=${M5_SLOTS:-1} | CHUNK=${M5_CHUNK:-512} | TRANSPORT=${M5_TRANSPORT:-rdma} (${M5_RDMA_DEV0:-?} <-> ${M5_RDMA_DEV1:-?}) | THINK_BUDGET=${M5_THINK_BUDGET:-0} | TEMP=${M5_TEMP:-0.0}"
     else
       ok "실행 중 [Mistral 5 Flash · WarpGrid TP=2] (node0 pid=${r_w0// /} / node1 pid=${w1:-없음})"
     fi
@@ -765,6 +765,9 @@ cmd_start_mistral5() {
   local thinking_budget=0
   local reserve_answer=0
   local temp="0.0"
+  local draft_k=3
+  local spec_ngram=0
+  local draft_nvfp4=0
   local arg
 
   for arg in "$@"; do
@@ -772,6 +775,21 @@ cmd_start_mistral5() {
       mistral5|m5|nemochonk|mistral5-flash|--mistral5) ;;
       --orig|orig|--stock|stock)          variant="orig" ;;
       --ablit|ablit|--unbound|unbound)    variant="ablit" ;;
+      --mtp|--mtp=on|--mtp=1|mtp)         draft_k=3 ;;
+      --no-mtp|--mtp=off|--mtp=0|no-mtp)  draft_k=0 ;;
+      --draft-k=*|--mtp=*)
+        local kv="${arg#*=}"
+        if [[ "$kv" =~ ^[0-5]$ ]]; then
+          draft_k="$kv"
+        else
+          err "알 수 없는 --draft-k 값: '${kv}' (사용 가능: 0 [OFF] ~ 5, 파레토 권장: 3)"
+          return 2
+        fi
+        ;;
+      --spec-ngram|spec-ngram|--ngram)    spec_ngram=1 ;;
+      --no-spec-ngram|--no-ngram)         spec_ngram=0 ;;
+      --draft-nvfp4|draft-nvfp4)          draft_nvfp4=1 ;;
+      --no-draft-nvfp4)                   draft_nvfp4=0 ;;
       --ctx=32k|--ctx=32768|32k)          ctx=32768 ;;
       --ctx=64k|--ctx=65536|64k)          ctx=65536 ;;
       --ctx=131k|--ctx=128k|--ctx=131072|131k|128k) ctx=131072 ;;
@@ -814,7 +832,7 @@ cmd_start_mistral5() {
       --summer-140w|--summer-boost)       thermal_mode="summer-140w" ;;
       "") ;;
       *)
-        err "알 수 없는 mistral5 옵션: $arg (사용 가능: [--orig|--ablit] [--ctx=32k|64k|131k] [--slots=1|2|4] [--chunk=512|1024] [--rdma|--tcp] [--temp=0.0] [--thinking-budget=N] [--reserve-answer=N] [--thermal=off|boost-140w|summer-120w|summer-140w])"
+        err "알 수 없는 mistral5 옵션: $arg (사용 가능: [--orig|--ablit] [--mtp|--no-mtp|--draft-k=0..5] [--spec-ngram] [--draft-nvfp4] [--ctx=32k|64k|131k] [--slots=1|2|4] [--chunk=512|1024] [--rdma|--tcp] [--temp=0.0] [--thinking-budget=N] [--reserve-answer=N] [--thermal=off|boost-140w|summer-120w|summer-140w])"
         return 2
         ;;
     esac
@@ -892,8 +910,9 @@ cmd_start_mistral5() {
     warn "10GbE TCP RCCL 모드로 기동합니다 (성능 측정/폴백용)."
   fi
 
-  # 3. 양 노드 실가용 메모리 확인 (노드당 ~89 GiB VRAM 필요 -> 최소 94 GiB 여유 확인)
+  # 3. 양 노드 실가용 메모리 확인 (순수 AR ~89 GiB, MTP ~93 GiB)
   local m1 m0 min_gib=94
+  [ "$draft_k" -gt 0 ] 2>/dev/null && min_gib=96
   m1=$(awk '/^MemAvailable:/ {a=$2} /^CmaFree:/ {c=$2} END {u=a-c; if(u<0) u=0; print int(u/1048576)}' /proc/meminfo)
   m0=$(ssh -n "$NODE0_SSH" "awk '/^MemAvailable:/ {a=\$2} /^CmaFree:/ {c=\$2} END {u=a-c; if(u<0) u=0; print int(u/1048576)}' /proc/meminfo")
   echo "  node0 실가용: ${m0} GiB | node1 실가용: ${m1} GiB (최소 필요: ${min_gib} GiB)"
@@ -916,11 +935,16 @@ cmd_start_mistral5() {
 
   # 5. 양 노드 TP=2 기동 (rank 0: node0 HTTP :18080, rank 1: node1 워커)
   local extra_args=""
+  [ "$draft_k" -gt 0 ] 2>/dev/null && extra_args="${extra_args} --draft-k ${draft_k}"
+  [ "$spec_ngram" = "1" ] && extra_args="${extra_args} --spec-ngram"
+  [ "$draft_nvfp4" = "1" ] && extra_args="${extra_args} --draft-nvfp4"
   [ "$thinking_budget" -gt 0 ] 2>/dev/null && extra_args="${extra_args} --default-thinking-budget ${thinking_budget}"
   [ "$reserve_answer" -gt 0 ] 2>/dev/null && extra_args="${extra_args} --reserve-answer-tokens ${reserve_answer}"
   [ "$temp" != "0.0" ] && [ "$temp" != "0" ] && extra_args="${extra_args} --temp ${temp}"
 
-  info "node0 (rank 0) · node1 (rank 1) TP=2 기동 중... (170 GiB FITQ 2.0 로딩 약 3~4분 소요)"
+  local mtp_desc="OFF (순수 AR)"
+  [ "$draft_k" -gt 0 ] 2>/dev/null && mtp_desc="ON (K=${draft_k}, ngram=${spec_ngram}, nvfp4=${draft_nvfp4})"
+  info "node0 (rank 0) · node1 (rank 1) TP=2 기동 중... (170 GiB FITQ 2.0 + MTP=${mtp_desc}, 로딩 약 3~4분 소요)"
   ssh -n "$NODE0_SSH" "rm -f ${MISTRAL5_LOG_R0_REMOTE}; nohup env ${rdma_env_r0} NCCL_IB_DISABLE=1 NCCL_SOCKET_IFNAME=enp198s0 ${WARPGRID_BIN_R0} --model ${MISTRAL5_MODEL_DIR} ${ablit_flag} --served-model-name ${model_id} --host 127.0.0.1 --port 18080 --max-seq-len ${ctx} --max-slots ${slots} --chunk ${chunk} ${extra_args} --tp-size 2 --tp-rank 0 --tp-master ${MISTRAL5_TP_MASTER} > ${MISTRAL5_LOG_R0_REMOTE} 2>&1 < /dev/null &"
   sleep 1
   rm -f "$MISTRAL5_LOG_R1"
@@ -936,6 +960,9 @@ cmd_start_mistral5() {
   cat > "$MISTRAL5_ACTIVE_ENV" <<EOF
 M5_MODEL_ID="${model_id}"
 M5_VARIANT="${variant}"
+M5_DRAFT_K="${draft_k}"
+M5_SPEC_NGRAM="${spec_ngram}"
+M5_DRAFT_NVFP4="${draft_nvfp4}"
 M5_CTX="${ctx}"
 M5_SLOTS="${slots}"
 M5_CHUNK="${chunk}"
@@ -986,7 +1013,7 @@ EOF
   fi
 
   ok "Mistral 5 Flash TP=2 기동 완료! (${waited}초 소요)"
-  ssh -n "$NODE0_SSH" "grep -E 'ablit sidecar|Direct ibverbs|Loaded 52 blocks' ${MISTRAL5_LOG_R0_REMOTE} | tail -n 4" 2>/dev/null || true
+  ssh -n "$NODE0_SSH" "grep -E 'ablit sidecar|MTP loaded|Direct ibverbs|Loaded 52 blocks' ${MISTRAL5_LOG_R0_REMOTE} | tail -n 5" 2>/dev/null || true
 
   # 7. HTTPS + API Key 자동 검증
   local api_key models_out
@@ -1695,8 +1722,25 @@ menu_start_mistral5() {
   esac
 
   echo ""
+  echo "  내장 MTP 추측 디코딩 선택 (무손실, +3.77 GB VRAM/노드):"
+  echo "    1) MTP K=3 (BF16)       — 파레토 최적 (평균 30.7 · 코딩 37 · JSON 42 tok/s)  [기본]"
+  echo "    2) MTP K=3 + N-gram     — RAG/장문 원문 추출 특화 (15K 니들 +25%)"
+  echo "    3) OFF (순수 AR)        — 최소 VRAM (89.1 GB/노드, ~19~20 tok/s)"
+  echo "    0) 취소"
+  local mchoice mtp_args=()
+  read -r -p "  MTP 선택 [1-3, 기본 1(MTP K=3)]: " mchoice || return 0
+  mchoice="${mchoice:-1}"
+  case "$mchoice" in
+    1|on|mtp|3)         mtp_args=("--draft-k=3") ;;
+    2|ngram|hybrid)     mtp_args=("--draft-k=3" "--spec-ngram") ;;
+    3|off|no|0)         mtp_args=("--no-mtp") ;;
+    q|c)                return 0 ;;
+    *) warn "잘못된 선택입니다: $mchoice"; return 0 ;;
+  esac
+
+  echo ""
   echo "  컨텍스트 길이 선택:"
-  echo "    1) 32K  (권장 — VRAM 89.1 GB / 여유 29.6 GB)  [기본]"
+  echo "    1) 32K  (권장 — VRAM 92.9 GB / 여유 25.8 GB [MTP ON])  [기본]"
   echo "    2) 64K"
   echo "    3) 131K"
   echo "    0) 취소"
@@ -1778,7 +1822,7 @@ menu_start_mistral5() {
     esac
   fi
 
-  cmd_start_mistral5 "--${variant}" "--ctx=${ctx_arg}" "--slots=${slots_arg}" "${tr_arg}" "--thermal=${tmode}" || true
+  cmd_start_mistral5 "--${variant}" "${mtp_args[@]}" "--ctx=${ctx_arg}" "--slots=${slots_arg}" "${tr_arg}" "--thermal=${tmode}" || true
 }
 
 interactive_menu() {
@@ -1842,7 +1886,7 @@ case "${1:-menu}" in
   poweroff|off|shutdown) shift; exec "$CLUSTER_POWER_SCRIPT" off "$@" ;;
   reboot)  shift; exec "$CLUSTER_POWER_SCRIPT" reboot "$@" ;;
   *)
-    echo "사용법: $0 [start [deepseek] [524k|1m|wide|16k] [--unbound|--stock] [...] | start mistral5 [--orig|--ablit] [--ctx=32k|64k|131k] [--slots=1|2|4] [--chunk=512|1024] [--rdma|--tcp] [--temp=X] [--thinking-budget=N] [--reserve-answer=N] [--thermal=off|boost-140w|summer-120w|summer-140w] | stop | status | test | info | models-json [--deepseek|--mistral5] [--https] [--text-only] [--ip=192.x.x.x] | ip | thermal [off|boost-140w|summer-120w|summer-140w|status] | dashboard [start|stop|restart|status] | poweroff | reboot]"
+    echo "사용법: $0 [start [deepseek] [524k|1m|wide|16k] [--unbound|--stock] [...] | start mistral5 [--orig|--ablit] [--mtp|--no-mtp|--draft-k=0..5] [--spec-ngram] [--draft-nvfp4] [--ctx=32k|64k|131k] [--slots=1|2|4] [--chunk=512|1024] [--rdma|--tcp] [--temp=X] [--thinking-budget=N] [--reserve-answer=N] [--thermal=off|boost-140w|summer-120w|summer-140w] | stop | status | test | info | models-json [--deepseek|--mistral5] [--https] [--text-only] [--ip=192.x.x.x] | ip | thermal [off|boost-140w|summer-120w|summer-140w|status] | dashboard [start|stop|restart|status] | poweroff | reboot]"
     exit 2
     ;;
 esac
