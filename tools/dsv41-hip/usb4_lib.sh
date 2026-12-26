@@ -71,3 +71,43 @@ usb4_find_rdma_pair() {
   local_desc=$(for d in /sys/class/infiniband/usb4_rdma*; do [ -e "$d" ] && echo "$(basename "$d") $(cat "$d/node_desc")"; done 2>/dev/null || true)
   usb4_match_rdma_pair "$peer_desc" "$local_desc"
 }
+
+usb4_match_rdma_dual_pairs() {
+  local peer_desc="$1"
+  local local_desc="$2"
+  python3 - "$peer_desc" "$local_desc" <<'PY'
+import sys, re
+def parse(txt):
+    out = []
+    for line in txt.splitlines():
+        m = re.match(r'(\S+)\s+tbv\s+l=(\S+)\s+r=(\S+)\s+lane=(\d+)', line.strip())
+        if m:
+            out.append((m.group(1), m.group(2), m.group(3), int(m.group(4))))
+    return out
+peer, loc = parse(sys.argv[1]), parse(sys.argv[2])
+p_devs, l_devs = [], []
+used_l = set()
+for pd, pl, pr, plane in sorted(peer, key=lambda x: x[0]):
+    if plane != 0:
+        continue
+    for ld, ll, lr, llane in loc:
+        if llane == 0 and ld not in used_l and pl == lr and pr == ll:
+            p_devs.append(pd)
+            l_devs.append(ld)
+            used_l.add(ld)
+            break
+if p_devs:
+    print(f"{','.join(p_devs[:2])} {','.join(l_devs[:2])}")
+elif peer and loc:
+    print(f"{peer[0][0]} {loc[0][0]}")
+PY
+}
+
+usb4_find_rdma_dual_pairs() {
+  local peer_host="$1"
+  local peer_desc local_desc
+  peer_desc=$(ssh -n -o BatchMode=yes -o ConnectTimeout=5 "$peer_host" \
+    'for d in /sys/class/infiniband/usb4_rdma*; do [ -e "$d" ] && echo "$(basename "$d") $(cat "$d/node_desc")"; done' 2>/dev/null || true)
+  local_desc=$(for d in /sys/class/infiniband/usb4_rdma*; do [ -e "$d" ] && echo "$(basename "$d") $(cat "$d/node_desc")"; done 2>/dev/null || true)
+  usb4_match_rdma_dual_pairs "$peer_desc" "$local_desc"
+}

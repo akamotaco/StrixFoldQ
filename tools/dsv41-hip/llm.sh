@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# llm.sh — 초보자용 StrixFold 2노드 DeepSeek-V4.1-Flash-1214 클러스터 원클릭 제어 스크립트
+# llm.sh — 초보자용 StrixFold 2노드 클러스터 원클릭 제어 스크립트 (DeepSeek-V4.1-Flash / Mistral 5 Flash)
 #
 # 사용법:
-#   ~/llm.sh                                                                                    (대화형 제어판 — searxng.sh 스타일)
-#   ~/llm.sh start [524k|1m|wide|16k] [--unbound] [--thermal=MODE] [--index-approx=0..5|off|safe|fast|--no-index-approx] [--thinking|--no-thinking] [--thinking-budget=N] [--thinking-budget-mode=hard|soft|--soft-cut|--hard-cut] [--thinking-budget-auto|--no-thinking-budget-auto] [--freq-penalty=X] [--pres-penalty=X] [--rep-penalty=X] [--penalty-window=N] [--no-penalty] [--no-cut-in] [--body-mib=N] [--image-tokens=64k|96k] [--max-pixels=128m|256m|512m]
+#   ~/llm.sh                                                                                    (대화형 제어판 — DeepSeek / Mistral 5 Flash 양자 택일)
+#   ~/llm.sh start [deepseek] [524k|1m|wide|16k] [--unbound|--stock] [--thermal=MODE] [...]     (DeepSeek-V4.1-Flash FITQ 1.0, StrixFold)
+#   ~/llm.sh start mistral5 [--orig|--ablit] [--ctx=32k|64k|131k] [--slots=1|2|4] [--chunk=512|1024] [--rdma|--tcp] [--temp=X] [--thinking-budget=N] [--reserve-answer=N] [--thermal=MODE]  (Mistral 5 Flash 422B FITQ 2.0 TP=2, WarpGrid)
 #   ~/llm.sh start [stock|unbound] [524k|1m|wide|16k]                                           (기존 순서도 호환)
-#   ~/llm.sh stop                                                   (안전 종료)
+#   ~/llm.sh stop                                                   (안전 종료 — 실행 중인 DeepSeek/Mistral5 자동 감지)
 #   ~/llm.sh status                                                 (USB4 · 메모리 · GPU · HTTPS · 전력/팬 상태)
 #   ~/llm.sh test                                                   (HTTPS + API Key + 실시간 스트리밍 응답 테스트)
 #   ~/llm.sh info                                                   (접속 URL, API Key, CA 인증서, pi models.json 안내)
-#   ~/llm.sh models-json [--https] [--text-only] [--ip=192.x.x.x]   (pi agent용 models.json 복사/붙여넣기 출력)
+#   ~/llm.sh models-json [--deepseek|--mistral5] [--https] [--text-only] [--ip=192.x.x.x]  (pi agent용 models.json 출력)
 #   ~/llm.sh ip [wired|lan|<IP>|status]                             (node0 IP / 유선 Standalone 전환)
 #   ~/llm.sh thermal [off|boost-140w|summer-120w|summer-140w|status](GTR9 Pro 전용 전력/팬 동적 제어)
 #   ~/llm.sh dashboard [start|stop|restart|status|logs]             (실시간 웹 모니터링 대시보드 :8899)
@@ -71,8 +72,19 @@ CONF_DIR="${HOME}/tfp/run/conf"
 FIRST_LIGHT="${HOME}/tfp/deploy/current/tools/dsv41-hip/first_light.sh"
 KEY_FILE="${STATE_DIR}/api_key"
 ACTIVE_FILE="${STATE_DIR}/active_conf"
+ACTIVE_ENGINE_FILE="${STATE_DIR}/active_engine"
+MISTRAL5_ACTIVE_ENV="${STATE_DIR}/mistral5_active.env"
 CA_CERT="${HOME}/ai/serving/ca.crt"
 PI_MODELS="${HOME}/ai/serving/pi-agent/models.json"
+
+# Mistral 5 Flash 422B FITQ 2.0 (WarpGrid ROCm TP=2 + Dual-Rail USB4-RDMA) 경로
+WARPGRID_BIN_R1="/home/ubuntu/ai/warpgrid/warpgrid"
+WARPGRID_BIN_R0="/home/ubuntu/warpgrid/warpgrid"
+MISTRAL5_MODEL_DIR="/home/ubuntu/models/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw"
+MISTRAL5_ABLIT_DIR="/home/ubuntu/models/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw-ablit"
+MISTRAL5_TP_MASTER="10.42.0.1:29500"
+MISTRAL5_LOG_R1="${HOME}/warpgrid_tp2_r1.log"
+MISTRAL5_LOG_R0_REMOTE="\$HOME/warpgrid_tp2_r0.log"
 
 CONF_UNBOUND="${CONF_DIR}/fitq1214-dspark-524k-1mcache-vision-unbound.conf"
 CONF_STOCK="${CONF_DIR}/fitq1214-dspark-524k-1mcache-vision.conf"
@@ -106,7 +118,7 @@ wait_node0() {
   return 0
 }
 
-check_running() {
+check_running_strixfold() {
   local p1 p0
   p1=$(pgrep -x 'tf-dsv41-lanes' 2>/dev/null || true)
   p0=$(ssh -n -o ConnectTimeout=3 "$NODE0_SSH" "pgrep -x 'tensorfold-nati' 2>/dev/null || true" 2>/dev/null || true)
@@ -114,6 +126,40 @@ check_running() {
     return 0
   fi
   return 1
+}
+
+check_running_warpgrid() {
+  local w1 w0
+  w1=$(pgrep -x 'warpgrid' 2>/dev/null || true)
+  w0=$(ssh -n -o ConnectTimeout=3 "$NODE0_SSH" "pgrep -x 'warpgrid' 2>/dev/null || true" 2>/dev/null || true)
+  if [ -n "$w1" ] || [ -n "$w0" ]; then
+    return 0
+  fi
+  return 1
+}
+
+check_running() {
+  local p1 w1 r0
+  p1=$(pgrep -x 'tf-dsv41-lanes' 2>/dev/null || true)
+  w1=$(pgrep -x 'warpgrid' 2>/dev/null || true)
+  if [ -n "$p1" ] || [ -n "$w1" ]; then
+    return 0
+  fi
+  r0=$(ssh -n -o ConnectTimeout=3 "$NODE0_SSH" "pgrep -x 'tensorfold-nati' 2>/dev/null || pgrep -x 'warpgrid' 2>/dev/null || true" 2>/dev/null || true)
+  if [ -n "$r0" ]; then
+    return 0
+  fi
+  return 1
+}
+
+detect_active_engine() {
+  if check_running_warpgrid; then
+    echo "warpgrid"
+  elif check_running_strixfold; then
+    echo "strixfold"
+  else
+    echo "none"
+  fi
 }
 
 ensure_https_proxy() {
@@ -299,6 +345,7 @@ cmd_status() {
   # Batch ALL node0 status probes into a SINGLE SSH round-trip (saves ~1–2s vs 10 separate SSH calls)
   local probe_cmd='
     p0=$(pgrep -x tensorfold-nati 2>/dev/null | tr "\n" " ")
+    w0=$(pgrep -x warpgrid 2>/dev/null | tr "\n" " ")
     prx=$(systemctl --user is-active strixfold-https-proxy.service 2>/dev/null || echo inactive)
     iommu=$(grep -qw amd_iommu=off /proc/cmdline && echo off || echo on)
     h2h=$([ -f /run/gtr9-usb4-h2h.applied ] && echo 1 || echo 0)
@@ -322,8 +369,8 @@ cmd_status() {
     for d in /sys/class/infiniband/usb4_rdma*; do
       [ -e "$d" ] && rdma="${rdma}$(basename "$d") $(cat "$d/node_desc");"
     done
-    printf "P0=%s\nPRX=%s\nIOMMU=%s\nH2H=%s\nMEM=%s\nGTT=%s\nUSB=%d|%d|%s\nTMODE=%s\nTSTAT=%s\nRDMA=%s\n" \
-      "$p0" "$prx" "$iommu" "$h2h" "$mem" "${gtt:-0.00}" "$cnt" "$ok40" "${us% }" "$tmode" "$tstat" "$rdma"
+    printf "P0=%s\nW0=%s\nPRX=%s\nIOMMU=%s\nH2H=%s\nMEM=%s\nGTT=%s\nUSB=%d|%d|%s\nTMODE=%s\nTSTAT=%s\nRDMA=%s\n" \
+      "$p0" "$w0" "$prx" "$iommu" "$h2h" "$mem" "${gtt:-0.00}" "$cnt" "$ok40" "${us% }" "$tmode" "$tstat" "$rdma"
   '
   local r0_raw
   if ! r0_raw=$(ssh -n -o BatchMode=yes -o ConnectTimeout=4 "$NODE0_SSH" "$probe_cmd" 2>/dev/null); then
@@ -331,20 +378,30 @@ cmd_status() {
     r0_raw=$(ssh -n -o BatchMode=yes -o ConnectTimeout=4 "$NODE0_SSH" "$probe_cmd" 2>/dev/null) || r0_raw=""
   fi
 
-  local r_p0="" r_prx="inactive" r_iommu="?" r_h2h="0" r_mem="0.00|0.00" r_gtt="0.00" r_usb="0|0|" r_tmode="?" r_tstat="" r_rdma=""
+  local r_p0="" r_w0="" r_prx="inactive" r_iommu="?" r_h2h="0" r_mem="0.00|0.00" r_gtt="0.00" r_usb="0|0|" r_tmode="?" r_tstat="" r_rdma=""
   local k v
   while IFS='=' read -r k v; do
     case "$k" in
-      P0) r_p0="$v" ;; PRX) r_prx="$v" ;; IOMMU) r_iommu="$v" ;; H2H) r_h2h="$v" ;;
+      P0) r_p0="$v" ;; W0) r_w0="$v" ;; PRX) r_prx="$v" ;; IOMMU) r_iommu="$v" ;; H2H) r_h2h="$v" ;;
       MEM) r_mem="$v" ;; GTT) r_gtt="$v" ;; USB) r_usb="$v" ;;
       TMODE) r_tmode="$v" ;; TSTAT) r_tstat="$v" ;; RDMA) r_rdma="$v" ;;
     esac
   done <<< "$r0_raw"
 
   echo "[1] 실행 중인 LLM 서버:"
-  local p1
+  local p1 w1
   p1=$(pgrep -x 'tf-dsv41-lanes' 2>/dev/null || true)
-  if [ -n "$p1" ] || [ -n "${r_p0// /}" ]; then
+  w1=$(pgrep -x 'warpgrid' 2>/dev/null || true)
+  if [ -n "$w1" ] || [ -n "${r_w0// /}" ]; then
+    if [ -f "$MISTRAL5_ACTIVE_ENV" ]; then
+      # shellcheck disable=SC1090
+      source "$MISTRAL5_ACTIVE_ENV"
+      ok "실행 중 [Mistral 5 Flash 422B FITQ 2.0 · WarpGrid TP=2]"
+      echo "  프로필: MODEL=${M5_MODEL_ID:-mistral5-flash-fitq2} | VARIANT=${M5_VARIANT:-orig} | CTX=${M5_CTX:-32768} | SLOTS=${M5_SLOTS:-1} | CHUNK=${M5_CHUNK:-512} | TRANSPORT=${M5_TRANSPORT:-rdma} (${M5_RDMA_DEV0:-?} <-> ${M5_RDMA_DEV1:-?}) | THINK_BUDGET=${M5_THINK_BUDGET:-0} | TEMP=${M5_TEMP:-0.0}"
+    else
+      ok "실행 중 [Mistral 5 Flash · WarpGrid TP=2] (node0 pid=${r_w0// /} / node1 pid=${w1:-없음})"
+    fi
+  elif [ -n "$p1" ] || [ -n "${r_p0// /}" ]; then
     local mode_label="알 수 없음"
     if [ -f "$ACTIVE_FILE" ]; then
       local active_conf
@@ -428,7 +485,7 @@ cmd_status() {
     ping -c1 -W1 10.42.0.1 >/dev/null 2>&1 && ctrl_ok="OK (10.42.0.1)"
     peer_desc=$(printf '%s' "$r_rdma" | tr ';' '\n')
     local_desc=$(for d in /sys/class/infiniband/usb4_rdma*; do [ -e "$d" ] && echo "$(basename "$d") $(cat "$d/node_desc")"; done 2>/dev/null || true)
-    pair=$(usb4_match_rdma_pair "$peer_desc" "$local_desc")
+    pair=$(usb4_match_rdma_dual_pairs "$peer_desc" "$local_desc")
     read -r dev0 dev1 <<< "$pair"
     iommu1=$(grep -qw 'amd_iommu=off' /proc/cmdline && echo "off" || echo "on")
     echo "  전송 방식: USB4-over-RDMA (donnerkeule) | 10GbE 제어망: ${ctrl_ok}"
@@ -483,11 +540,11 @@ cmd_info() {
   echo "  (로컬 설치 경로)     : ${HOME}/.pi/agent/models.json"
   echo ""
   echo "  [모델 ID 안내]"
-  echo "   - pi agent (통합 ID)       : dsv41-fitq (현재 기동된 Stock/Unbound 가중치로 자동 응답)"
-  echo "   - 서버 /v1/models 식별용   : dsv41-fitq (Stock) / dsv41-fitq-unbound (Unbound v2)"
+  echo "   - DeepSeek (StrixFold)     : dsv41-fitq (Stock) / dsv41-fitq-unbound (Unbound v2)"
+  echo "   - Mistral 5 Flash (TP=2)   : mistral5-flash-fitq2 (원본) / mistral5-flash-fitq2-ablit (비검열 Rank-1)"
   echo ""
   echo "  [pi agent 실행 (집 LAN — 인증서 설정 불필요)]"
-  echo "   1) models.json 복사/붙여넣기 출력: ~/llm.sh models-json"
+  echo "   1) models.json 복사/붙여넣기 출력: ~/llm.sh models-json (자동 감지, 또는 --deepseek / --mistral5)"
   echo "      (텍스트 전용 출력: ~/llm.sh models-json --text-only | HTTPS: --https)"
   echo "   2) ~/.pi/agent/models.json 에 배치 후 'pi' 실행 → /model 에서 선택"
   echo "  [Standalone / node0 IP 전환]: ~/set_node0_ip.sh (또는 ~/llm.sh ip)"
@@ -498,20 +555,33 @@ cmd_models_json() {
   local use_https=0
   local text_only=0
   local ip_override=""
+  local target_engine="auto"
   local arg
   for arg in "$@"; do
     case "$arg" in
       --https|https)         use_https=1 ;;
       --http|http)           use_https=0 ;;
       --text-only|text-only) text_only=1 ;;
+      --mistral5|mistral5|m5) target_engine="warpgrid" ;;
+      --deepseek|deepseek|dsv41) target_engine="strixfold" ;;
       --ip=*)                ip_override="${arg#--ip=}" ;;
       "") ;;
       *)
-        err "알 수 없는 models-json 옵션: $arg (사용 가능: [--http|--https] [--text-only] [--ip=192.168.x.x])"
+        err "알 수 없는 models-json 옵션: $arg (사용 가능: [--deepseek|--mistral5] [--http|--https] [--text-only] [--ip=192.168.x.x])"
         return 2
         ;;
     esac
   done
+
+  if [ "$target_engine" = "auto" ]; then
+    local live_eng
+    live_eng=$(detect_active_engine)
+    if [ "$live_eng" = "warpgrid" ]; then
+      target_engine="warpgrid"
+    else
+      target_engine="strixfold"
+    fi
+  fi
 
   local target_ip="$ip_override"
   if [ -z "$target_ip" ]; then
@@ -528,6 +598,57 @@ cmd_models_json() {
   local api_key="YOUR_STRIXFOLD_API_KEY"
   [ -s "$KEY_FILE" ] && api_key=$(tr -d '[:space:]' < "$KEY_FILE")
 
+  local scheme="http" port="$HTTP_PORT"
+  if [ "$use_https" = 1 ]; then
+    scheme="https"
+    port="$HTTPS_PORT"
+  fi
+  local base="${scheme}://${target_ip}:${port}"
+
+  if [ "$target_engine" = "warpgrid" ]; then
+    local m5_id="mistral5-flash-fitq2" m5_ctx=32768 m5_label="Original"
+    if [ -f "$MISTRAL5_ACTIVE_ENV" ]; then
+      # shellcheck disable=SC1090
+      source "$MISTRAL5_ACTIVE_ENV"
+      m5_id="${M5_MODEL_ID:-$m5_id}"
+      m5_ctx="${M5_CTX:-$m5_ctx}"
+      [ "${M5_VARIANT:-orig}" = "ablit" ] && m5_label="Ablit"
+    fi
+    python3 - "$base" "$api_key" "$m5_id" "$m5_ctx" "$m5_label" <<'PY'
+import json, sys
+base, api_key, mid, ctx, label = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5]
+data = {
+    "providers": {
+        "strixfold": {
+            "baseUrl": f"{base}/v1",
+            "api": "openai-completions",
+            "apiKey": api_key,
+            "models": [
+                {
+                    "id": mid,
+                    "name": f"Mistral 5 Flash 422B FITQ 2.0 ({label}, {ctx // 1024}K, TP=2)",
+                    "reasoning": True,
+                    "input": ["text"],
+                    "contextWindow": ctx,
+                    "maxTokens": 16384,
+                    "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+                    "compat": {
+                        "supportsStore": False,
+                        "supportsDeveloperRole": True,
+                        "supportsReasoningEffort": True,
+                        "supportsUsageInStreaming": True,
+                        "maxTokensField": "max_tokens",
+                    },
+                }
+            ],
+        }
+    }
+}
+print(json.dumps(data, indent=2, ensure_ascii=False))
+PY
+    return 0
+  fi
+
   local ctx=524288
   if [ -f "$ACTIVE_FILE" ] && [ -f "$(cat "$ACTIVE_FILE")" ]; then
     local cval
@@ -535,12 +656,6 @@ cmd_models_json() {
     [[ "${cval:-}" =~ ^[0-9]+$ ]] && ctx="$cval"
   fi
   local usable=$((ctx > 18 ? ctx - 18 : ctx))
-  local scheme="http" port="$HTTP_PORT"
-  if [ "$use_https" = 1 ]; then
-    scheme="https"
-    port="$HTTPS_PORT"
-  fi
-  local base="${scheme}://${target_ip}:${port}"
 
   python3 - "$base" "$api_key" "$usable" "$text_only" "${SCRIPT_REAL_DIR}/pi_models.template.json" <<'PY'
 import json, os, sys
@@ -640,7 +755,273 @@ PY
   done
 }
 
+cmd_start_mistral5() {
+  local variant="orig"
+  local ctx=32768
+  local slots=1
+  local chunk=512
+  local transport="rdma"
+  local thermal_mode="off"
+  local thinking_budget=0
+  local reserve_answer=0
+  local temp="0.0"
+  local arg
+
+  for arg in "$@"; do
+    case "$arg" in
+      mistral5|m5|nemochonk|mistral5-flash|--mistral5) ;;
+      --orig|orig|--stock|stock)          variant="orig" ;;
+      --ablit|ablit|--unbound|unbound)    variant="ablit" ;;
+      --ctx=32k|--ctx=32768|32k)          ctx=32768 ;;
+      --ctx=64k|--ctx=65536|64k)          ctx=65536 ;;
+      --ctx=131k|--ctx=128k|--ctx=131072|131k|128k) ctx=131072 ;;
+      --ctx=*)
+        local cv="${arg#--ctx=}"
+        if [[ "$cv" =~ ^[0-9]+$ ]] && [ "$cv" -ge 4096 ] && [ "$cv" -le 262144 ]; then
+          ctx="$cv"
+        else
+          err "알 수 없는 --ctx 값: '${cv}' (사용 가능: 32k | 64k | 131k | 4096..262144)"
+          return 2
+        fi
+        ;;
+      --slots=*)
+        local sv="${arg#--slots=}"
+        if [[ "$sv" =~ ^[1-8]$ ]]; then
+          slots="$sv"
+        else
+          err "알 수 없는 --slots 값: '${sv}' (사용 가능: 1..8, 권장: 1 또는 2)"
+          return 2
+        fi
+        ;;
+      --chunk=*)
+        local chv="${arg#--chunk=}"
+        if [[ "$chv" =~ ^[0-9]+$ ]] && [ "$chv" -ge 128 ] && [ "$chv" -le 2048 ]; then
+          chunk="$chv"
+        else
+          err "알 수 없는 --chunk 값: '${chv}' (사용 가능: 128..2048, 기본: 512)"
+          return 2
+        fi
+        ;;
+      --rdma|rdma)                        transport="rdma" ;;
+      --tcp|tcp|--no-rdma)                transport="tcp" ;;
+      --thinking-budget=*)                thinking_budget="${arg#--thinking-budget=}" ;;
+      --reserve-answer=*|--reserve-answer-tokens=*) reserve_answer="${arg#*=}" ;;
+      --temp=*)                           temp="${arg#--temp=}" ;;
+      --thermal=*)                        thermal_mode="${arg#--thermal=}" ;;
+      --thermal|--thermal-on|--boost-140w) thermal_mode="boost-140w" ;;
+      --thermal-off|--quiet)              thermal_mode="off" ;;
+      --summer|--summer-120w)             thermal_mode="summer-120w" ;;
+      --summer-140w|--summer-boost)       thermal_mode="summer-140w" ;;
+      "") ;;
+      *)
+        err "알 수 없는 mistral5 옵션: $arg (사용 가능: [--orig|--ablit] [--ctx=32k|64k|131k] [--slots=1|2|4] [--chunk=512|1024] [--rdma|--tcp] [--temp=0.0] [--thinking-budget=N] [--reserve-answer=N] [--thermal=off|boost-140w|summer-120w|summer-140w])"
+        return 2
+        ;;
+    esac
+  done
+
+  case "$thermal_mode" in
+    off|quiet|120w|default|stock|disable|disabled|0) thermal_mode="off" ;;
+    on|boost|boost-140w|140w|perf|performance|1)     thermal_mode="boost-140w" ;;
+    summer|summer-120w|cool|2)                       thermal_mode="summer-120w" ;;
+    summer-140w|summer-boost|max|3)                  thermal_mode="summer-140w" ;;
+    *) err "알 수 없는 --thermal 모드: '${thermal_mode}'"; return 2 ;;
+  esac
+
+  local model_id="mistral5-flash-fitq2"
+  local ablit_flag=""
+  local v_label="원본 FITQ 2.0 (3.5bpw)"
+  if [ "$variant" = "ablit" ]; then
+    model_id="mistral5-flash-fitq2-ablit"
+    ablit_flag="--ablit ${MISTRAL5_ABLIT_DIR}"
+    v_label="비검열 +ablit (3.2MB Rank-1 사이드카)"
+  fi
+
+  info "시작 모델: Mistral 5 Flash 422B (NemoChonk) · ${v_label}"
+  info "설정: TP=2 | CTX=${ctx} | SLOTS=${slots} | CHUNK=${chunk} | TRANSPORT=${transport^^} | TEMP=${temp} | THINK_BUDGET=${thinking_budget} | RESERVE_ANS=${reserve_answer}"
+  info "전력/팬 제어: $([ "$thermal_mode" = "off" ] && echo "OFF (기본 정숙 120W)" || echo "ON (${thermal_mode} — GTR9 Pro 전용)")"
+
+  wait_node0 || return 1
+
+  if [ "$thermal_mode" != "off" ]; then
+    if [ ! -x "$THERMAL_CTL_SCRIPT" ]; then
+      err "thermal_ctl.sh가 없습니다: $THERMAL_CTL_SCRIPT"
+      return 1
+    fi
+    "$THERMAL_CTL_SCRIPT" preflight || return 1
+  fi
+
+  if check_running; then
+    warn "이미 클러스터가 실행 중입니다!"
+    cmd_status
+    echo "모드를 바꾸려면 먼저 '~/llm.sh stop' 을 실행하세요."
+    return 1
+  fi
+
+  # 1. 양 노드 바이너리 · 모델 디렉토리 확인
+  [ -x "$WARPGRID_BIN_R1" ] || { err "node1 warpgrid 바이너리 없음: $WARPGRID_BIN_R1"; return 1; }
+  [ -d "$MISTRAL5_MODEL_DIR" ] || { err "node1 Mistral 5 Flash 모델 디렉토리 없음: $MISTRAL5_MODEL_DIR"; return 1; }
+  if [ "$variant" = "ablit" ] && [ ! -d "$MISTRAL5_ABLIT_DIR" ]; then
+    err "node1 --ablit 사이드카 디렉토리 없음: $MISTRAL5_ABLIT_DIR"
+    return 1
+  fi
+  if ! ssh -n "$NODE0_SSH" "[ -x '${WARPGRID_BIN_R0}' ] && [ -d '${MISTRAL5_MODEL_DIR}' ] && ([ '${variant}' != 'ablit' ] || [ -d '${MISTRAL5_ABLIT_DIR}' ])"; then
+    err "node0에 warpgrid 바이너리 또는 Mistral 5 Flash 모델(--ablit 포함)이 없습니다."
+    return 1
+  fi
+
+  # 2. 10GbE 제어망 및 USB4 Dual-Rail RDMA 페어 자동 감지
+  if ! ping -c1 -W2 10.42.0.1 >/dev/null 2>&1; then
+    err "10GbE 제어망(10.42.0.1) 응답 없음! 노드 간 이더넷 케이블을 확인하세요."
+    return 1
+  fi
+  local rdma_env_r0="WARPGRID_RDMA=0" rdma_env_r1="WARPGRID_RDMA=0" dev0="tcp" dev1="tcp"
+  if [ "$transport" = "rdma" ]; then
+    local pair
+    pair=$(usb4_find_rdma_dual_pairs "$NODE0_SSH")
+    read -r dev0 dev1 <<< "$pair"
+    if [ -z "$dev0" ] || [ -z "$dev1" ]; then
+      err "양 노드에서 usb4_rdma* 페어를 찾을 수 없습니다! (--tcp 옵션으로 폴백 가능)"
+      return 1
+    fi
+    rdma_env_r0="WARPGRID_RDMA=1 WARPGRID_IB_DEV=${dev0} WARPGRID_IB_GID_IDX=1"
+    rdma_env_r1="WARPGRID_RDMA=1 WARPGRID_IB_DEV=${dev1} WARPGRID_IB_GID_IDX=1"
+    ok "Dual-Rail USB4-RDMA 자동 매칭 완료 (node0=${dev0} <-> node1=${dev1})"
+    show_usb4_speeds
+  else
+    warn "10GbE TCP RCCL 모드로 기동합니다 (성능 측정/폴백용)."
+  fi
+
+  # 3. 양 노드 실가용 메모리 확인 (노드당 ~89 GiB VRAM 필요 -> 최소 94 GiB 여유 확인)
+  local m1 m0 min_gib=94
+  m1=$(awk '/^MemAvailable:/ {a=$2} /^CmaFree:/ {c=$2} END {u=a-c; if(u<0) u=0; print int(u/1048576)}' /proc/meminfo)
+  m0=$(ssh -n "$NODE0_SSH" "awk '/^MemAvailable:/ {a=\$2} /^CmaFree:/ {c=\$2} END {u=a-c; if(u<0) u=0; print int(u/1048576)}' /proc/meminfo")
+  echo "  node0 실가용: ${m0} GiB | node1 실가용: ${m1} GiB (최소 필요: ${min_gib} GiB)"
+  if [ "$m0" -lt "$min_gib" ] || [ "$m1" -lt "$min_gib" ]; then
+    err "실가용 메모리가 부족합니다 (최소 ${min_gib} GiB 이상 필요)."
+    return 1
+  fi
+  ok "메모리 여유 충분 (OOM 안전)"
+
+  # 4. HTTPS 프록시 및 전력/팬 제어 활성화
+  ensure_https_proxy
+  ok "node0 HTTPS 프록시 대기 완료 (${HTTPS_BASE})"
+  if [ -x "$THERMAL_CTL_SCRIPT" ]; then
+    if [ "$thermal_mode" = "off" ]; then
+      "$THERMAL_CTL_SCRIPT" off --if-installed
+    else
+      "$THERMAL_CTL_SCRIPT" set "$thermal_mode" || return 1
+    fi
+  fi
+
+  # 5. 양 노드 TP=2 기동 (rank 0: node0 HTTP :18080, rank 1: node1 워커)
+  local extra_args=""
+  [ "$thinking_budget" -gt 0 ] 2>/dev/null && extra_args="${extra_args} --default-thinking-budget ${thinking_budget}"
+  [ "$reserve_answer" -gt 0 ] 2>/dev/null && extra_args="${extra_args} --reserve-answer-tokens ${reserve_answer}"
+  [ "$temp" != "0.0" ] && [ "$temp" != "0" ] && extra_args="${extra_args} --temp ${temp}"
+
+  info "node0 (rank 0) · node1 (rank 1) TP=2 기동 중... (170 GiB FITQ 2.0 로딩 약 3~4분 소요)"
+  ssh -n "$NODE0_SSH" "rm -f ${MISTRAL5_LOG_R0_REMOTE}; nohup env ${rdma_env_r0} NCCL_IB_DISABLE=1 NCCL_SOCKET_IFNAME=enp198s0 ${WARPGRID_BIN_R0} --model ${MISTRAL5_MODEL_DIR} ${ablit_flag} --served-model-name ${model_id} --host 127.0.0.1 --port 18080 --max-seq-len ${ctx} --max-slots ${slots} --chunk ${chunk} ${extra_args} --tp-size 2 --tp-rank 0 --tp-master ${MISTRAL5_TP_MASTER} > ${MISTRAL5_LOG_R0_REMOTE} 2>&1 < /dev/null &"
+  sleep 1
+  rm -f "$MISTRAL5_LOG_R1"
+  # shellcheck disable=SC2086
+  nohup env ${rdma_env_r1} NCCL_IB_DISABLE=1 NCCL_SOCKET_IFNAME=enp198s0 "${WARPGRID_BIN_R1}" \
+    --model "${MISTRAL5_MODEL_DIR}" ${ablit_flag} \
+    --served-model-name "${model_id}" --host 127.0.0.1 --port 18080 \
+    --max-seq-len "${ctx}" --max-slots "${slots}" --chunk "${chunk}" ${extra_args} \
+    --tp-size 2 --tp-rank 1 --tp-master "${MISTRAL5_TP_MASTER}" \
+    > "${MISTRAL5_LOG_R1}" 2>&1 < /dev/null &
+  disown 2>/dev/null || true
+
+  cat > "$MISTRAL5_ACTIVE_ENV" <<EOF
+M5_MODEL_ID="${model_id}"
+M5_VARIANT="${variant}"
+M5_CTX="${ctx}"
+M5_SLOTS="${slots}"
+M5_CHUNK="${chunk}"
+M5_TRANSPORT="${transport}"
+M5_RDMA_DEV0="${dev0}"
+M5_RDMA_DEV1="${dev1}"
+M5_THINK_BUDGET="${thinking_budget}"
+M5_RESERVE_ANSWER="${reserve_answer}"
+M5_TEMP="${temp}"
+M5_THERMAL="${thermal_mode}"
+EOF
+  echo "warpgrid" > "$ACTIVE_ENGINE_FILE"
+  rm -f "$ACTIVE_FILE"
+
+  # 6. 기동 완료 대기 (최대 420초 — node0 NVMe 로딩 ~245초)
+  local waited=0 ready=0
+  while [ "$waited" -lt 420 ]; do
+    if ssh -n -o ConnectTimeout=3 "$NODE0_SSH" "curl -sS --max-time 2 http://127.0.0.1:18080/v1/models 2>/dev/null | grep -q '\"${model_id}\"'" 2>/dev/null; then
+      ready=1
+      break
+    fi
+    if ! pgrep -x warpgrid >/dev/null 2>&1; then
+      err "node1 warpgrid 프로세스가 비정상 종료되었습니다! 로그: ${MISTRAL5_LOG_R1}"
+      tail -n 20 "$MISTRAL5_LOG_R1" >&2 || true
+      ssh -n "$NODE0_SSH" "pkill -x warpgrid 2>/dev/null || true" 2>/dev/null || true
+      rm -f "$ACTIVE_ENGINE_FILE" "$MISTRAL5_ACTIVE_ENV"
+      [ -x "$THERMAL_CTL_SCRIPT" ] && [ "$thermal_mode" != "off" ] && "$THERMAL_CTL_SCRIPT" off --if-installed || true
+      return 1
+    fi
+    if ! ssh -n -o ConnectTimeout=3 "$NODE0_SSH" "pgrep -x warpgrid >/dev/null 2>&1" 2>/dev/null; then
+      err "node0 warpgrid 프로세스가 비정상 종료되었습니다! 로그: node0:~/warpgrid_tp2_r0.log"
+      ssh -n "$NODE0_SSH" "tail -n 20 ${MISTRAL5_LOG_R0_REMOTE}" >&2 || true
+      pkill -x warpgrid 2>/dev/null || true
+      rm -f "$ACTIVE_ENGINE_FILE" "$MISTRAL5_ACTIVE_ENV"
+      [ -x "$THERMAL_CTL_SCRIPT" ] && [ "$thermal_mode" != "off" ] && "$THERMAL_CTL_SCRIPT" off --if-installed || true
+      return 1
+    fi
+    if [ $((waited % 30)) -eq 0 ] && [ "$waited" -gt 0 ]; then
+      info "가중치 로딩 진행 중... (${waited}초 경과)"
+    fi
+    sleep 5
+    waited=$((waited + 5))
+  done
+
+  if [ "$ready" -ne 1 ]; then
+    err "420초 내에 Mistral 5 Flash 서버가 준비되지 않았습니다."
+    return 1
+  fi
+
+  ok "Mistral 5 Flash TP=2 기동 완료! (${waited}초 소요)"
+  ssh -n "$NODE0_SSH" "grep -E 'ablit sidecar|Direct ibverbs|Loaded 52 blocks' ${MISTRAL5_LOG_R0_REMOTE} | tail -n 4" 2>/dev/null || true
+
+  # 7. HTTPS + API Key 자동 검증
+  local api_key models_out
+  api_key=$(cat "$KEY_FILE")
+  models_out=$(curl -sS --max-time 10 --cacert "$CA_CERT" -H "Authorization: Bearer ${api_key}" "${HTTPS_BASE}/v1/models" || true)
+  if python3 -c 'import json,sys; d=json.loads(sys.argv[1]); ids=[m.get("id") for m in d.get("data",[])]; sys.exit(0 if sys.argv[2] in ids else 1)' "$models_out" "$model_id" 2>/dev/null; then
+    ok "HTTPS + API Key 검증 성공! (활성 모델: ${model_id})"
+  else
+    warn "HTTPS /v1/models 응답 확인 필요 (기대: ${model_id}): $models_out"
+  fi
+  echo ""
+  cmd_info
+}
+
 cmd_start() {
+  local first_arg="${1:-}"
+  case "$first_arg" in
+    mistral5|m5|nemochonk|mistral5-flash|--mistral5)
+      shift
+      cmd_start_mistral5 "$@"
+      return $?
+      ;;
+    deepseek|dsv41|--deepseek)
+      shift
+      ;;
+  esac
+  for _a in "$@"; do
+    case "$_a" in
+      mistral5|m5|nemochonk|mistral5-flash|--mistral5)
+        cmd_start_mistral5 "$@"
+        return $?
+        ;;
+    esac
+  done
+
   local variant="stock"
   local profile="524k"
   local thermal_mode="off"
@@ -988,9 +1369,11 @@ cmd_start() {
   info "2노드 클러스터 기동 중... (가중치 로딩 약 90~110초 소요, 잠시만 기다려 주세요)"
   sync_pi_models_context "$pi_ctx"
   echo "$conf" > "$ACTIVE_FILE"
+  echo "strixfold" > "$ACTIVE_ENGINE_FILE"
+  rm -f "$MISTRAL5_ACTIVE_ENV"
   if ! TF_SERVE_CONF="$conf" "$FIRST_LIGHT" up; then
     err "클러스터 기동에 실패했습니다. ACTIVE 상태와 전력/팬 설정을 복원합니다."
-    rm -f "$ACTIVE_FILE"
+    rm -f "$ACTIVE_FILE" "$ACTIVE_ENGINE_FILE"
     if [ -x "$THERMAL_CTL_SCRIPT" ] && [ "$thermal_mode" != "off" ]; then
       "$THERMAL_CTL_SCRIPT" off --if-installed || true
     fi
@@ -1013,13 +1396,24 @@ cmd_start() {
 
 cmd_stop() {
   wait_node0
-  local conf="$CONF_UNBOUND"
-  if [ -f "$ACTIVE_FILE" ] && [ -f "$(cat "$ACTIVE_FILE")" ]; then
-    conf=$(cat "$ACTIVE_FILE")
-  fi
   info "클러스터 안전 종료 중..."
-  TF_SERVE_CONF="$conf" "$FIRST_LIGHT" down || true
-  rm -f "$ACTIVE_FILE"
+  # 1. WarpGrid (Mistral 5 Flash) 종료
+  if check_running_warpgrid || [ "$(cat "$ACTIVE_ENGINE_FILE" 2>/dev/null || true)" = "warpgrid" ]; then
+    ssh -n "$NODE0_SSH" "pkill -x warpgrid 2>/dev/null || true" 2>/dev/null || true
+    pkill -x warpgrid 2>/dev/null || true
+    sleep 2
+    ssh -n "$NODE0_SSH" "pkill -9 -x warpgrid 2>/dev/null || true" 2>/dev/null || true
+    pkill -9 -x warpgrid 2>/dev/null || true
+  fi
+  # 2. StrixFold (DeepSeek) 종료
+  if check_running_strixfold || [ -f "$ACTIVE_FILE" ]; then
+    local conf="$CONF_UNBOUND"
+    if [ -f "$ACTIVE_FILE" ] && [ -f "$(cat "$ACTIVE_FILE")" ]; then
+      conf=$(cat "$ACTIVE_FILE")
+    fi
+    TF_SERVE_CONF="$conf" "$FIRST_LIGHT" down || true
+  fi
+  rm -f "$ACTIVE_FILE" "$ACTIVE_ENGINE_FILE" "$MISTRAL5_ACTIVE_ENV"
   if [ -x "$THERMAL_CTL_SCRIPT" ]; then
     "$THERMAL_CTL_SCRIPT" off --if-installed || true
   fi
@@ -1071,7 +1465,8 @@ for line in sys.stdin:
     if obj.get("usage"): usage = obj["usage"]
     for ch in obj.get("choices", []):
         d = ch.get("delta", {})
-        if d.get("reasoning_content"): rtxt.append(d["reasoning_content"])
+        rc = d.get("reasoning_content") or d.get("reasoning")
+        if rc: rtxt.append(rc)
         if d.get("content"): txt.append(d["content"])
 if rtxt:
     print("  추론: ON (%d chars)" % len("".join(rtxt)))
@@ -1085,7 +1480,19 @@ if usage: print("  토큰:", usage)
 
 menu_status_summary() {
   local run_str="중지됨 (유휴)"
-  if check_running; then
+  local eng
+  eng=$(detect_active_engine)
+  if [ "$eng" = "warpgrid" ]; then
+    if [ -f "$MISTRAL5_ACTIVE_ENV" ]; then
+      # shellcheck disable=SC1090
+      source "$MISTRAL5_ACTIVE_ENV"
+      local m5v
+      m5v=$([ "${M5_VARIANT:-orig}" = "ablit" ] && echo "비검열 +ablit" || echo "원본 FITQ2")
+      run_str="${c_green}실행 중${c_reset} [Mistral 5 Flash · ${m5v} · $(( ${M5_CTX:-32768} / 1024 ))K · ${M5_TRANSPORT^^} · ${M5_MODEL_ID:-mistral5-flash-fitq2}]"
+    else
+      run_str="${c_green}실행 중${c_reset} [Mistral 5 Flash · WarpGrid TP=2]"
+    fi
+  elif [ "$eng" = "strixfold" ]; then
     if [ -f "$ACTIVE_FILE" ] && [ -f "$(cat "$ACTIVE_FILE")" ]; then
       local ac mname ctx pool var_tag prof_tag
       ac=$(cat "$ACTIVE_FILE")
@@ -1271,47 +1678,152 @@ menu_start_profile() {
   cmd_start "$prof" "--${variant}" "--thermal=${tmode}" "--index-approx=${idx_arg}" "--cut-in=${cut_in_arg}" "--body-mib=${body_arg}" "--image-tokens=${img_tok_arg}" "--max-pixels=${px_arg}" "${th_args[@]}" || true
 }
 
+menu_start_mistral5() {
+  echo ""
+  echo "  Mistral 5 Flash 422B (FITQ 2.0 3.5bpw · TP=2) 가중치 옵션 선택:"
+  echo "    1) 원본 FITQ 2.0       (mistral5-flash-fitq2)        [기본]"
+  echo "    2) 비검열 +ablit       (mistral5-flash-fitq2-ablit, 3.2MB Rank-1 사이드카)"
+  echo "    0) 취소 (메뉴로 돌아가기)"
+  local vchoice variant
+  read -r -p "  가중치 선택 [1-2, 기본 1]: " vchoice || return 0
+  vchoice="${vchoice:-1}"
+  case "$vchoice" in
+    1|o|orig|stock)    variant="orig" ;;
+    2|a|ablit|unbound) variant="ablit" ;;
+    0|q|c)             return 0 ;;
+    *) warn "잘못된 선택입니다: $vchoice"; return 0 ;;
+  esac
+
+  echo ""
+  echo "  컨텍스트 길이 선택:"
+  echo "    1) 32K  (권장 — VRAM 89.1 GB / 여유 29.6 GB)  [기본]"
+  echo "    2) 64K"
+  echo "    3) 131K"
+  echo "    0) 취소"
+  local cchoice ctx_arg
+  read -r -p "  컨텍스트 선택 [1-3, 기본 1(32K)]: " cchoice || return 0
+  cchoice="${cchoice:-1}"
+  case "$cchoice" in
+    1|32k)        ctx_arg="32k" ;;
+    2|64k)        ctx_arg="64k" ;;
+    3|131k|128k)  ctx_arg="131k" ;;
+    0|q|c)        return 0 ;;
+    *) warn "잘못된 선택입니다: $cchoice"; return 0 ;;
+  esac
+
+  echo ""
+  echo "  동시 슬롯 수 선택:"
+  echo "    1) 1슬롯 (단독 · 최대 PrefixCache 여유)  [기본]"
+  echo "    2) 2슬롯"
+  echo "    3) 4슬롯"
+  echo "    0) 취소"
+  local schoice slots_arg
+  read -r -p "  슬롯 선택 [1-3, 기본 1]: " schoice || return 0
+  schoice="${schoice:-1}"
+  case "$schoice" in
+    1) slots_arg="1" ;;
+    2) slots_arg="2" ;;
+    3|4) slots_arg="4" ;;
+    0|q|c) return 0 ;;
+    *) warn "잘못된 선택입니다: $schoice"; return 0 ;;
+  esac
+
+  echo ""
+  echo "  전송 백엔드 선택:"
+  echo "    1) Dual-Rail USB4-RDMA 80G (자동 페어링 · 최고 속도)  [기본]"
+  echo "    2) 10GbE TCP (RCCL 폴백)"
+  echo "    0) 취소"
+  local trchoice tr_arg
+  read -r -p "  전송 선택 [1-2, 기본 1(RDMA)]: " trchoice || return 0
+  trchoice="${trchoice:-1}"
+  case "$trchoice" in
+    1|rdma) tr_arg="--rdma" ;;
+    2|tcp)  tr_arg="--tcp" ;;
+    0|q|c)  return 0 ;;
+    *) warn "잘못된 선택입니다: $trchoice"; return 0 ;;
+  esac
+
+  echo ""
+  echo "  전력/팬 동적 제어 선택 (Beelink GTR9 Pro 전용):"
+  echo "    1) OFF — 기본 정숙 (120W + BIOS 자동 팬)                     [기본]"
+  echo "    2) ON  — 140W 프리필 부스트"
+  echo "    3) ON  — 여름 냉각 120W"
+  echo "    4) ON  — 여름 + 140W 부스트"
+  echo "    0) 취소"
+  local tchoice tmode
+  read -r -p "  전력/팬 선택 [1-4, 기본 1(OFF)]: " tchoice || return 0
+  tchoice="${tchoice:-1}"
+  case "$tchoice" in
+    1|off|quiet)         tmode="off" ;;
+    2|on|boost)          tmode="boost-140w" ;;
+    3|summer)            tmode="summer-120w" ;;
+    4|summer-boost|max)  tmode="summer-140w" ;;
+    0|q|c)               return 0 ;;
+    *) warn "잘못된 선택입니다: $tchoice"; return 0 ;;
+  esac
+
+  if [ "$tmode" != "off" ]; then
+    if [ ! -x "$THERMAL_CTL_SCRIPT" ] || ! "$THERMAL_CTL_SCRIPT" preflight; then
+      err "전력/팬 동적 제어(${tmode})를 활성화할 수 없습니다 (Beelink GTR9 Pro 전용 · 데몬 설치 필요)."
+      return 0
+    fi
+  fi
+
+  if check_running; then
+    local yn
+    read -r -p "  이미 LLM 서버가 실행 중입니다. 중지하고 Mistral 5 Flash (${variant}/${ctx_arg}/slots=${slots_arg}/${tr_arg#--}/thermal=${tmode})로 전환할까요? [y/N]: " yn || return 0
+    case "$yn" in
+      y|Y|yes|YES) cmd_stop || return 0 ;;
+      *) info "전환을 취소했습니다."; return 0 ;;
+    esac
+  fi
+
+  cmd_start_mistral5 "--${variant}" "--ctx=${ctx_arg}" "--slots=${slots_arg}" "${tr_arg}" "--thermal=${tmode}" || true
+}
+
 interactive_menu() {
   while true; do
     echo ""
     echo "============================================================"
-    echo "  StrixFold DeepSeek-V4.1-Flash-1214 제어판"
+    echo "  StrixFold 2노드 LLM 제어판 (DeepSeek-V4.1 / Mistral 5 Flash)"
     menu_status_summary
     echo "============================================================"
-    echo "  1) 시작 - 524K 기본      (524K / 1M 풀 / 이미지 128장·96K)"
-    echo "  2) 시작 - 1M 풀스펙      (1M   / 2M 풀 / 이미지 128장·96K)"
-    echo "  3) 시작 - 넓게(4세션)    (524K / 2M 풀 / 이미지 128장·96K / 캐시 1G)"
-    echo "  4) 시작 - 16K 빠른테스트 (텍스트 전용)"
-    echo "  5) 서버 상태 상세 확인   (USB4 · 메모리 · GPU · HTTPS) (status)"
-    echo "  6) HTTPS + API Key 테스트                             (test)"
-    echo "  7) 접속 정보 & pi agent 설정 보기                     (info)"
-    echo "  8) 안전 종료 (LLM 서버만 중지)                         (stop)"
-    echo "  9) node0 IP / Standalone 전환 (유선 10.42.0.1 ↔ LAN) (ip)"
-    echo " 10) 전력/팬 동적 제어 (GTR9 Pro 전용: off/140W/여름)   (thermal)"
-    echo " 11) 양쪽 노드 동시 종료 / 재부팅 (장비 전원)            (poweroff/reboot)"
-    echo " 12) 실시간 모니터링 웹 대시보드 (:8899)                 (dashboard)"
-    echo " 13) pi agent용 models.json 출력 (192 IP 복사용)         (models-json)"
+    echo "  1) 시작 - DeepSeek 524K 기본      (FITQ 1.0 · Vision · 524K / 1M 풀)"
+    echo "  2) 시작 - DeepSeek 1M 풀스펙      (FITQ 1.0 · Vision · 1M / 2M 풀)"
+    echo "  3) 시작 - DeepSeek 넓게(4세션)    (FITQ 1.0 · Vision · 524K / 2M 풀)"
+    echo "  4) 시작 - DeepSeek 16K 빠른테스트 (FITQ 1.0 · 텍스트 전용)"
+    echo "  5) 시작 - Mistral 5 Flash 422B    (FITQ 2.0 · TP=2 RDMA · 원본/--ablit)"
+    echo "  6) 서버 상태 상세 확인   (USB4 · 메모리 · GPU · HTTPS) (status)"
+    echo "  7) HTTPS + API Key 테스트                             (test)"
+    echo "  8) 접속 정보 & pi agent 설정 보기                     (info)"
+    echo "  9) 안전 종료 (LLM 서버만 중지)                         (stop)"
+    echo " 10) node0 IP / Standalone 전환 (유선 10.42.0.1 ↔ LAN) (ip)"
+    echo " 11) 전력/팬 동적 제어 (GTR9 Pro 전용: off/140W/여름)   (thermal)"
+    echo " 12) 양쪽 노드 동시 종료 / 재부팅 (장비 전원)            (poweroff/reboot)"
+    echo " 13) 실시간 모니터링 웹 대시보드 (:8899)                 (dashboard)"
+    echo " 14) pi agent용 models.json 출력 (192 IP 복사용)         (models-json)"
     echo "  0) 나가기"
     echo "============================================================"
-    read -r -p "번호를 선택하세요 [0-13]: " choice || exit 0
+    read -r -p "번호를 선택하세요 [0-14]: " choice || exit 0
     case "${choice:-}" in
       1) menu_start_profile 524k ;;
       2) menu_start_profile 1m ;;
       3) menu_start_profile wide ;;
       4) menu_start_profile 16k ;;
-      5) cmd_status || true ;;
-      6) cmd_test || true ;;
-      7) cmd_info || true ;;
-      8) cmd_stop || true ;;
-      9) "$SET_NODE0_IP_SCRIPT" || true; refresh_node0_urls ;;
-      10) "$THERMAL_CTL_SCRIPT" || true ;;
-      11) "$CLUSTER_POWER_SCRIPT" || true ;;
-      12) "$DASHBOARD_CTL_SCRIPT" status || true
+      5) menu_start_mistral5 ;;
+      6) cmd_status || true ;;
+      7) cmd_test || true ;;
+      8) cmd_info || true ;;
+      9) cmd_stop || true ;;
+      10) "$SET_NODE0_IP_SCRIPT" || true; refresh_node0_urls ;;
+      11) "$THERMAL_CTL_SCRIPT" || true ;;
+      12) "$CLUSTER_POWER_SCRIPT" || true ;;
+      13) "$DASHBOARD_CTL_SCRIPT" status || true
           read -r -p "  동작 선택 [start/stop/restart/Enter=돌아가기]: " dact || true
           [ -n "${dact:-}" ] && "$DASHBOARD_CTL_SCRIPT" "$dact" || true ;;
-      13) echo ""; cmd_models_json || true ;;
+      14) echo ""; cmd_models_json || true ;;
       0) exit 0 ;;
-      *) warn "0~13 중에서 선택해 주세요." ;;
+      *) warn "0~14 중에서 선택해 주세요." ;;
     esac
   done
 }
@@ -1330,7 +1842,7 @@ case "${1:-menu}" in
   poweroff|off|shutdown) shift; exec "$CLUSTER_POWER_SCRIPT" off "$@" ;;
   reboot)  shift; exec "$CLUSTER_POWER_SCRIPT" reboot "$@" ;;
   *)
-    echo "사용법: $0 [start [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] [--index-approx=0..5|off|safe|fast|--no-index-approx] [--thinking|--no-thinking] [--thinking-budget=N] [--thinking-budget-mode=hard|soft|--soft-cut|--hard-cut] [--thinking-budget-auto|--no-thinking-budget-auto] [--freq-penalty=X] [--pres-penalty=X] [--rep-penalty=X] [--penalty-window=N] [--no-penalty] [--cut-in=on|off|8192|--no-cut-in] [--body-mib=32|128] [--image-tokens=64k|96k] [--max-pixels=128m|256m|512m] | stop | status | test | info | models-json [--https] [--text-only] [--ip=192.x.x.x] | ip | thermal [off|boost-140w|summer-120w|summer-140w|status] | dashboard [start|stop|restart|status] | poweroff | reboot]"
+    echo "사용법: $0 [start [deepseek] [524k|1m|wide|16k] [--unbound|--stock] [...] | start mistral5 [--orig|--ablit] [--ctx=32k|64k|131k] [--slots=1|2|4] [--chunk=512|1024] [--rdma|--tcp] [--temp=X] [--thinking-budget=N] [--reserve-answer=N] [--thermal=off|boost-140w|summer-120w|summer-140w] | stop | status | test | info | models-json [--deepseek|--mistral5] [--https] [--text-only] [--ip=192.x.x.x] | ip | thermal [off|boost-140w|summer-120w|summer-140w|status] | dashboard [start|stop|restart|status] | poweroff | reboot]"
     exit 2
     ;;
 esac
