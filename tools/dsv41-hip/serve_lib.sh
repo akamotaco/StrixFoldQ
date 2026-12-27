@@ -70,6 +70,8 @@ serve_load() {
   [ "$COLL_KIND" = rdma ] && rdma_trailer=64
   [ "$GRAPHS" = 0 ] || [ $((ROUND_ROWS * 64640 * 4 + rdma_trailer)) -le $((COLL_SLOT_KIB * 1024)) ] ||
     die "GRAPHS=1: the head gather at ROUND_ROWS=$ROUND_ROWS ($((ROUND_ROWS * 64640 * 4 + rdma_trailer)) B incl. trailer) exceeds COLL_SLOT_KIB=$COLL_SLOT_KIB"
+  [[ ${COLL_DIRECT_KIB:-} =~ ^([0-9]{1,7})?$ ]] || die "COLL_DIRECT_KIB must be empty or a whole number of KiB, not $COLL_DIRECT_KIB"
+  [[ ${FQ2_PREFILL_ROW:-} =~ ^([0-3])?$ ]] || die "FQ2_PREFILL_ROW must be empty or 0..3, not $FQ2_PREFILL_ROW"
   # (a configuration written before these settings existed runs with them off)
   SPAWN_UNIT=${SPAWN_UNIT:-0}
   case $SPAWN_UNIT in 0|1) ;; *) die "SPAWN_UNIT must be 0 or 1, not $SPAWN_UNIT";; esac
@@ -194,11 +196,12 @@ PY
 }
 
 # serve_rdma_check (TRANSPORT=rdma): this rank's device, port, GID, memlock and uverbs (rdma_check.py). The slab the
-# proxy registers is 2 x 8 slots x COLL_SLOT_KIB (the engine's TF_COLL_SLOTS default); memlock must hold at least
-# that, and 256 MiB.
+# proxy registers is 2 x 8 slots x COLL_SLOT_KIB (plus direct zero-copy buffers when COLL_DIRECT_KIB > 0); memlock must
+# hold at least that, and 256 MiB.
 serve_rdma_check() {
-  local dv=RDMA_DEV$RANK need args=()
-  need=$(( (2 * 8 * COLL_SLOT_KIB + 1023) / 1024 ))
+  local dv=RDMA_DEV$RANK need direct_kib=${COLL_DIRECT_KIB:-0} direct_tot=0 args=()
+  [ "$direct_kib" -gt 0 ] 2>/dev/null && direct_tot=$(( direct_kib * 4 + (direct_kib * 16) / 5 ))
+  need=$(( (2 * 8 * COLL_SLOT_KIB + direct_tot + 1023) / 1024 ))
   [ "$need" -ge 256 ] || need=256
   [ -n "${!dv:-}" ] && args+=(--dev "${!dv}")
   [ -n "$RDMA_IFNAME" ] && args+=(--ifname "$RDMA_IFNAME")
@@ -226,6 +229,7 @@ serve_env() {
   # TF_DS_AUX only when AUX is set: unset is hip (tri_aux.Which.fromEnv), and an empty value is BadSetting at load
   # the proxy settings serve both slot collectives (tcp_proxy and rdma_proxy); the stripe thread is tcp_proxy's only
   case $COLL_KIND in proxy|rdma) SERVE_ENV+=(TF_COLL_PROXY_CPU="$COLL_PROXY_CPU" TF_COLL_SLOT_KIB="$COLL_SLOT_KIB");; esac
+  [ "$COLL_KIND" = rdma ] && [ -n "${COLL_DIRECT_KIB:-}" ] && SERVE_ENV+=(TF_COLL_DIRECT_KIB="$COLL_DIRECT_KIB")
   [ "$COLL_KIND" = proxy ] && SERVE_ENV+=(TF_COLL_PROXY_STRIPE_KIB="${COLL_PROXY_STRIPE_KIB:-0}" TF_COLL_PROXY_CPU2="${COLL_PROXY_CPU2:-7}")
   if [ "$TRANSPORT" = rdma ]; then
     SERVE_ENV+=(TF_RDMA_GID_INDEX="$RDMA_GID")
@@ -278,6 +282,7 @@ serve_env() {
   [ "${DECODE_DIRECT:-1}" = 0 ] && SERVE_ENV+=(TF_DS_DECODE_DIRECT=0)
   [ "${MOE_PREFILL_BF16:-0}" != 0 ] && SERVE_ENV+=(TF_DS_MOE_PREFILL_BF16="$MOE_PREFILL_BF16")
   [ "${INDEX_APPROX:-0}" != 0 ] && SERVE_ENV+=(TF_DS_INDEX_APPROX="$INDEX_APPROX")
+  [ -n "${FQ2_PREFILL_ROW:-}" ] && SERVE_ENV+=(TF_DS_FQ2_PREFILL_ROW="$FQ2_PREFILL_ROW")
   # sf-disk, both ranks alike (the handshake compares " disk=1"); nothing at all when off
   if serve_disk_on; then
     mkdir -p "${PROMPT_DISK_DIR:-$HOME/strixfold-cache/prefix}" && chmod 700 "${PROMPT_DISK_DIR:-$HOME/strixfold-cache/prefix}" ||

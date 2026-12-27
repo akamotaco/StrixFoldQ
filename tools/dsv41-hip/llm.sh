@@ -55,6 +55,8 @@ DEFAULT_ENGRAM_CACHE_R0="512"
 DEFAULT_ENGRAM_CACHE_R1="1536"
 # 64K+ 롱컨텍스트 2-stage IU4 근사 인덱서 기본값: Mode 3 (B=2->4K, 150K/384K HC flip 0건 · NIAH 10/10 · 384K +7% 가속, 0=Exact BF16)
 DEFAULT_INDEX_APPROX="3"
+# RDMA 프리필 청크 기본값: 8192 (2x4096 split-zip + 콤팩트 슬랩 4352 KiB + direct 163840 KiB → 2,400+ tok/s; --prefill-chunk=4096|2048 선택 가능)
+DEFAULT_PREFILL_CHUNK_RDMA="8192"
 
 refresh_node0_urls() {
   if [ -s "$NODE0_IP_FILE" ]; then
@@ -194,7 +196,7 @@ show_usb4_speeds() {
 }
 
 apply_transport_to_conf() {
-  local conf=$1 mode=$2 dev0=${3:-} dev1=${4:-}
+  local conf=$1 mode=$2 dev0=${3:-} dev1=${4:-} chunk_opt=${5:-}
   if [ "$mode" = "rdma" ]; then
     if [ -z "$dev0" ] || [ -z "$dev1" ]; then
       local pair
@@ -203,6 +205,13 @@ apply_transport_to_conf() {
     fi
     dev0="${dev0:-usb4_rdma0}"
     dev1="${dev1:-usb4_rdma0}"
+    local prefill_chunk="${chunk_opt:-$DEFAULT_PREFILL_CHUNK_RDMA}"
+    local direct_kib="163840"
+    case "$prefill_chunk" in
+      8192) direct_kib="163840" ;;
+      4096|2048) direct_kib="81920" ;;
+      *) direct_kib="163840" ;;
+    esac
     upsert_conf_key "$conf" "RANK0_HOST" "${NODE0_SSH}"
     upsert_conf_key "$conf" "MASTER_IP" "10.42.0.1"
     upsert_conf_key "$conf" "TRANSPORT" "rdma"
@@ -213,12 +222,14 @@ apply_transport_to_conf() {
     upsert_conf_key "$conf" "COLL_KIND" "rdma"
     upsert_conf_key "$conf" "COLL_PROXY_CPU" "15"
     upsert_conf_key "$conf" "ENGINE_CPUS" "0-14,16-30"
-    upsert_conf_key "$conf" "COLL_SLOT_KIB" "51264"
+    upsert_conf_key "$conf" "COLL_SLOT_KIB" "4352"
+    upsert_conf_key "$conf" "COLL_DIRECT_KIB" "$direct_kib"
     upsert_conf_key "$conf" "COLL_PROXY_STRIPE_KIB" "0"
-    upsert_conf_key "$conf" "PREFILL_CHUNK" "4096"
+    upsert_conf_key "$conf" "PREFILL_CHUNK" "$prefill_chunk"
     upsert_conf_key "$conf" "ROUND_MS" "30.1,37.4,42.3,47.1,51.6,53.9,58.1,62.3,66.4,70.5,74.3,77.9,81.4,84.8,88.1,91.4"
     upsert_conf_key "$conf" "DRAFT_MS" "5.4"
   else
+    local prefill_chunk="${chunk_opt:-2048}"
     upsert_conf_key "$conf" "RANK0_HOST" "node0"
     upsert_conf_key "$conf" "MASTER_IP" "10.40.0.1"
     upsert_conf_key "$conf" "TRANSPORT" "tcp"
@@ -231,8 +242,9 @@ apply_transport_to_conf() {
     upsert_conf_key "$conf" "COLL_PROXY_CPU2" "7"
     upsert_conf_key "$conf" "ENGINE_CPUS" "0-5,8-21,24-31"
     upsert_conf_key "$conf" "COLL_SLOT_KIB" "4352"
+    upsert_conf_key "$conf" "COLL_DIRECT_KIB" ""
     upsert_conf_key "$conf" "COLL_PROXY_STRIPE_KIB" "16"
-    upsert_conf_key "$conf" "PREFILL_CHUNK" "2048"
+    upsert_conf_key "$conf" "PREFILL_CHUNK" "$prefill_chunk"
     upsert_conf_key "$conf" "ROUND_MS" "30.0,37.9,42.4,47.8,52.3,56.6,60.6,64.6,68.6,72.6,76.5,80.2,83.8,87.3,90.8,94.2"
     upsert_conf_key "$conf" "DRAFT_MS" "5.4"
   fi
@@ -1054,6 +1066,8 @@ cmd_start() {
   local thermal_mode="off"
   local index_approx_opt="${INDEX_APPROX:-$DEFAULT_INDEX_APPROX}"
   local index_approx_val="$DEFAULT_INDEX_APPROX"
+  local prefill_chunk_opt="${PREFILL_CHUNK:-}"
+  local prefill_chunk_val=""
   local cut_in_opt="on"
   local cut_in_tokens="$DEFAULT_CUT_IN_TOKENS"
   local body_limit_mib="$DEFAULT_BODY_LIMIT_MIB"
@@ -1095,6 +1109,10 @@ cmd_start() {
       --summer-140w|--summer-boost) thermal_mode="summer-140w" ;;
       --index-approx=*|--idx-approx=*) index_approx_opt="${arg#*=}" ;;
       --no-index-approx|--exact-index|--index-exact) index_approx_opt="0" ;;
+      --prefill-chunk=*|--chunk=*)  prefill_chunk_opt="${arg#*=}" ;;
+      --chunk-8k|--prefill-8k)      prefill_chunk_opt="8192" ;;
+      --chunk-4k|--prefill-4k)      prefill_chunk_opt="4096" ;;
+      --chunk-2k|--prefill-2k)      prefill_chunk_opt="2048" ;;
       --cut-in|--cut-in=on|--cut-in=default) cut_in_opt="on" ;;
       --no-cut-in|--cut-in=off|--cut-in=0|--cut-in-off) cut_in_opt="off" ;;
       --cut-in=*)                   cut_in_opt="${arg#--cut-in=}" ;;
@@ -1123,11 +1141,22 @@ cmd_start() {
       --no-penalty|--no-penalties)                   freq_penalty="0"; pres_penalty="0"; rep_penalty="1.0" ;;
       "") ;;
       *)
-        err "알 수 없는 옵션/프로필: $arg (사용 가능: [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] [--index-approx=0..5|off|safe|fast|--no-index-approx] [--thinking|--no-thinking] [--thinking-budget=N] [--thinking-budget-mode=hard|soft|--soft-cut|--hard-cut] [--thinking-budget-auto|--no-thinking-budget-auto] [--freq-penalty=X] [--pres-penalty=X] [--rep-penalty=X] [--penalty-window=N] [--no-penalty] [--cut-in=on|off|토큰수 | --no-cut-in] [--body-mib=32|128] [--image-tokens=64k|96k] [--max-pixels=128m|256m|512m])"
+        err "알 수 없는 옵션/프로필: $arg (사용 가능: [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] [--prefill-chunk=8192|4096|2048|--chunk-8k|--chunk-4k|--chunk-2k] [--index-approx=0..5|off|safe|fast|--no-index-approx] [--thinking|--no-thinking] [--thinking-budget=N] [--thinking-budget-mode=hard|soft|--soft-cut|--hard-cut] [--thinking-budget-auto|--no-thinking-budget-auto] [--freq-penalty=X] [--pres-penalty=X] [--rep-penalty=X] [--penalty-window=N] [--no-penalty] [--cut-in=on|off|토큰수 | --no-cut-in] [--body-mib=32|128] [--image-tokens=64k|96k] [--max-pixels=128m|256m|512m])"
         return 2
         ;;
     esac
   done
+
+  case "${prefill_chunk_opt,,}" in
+    ""|default|auto) prefill_chunk_val="" ;;
+    8192|8k)         prefill_chunk_val="8192" ;;
+    4096|4k)         prefill_chunk_val="4096" ;;
+    2048|2k)         prefill_chunk_val="2048" ;;
+    *)
+      err "알 수 없는 --prefill-chunk 값: '${prefill_chunk_opt}' (사용 가능: 8192|8k [RDMA 기본], 4096|4k, 2048|2k [TCP 기본])"
+      return 2
+      ;;
+  esac
 
   case "${index_approx_opt,,}" in
     0|off|none|exact|false|no)          index_approx_val="0" ;;
@@ -1337,8 +1366,10 @@ cmd_start() {
       err "양 노드에서 usb4_rdma* 페어를 찾을 수 없습니다! USB4 케이블 및 thunderbolt_ibverbs 모듈을 확인하세요."
       return 1
     fi
-    apply_transport_to_conf "$conf" "rdma" "$dev0" "$dev1"
-    ok "USB4-over-RDMA 정상 (제어망 10.42.0.1, 페어 node0=${dev0} <-> node1=${dev1})"
+    apply_transport_to_conf "$conf" "rdma" "$dev0" "$dev1" "$prefill_chunk_val"
+    local eff_chunk="${prefill_chunk_val:-$DEFAULT_PREFILL_CHUNK_RDMA}"
+    local eff_direct=$([ "$eff_chunk" = "8192" ] && echo "163840" || echo "81920")
+    ok "USB4-over-RDMA 정상 (제어망 10.42.0.1, 페어 node0=${dev0} <-> node1=${dev1} | PREFILL_CHUNK=${eff_chunk}, COLL_SLOT_KIB=4352, COLL_DIRECT_KIB=${eff_direct})"
   elif [ "$tr_mode" = "tcp" ]; then
     if ! ping -c1 -W2 10.40.0.1 >/dev/null 2>&1; then
       err "thunderbolt0 (10.40.0.1) 응답 없음! USB4 케이블 연결 및 'sudo gtr9-usb4-h2h apply'를 확인하세요."
@@ -1349,7 +1380,7 @@ cmd_start() {
     else
       ok "USB4 듀얼 TCP 링크(10.40.0.1 / 10.40.1.1) 정상"
     fi
-    apply_transport_to_conf "$conf" "tcp"
+    apply_transport_to_conf "$conf" "tcp" "" "" "$prefill_chunk_val"
   else
     err "USB4 RDMA(usb4_rdma*)와 TCP(thunderbolt0) 모두 감지되지 않았습니다! 케이블 및 드라이버를 확인하세요."
     return 1
@@ -1693,16 +1724,34 @@ menu_start_profile() {
     esac
   fi
 
+  local chunk_arg="8192"
+  echo ""
+  echo "  프리필 청크 크기 (RDMA 기준 — 콤팩트 슬랩 4352 KiB + Direct zero-copy 자동 맞춤):"
+  echo "    1) 8192 (8K · 2x4096 split-zip · 최고 속도 2,400+ tok/s)         [기본]"
+  echo "    2) 4096 (4K · 2x2048 split-zip · 다중세션 끼어들기 반응 우선 ~1.8s)"
+  echo "    3) 2048 (2K · 최소 메모리/지터)"
+  echo "    0) 취소 (메뉴로 돌아가기)"
+  local cchoice
+  read -r -p "  프리필 청크 선택 [1-3, 기본 1(8192)]: " cchoice || return 0
+  cchoice="${cchoice:-1}"
+  case "$cchoice" in
+    1|8192|8k) chunk_arg="8192" ;;
+    2|4096|4k) chunk_arg="4096" ;;
+    3|2048|2k) chunk_arg="2048" ;;
+    0|q|c)     return 0 ;;
+    *) warn "잘못된 선택입니다: $cchoice"; return 0 ;;
+  esac
+
   if check_running; then
     local yn
-    read -r -p "  이미 실행 중입니다. 기존 서버를 중지하고 새 설정(${variant}/${prof}/thermal=${tmode}/idx=${idx_arg}/cut-in=${cut_in_arg}/body=${body_arg}MiB/img=${img_tok_arg}·${px_arg})으로 전환할까요? [y/N]: " yn || return 0
+    read -r -p "  이미 실행 중입니다. 기존 서버를 중지하고 새 설정(${variant}/${prof}/thermal=${tmode}/chunk=${chunk_arg}/idx=${idx_arg}/cut-in=${cut_in_arg}/body=${body_arg}MiB/img=${img_tok_arg}·${px_arg})으로 전환할까요? [y/N]: " yn || return 0
     case "$yn" in
       y|Y|yes|YES) cmd_stop || return 0 ;;
       *) info "전환을 취소했습니다."; return 0 ;;
     esac
   fi
 
-  cmd_start "$prof" "--${variant}" "--thermal=${tmode}" "--index-approx=${idx_arg}" "--cut-in=${cut_in_arg}" "--body-mib=${body_arg}" "--image-tokens=${img_tok_arg}" "--max-pixels=${px_arg}" "${th_args[@]}" || true
+  cmd_start "$prof" "--${variant}" "--thermal=${tmode}" "--prefill-chunk=${chunk_arg}" "--index-approx=${idx_arg}" "--cut-in=${cut_in_arg}" "--body-mib=${body_arg}" "--image-tokens=${img_tok_arg}" "--max-pixels=${px_arg}" "${th_args[@]}" || true
 }
 
 menu_start_mistral5() {
