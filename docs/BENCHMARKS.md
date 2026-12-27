@@ -4,7 +4,41 @@ Verified measurements on **2 × Beelink GTR9 Pro** (AMD Ryzen AI Max+ 395 / Rade
 
 ---
 
-## 0. Latest 120W Balanced Suite — Pack A–D (`8K` Split-Zip + Kernel Fusions + W8A8 Vision, `367d5097f261`)
+## 0. Latest 120W Balanced Suite — FITQ 1.5 Pro Unbound + Engram `mlock` & L1-80% Cache (`31f5ba8916bd`)
+
+Measured on **`deploy 31f5ba8916bd` / `kit a9b8c9517604`** (80G USB4-over-RDMA + `amd_iommu=off`, `wide --fitq15-unbound` `524K ctx / 2M pool / 4 streams`, **120W Balanced quiet mode**, `PREFILL_CHUNK=8192` `2×4096` split-zip, `COLL_SLOT_KIB=4352` + `COLL_DIRECT_KIB=163840`, `DECODE_DIRECT=1`, `MOE_PREFILL_BF16=1`, `INDEX_APPROX=3`, **`ENGRAM_MLOCK=1`** [`1,533.7 / 1,789.7 MiB` locked on `node0`/`node1`], **`ENGRAM_L1_CACHE_PCT=80`** [`R0=512 MiB (L0=409.6/L1=102.4)`, `R1=768 MiB (L0=614.4/L1=153.6)`], early decode `engramAhead` before `setGlue`+`Stretch 0`, `temperature=0`, `THINKING=0`):
+
+- **Eliminated `node1` Swap Thrashing & Restored Perfect 2-Node GPU Symmetry**: Previously, unfaulted `LayerCache.w_buf` + `ENGRAM_ROW_CACHE_MIB_R1=1536` (clamped to `1133 MiB`) allowed `kswapd` (`vm.swappiness=60`) to swap out `875 MiB` of `tf-dsv41-lanes` (`405 MiB` of `ScalePin + LayerCache`, `95 MiB` of `EngramHost`, `243 MiB` heap), causing up to `55,405` synchronous `QD=1` major page faults per 11K prefill (`51.6%` `node1` GPU utilization, `2.1–3.0 s` `coll.collect` waits on `node0`). Locking hot Engram/AIO buffers with `mlock()` and sizing `R1=768 MiB` (`80%` on L1 = `614.4 MiB` > prior `566 MiB`, `-365 MiB` total RAM) drove **`VmSwap = 0 kB`** and **`pswpout = 0`** across the entire **1.14M-token** sweep (`MemAvailable 4.25 / 4.07 GiB` post-432K), equalized dashboard GPU utilization to **`node0 99.6% (119.2W)` vs `node1 99.7% (118.7W)` (`-0.13%p` gap across 171 active samples)**, and achieved **`0/0` RDMA `rx_lost_frames`** and **`0/0` collectives warnings**.
+
+### Cold Prefill Scaling (`2K` → `429K`, `cached=0`, 120W Balanced)
+
+| Benchmark | Prompt Tokens | Prior `4K` 120W (`d6d8e8c56` / `48498e7c`) | Prior `8K` 120W (`367d5097f`, 1.0) | **Latest `8K` + `mlock` 120W (`31f5ba891`, 1.5 Pro)** | **Latest TTFT (120W)** | vs Prior `4K` 120W |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`code_2k`** *(Zig/HIP)* | `2,481` | — | `1,491.6 tok/s` (`1.66 s`) | **`1,580.5 tok/s`** | **`1.57 s`** | **`+6.0%`** *(vs `367d`)* |
+| **`code_8k`** *(Zig/HIP)* | `7,537` | `1,867.8 tok/s` (`4.54 s`) | `2,103.3 tok/s` (`3.58 s`) | **`2,111.5 tok/s`** | **`3.57 s`** | **`+13.0%`** |
+| **`code_16k`** *(Zig/HIP)* | `18,429` | `2,081.7 tok/s` (`7.92 s`) | `2,199.4 tok/s` (`8.38 s`) | **`2,301.9 tok/s`** | **`8.01 s`** | **`+10.6%`** (`+4.7%` vs `367d`) |
+| **`code_32k`** *(Zig/HIP)* | `32,536` | `2,099.3 tok/s` (`15.45 s`) | `2,321.3 tok/s` (`14.02 s`) | **`2,315.6 tok/s`** | **`14.05 s`** | **`+10.3%`** (`-1.40 s`) |
+| **`code_64k`** *(Zig/HIP)* | `68,156` | `2,092.9 tok/s` (`32.38 s`) | `2,293.7 tok/s` (`29.71 s`) | **`2,314.7 tok/s`** | **`29.44 s`** | **`+10.6%`** (`-2.94 s`) |
+| **`code_128k`** *(Zig/HIP)* | `141,682` | `2,046.7 tok/s` (`68.41 s`) | `2,299.7 tok/s` (`61.61 s`) | **`2,317.5 tok/s`** | **`61.14 s`** | **`+13.2%`** (`-7.27 s`) |
+| **`synth_64k`** *(Log)* | `59,151` | `2,204.9 tok/s` (`26.77 s`) | `2,351.8 tok/s` (`25.15 s`) | **`2,373.0 tok/s`** | **`24.93 s`** | **`+7.6%`** (`-1.84 s`) |
+| **`code_290k`** *(Zig/HIP)* | `296,723` | `1,966.7 tok/s` (`147.59 s`) | `2,264.4 tok/s` (`131.04 s`) | **`2,277.2 tok/s`** | **`130.30 s`** | **`+15.8%`** (`-17.3 s`) |
+| **`code_432k`** *(Zig/HIP)* | `429,072` | `1,859.9 tok/s` (`232.45 s`) | `2,212.2 tok/s` (`193.96 s`) | **`2,230.7 tok/s`** | **`192.35 s`** | **`+19.9%`** (`-40.1 s`) |
+
+### Decode, Parallel, Context Depth & Vision E2E (`31f5ba8916bd`, 120W Balanced)
+
+| Workload | Throughput / Latency | Verification & Notes |
+| --- | ---: | --- |
+| **0K Code (`400t` LRU / `128t` RB-Tree, MTP)** | **`73.00` / `70.95 tok/s`** | `AR==MTP` 0-bit SHA (`37.10–37.24 tok/s` AR, `26.9–27.0 ms`) |
+| **0K Prose (`300t` Raft) / Korean (`200t`, MTP)** | **`56.84` / `46.79 tok/s`** | `AR==MTP` 0-bit SHA (`37.54–37.66 tok/s` AR, `26.6 ms`) |
+| **Parallel Decode (`2×200t` / `4×200t`, MTP)** | **`91.86` / `112.51 agg tok/s`** | Sum `100.33` / `125.29 tok/s`, **`2/2` & `4/4` `B4==B1`** 0-bit match |
+| **Context Depth AR (`2K` / `8K` / `32K` / `64K` / `142K`)** | **`36.83` / `37.10` / `38.37` / `38.23` / `36.05 tok/s`** | Warm KV-hit TTFT `0.62–1.29 s` (`0.62 s` at `142K`), `26.1–27.8 ms/tok` |
+| **Context Depth MTP (`2K` → `142K`, `tg128`)** | **`86.70` – `98.52 tok/s`** | **`6/6` `AR==MTP`** 0-bit match (`98.52` @ `8K`, `98.37` @ `32K`, `97.95` @ `142K`) |
+| **Vision E2E (`1680×1050` PNG, W8A8 WMMA)** | **`1.52 s` cold / `1.04 s` hit / `3.57 s` (`3×`)** | `1.19 s/img` on `3×` burst, `636 MiB` W8A8 ViT |
+| **Short-Request Cut-In (`81.7K` cold prefill)** | **`4.62 s` TTFT** (`35.79 s` bg total) | `8K` chunk boundary (`--prefill-chunk=4096` restores `~2.1 s` cut-in) |
+
+---
+
+## 0b. Prior 120W Balanced Suite — Pack A–D (`8K` Split-Zip + Kernel Fusions + W8A8 Vision, `367d5097f261`, FITQ 1.0 Unbound)
 
 Measured on **`deploy 367d5097f261` / `kit a9b8c9517604`** (80G USB4-over-RDMA + `amd_iommu=off`, `wide --unbound` `524K ctx / 2M pool / 4 streams`, **120W Balanced quiet mode**, `PREFILL_CHUNK=8192` `2×4096` split-zip, compact RDMA slab `COLL_SLOT_KIB=4352` + `COLL_DIRECT_KIB=163840` (`4×160 MiB + 496 MiB` Engram direct), `DECODE_DIRECT=1`, `MOE_PREFILL_BF16=1`, `INDEX_APPROX=3`, `temperature=0`, `THINKING=0`, **`211/211` native HIP kernels `0` scratch spills**, `isa-lint: 212 functions / 0 fp16 mix`, `ENGRAM_PIN_SCALES=732.4 MiB` active on both ranks, **`104,073` RDMA collectives with `host = 0` and `0` warnings**, `rx_lost_frames` `node0 Δ=0` / `node1 Δ=+1`):
 

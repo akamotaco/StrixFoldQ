@@ -31,49 +31,50 @@ cd ~/ai/models/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw && sha256sum -c model.fitq.s
 
 ## Verified Performance Summary (120W Balanced)
 
-Measured on **2 × Beelink GTR9 Pro** (Ryzen AI Max+ 395 / Radeon 8060S `gfx1151`, 128 GB LPDDR5X × 2, 80G USB4-over-RDMA, ROCm 10.1 / HIP 7.16, Linux 7.0 `kho=off`, Zig 0.17.0, `wide --unbound` `524K ctx / 2M pool / 4 streams`, **120W Balanced quiet mode**) on **`deploy 367d5097f261` / `kit a9b8c9517604`** (`PREFILL_CHUNK=8192` `2×4096` split-zip, compact RDMA slab `COLL_SLOT_KIB=4352` + zero-copy direct RDMA `4×160 MiB + 496 MiB` Engram direct, `DECODE_DIRECT=1`, `MOE_PREFILL_BF16=1`, `INDEX_APPROX=3`, fused `aux.sparse_attn_rot1024` & `aux.hc_mix_pf_c`/`hc_finish_c`, W8A8 RHT-128 WMMA + INT8-QK FlashAttention Vision tower):
+Measured on **2 × Beelink GTR9 Pro** (Ryzen AI Max+ 395 / Radeon 8060S `gfx1151`, 128 GB LPDDR5X × 2, 80G USB4-over-RDMA, ROCm 10.1 / HIP 7.16, Linux 7.0 `kho=off`, Zig 0.17.0, `wide --fitq15-unbound` `524K ctx / 2M pool / 4 streams`, **120W Balanced quiet mode**) on **`deploy 31f5ba8916bd` / `kit a9b8c9517604`** (`PREFILL_CHUNK=8192` `2×4096` split-zip, compact RDMA slab `COLL_SLOT_KIB=4352` + zero-copy direct RDMA `4×160 MiB + 496 MiB` Engram direct, `DECODE_DIRECT=1`, `MOE_PREFILL_BF16=1`, `INDEX_APPROX=3`, **`ENGRAM_MLOCK=1`** [`1,534 / 1,790 MiB` locked, `VmSwap = 0`], **`ENGRAM_L1_CACHE_PCT=80`** [`R0=512 / R1=768 MiB`], early decode Engram AIO, fused `aux.sparse_attn_rot1024` & `aux.hc_mix_pf_c`/`hc_finish_c`, W8A8 RHT-128 WMMA + INT8-QK FlashAttention Vision tower):
 
 ### Core Throughput & Latency (120W)
 
 | Workload | Throughput / Latency | Verification |
 | --- | ---: | --- |
-| **Code Decode (`400t` LRU / `128t` RB-Tree, MTP)** | **`86.84` / `66.61 tok/s`** | `AR==MTP` 0-bit SHA match (`bench_stream` LRU / C RB-Tree) |
-| **Prose / Korean Decode (`300t` / `200t`, MTP)** | **`54.10` / `45.68 tok/s`** | `AR==MTP` 0-bit SHA match |
-| **Pure AR Decode (`0K` → `142K`, `draft=off`)** | **`35.4` → `36.05` (`16K`) / `34.34` (`142K`) tok/s** | `27.7–29.1 ms/tok`, `0%` decode regression |
-| **2-Stream Parallel (`2 × 200t`, MTP)** | **`95.51 agg` (`104.90 sum`) tok/s** | `400` tokens in `4.19 s`, **`2/2` `B2==B1`** 0-bit match |
-| **4-Stream Parallel (`4 × 200t`, MTP)** | **`119.02 agg` (`132.58 sum`) tok/s** | `800` tokens in `6.72 s`, **`4/4` `B4==B1`** 0-bit match |
-| **Cold Prefill (`16K`–`142K`, Real Code)** | **`2,199` – `2,321 tok/s`** *(120W quiet!)* | `8K` split-zip + Pack A–D + `INDEX_APPROX=3`, exceeds prior 140W Boost (`cached=0`) |
-| **Long-Context Cold Prefill (`297K` / `429K`)** | **`2,264.4` / `2,212.2 tok/s`** *(120W)* | **`+15.1%` / `+18.9%`** (`-16.5 s` / `-38.5 s`) vs prior `4K` 120W |
-| **Cold Prefill (`59K`, Synthetic Log)** | **`2,351.8 tok/s`** *(120W)* | `25.15 s` TTFT, **`+6.7%`** vs prior 120W (`cached=0`) |
-| **Short-Request Cut-In (during `81.7K` Prefill)** | **`4.57 s` TTFT** *(bg `36.1 s`)* | Interrupt-driven (`<= 8192t`, `8K` chunk boundary; `--chunk-4k` for `~2.1 s` cut-in) |
+| **Code Decode (`400t` LRU / `128t` RB-Tree, MTP)** | **`73.00` / `70.95 tok/s`** | `AR==MTP` 0-bit SHA match (`dsv41-fitq15-unbound`; FITQ 1.0: `86.84` / `66.61`) |
+| **Prose / Korean Decode (`300t` / `200t`, MTP)** | **`56.84` / `46.79 tok/s`** | `AR==MTP` 0-bit SHA match (`+5.1%` / `+2.4%` vs FITQ 1.0 `367d5097f`) |
+| **Pure AR Decode (`0K` → `142K`, `draft=off`)** | **`37.10–37.66` (`0K`) → `38.37` (`32K`) / `36.05` (`142K`) tok/s** | **`26.1–27.8 ms/tok`**, **`+5.0%–+6.8%`** vs FITQ 1.0 (`32K` `+25.7%` after `mlock`) |
+| **2-Stream Parallel (`2 × 200t`, MTP)** | **`91.86 agg` (`100.33 sum`) tok/s** | `400` tokens in `4.35 s`, **`2/2` `B2==B1`** 0-bit match |
+| **4-Stream Parallel (`4 × 200t`, MTP)** | **`112.51 agg` (`125.29 sum`) tok/s** | `800` tokens in `7.11 s`, **`4/4` `B4==B1`** 0-bit match |
+| **Cold Prefill (`16K`–`142K`, Real Code)** | **`2,302` – `2,318 tok/s`** *(120W quiet!)* | `8K` split-zip + Pack A–D + `mlock` + `INDEX_APPROX=3`, **`cached=0`** |
+| **Long-Context Cold Prefill (`297K` / `429K`)** | **`2,277.2` / `2,230.7 tok/s`** *(120W)* | **`+15.8%` / `+19.9%`** (`-17.3 s` / `-40.1 s`) vs prior `4K` 120W |
+| **Cold Prefill (`59K`, Synthetic Log)** | **`2,373.0 tok/s`** *(120W)* | `24.93 s` TTFT, **`+7.6%`** vs prior `4K` 120W (`cached=0`) |
+| **Short-Request Cut-In (during `81.7K` Prefill)** | **`4.62 s` TTFT** *(bg `35.79 s`)* | Interrupt-driven (`<= 8192t`, `8K` chunk boundary; `--prefill-chunk=4096` for `~2.1 s` cut-in) |
 | **Vision 32L ViT (`1680×1050` PNG)** | **`636 ms`** (`3×` **`596.7 ms/img`**) | W8A8 RHT-128 WMMA + INT8-QK FlashAttn (**`636 MiB`** on GPU) |
-| **Vision E2E (`1×` Cold / Cache-Hit / `3×` Burst)** | **`1.45 s` / `0.77 s` / `3.51 s` (`1.17 s/img`)** | `1680×1050` PNG (`-12.6%` on `3×` burst), cache-hit encode `2 ms` |
-| **Build, Memory & Link Health** | **`211/211` HIP kernels `0` spills** | `ENGRAM_PIN_SCALES=732 MiB` on both ranks, RDMA `host=0` (`104,073` gathers), `0` warnings |
+| **Vision E2E (`1×` Cold / Cache-Hit / `3×` Burst)** | **`1.52 s` / `1.04 s` / `3.57 s` (`1.19 s/img`)** | `1680×1050` PNG (`636 MiB` W8A8 ViT) |
+| **2-Node GPU Symmetry, Memory & Link Health** | **`node0 99.6% (119.2W)` vs `node1 99.7% (118.7W)`** | **`-0.13%p`** gap across 1.14M tokens (`VmSwap = 0 kB`, `pswpout = 0`, RDMA `0/0` lost frames, `0` warnings) |
 
-### Cold Prefill Scaling (`8K` → `429K`, `367d5097f261`, 120W Balanced, `cached=0`)
+### Cold Prefill Scaling (`2K` → `429K`, `31f5ba8916bd`, 120W Balanced, `cached=0`)
 
-| Context / Corpus | Prompt Tokens | Prior `4K` 120W (`d6d8e8c56` / `48498e7c`) | **Latest `8K` + Pack A–D 120W (`367d5097f`)** | **Latest Cold TTFT (120W)** | Gain vs Prior 120W |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| **`8K`** *(Zig/HIP Code)* | `7,532` | `1,867.8 tok/s` (`4.54 s`) | **`2,103.3 tok/s`** | **`3.58 s`** | **`+12.6%`** |
-| **`16K`** *(Zig/HIP Code)* | `18,430` | `2,081.7 tok/s` (`7.92 s`) | **`2,199.4 tok/s`** | **`8.38 s`** | **`+5.7%`** *(22.8K: `2,305.5`)* |
-| **`32K`** *(Zig/HIP Code)* | `32,533` | `2,099.3 tok/s` (`15.45 s`) | **`2,321.3 tok/s`** | **`14.02 s`** | **`+10.6%`** (`-1.43 s`) |
-| **`64K`** *(Zig/HIP Code)* | `68,153` | `2,092.9 tok/s` (`32.38 s`) | **`2,293.7 tok/s`** | **`29.71 s`** | **`+9.6%`** (`-2.67 s`) |
-| **`128K+`** *(Zig/HIP Code)* | `141,683` | `2,046.7 tok/s` (`68.41 s`) | **`2,299.7 tok/s`** | **`61.61 s`** | **`+12.4%`** (`-6.80 s`) |
-| **`64K`** *(Synthetic Log)* | `59,154` | `2,204.9 tok/s` (`26.77 s`) | **`2,351.8 tok/s`** | **`25.15 s`** | **`+6.7%`** (`-1.62 s`) |
-| **`290K`** *(Zig/HIP Code)* | `296,727` | `1,966.7 tok/s` (`147.59 s`) | **`2,264.4 tok/s`** | **`131.04 s`** | **`+15.1%`** (`-16.5 s`) |
-| **`432K`** *(Zig/HIP Code)* | `429,074` | `1,859.9 tok/s` (`232.45 s`) | **`2,212.2 tok/s`** | **`193.96 s`** | **`+18.9%`** (`-38.5 s`) |
+| Context / Corpus | Prompt Tokens | Prior `4K` 120W (`d6d8e8c56` / `48498e7c`) | Prior `8K` 120W (`367d5097f`, 1.0) | **Latest `8K` + `mlock` 120W (`31f5ba891`, 1.5 Pro)** | **Latest Cold TTFT (120W)** | Gain vs Prior `4K` 120W |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`2K`** *(Zig/HIP Code)* | `2,481` | — | `1,491.6 tok/s` (`1.66 s`) | **`1,580.5 tok/s`** | **`1.57 s`** | **`+6.0%`** *(vs `367d5097f`)* |
+| **`8K`** *(Zig/HIP Code)* | `7,537` | `1,867.8 tok/s` (`4.54 s`) | `2,103.3 tok/s` (`3.58 s`) | **`2,111.5 tok/s`** | **`3.57 s`** | **`+13.0%`** |
+| **`16K`** *(Zig/HIP Code)* | `18,429` | `2,081.7 tok/s` (`7.92 s`) | `2,199.4 tok/s` (`8.38 s`) | **`2,301.9 tok/s`** | **`8.01 s`** | **`+10.6%`** (`+4.7%` vs `367d`) |
+| **`32K`** *(Zig/HIP Code)* | `32,536` | `2,099.3 tok/s` (`15.45 s`) | `2,321.3 tok/s` (`14.02 s`) | **`2,315.6 tok/s`** | **`14.05 s`** | **`+10.3%`** (`-1.40 s`) |
+| **`64K`** *(Zig/HIP Code)* | `68,156` | `2,092.9 tok/s` (`32.38 s`) | `2,293.7 tok/s` (`29.71 s`) | **`2,314.7 tok/s`** | **`29.44 s`** | **`+10.6%`** (`-2.94 s`) |
+| **`128K+`** *(Zig/HIP Code)* | `141,682` | `2,046.7 tok/s` (`68.41 s`) | `2,299.7 tok/s` (`61.61 s`) | **`2,317.5 tok/s`** | **`61.14 s`** | **`+13.2%`** (`-7.27 s`) |
+| **`64K`** *(Synthetic Log)* | `59,151` | `2,204.9 tok/s` (`26.77 s`) | `2,351.8 tok/s` (`25.15 s`) | **`2,373.0 tok/s`** | **`24.93 s`** | **`+7.6%`** (`-1.84 s`) |
+| **`290K`** *(Zig/HIP Code)* | `296,723` | `1,966.7 tok/s` (`147.59 s`) | `2,264.4 tok/s` (`131.04 s`) | **`2,277.2 tok/s`** | **`130.30 s`** | **`+15.8%`** (`-17.3 s`) |
+| **`432K`** *(Zig/HIP Code)* | `429,072` | `1,859.9 tok/s` (`232.45 s`) | `2,212.2 tok/s` (`193.96 s`) | **`2,230.7 tok/s`** | **`192.35 s`** | **`+19.9%`** (`-40.1 s`) |
 
-### Context Depth Decode & Warm-Hit Scaling (`0K` → `142K`, `367d5097f261`, 120W)
+### Context Depth Decode & Warm-Hit Scaling (`0K` → `142K`, `31f5ba8916bd`, 120W)
 
 | Context Depth | Prompt Tokens | Warm KV-Hit TTFT | Pure AR (`tg128`) | DSpark MTP (`tg128`) | `AR == MTP` |
 | --- | ---: | ---: | ---: | ---: | :---: |
-| **`0K`** | `31` | — | **`35.2`–`35.4 tok/s`** (`28.3 ms`) | **`86.84 tok/s`** *(400t LRU)* / **`66.61`** *(128t)* | `True` |
-| **`2K`** | `2,482` | `0.55 s` (`2,048` hit) | **`34.65 tok/s`** (`28.9 ms`) | **`88.84 tok/s`** | `True` |
-| **`8K`** | `7,532` | `1.00 s` (`6,144` hit) | **`34.73 tok/s`** (`28.8 ms`) | **`89.61 tok/s`** | `True` |
-| **`16K`** | `18,430` | `1.35 s` (`16,384` hit) | **`36.05 tok/s`** (`27.7 ms`) | **`87.88 tok/s`** | `True` |
-| **`32K`** | `32,533` | `1.17 s` (`30,720` hit) | `30.52 tok/s` (`32.8 ms`) | **`96.79 tok/s`** | `True` |
-| **`64K`** | `68,153` | `0.77 s` (`67,584` hit) | **`35.98 tok/s`** (`27.8 ms`) | **`83.71 tok/s`** | `True` |
-| **`128K+`** | **`141,683`** | **`0.57 s`** (`141,312` hit) | **`34.34 tok/s`** (`29.1 ms`) | **`85.82 tok/s`** | `True` |
+| **`0K`** | `31` | — | **`37.10`–`37.66 tok/s`** (`26.6–27.0 ms`) | **`73.00`** *(400t LRU)* / **`70.95`** *(128t RB-Tree)* | `True` |
+| **`2K`** | `2,481` | `0.64 s` (`2,048` hit) | **`36.83 tok/s`** (`27.2 ms`) | **`88.25 tok/s`** | `True` |
+| **`8K`** | `7,537` | `0.98 s` (`6,144` hit) | **`37.10 tok/s`** (`27.0 ms`) | **`98.52 tok/s`** | `True` |
+| **`16K`** | `18,429` | `1.27 s` (`16,384` hit) | **`35.98 tok/s`** (`27.8 ms`) | **`89.74 tok/s`** | `True` |
+| **`32K`** | `32,536` | `1.29 s` (`30,720` hit) | **`38.37 tok/s`** (`26.1 ms`) | **`98.37 tok/s`** | `True` |
+| **`64K`** | `68,156` | `0.80 s` (`67,584` hit) | **`38.23 tok/s`** (`26.2 ms`) | **`86.70 tok/s`** | `True` |
+| **`128K+`** | **`141,682`** | **`0.62 s`** (`141,312` hit) | **`36.05 tok/s`** (`27.7 ms`) | **`97.95 tok/s`** | `True` |
 
 > Full benchmark details — including the `2K` → `4K` → `8K` Pack A–D progression, FITQ 1.5 Pro Apex vs. FITQ 1.0 ablation, `280K`/`510K` ultra-long context stress tests, Vision W8A8 WMMA breakdown, and Dual USB4 TCP vs. 80G RDMA comparisons — are in **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**.
 
