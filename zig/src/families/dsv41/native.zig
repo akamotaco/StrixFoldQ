@@ -261,7 +261,9 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []
     errdefer if (st.encoder) |enc| stopEncoder(gpa, enc);
     st.lanes.encoder = st.encoder;
     var hook: ?lanes.stream.Vision = if (gpu.features.vision) (if (st.vision) |v| v.hook() else null) else null;
-    if (hook) |*x| x.max_tokens = if (st.m.imageRowsCap()) |cap| @intCast(cap) else 0;
+    // HIP streams image windows through `m.img_buf` (size `m.image_rows`), so cumulative image tokens are bounded
+    // by `context_window` rather than `img_buf` size; any single image still stays <= `m.image_rows`.
+    if (hook) |*x| x.max_tokens = 0;
     if (hook) |*x| if (try maxPixelsOf(getenv("TF_DS_IMAGE_MAX_PIXELS"))) |mp| {
         x.max_pixels = mp;
     };
@@ -367,7 +369,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.NoVisionKernels => "text_image on HIP needs the AMD kit's vision.* kernels (vision.hip): a kit built before them",
         error.NoVisionWeights => "text_image on HIP needs the vision tower's weights: TF_DS_VISION_DIR (a sidecar made by tools/dsv41-hip/extract_fitq_vision.py) with model.safetensors.index.json",
         error.MissingVisionTensor, error.BadVisionTensor => "the vision weights (TF_DS_VISION_DIR) lack a tower tensor or hold one of another dtype or shape",
-        error.TooManyImageRows => "a request's images take more image tokens than this engine reserved (TF_DS_IMAGE_TOKENS, 4096 unless set; serve.conf MAX_IMAGE_TOKENS): send fewer or smaller images",
+        error.TooManyImageRows => "an image takes more image tokens than this engine's img_buf window (TF_DS_IMAGE_TOKENS, 4096 unless set; serve.conf MAX_IMAGE_TOKENS): send smaller images or raise MAX_IMAGE_TOKENS",
         error.BadImageTokens => "TF_DS_IMAGE_TOKENS (rank 1: --image-tokens): a request's image tokens at most, 1024 .. 131072 (unset: 4096)",
         error.ImageTokensNeedHip => "TF_DS_IMAGE_TOKENS is HIP only: CUDA grows its image buffer as a request needs, so unset it",
         error.VisionUnsupported => "image input is not implemented on this backend: serve text only (TF_DS_MODALITIES=text)",

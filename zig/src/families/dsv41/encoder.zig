@@ -36,23 +36,28 @@ pub const Pace = struct {
 
 const Pic = struct {
     data: []align(16) u8 = &.{}, // the payload to encode, or with `lazy` its source (empty: rows there, skipped, ready)
+    rows: []u8 = &.{}, // this picture's encoded rows (exact tokens * row_bytes), freed on releaseBefore or job free
     lazy: bool = false,
     digest: ?Digest = null,
+    at: u32 = 0, // its prompt position (Image.at)
     want: u32 = 0, // its span as the request says (Image.tokens): a cached copy's key with the digest
     tokens: usize = 0, // its span as its encode returned it
-    range: [2]usize = .{ 0, 0 }, // its rows in the job's `rows`
     skipped: bool = false, // a resume covers its span: encoded only when a prompt pass asks for it (take)
-    ready: bool = false, // its rows are in `j.rows` (or pre-provided/skipped) and safe to read under `e.mutex`
+    ready: bool = false, // its rows are in `p.rows` (or pre-provided/skipped) and safe to read under `e.mutex`
+    released: bool = false, // its rows were freed once the prompt pass advanced past its span
 };
 
 const Job = struct {
     key: usize, // the request's images.ptr
     pics: []Pic,
-    rows: std.ArrayList(u8) = .empty,
-    need: usize = 0, // the span rows of the pictures it encodes or copies (their tokens): `rows` is reserved exactly
-    charge: usize = 0, // its rows' capacity, counted in Encoder.charged from allocation to free (the budget)
-    state: enum { queued, running, done } = .queued,
+    live_rows: usize = 0, // span rows currently held in `pics[*].rows`
+    live_bytes: usize = 0, // exact heap bytes currently held in `pics[*].rows`
+    reserved: usize = 0, // planned window bytes reserved for this job while active/queued
+    need: usize = 0, // total span rows of non-skipped pictures (logged / diagnostic)
+    charge: usize = 0, // bytes counted in Encoder.charged (max(reserved, live_bytes))
+    state: enum { queued, running, paused_window, done } = .queued,
     urgent: bool = false, // a prompt pass waits for it: the thread takes it first
+    urgent_pic: ?usize = null, // specific picture index forced past window cap (takeStreaming / encodeNow)
     first_woken: bool = false, // early streaming wake already delivered when the first picture finished
     err: ?anyerror = null,
     gone: bool = false, // forgotten while it ran: the thread frees it
@@ -162,20 +167,24 @@ pub const Encoder = struct {
     }
 
     /// Queues a request's pictures past `from` (a resume covers the rest), payloads or sources copied; cached rows now.
+    /// Fails with `TooManyImageRows` only if a single picture exceeds `e.cap` (multi-picture prompts stream in windows).
     pub fn submit(e: *Encoder, images: []const Image, from: u32, wake: Wake) !void {
         const j = try e.gpa.create(Job);
         j.* = .{ .key = @intFromPtr(images.ptr), .pics = &.{}, .wake = wake, .since = e.now() };
         errdefer e.free(j);
         j.pics = try e.gpa.alloc(Pic, images.len);
         @memset(j.pics, .{});
-        var rows: usize = 0;
-        for (images) |img| rows += img.tokens;
-        if (rows > e.cap) {
+        var single_over = false;
+        for (images) |img| if (e.cap > 0 and img.tokens > e.cap) {
+            single_over = true;
+            break;
+        };
+        if (single_over) {
             j.state = .done;
             j.err = error.TooManyImageRows;
         } else for (images, j.pics) |img, *p| {
             const skipped = !img.rows and @as(usize, img.at) + img.tokens <= from;
-            p.* = .{ .digest = img.digest, .want = img.tokens, .skipped = skipped, .ready = img.rows or skipped };
+            p.* = .{ .digest = img.digest, .at = img.at, .want = img.tokens, .skipped = skipped, .ready = img.rows or skipped };
             if (img.rows) continue;
             if (p.skipped) {
                 j.counts.skipped += 1;
@@ -189,9 +198,17 @@ pub const Encoder = struct {
         try e.jobs.append(e.gpa, j);
         if (j.err != null) return;
         if (j.need > 0 and e.mayCopyNow(j)) e.copyCached(j) catch {}; // (else the thread copies them at its start)
-        if (j.need == 0 or (j.rows.capacity > 0 and !e.left(j))) { // nothing to encode now
+        if (j.need == 0 or (j.reserved > 0 and !e.left(j))) { // nothing to encode now
             j.state = .done;
+            j.reserved = j.live_bytes;
+            e.recharge(j);
             e.logJob(j);
+            return;
+        }
+        if (e.windowFullLocked(j)) {
+            j.state = .paused_window;
+            j.reserved = j.live_bytes;
+            e.recharge(j);
             return;
         }
         e.cond.signal(e.io);
@@ -211,6 +228,30 @@ pub const Encoder = struct {
         return false;
     }
 
+    /// True if `j` holds live rows and its next unencoded picture would exceed the `e.cap` window cap
+    /// (unless that specific picture is the urgent target `j.urgent_pic`).
+    fn windowFullLocked(e: *const Encoder, j: *const Job) bool {
+        if (e.cap == 0 or j.live_rows == 0) return false;
+        for (j.pics, 0..) |p, idx| if (p.data.len > 0) {
+            if (j.urgent_pic != null and j.urgent_pic.? == idx) return false;
+            return j.live_rows + p.want > e.cap;
+        };
+        return false;
+    }
+
+    /// Bytes `j` needs for its current window (live rows + unencoded pictures fitting `e.cap`, the lock held).
+    fn windowReserveBytes(e: *const Encoder, j: *const Job) usize {
+        var rows = j.live_rows;
+        var bytes = j.live_bytes;
+        for (j.pics, 0..) |p, idx| if (p.data.len > 0) {
+            const force = j.urgent_pic != null and j.urgent_pic.? == idx;
+            if (!force and e.cap > 0 and rows > 0 and rows + p.want > e.cap) break;
+            rows += p.want;
+            bytes += @as(usize, p.want) * e.tower.row_bytes;
+        };
+        return bytes;
+    }
+
     /// At submit: a picture of `j` is cached and the budget lets `j` reserve before the jobs waiting for it (the lock).
     fn mayCopyNow(e: *Encoder, j: *Job) bool {
         if (e.cache.cap == 0) return false;
@@ -222,46 +263,55 @@ pub const Encoder = struct {
         return e.fits(j);
     }
 
-    /// The job's exact reserve, counted in the budget's charges (the lock held).
-    fn reserve(e: *Encoder, j: *Job) !void {
-        try j.rows.ensureTotalCapacityPrecise(e.gpa, j.need * e.tower.row_bytes);
+    /// The job's window reserve, counted in the budget's charges (the lock held).
+    fn reserve(e: *Encoder, j: *Job) void {
+        j.reserved = @max(j.reserved, e.windowReserveBytes(j));
         e.recharge(j);
     }
 
     fn recharge(e: *Encoder, j: *Job) void {
-        e.charged = e.charged - j.charge + j.rows.capacity;
-        j.charge = j.rows.capacity;
+        const want = @max(j.reserved, j.live_bytes);
+        e.charged = e.charged - j.charge + want;
+        j.charge = want;
     }
 
-    /// Reserves the job's rows and copies those of its pictures the rows cache holds (the lock held).
+    /// Reserves the job's window and copies those of its current-window pictures the rows cache holds (the lock held).
     fn copyCached(e: *Encoder, j: *Job) !void {
-        try e.reserve(j);
+        e.reserve(j);
         if (e.cache.cap == 0) return;
-        for (j.pics) |*p| if (p.data.len > 0) if (p.digest) |*d| {
-            const begin = j.rows.items.len;
-            if (!e.cache.copy(d, p.want, &j.rows)) continue;
-            p.range = .{ begin, j.rows.items.len };
-            p.tokens = p.want;
-            p.ready = true;
-            e.gpa.free(p.data);
-            p.data = &.{};
-            j.counts.cached += 1;
+        var win_rows = j.live_rows;
+        for (j.pics, 0..) |*p, idx| if (p.data.len > 0) {
+            const force = j.urgent_pic != null and j.urgent_pic.? == idx;
+            if (!force and e.cap > 0 and win_rows > 0 and win_rows + p.want > e.cap) break;
+            win_rows += p.want;
+            if (p.digest) |*d| {
+                const owned = (try e.cache.copyAlloc(e.gpa, d, p.want)) orelse continue;
+                p.rows = owned;
+                p.tokens = p.want;
+                p.ready = true;
+                e.gpa.free(p.data);
+                p.data = &.{};
+                j.live_rows += p.want;
+                j.live_bytes += owned.len;
+                j.counts.cached += 1;
+            }
         };
+        e.recharge(j);
     }
 
     /// Whether job `j` may reserve now: no budget, reserved already, no other job holds rows, or room (the lock).
     fn fits(e: *const Encoder, j: *const Job) bool {
         const budget = e.options.rows_budget_bytes;
-        const more = (j.need * e.tower.row_bytes) -| j.charge;
+        const more = e.windowReserveBytes(j) -| j.charge;
         return budget == 0 or more == 0 or e.charged == j.charge or e.charged + more <= budget;
     }
 
-    /// Whether a request's rows are ready, or its encode failed, or it never queued (its prompt pass then says why).
+    /// Whether a request's rows (or first full window) are ready, or its encode failed, or it never queued.
     pub fn ready(e: *Encoder, images: []const Image) bool {
         e.lock();
         defer e.unlock();
         const j = e.find(images) orelse return true;
-        return j.state == .done;
+        return j.state == .done or j.state == .paused_window;
     }
 
     /// True if the job's first non-skipped picture is ready (the lock held).
@@ -273,15 +323,39 @@ pub const Encoder = struct {
         return false;
     }
 
-    /// Whether a job is done/failed/absent, or (with `stream_images`) at least its first non-skipped picture is ready
-    /// so an idle host can start streaming/uploading completed pictures while remaining ones encode.
+    /// Whether a job is done/paused_window/failed/absent, or (with `stream_images`) at least its first non-skipped
+    /// picture is ready so an idle host can start streaming/uploading completed pictures while remaining ones encode.
     pub fn readyFirst(e: *Encoder, images: []const Image) bool {
         e.lock();
         defer e.unlock();
         const j = e.find(images) orelse return true;
-        if (j.state == .done or j.err != null) return true;
+        if (j.state == .done or j.state == .paused_window or j.err != null) return true;
         if (!e.options.stream_images) return false;
         return e.firstNonSkippedReadyLocked(j);
+    }
+
+    /// Releases encoded host rows for pictures whose prompt spans end at or before `pos`, freeing budget/window room
+    /// and waking the encoder thread to encode subsequent windows of a multi-window prompt.
+    pub fn releaseBefore(e: *Encoder, images: []const Image, pos: usize) void {
+        e.lock();
+        defer e.unlock();
+        const j = e.find(images) orelse return;
+        var freed = false;
+        for (j.pics) |*p| {
+            if (@as(usize, p.at) + p.want > pos) continue;
+            if (p.rows.len == 0) continue;
+            j.live_bytes -= p.rows.len;
+            j.live_rows -= p.tokens;
+            j.reserved -|= p.rows.len;
+            e.gpa.free(p.rows);
+            p.rows = &.{};
+            p.released = true;
+            freed = true;
+        }
+        if (!freed) return;
+        e.recharge(j);
+        if (j.state == .paused_window and !e.windowFullLocked(j)) j.state = .queued;
+        e.cond.signal(e.io);
     }
 
     /// Appends image `k`'s rows to `out` and returns its span (a skipped one encoded now, the caller waiting).
@@ -289,11 +363,12 @@ pub const Encoder = struct {
         e.lock();
         defer e.unlock();
         const j = e.find(images) orelse return error.NotEncoded;
-        if (j.state != .done) return error.NotEncoded;
+        if (j.state != .done and j.state != .paused_window) return error.NotEncoded;
         if (j.err) |err| return err;
         if (j.pics[k].skipped) try e.encodeNow(j, k, images[k]);
         const p = j.pics[k];
-        try out.appendSlice(gpa, j.rows.items[p.range[0]..p.range[1]]);
+        if (!p.ready or p.released) return error.NotEncoded;
+        try out.appendSlice(gpa, p.rows);
         return p.tokens;
     }
 
@@ -303,53 +378,72 @@ pub const Encoder = struct {
         e.lock();
         defer e.unlock();
         const j = e.find(images) orelse return error.NotEncoded;
-        while (j.state != .done and (!j.pics[k].ready or j.pics[k].skipped) and j.err == null) {
+        while (j.state != .done and !j.pics[k].ready and !j.pics[k].skipped and j.err == null) {
             if (e.closing) return error.Closed;
+            if (j.state == .paused_window) {
+                if (e.windowFullLocked(j)) j.urgent_pic = k;
+                j.state = .queued;
+                e.cond.signal(e.io);
+            }
+            if (!j.urgent and (j.state == .queued or e.gate.isHeld())) {
+                j.urgent = true;
+                e.gate.rushFor(j);
+                e.cond.signal(e.io);
+            }
             if (cancel) |c| {
                 e.unlock();
                 const is_cancelled = c.check(c.ptr);
                 e.lock();
                 if (is_cancelled) return error.Cancelled;
                 if (e.find(images) != j) return error.NotEncoded;
-                if (j.state == .done or (j.pics[k].ready and !j.pics[k].skipped) or j.err != null) break;
+                if (j.state == .done or j.pics[k].ready or j.pics[k].skipped or j.err != null) break;
             }
             e.pic_done.waitTimeout(e.io, &e.mutex, .{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } }) catch {};
         }
         if (j.err) |err| return err;
         if (j.pics[k].skipped) try e.encodeNow(j, k, images[k]);
         const p = j.pics[k];
-        try out.appendSlice(gpa, j.rows.items[p.range[0]..p.range[1]]);
+        if (!p.ready or p.released) return error.NotEncoded;
+        try out.appendSlice(gpa, p.rows);
         return p.tokens;
     }
 
-    /// Picture `k` of a done job from the cache, else queued first and waited for, past gate and budget (lock held).
+    /// Picture `k` of a job from the cache, else queued first and waited for, past gate and budget (lock held).
     fn encodeNow(e: *Encoder, j: *Job, k: usize, img: Image) !void {
+        while (j.state == .running) {
+            if (e.closing) return error.Closed;
+            e.done.waitUncancelable(e.io, &e.mutex);
+        }
+        if (j.err) |err| return err;
         const p = &j.pics[k];
-        j.need += img.tokens; // its rows reserved too, with those before
+        if (!p.skipped) return;
+        j.need += img.tokens;
         errdefer j.need -= img.tokens;
-        if (e.cache.cap > 0) if (img.digest) |*d| if (e.cache.has(d, img.tokens)) {
-            try e.reserve(j);
-            const begin = j.rows.items.len;
-            if (e.cache.copy(d, img.tokens, &j.rows)) {
-                p.* = .{ .digest = d.*, .want = img.tokens, .tokens = img.tokens, .range = .{ begin, j.rows.items.len } };
-                j.counts.skipped -= 1;
-                j.counts.cached += 1;
-                return;
-            }
+        if (e.cache.cap > 0) if (img.digest) |*d| if (try e.cache.copyAlloc(e.gpa, d, img.tokens)) |owned| {
+            p.* = .{ .digest = d.*, .at = img.at, .want = img.tokens, .tokens = img.tokens, .rows = owned, .ready = true };
+            j.live_rows += img.tokens;
+            j.live_bytes += owned.len;
+            j.reserved += owned.len;
+            e.recharge(j);
+            j.counts.skipped -= 1;
+            j.counts.cached += 1;
+            return;
         };
         try e.copyIn(p, img);
         p.skipped = false;
+        p.ready = false;
         j.counts.skipped -= 1;
         j.state = .queued;
         j.urgent = true;
+        j.urgent_pic = k;
         e.gate.rushFor(j);
         e.cond.signal(e.io);
-        while (j.state != .done) {
+        while (j.state != .done and j.state != .paused_window) {
             if (e.closing) return error.Closed;
             e.done.waitUncancelable(e.io, &e.mutex);
         }
         if (e.woken_hook) |h| {
-            e.unlock(); // (only this thread changes a done job)
+            e.unlock(); // (only this thread changes a done/paused job)
             h.call(h.ctx);
             e.lock();
         }
@@ -364,6 +458,11 @@ pub const Encoder = struct {
         if (j.state == .running) {
             j.gone = true;
             return;
+        }
+        if (j.urgent) {
+            e.gate.clearRush(j);
+            j.urgent = false;
+            j.urgent_pic = null;
         }
         e.remove(j);
         e.free(j);
@@ -392,8 +491,11 @@ pub const Encoder = struct {
     fn free(e: *Encoder, j: *Job) void {
         if (j.charge > 0) e.charged -= j.charge; // (submit's error path frees an unpublished job, unlocked)
         e.freePayloads(j);
+        for (j.pics) |*p| {
+            if (p.rows.len > 0) e.gpa.free(p.rows);
+            p.rows = &.{};
+        }
         e.gpa.free(j.pics);
-        j.rows.deinit(e.gpa);
         e.gpa.destroy(j);
     }
 
@@ -402,6 +504,8 @@ pub const Encoder = struct {
         const c = j.counts;
         std.log.info("encoder: pictures={d} encoded={d} cached={d} skipped={d} ms={d}", .{ j.pics.len, c.encoded, c.cached, c.skipped, @divTrunc(e.now() - j.since, std.time.ns_per_ms) });
     }
+
+    const EncodeOutcome = enum { done, give_way, window_full };
 
     fn run(e: *Encoder) void {
         const bound = e.tower.bind(e.tower.ctx);
@@ -415,36 +519,75 @@ pub const Encoder = struct {
             j.state = .running;
             const copied = e.copyCached(j);
             var early_wake: ?Wake = null;
+            var already_full = false;
             if (copied) |_| {
-                if (e.options.stream_images and !j.first_woken and !j.gone and j.pics.len > 1 and e.left(j) and e.firstNonSkippedReadyLocked(j)) {
+                already_full = e.windowFullLocked(j);
+                if (!already_full and e.options.stream_images and !j.first_woken and !j.gone and j.pics.len > 1 and e.left(j) and e.firstNonSkippedReadyLocked(j)) {
                     j.first_woken = true;
                     early_wake = j.wake;
+                }
+            } else |_| {}
+            if (copied) |_| {
+                if (already_full and !j.gone and !e.closing) {
+                    j.state = .paused_window;
+                    j.reserved = j.live_bytes;
+                    e.recharge(j);
+                    if (j.urgent) e.gate.rushDone();
+                    j.urgent = false;
+                    j.urgent_pic = null;
+                    e.done.broadcast(e.io);
+                    e.pic_done.broadcast(e.io);
+                    const wake = j.wake;
+                    e.unlock();
+                    wake.call(wake.ctx);
+                    e.lock();
+                    continue;
                 }
             } else |_| {}
             e.unlock();
             if (early_wake) |w| w.call(w.ctx);
             var err: ?anyerror = null;
-            var gave = false;
+            var outcome: EncodeOutcome = .done;
             if (bound) |_| {
                 if (copied) |_| {
-                    gave = e.encode(j) catch |x| blk: {
+                    outcome = e.encode(j) catch |x| blk: {
                         err = x;
-                        break :blk false;
+                        break :blk .done;
                     };
                 } else |x| err = x;
             } else |x| err = x;
             e.lock();
-            if (gave) {
+            if (outcome == .give_way) {
                 if (!j.gone and !e.closing) { // back to the queue with its rows and charge, unwoken; the urgent job next
                     j.state = .queued;
+                    continue;
+                }
+                err = error.EncodeCancelled;
+            } else if (outcome == .window_full) {
+                if (!j.gone and !e.closing) {
+                    j.state = .paused_window;
+                    j.reserved = j.live_bytes;
+                    e.recharge(j);
+                    if (j.urgent) e.gate.rushDone();
+                    j.urgent = false;
+                    j.urgent_pic = null;
+                    e.done.broadcast(e.io);
+                    e.pic_done.broadcast(e.io);
+                    const wake = j.wake;
+                    e.unlock();
+                    wake.call(wake.ctx);
+                    e.lock();
                     continue;
                 }
                 err = error.EncodeCancelled;
             }
             j.state = .done;
             j.err = err;
+            j.reserved = j.live_bytes;
+            e.recharge(j);
             if (j.urgent) e.gate.rushDone(); // its picture ended (rows synchronized): held again before the waiter wakes
             j.urgent = false;
+            j.urgent_pic = null;
             e.freePayloads(j);
             e.logJob(j);
             e.done.broadcast(e.io);
@@ -452,6 +595,7 @@ pub const Encoder = struct {
             if (j.gone) {
                 e.remove(j);
                 e.free(j);
+                e.cond.signal(e.io);
                 continue;
             }
             const wake = j.wake;
@@ -470,7 +614,7 @@ pub const Encoder = struct {
         };
         const j = first orelse return null;
         if (e.fits(j)) return j;
-        if (!j.waited) std.log.info("encoder: a job of {d} MiB of rows waits for the budget ({d} of {d} MiB held)", .{ (j.need * e.tower.row_bytes) >> 20, e.charged >> 20, e.options.rows_budget_bytes >> 20 });
+        if (!j.waited) std.log.info("encoder: a job of {d} MiB of rows waits for the budget ({d} of {d} MiB held)", .{ e.windowReserveBytes(j) >> 20, e.charged >> 20, e.options.rows_budget_bytes >> 20 });
         j.waited = true;
         return null;
     }
@@ -520,30 +664,42 @@ pub const Encoder = struct {
         }
     };
 
-    /// Encodes the job's pictures left; true when it gave way to an urgent job at a picture boundary (paced gate).
-    fn encode(e: *Encoder, j: *Job) !bool {
+    /// Encodes the job's pictures left up to the `e.cap` window cap; `.give_way` when paced for an urgent job.
+    fn encode(e: *Encoder, j: *Job) !EncodeOutcome {
         var pf: Prefetch = .{};
         defer pf.deinit();
         for (j.pics, 0..) |*p, idx| if (p.data.len > 0) {
-            switch (e.ask(j)) {
+            switch (e.ask(j, idx, p.want)) {
                 .cancel => return error.EncodeCancelled,
-                .give_way => return true,
+                .give_way => return .give_way,
+                .window_full => return .window_full,
                 .go => {},
             }
-            const next_lazy: ?usize = for (j.pics[idx + 1 ..], idx + 1..) |*np, nidx| {
-                if (np.data.len > 0 and np.lazy) break nidx;
-            } else null;
-            if (try e.picture(j, idx, p, &pf, next_lazy) == .give_way) return true;
+            const next_lazy: ?usize = blk: {
+                e.lock();
+                const cur_rows = j.live_rows;
+                e.unlock();
+                for (j.pics[idx + 1 ..], idx + 1..) |*np, nidx| {
+                    if (np.data.len > 0) {
+                        if (e.cap > 0 and cur_rows + p.want + np.want > e.cap) break :blk null;
+                        if (np.lazy) break :blk nidx;
+                    }
+                }
+                break :blk null;
+            };
+            if (try e.picture(j, idx, p, &pf, next_lazy) == .give_way) return .give_way;
         };
-        return false;
+        return .done;
     }
 
-    /// Before job `j`'s next picture: it was forgotten or the encoder stops, or (paced) an urgent job is queued.
-    fn ask(e: *Encoder, j: *const Job) enum { go, cancel, give_way } {
+    /// Before job `j`'s next picture: it was forgotten or stopping, paced for an urgent job, or window-full.
+    fn ask(e: *Encoder, j: *const Job, idx: usize, want: u32) enum { go, cancel, give_way, window_full } {
         e.lock();
         defer e.unlock();
         if (j.gone or e.closing) return .cancel;
         if (e.gate.paced.load(.acquire)) for (e.jobs.items) |x| if (x != j and x.urgent and x.state == .queued) return .give_way;
+        const force = j.urgent_pic != null and j.urgent_pic.? == idx;
+        if (!force and e.cap > 0 and j.live_rows > 0 and j.live_rows + want > e.cap) return .window_full;
         return .go;
     }
 
@@ -555,14 +711,16 @@ pub const Encoder = struct {
             var do_wake: ?Wake = null;
             e.lock();
             const hit = if (e.cache.cap > 0) blk: {
-                const begin = j.rows.items.len;
-                if (!e.cache.copy(d, p.want, &j.rows)) break :blk false;
-                p.range = .{ begin, j.rows.items.len };
+                const owned = (e.cache.copyAlloc(e.gpa, d, p.want) catch null) orelse break :blk false;
+                p.rows = owned;
                 p.tokens = p.want;
                 p.ready = true;
                 e.gpa.free(p.data);
                 p.data = &.{};
+                j.live_rows += p.want;
+                j.live_bytes += owned.len;
                 j.counts.cached += 1;
+                e.recharge(j);
                 e.pic_done.broadcast(e.io);
                 if (e.options.stream_images and !j.first_woken and !j.gone and j.pics.len > 1 and e.left(j) and e.firstNonSkippedReadyLocked(j)) {
                     j.first_woken = true;
@@ -591,24 +749,30 @@ pub const Encoder = struct {
         {
             if (e.gate.begin(j) == .give_way) return .give_way;
             defer e.gate.end();
-            if (e.ask(j) == .cancel) return error.EncodeCancelled; // forgotten while it waited to begin
+            {
+                e.lock();
+                const gone = j.gone or e.closing;
+                e.unlock();
+                if (gone) return error.EncodeCancelled; // forgotten while it waited to begin
+            }
             if (next_lazy) |nidx| if (pf.thread == null and e.tower.prepare != null) pf.start(e, nidx, &j.pics[nidx]);
             tokens = try e.tower.rows(e.tower.ctx, payload, e.gpa, &pic_buf, .{ .gate = &e.gate });
         }
+        const owned = try pic_buf.toOwnedSlice(e.gpa);
         var do_wake: ?Wake = null;
         {
             e.lock();
             defer e.unlock();
-            const begin = j.rows.items.len;
-            try j.rows.appendSlice(e.gpa, pic_buf.items);
+            p.rows = owned;
             p.tokens = tokens;
-            p.range = .{ begin, j.rows.items.len };
             p.ready = true;
             e.gpa.free(p.data);
             p.data = &.{};
+            j.live_rows += tokens;
+            j.live_bytes += owned.len;
             j.counts.encoded += 1;
             e.recharge(j); // (exact: no change unless a span differed from its request's)
-            if (p.digest) |*d| if (p.tokens == p.want) e.cache.put(e.gpa, d, p.want, j.rows.items[p.range[0]..p.range[1]]);
+            if (p.digest) |*d| if (p.tokens == p.want) e.cache.put(e.gpa, d, p.want, p.rows);
             e.pic_done.broadcast(e.io);
             if (e.options.stream_images and !j.first_woken and !j.gone and j.pics.len > 1 and e.left(j) and e.firstNonSkippedReadyLocked(j)) {
                 j.first_woken = true;

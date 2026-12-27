@@ -105,11 +105,11 @@ pub const Woken = struct {
     }
 };
 
-/// The capacity of a request's job rows (the exact reserve's tests).
+/// The budget charge of a request's job rows (equals exact held row bytes once done/paused).
 pub fn jobRowsCapacity(e: *Encoder, images: []const Image) usize {
     e.lock();
     defer e.unlock();
-    return e.find(images).?.rows.capacity;
+    return e.find(images).?.charge;
 }
 
 pub fn jobsLeft(e: *Encoder) usize {
@@ -191,14 +191,14 @@ test "a failed encode is the request's error at its prompt pass" {
     e.forget(&a);
 }
 
-test "a request over the image row cap fails at once, its pictures never encoded" {
+test "a single picture over the image row cap fails at once, its pictures never encoded" {
     const gpa = std.testing.allocator;
     var fake: Fake = .{};
     var e = Encoder.init(gpa, io, fake.tower(), 4);
     try e.start();
     defer e.stop();
     var woken: Woken = .{};
-    const a = [_]Image{ .{ .at = 0, .tokens = 3, .bytes = &.{ 3, 1 } }, .{ .at = 4, .tokens = 2, .bytes = &.{ 2, 1 } } };
+    const a = [_]Image{ .{ .at = 0, .tokens = 2, .bytes = &.{ 2, 1 } }, .{ .at = 4, .tokens = 5, .bytes = &.{ 5, 2 } } };
     try e.submit(&a, 0, woken.wake());
     try std.testing.expect(e.ready(&a));
     var out: std.ArrayList(u8) = .empty;
@@ -206,6 +206,57 @@ test "a request over the image row cap fails at once, its pictures never encoded
     try std.testing.expectError(error.TooManyImageRows, e.take(&a, 0, gpa, &out));
     e.forget(&a);
     try std.testing.expectEqual(@as(u32, 0), fake.encodes.load(.acquire));
+}
+
+test "a multi-picture prompt over e.cap streams in bounded windows, pausing at cap and resuming on releaseBefore" {
+    const gpa = std.testing.allocator;
+    var fake: Fake = .{};
+    var e = Encoder.init(gpa, io, fake.tower(), 4); // window cap: 4 rows (16 bytes)
+    e.options.rows_cache_bytes = 64;
+    try e.start();
+    defer e.stop();
+    var woken: Woken = .{};
+    // 4 pictures x 2 rows = 8 total rows (> cap=4): 2 windows of 2 pictures each
+    const imgs = [_]Image{
+        .{ .at = 0, .tokens = 2, .bytes = &.{ 2, 1 }, .digest = digestOf(1) },
+        .{ .at = 10, .tokens = 2, .bytes = &.{ 2, 2 }, .digest = digestOf(2) },
+        .{ .at = 100, .tokens = 2, .bytes = &.{ 2, 3 }, .digest = digestOf(3) },
+        .{ .at = 200, .tokens = 2, .bytes = &.{ 2, 4 }, .digest = digestOf(4) },
+    };
+    // Case A: KV-cache resume past pics 0..2 (from=150) skips them completely and encodes only pic 3
+    try e.submit(&imgs, 150, woken.wake());
+    waitReady(&e, &imgs);
+    try std.testing.expectEqual(@as(u32, 1), fake.encodes.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 8), jobRowsCapacity(&e, &imgs));
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 2), try e.takeStreaming(&imgs, 3, gpa, &out, null));
+    try std.testing.expect(out.items.len == 8 and std.mem.allEqual(u8, out.items, 4));
+    e.forget(&imgs);
+
+    // Case B: cold replay from 0 streams Window 0 (pics 0..1), pauses at cap=4 (16 bytes), resumes on releaseBefore
+    try e.submit(&imgs, 0, woken.wake());
+    waitReady(&e, &imgs);
+    // Only Window 0 (pics 0..1) encoded so far; charged never exceeds cap * 4 = 16 bytes
+    try std.testing.expectEqual(@as(usize, 16), jobRowsCapacity(&e, &imgs));
+    try std.testing.expectEqual(@as(u32, 3), fake.encodes.load(.acquire)); // 1 from Case A + 2 from Window 0
+    for ([_]struct { k: usize, v: u8 }{ .{ .k = 0, .v = 1 }, .{ .k = 1, .v = 2 } }) |c| {
+        out.clearRetainingCapacity();
+        try std.testing.expectEqual(@as(usize, 2), try e.takeStreaming(&imgs, c.k, gpa, &out, null));
+        try std.testing.expect(out.items.len == 8 and std.mem.allEqual(u8, out.items, c.v));
+    }
+    // Releasing past pos=12 frees pics 0..1 (charge -> 0) and wakes encoder for Window 1 (pics 2..3; pic 3 from cache!)
+    e.releaseBefore(&imgs, 12);
+    for ([_]struct { k: usize, v: u8 }{ .{ .k = 2, .v = 3 }, .{ .k = 3, .v = 4 } }) |c| {
+        out.clearRetainingCapacity();
+        try std.testing.expectEqual(@as(usize, 2), try e.takeStreaming(&imgs, c.k, gpa, &out, null));
+        try std.testing.expect(out.items.len == 8 and std.mem.allEqual(u8, out.items, c.v));
+    }
+    try std.testing.expectEqual(@as(u32, 4), fake.encodes.load(.acquire)); // pic 2 encoded, pic 3 hit cache!
+    try std.testing.expect(jobRowsCapacity(&e, &imgs) <= 16);
+    // Already-released pic 0 is no longer held in RAM
+    try std.testing.expectError(error.NotEncoded, e.takeStreaming(&imgs, 0, gpa, &out, null));
+    e.forget(&imgs);
 }
 
 const four = [_]Image{ .{ .at = 0, .tokens = 1, .bytes = &.{ 1, 1 } }, .{ .at = 2, .tokens = 1, .bytes = &.{ 1, 2 } }, .{ .at = 4, .tokens = 1, .bytes = &.{ 1, 3 } }, .{ .at = 6, .tokens = 1, .bytes = &.{ 1, 4 } } };

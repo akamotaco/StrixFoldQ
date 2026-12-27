@@ -96,6 +96,23 @@ pub const Gate = struct {
         return g.state != .free;
     }
 
+    /// Whether the gate is currently holding/pacing the tower (engine thread decoding).
+    pub fn isHeld(g: *Gate) bool {
+        g.lock();
+        defer g.unlock();
+        return g.state != .free;
+    }
+
+    /// Clears a rush owned by `who` when `who` is forgotten before running (does not assume `!in_picture`).
+    pub fn clearRush(g: *Gate, who: *const anyopaque) void {
+        g.lock();
+        defer g.unlock();
+        if (g.rush == who) {
+            g.rush = null;
+            g.cond.broadcast(g.io);
+        }
+    }
+
     /// Engine thread: the tower runs only in `slice` from now; returns once the block in flight is done (stream idle).
     pub fn hold(g: *Gate) void {
         g.lock();

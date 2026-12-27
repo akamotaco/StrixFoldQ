@@ -51,9 +51,16 @@ pub fn spanRows(images: []const lanes.stream.Image) usize {
     return n;
 }
 
-/// Whether a request's image rows fit what both ranks reserved (`cap`: model.Model.imageRowsCap; none: any).
+/// Whether a window's image rows fit what both ranks reserved (`cap`: model.Model.imageRowsCap; none: any).
 pub fn imageRowsFit(cap: ?usize, rows: usize) bool {
     return rows <= (cap orelse return true);
+}
+
+/// Whether each individual image in a request fits the per-rank `img_buf` window (`cap`; none: any).
+pub fn singleImageRowsFit(cap: ?usize, images: []const lanes.stream.Image) bool {
+    const c = cap orelse return true;
+    for (images) |img| if (img.tokens > c) return false;
+    return true;
 }
 
 test "a request's image rows are capped at the rows both HIP ranks reserved" {
@@ -742,7 +749,8 @@ const Fill = struct {
     cut: bool = false, // it cut in on a paused pass: it reads whole and leaves sf-disk's pass to that one
     away: bool = false, // a cut-in ran since its last chunk: rank 1 hears fill_resume before its next
     gone: bool = false, // released while a cut-in read: it ends when that pass does
-    spans: []Span = &.{}, // its image spans past the resume (gpa's; closeFill frees them), set again after a cut-in
+    spans: []Span = &.{}, // current window's image spans (gpa's; closeFill frees them), set again after a cut-in
+    img_next: usize = std.math.maxInt(usize), // first image index past the loaded window (images.len when all loaded)
 };
 
 /// The picture tokens of a pass's spans at or after `at`, and whether `at` lies inside a span (the cut-in's line).
@@ -761,7 +769,10 @@ fn imageAhead(spans: []const Span, at: usize) struct { tokens: usize, mid: bool 
 fn cutInLine(buf: []u8, step: u64, len: usize, f: Fill) []const u8 {
     const line = "lanes: step {d} a prompt of {d} tokens cuts in; the pass in slot {d} waits at {d} of {d}";
     if (f.s.images.len == 0) return std.fmt.bufPrint(buf, line, .{ step, len, f.slot, f.start, f.len }) catch line;
-    const a = imageAhead(f.spans, f.start);
+    var a = imageAhead(f.spans, f.start);
+    if (f.img_next < f.s.images.len) {
+        for (f.s.images[f.img_next..]) |img| a.tokens += img.tokens;
+    }
     return std.fmt.bufPrint(buf, line ++ ", {d} image tokens ahead, mid-span {d}", .{ step, len, f.slot, f.start, f.len, a.tokens, @intFromBool(a.mid) }) catch line;
 }
 
@@ -963,7 +974,7 @@ pub const Lanes = struct {
         if (len == 0) return error.EmptyPrompt;
         // one stream's context (its extent goes anywhere in the pool by placement)
         if (len + s.max_new > usableContext(m.context_cap, m.eng.round_rows)) return error.PromptTooLong;
-        if (!imageRowsFit(m.imageRowsCap(), spanRows(s.images))) return error.TooManyImageRows;
+        if (!singleImageRowsFit(m.imageRowsCap(), s.images)) return error.TooManyImageRows;
         const size = std.mem.alignForward(usize, len + s.max_new + m.eng.round_rows + 2, model.chunk_rows);
         if (self.streams.fetchRemove(s)) |old| {
             self.used[old.value.slot] = false;
@@ -1097,48 +1108,11 @@ pub const Lanes = struct {
             start = try self.diskResume(slot, base, disk_k);
             s.cached = @intCast(start);
         }
-        // the rows of the spans past the resume (a gate's or the tower's), streamed per-picture to rank 1 and H2D
+        // the first window of spans past the resume (a gate's or the tower's), streamed per-picture to rank 1 and H2D
         // so rank 0's encoder thread can overlap encoding picture k+1 with transfer & DMA of picture k.
         var spans: std.ArrayList(@import("prompt.zig").Span) = .empty;
         defer spans.deinit(gpa);
-        if (s.images.len > 0) {
-            const row_bytes = m.cfg.hidden * 2;
-            try fill_spans.rowSpans(gpa, s.images, start, &spans);
-            var need: usize = 0;
-            for (spans.items) |sp| need += sp.len;
-            const total_bytes = need * row_bytes;
-            if (spans.items.len > 0) {
-                try m.prepareImages(total_bytes);
-                var pic_rows: std.ArrayList(u8) = .empty;
-                defer pic_rows.deinit(gpa);
-                var off: usize = 0;
-                var pieces: usize = 0;
-                for (s.images, 0..) |img, k| {
-                    if (!fill_spans.pastResume(img.at, img.tokens, start)) continue;
-                    const slice: []const u8 = if (img.rows) blk: {
-                        if (img.bytes.len != img.tokens * row_bytes) return error.BadImageRows;
-                        break :blk img.bytes;
-                    } else blk: {
-                        // a prepared picture (vision.zig): the tower's span rows on rank 0 (HIP: from its encoder thread)
-                        if (!gpu.features.vision) return error.NoVisionTower;
-                        const v = self.vision orelse return error.NoVisionTower;
-                        if (testFault(.tower)) return error.InjectedFault;
-                        pic_rows.clearRetainingCapacity();
-                        const t = if (self.encoder) |enc|
-                            try enc.takeStreaming(s.images, k, gpa, &pic_rows, s.cancel_check)
-                        else
-                            try v.rows(img.bytes, gpa, &pic_rows);
-                        if (t != img.tokens) return error.BadImageSpan;
-                        break :blk pic_rows.items;
-                    };
-                    try self.sendImagesSlice(spans.items, off, slice, &pieces);
-                    try m.putImagesSlice(off, slice);
-                    off += slice.len;
-                }
-                if (off != total_bytes) return error.BadImageSpan;
-                try m.setSpans(spans.items);
-            }
-        }
+        const img_next = try self.loadImageWindow(s, start, &spans);
         // where this pass keeps states: the cache's marks and its last chunk end before the replay (the served lane's
         // kept prompt), each at the chunk end at or before it
         const last_end = @min(replay, len - 1) / model.chunk_rows * model.chunk_rows;
@@ -1146,8 +1120,95 @@ pub const Lanes = struct {
         if (self.passDisk()) |d| d.streaming = d.passing and !d.off and s.reuse.hook != null and last_end >= d.settings.min_tokens;
         m.fill_seq = seq.items;
         const own: []Span = if (spans.items.len > 0) try gpa.dupe(Span, spans.items) else &.{};
-        self.fill = .{ .s = s, .slot = slot, .base = base, .len = len, .replay = replay, .last_end = last_end, .start = start, .cached = start, .compute_ns = 0, .keyed = keyed, .cut = cut, .spans = own };
+        self.fill = .{ .s = s, .slot = slot, .base = base, .len = len, .replay = replay, .last_end = last_end, .start = start, .cached = start, .compute_ns = 0, .keyed = keyed, .cut = cut, .spans = own, .img_next = img_next };
         setPrefillProgress(start, len, start, 0);
+    }
+
+    /// Streams the next window of image spans starting at `start` (fitting `m.imageRowsCap()`) to rank 1 and `m.img_buf`.
+    /// Returns the index of the first image past this window (`s.images.len` when all remaining images are loaded).
+    fn loadImageWindow(self: *Lanes, s: *lanes.Stream, start: usize, spans: *std.ArrayList(@import("prompt.zig").Span)) !usize {
+        const m = self.m;
+        const gpa = self.gpa;
+        if (s.images.len == 0) {
+            spans.clearRetainingCapacity();
+            s.images_streaming = false;
+            return 0;
+        }
+        if (self.encoder) |enc| enc.releaseBefore(s.images, start);
+        const win = try fill_spans.windowSpans(gpa, s.images, start, m.imageRowsCap(), spans);
+        const row_bytes = m.cfg.hidden * 2;
+        const total_bytes = win.rows * row_bytes;
+        if (spans.items.len > 0) {
+            try m.prepareImages(total_bytes);
+            var pic_rows: std.ArrayList(u8) = .empty;
+            defer pic_rows.deinit(gpa);
+            var off: usize = 0;
+            var pieces: usize = 0;
+            for (s.images[win.first..win.next], win.first..) |img, k| {
+                const slice: []const u8 = if (img.rows) blk: {
+                    if (img.bytes.len != img.tokens * row_bytes) return error.BadImageRows;
+                    break :blk img.bytes;
+                } else blk: {
+                    // a prepared picture (vision.zig): the tower's span rows on rank 0 (HIP: from its encoder thread)
+                    if (!gpu.features.vision) return error.NoVisionTower;
+                    const v = self.vision orelse return error.NoVisionTower;
+                    if (testFault(.tower)) return error.InjectedFault;
+                    pic_rows.clearRetainingCapacity();
+                    const t = if (self.encoder) |enc|
+                        try enc.takeStreaming(s.images, k, gpa, &pic_rows, s.cancel_check)
+                    else
+                        try v.rows(img.bytes, gpa, &pic_rows);
+                    if (t != img.tokens) return error.BadImageSpan;
+                    break :blk pic_rows.items;
+                };
+                try self.sendImagesSlice(spans.items, off, slice, &pieces);
+                try m.putImagesSlice(off, slice);
+                off += slice.len;
+            }
+            if (off != total_bytes) return error.BadImageSpan;
+            try m.setSpans(spans.items);
+        }
+        s.images_streaming = win.next < s.images.len;
+        return win.next;
+    }
+
+    /// Pure decision for whether chunk `[start, start + proposed_n)` requires reloading the image window at `start`
+    /// (`reload = true`) or clamping before `images[img_next].at` when a tiny `cap` cannot hold `first_k..img_next`.
+    pub fn windowDecision(images: []const lanes.stream.Image, start: usize, proposed_n: usize, img_next: usize, cap: ?usize) enum { none, reload, clamp_only } {
+        if (img_next >= images.len or start + proposed_n <= images[img_next].at) return .none;
+        const first_k = fill_spans.firstPastResume(images, start);
+        var cover_rows: usize = 0;
+        for (images[first_k .. img_next + 1]) |img| cover_rows += img.tokens;
+        return if (imageRowsFit(cap, cover_rows)) .reload else .clamp_only;
+    }
+
+    /// Ensures the loaded image window covers `[f.start, f.start + proposed_n)` before a chunk runs, loading the next
+    /// window mid-pass when needed (or clamping `n` at the next image boundary when a tiny `cap` cannot hold both).
+    fn ensureImageWindow(self: *Lanes, f: *Fill, proposed_n: usize) !usize {
+        var n = proposed_n;
+        const imgs = f.s.images;
+        switch (windowDecision(imgs, f.start, n, f.img_next, self.m.imageRowsCap())) {
+            .none => return n,
+            .reload => {
+                var new_spans: std.ArrayList(Span) = .empty;
+                defer new_spans.deinit(self.gpa);
+                const next_img = try self.loadImageWindow(f.s, f.start, &new_spans);
+                const own: []Span = if (new_spans.items.len > 0) try self.gpa.dupe(Span, new_spans.items) else &.{};
+                self.gpa.free(f.spans);
+                f.spans = own;
+                f.img_next = next_img;
+            },
+            .clamp_only => {},
+        }
+        if (f.img_next < imgs.len and f.start + n > imgs[f.img_next].at) {
+            std.debug.assert(imgs[f.img_next].at > f.start);
+            n = imgs[f.img_next].at - f.start;
+            if (n > model.chunk_rows and self.m.ch.cap > 0 and n > self.m.ch.cap) {
+                if (model.Model.splitAt(n, f.replay -| f.start, self.m.ch.cap, if (self.m.ch2) |c2| c2.cap else self.m.ch.cap) == null)
+                    n = model.chunk_rows;
+            }
+        }
+        return n;
     }
 
     /// A pass's fill_begin to rank 1; from then on a paused pass set aside is away (its next chunk resumes it).
@@ -1207,6 +1268,7 @@ pub const Lanes = struct {
             const prev_start = f.start;
             f.head = try m.fillChunk(seq.items[0 .. f.start + n], f.start, n, f.replay, cf.pre_read);
             f.start += n;
+            if (self.encoder) |enc| if (s.images.len > 0) enc.releaseBefore(s.images, f.start);
             f.compute_ns +|= m.now() -| chunk_t0;
             publishPrefillProgress(f.*);
             if (prev_start < f.last_end and f.last_end < f.start and f.last_end == m.snap_mid_at) {
@@ -1307,7 +1369,7 @@ pub const Lanes = struct {
             .{ self.m.ch.cap, self.m.ch2.?.cap }
         else
             null;
-        const n = nextChunkLenWithMidSnap(
+        const proposed_n = nextChunkLenWithMidSnap(
             f.start,
             f.len,
             if (need_cache) f.last_end else 0,
@@ -1317,6 +1379,7 @@ pub const Lanes = struct {
             self.m.split_min,
             mid_caps,
         );
+        const n = try self.ensureImageWindow(f, proposed_n);
         const cf: ChunkFrame = .{ .start = f.start, .n = n, .replay = f.replay, .pre_read = self.m.preRead(f.start, n) };
         if (try self.begin(.fill_chunk)) {
             try cf.write(&self.wire, self.gpa);
@@ -3973,6 +4036,196 @@ test "the cut-in's line: a text pass's as before; with pictures, the tokens ahea
     try std.testing.expectEqualStrings("lanes: step 7 a prompt of 300 tokens cuts in; the pass in slot 2 waits at 4200 of 9000, 50 image tokens ahead, mid-span 0", cutInLine(&buf, 7, 300, f));
     f.start = 6050;
     try std.testing.expect(std.mem.endsWith(u8, cutInLine(&buf, 7, 300, f), ", 0 image tokens ahead, mid-span 0"));
+}
+
+test "multi-window image pass streams multiple fill_images batches to rank 1, survives cut-in in Window 1, and handles tiny caps" {
+    const gpa = std.testing.allocator;
+    const c = model.chunk_rows; // 2048
+    const len = 4 * c + 512; // 8704
+    const Image = lanes.stream.Image;
+    // 5 images x 600 tokens = 3000 total rows (> cap = 1200 -> 3 windows!), with image 1 straddling chunk 1/2
+    const imgs = [_]Image{
+        .{ .at = 200, .tokens = 600, .bytes = "" },
+        .{ .at = 1800, .tokens = 600, .bytes = "" }, // [1800, 2400) straddles 2048
+        .{ .at = 3200, .tokens = 600, .bytes = "" }, // [3200, 3800) inside chunk 1 [2048, 4096) -> forces Window 1!
+        .{ .at = 5000, .tokens = 600, .bytes = "" }, // [5000, 5600)
+        .{ .at = 7000, .tokens = 600, .bytes = "" }, // [7000, 7600) -> forces Window 2!
+    };
+    try std.testing.expect(singleImageRowsFit(1200, &imgs));
+    try std.testing.expect(!singleImageRowsFit(599, &imgs));
+
+    // Also verify tiny-cap boundary clamping decision when cap=1000 cannot hold both image 1 (600) + image 2 (600)
+    try std.testing.expectEqual(@as(@TypeOf(Lanes.windowDecision(&imgs, 2048, c, 2, 1000)), .clamp_only), Lanes.windowDecision(&imgs, 2048, c, 2, 1000));
+    try std.testing.expectEqual(@as(@TypeOf(Lanes.windowDecision(&imgs, 2048, c, 2, 1200)), .reload), Lanes.windowDecision(&imgs, 2048, c, 2, 1200));
+
+    var sv: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &sv));
+    defer for (sv) |fd| {
+        _ = std.c.close(fd);
+    };
+    var m0: Model = undefined;
+    var m1: Model = undefined;
+    var cfg: std.meta.Child(@FieldType(@import("prompt.zig").Engine, "c")) = undefined;
+    var w: std.meta.Child(@FieldType(@import("prompt.zig").Engine, "w")) = undefined;
+    var rings = [_]u64{ 1 << 20, 1 << 30 };
+    var views: [2][2]u64 = undefined;
+    passModel(&m0, &cfg, &w, &rings, &views[0]);
+    passModel(&m1, &cfg, &w, &rings, &views[1]);
+    m0.image_rows = 1200;
+    m1.image_rows = 1200;
+    m0.world = 2;
+    m0.fan = .{};
+    m0.fan.links[0] = .{ .fd = sv[0] };
+    defer m0.spans.deinit(gpa);
+    defer m1.spans.deinit(gpa);
+
+    var ln: Lanes = .{ .gpa = gpa, .m = &m0, .peer = m0.fan.links[0] };
+    defer {
+        for ([_]?Fill{ ln.fill, ln.held }) |f| if (f) |x| gpa.free(x.spans);
+        ln.wire.deinit(gpa);
+        for (&ln.seqs) |*q| q.deinit(gpa);
+    }
+    const buf = try gpa.alloc(u8, image_piece + (1 << 16));
+    defer gpa.free(buf);
+    var r1: Rank1 = .{ .m = &m1, .disk = null, .peer = .{ .fd = sv[1] }, .buf = buf };
+    defer r1.deinit();
+
+    var long: lanes.Stream = undefined;
+    long.images = &imgs;
+    long.prompt_len = len;
+    var short: lanes.Stream = undefined;
+    short.images = &.{};
+    short.prompt_len = c / 2;
+    try ln.seqs[1].resize(gpa, len);
+    for (ln.seqs[1].items, 0..) |*q, i| q.* = @intCast((i * 17 + 1) % 1000);
+    for (imgs) |img| @memset(ln.seqs[1].items[img.at..][0..img.tokens], -1);
+    try ln.seqs[0].resize(gpa, c / 2);
+    for (ln.seqs[0].items, 0..) |*q, i| q.* = @intCast((i * 7) % 1000);
+
+    // Helper: send window starting at `at` through real fill_spans.windowSpans + sendImages + Rank1.take
+    const test_cap: usize = 1200;
+    const Load = struct {
+        fn run(l: *Lanes, r: *Rank1, mod0: *Model, mod1: *Model, images: []const Image, at: usize) !usize {
+            var sp: std.ArrayList(Span) = .empty;
+            defer sp.deinit(gpa);
+            const win = try fill_spans.windowSpans(gpa, images, at, test_cap, &sp);
+            const bytes = try gpa.alloc(u8, win.rows * mod0.cfg.hidden * 2);
+            defer gpa.free(bytes);
+            @memset(bytes, @intCast(win.first + 1));
+            try l.sendImages(sp.items, bytes);
+            try mod0.setSpans(sp.items);
+            const n_frames = (bytes.len + image_piece - 1) / image_piece;
+            for (0..n_frames) |_| try std.testing.expectEqual(Kind.fill_images, try r.take());
+            try std.testing.expectEqualSlices(Span, sp.items, mod1.spans.items);
+            if (l.fill) |*f| {
+                const own = try gpa.dupe(Span, sp.items);
+                gpa.free(f.spans);
+                f.spans = own;
+                f.img_next = win.next;
+            }
+            return win.next;
+        }
+    };
+
+    try testBegin(&ln, 1, 8 * c);
+    try std.testing.expectEqual(Kind.fill_begin, try r1.take());
+    ln.fill = .{ .s = &long, .slot = 1, .base = 8 * c, .len = len, .replay = len - 128, .last_end = 4 * c, .start = 0, .keyed = false };
+    // Window 0: images 0..2 ([200..800), [1800..2400))
+    try std.testing.expectEqual(@as(usize, 2), try Load.run(&ln, &r1, &m0, &m1, &imgs, 0));
+    try std.testing.expectEqual(@as(usize, 2), ln.fill.?.spans.len);
+
+    // Collect every prompt position's (image_index, row_in_image) embedded on Rank 0 and Rank 1
+    const got0 = try gpa.alloc(?[2]usize, len);
+    defer gpa.free(got0);
+    const got1 = try gpa.alloc(?[2]usize, len);
+    defer gpa.free(got1);
+    @memset(got0, null);
+    @memset(got1, null);
+
+    var windows_loaded: usize = 1;
+    var did_cut_in = false;
+    while (ln.fill.?.start < len) {
+        const f = &ln.fill.?;
+        if (f.away) {
+            try ln.fillResume();
+            try std.testing.expectEqual(Kind.fill_resume, try r1.take());
+        }
+        const proposed: usize = @min(c, len - f.start);
+        var n: usize = proposed;
+        switch (Lanes.windowDecision(&imgs, f.start, n, f.img_next, test_cap)) {
+            .none => {},
+            .reload => {
+                _ = try Load.run(&ln, &r1, &m0, &m1, &imgs, f.start);
+                windows_loaded += 1;
+            },
+            .clamp_only => {},
+        }
+        if (f.img_next < imgs.len and f.start + n > imgs[f.img_next].at) n = imgs[f.img_next].at - f.start;
+        // Send fill_chunk frame
+        const cf: ChunkFrame = .{ .start = f.start, .n = n, .replay = f.replay, .pre_read = false };
+        if (try ln.begin(.fill_chunk)) {
+            try cf.write(&ln.wire, gpa);
+            try ln.flush();
+        }
+        try std.testing.expectEqual(Kind.fill_chunk, try r1.take());
+        try std.testing.expectEqual(cf, r1.chunk);
+        // Verify both ranks embed identical spans & verify which image each position maps to
+        for ([_]*const Model{ &m0, &m1 }, [_][]?[2]usize{ got0, got1 }) |mod, out_pos| {
+            for (mod.ch.spans) |sp| {
+                const o = @import("prompt.zig").overlap(sp, cf.start, cf.n) orelse continue;
+                // Identify which image in `imgs` matches `sp.at`
+                const img_k = for (imgs, 0..) |im, idx| {
+                    if (im.at == sp.at and im.tokens == sp.len) break idx;
+                } else unreachable;
+                for (o[0]..o[1]) |r| {
+                    const pos = cf.start + r;
+                    try std.testing.expectEqual(sp.row + (pos - sp.at), sp.rowOf(pos));
+                    out_pos[pos] = .{ img_k, pos - sp.at };
+                }
+            }
+        }
+        f.start += n;
+        // Trigger a cut-in right after Window 1 has loaded (at f.start == 2 * c = 4096)
+        if (!did_cut_in and windows_loaded == 2) {
+            did_cut_in = true;
+            try ln.send(.fill_pause);
+            f.paused = true;
+            try std.testing.expectEqual(Kind.fill_pause, try r1.take());
+            var lb: [256]u8 = undefined;
+            const line = cutInLine(&lb, ln.step, c / 2, f.*);
+            // At 4096, images 3 (600t) + 4 (600t) = 1200 image tokens remain ahead!
+            try std.testing.expect(std.mem.indexOf(u8, line, "1200 image tokens ahead, mid-span 0") != null);
+            try ln.setAside(&short);
+            try testBegin(&ln, 0, 0);
+            try std.testing.expectEqual(Kind.fill_begin, try r1.take());
+            ln.fill = .{ .s = &short, .slot = 0, .base = 0, .len = c / 2, .replay = c / 2 - 128, .last_end = 0, .start = 0, .keyed = true, .cut = true };
+            _ = try ln.chunkBegin();
+            try std.testing.expectEqual(Kind.fill_chunk, try r1.take());
+            ln.closeFill();
+            try ln.send(.verify);
+            try std.testing.expectEqual(Kind.verify, try r1.take());
+            // Rank 1's AsideSpans kept Window 1's spans (images 1 & 2)
+            try std.testing.expectEqual(@as(usize, 2), r1.aside.spans.items.len);
+            try std.testing.expectEqual(@as(usize, 1800), r1.aside.spans.items[0].at);
+            try std.testing.expectEqual(@as(usize, 3200), r1.aside.spans.items[1].at);
+        }
+    }
+    ln.closeFill();
+    try std.testing.expectEqual(@as(usize, 3), windows_loaded);
+    try std.testing.expect(did_cut_in);
+
+    // Every single position across all 8,704 tokens matches the exact ground truth on BOTH ranks!
+    for (0..len) |pos| {
+        var want: ?[2]usize = null;
+        for (imgs, 0..) |im, k| {
+            if (pos >= im.at and pos < im.at + im.tokens) {
+                want = .{ k, pos - im.at };
+                break;
+            }
+        }
+        try std.testing.expectEqual(want, got0[pos]);
+        try std.testing.expectEqual(want, got1[pos]);
+    }
 }
 
 test "sf-disk's frames: kinds 10-15 after the stock ones, their keys and fields read back to the frame's end" {

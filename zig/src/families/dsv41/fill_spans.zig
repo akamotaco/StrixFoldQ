@@ -14,14 +14,43 @@ pub fn pastResume(at: usize, tokens: usize, start: usize) bool {
     return at + tokens > start;
 }
 
-/// The spans a pass resuming at `start` takes rows for (each whole, one it lands inside too), packed in order.
-pub fn rowSpans(gpa: std.mem.Allocator, images: []const Image, start: usize, out: *std.ArrayList(Span)) !void {
+/// First image index whose span ends past `start` (`images.len` when all are covered).
+pub fn firstPastResume(images: []const Image, start: usize) usize {
+    for (images, 0..) |img, k| {
+        if (pastResume(img.at, img.tokens, start)) return k;
+    }
+    return images.len;
+}
+
+/// The window of spans starting at `firstPastResume(images, start)` whose rows fit within `cap` (null: unbounded).
+/// Returns `[first, next)` image indices packed into `out` and their total `rows`.
+/// Fails with `error.TooManyImageRows` only if a single remaining image itself exceeds `cap`.
+pub fn windowSpans(
+    gpa: std.mem.Allocator,
+    images: []const Image,
+    start: usize,
+    cap: ?usize,
+    out: *std.ArrayList(Span),
+) !struct { first: usize, next: usize, rows: usize } {
     out.clearRetainingCapacity();
+    const first = firstPastResume(images, start);
     var row: usize = 0;
-    for (images) |img| if (pastResume(img.at, img.tokens, start)) {
+    var k = first;
+    while (k < images.len) : (k += 1) {
+        const img = images[k];
+        if (cap) |c| {
+            if (img.tokens > c) return error.TooManyImageRows;
+            if (row > 0 and row + img.tokens > c) break;
+        }
         try out.append(gpa, .{ .at = img.at, .len = img.tokens, .row = row });
         row += img.tokens;
-    };
+    }
+    return .{ .first = first, .next = k, .rows = row };
+}
+
+/// The spans a pass resuming at `start` takes rows for (each whole, one it lands inside too), packed in order.
+pub fn rowSpans(gpa: std.mem.Allocator, images: []const Image, start: usize, out: *std.ArrayList(Span)) !void {
+    _ = try windowSpans(gpa, images, start, null, out);
 }
 
 /// Rank 0: the count, then each span's at, length and digest (in prompt order, apart, over image positions only).
@@ -144,4 +173,34 @@ test "a resume inside a picture's span takes that whole picture's rows, and its 
     // a resume past every picture takes none
     try rowSpans(gpa, &images, 6144, &spans);
     try std.testing.expectEqual(@as(usize, 0), spans.items.len);
+}
+
+test "windowSpans packs consecutive images past start up to cap and fails only on a single oversized image" {
+    const gpa = std.testing.allocator;
+    const images = [_]Image{
+        .{ .at = 100, .tokens = 600, .bytes = "" },
+        .{ .at = 900, .tokens = 600, .bytes = "" },
+        .{ .at = 2200, .tokens = 600, .bytes = "" },
+        .{ .at = 3500, .tokens = 600, .bytes = "" },
+    };
+    var spans: std.ArrayList(Span) = .empty;
+    defer spans.deinit(gpa);
+    // Window 0 from 0 with cap 1200 takes images 0..2 (1200 rows)
+    const w0 = try windowSpans(gpa, &images, 0, 1200, &spans);
+    try std.testing.expectEqual(@as(usize, 0), w0.first);
+    try std.testing.expectEqual(@as(usize, 2), w0.next);
+    try std.testing.expectEqual(@as(usize, 1200), w0.rows);
+    try std.testing.expectEqualSlices(Span, &.{ .{ .at = 100, .len = 600, .row = 0 }, .{ .at = 900, .len = 600, .row = 600 } }, spans.items);
+    // Mid-span advance inside image 1 (at 1200) takes image 1 + image 2 (1200 rows)
+    const w1 = try windowSpans(gpa, &images, 1200, 1200, &spans);
+    try std.testing.expectEqual(@as(usize, 1), w1.first);
+    try std.testing.expectEqual(@as(usize, 3), w1.next);
+    try std.testing.expectEqualSlices(Span, &.{ .{ .at = 900, .len = 600, .row = 0 }, .{ .at = 2200, .len = 600, .row = 600 } }, spans.items);
+    // Resume past images 0..2 (at 3000) takes only image 3
+    const w2 = try windowSpans(gpa, &images, 3000, 1200, &spans);
+    try std.testing.expectEqual(@as(usize, 3), w2.first);
+    try std.testing.expectEqual(@as(usize, 4), w2.next);
+    try std.testing.expectEqualSlices(Span, &.{.{ .at = 3500, .len = 600, .row = 0 }}, spans.items);
+    // Single image exceeding cap fails cleanly
+    try std.testing.expectError(error.TooManyImageRows, windowSpans(gpa, &images, 0, 599, &spans));
 }

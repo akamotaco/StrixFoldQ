@@ -15,12 +15,15 @@ const waitReady = et.waitReady;
 const digestOf = et.digestOf;
 const io = std.testing.io;
 
-/// The budget's charges are the jobs' row capacities, and never more than the budget plus the stated exceptions.
+/// The budget's charges are the jobs' row charges, and equal live bytes once done/paused.
 fn chargesMatch(e: *Encoder) !void {
     e.lock();
     defer e.unlock();
     var sum: usize = 0;
-    for (e.jobs.items) |j| sum += j.rows.capacity;
+    for (e.jobs.items) |j| {
+        sum += j.charge;
+        if (j.state == .done or j.state == .paused_window) try std.testing.expectEqual(j.live_bytes, j.charge);
+    }
     try std.testing.expectEqual(sum, e.charged);
 }
 
@@ -405,5 +408,36 @@ test "budget: a job that gave way keeps its charge while queued; cancelling it t
     try std.testing.expectEqual(@as(usize, 8), e.charged);
     h.release.?(h.ctx);
     e.forget(&a);
+    try std.testing.expectEqual(@as(usize, 0), e.charged);
+}
+
+test "multi-window takeStreaming rushes a held tower gate without deadlock" {
+    const gpa = std.testing.allocator;
+    var wd: Watchdog = .{};
+    try wd.arm();
+    defer wd.disarm();
+    var fake: Fake = .{};
+    var e = Encoder.init(gpa, io, fake.tower(), 4);
+    try e.start();
+    defer e.stop();
+    const h = e.hook();
+    var woken: Woken = .{};
+    const imgs = [_]Image{
+        .{ .at = 0, .tokens = 2, .bytes = &.{ 2, 1, 2 } },
+        .{ .at = 10, .tokens = 2, .bytes = &.{ 2, 2, 2 } },
+        .{ .at = 100, .tokens = 2, .bytes = &.{ 2, 3, 2 } },
+    };
+    try e.submit(&imgs, 0, woken.wake());
+    waitReady(&e, &imgs); // Window 0 (pics 0..1) done, paused_window before pic 2
+    // Another stream starts decoding and holds the tower gate before Window 1 is needed
+    h.hold.?(h.ctx);
+    e.releaseBefore(&imgs, 12); // frees Window 0 and queues pic 2, which parks at held gate
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    // takeStreaming must rush the held gate so pic 2 finishes without waiting for a slice
+    try std.testing.expectEqual(@as(usize, 2), try e.takeStreaming(&imgs, 2, gpa, &out, null));
+    try std.testing.expect(out.items.len == 8 and std.mem.allEqual(u8, out.items, 3));
+    h.release.?(h.ctx);
+    e.forget(&imgs);
     try std.testing.expectEqual(@as(usize, 0), e.charged);
 }

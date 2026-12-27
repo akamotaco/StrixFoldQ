@@ -38,6 +38,15 @@ pub const RowsCache = struct {
         return true;
     }
 
+    /// Allocates and returns a copy of the picture's kept rows (marks them used last); null on miss.
+    pub fn copyAlloc(c: *RowsCache, gpa: Allocator, digest: *const Digest, tokens: u32) !?[]u8 {
+        const i = c.find(digest, tokens) orelse return null;
+        const own = try gpa.dupe(u8, c.entries.items[i].rows);
+        const x = c.entries.orderedRemove(i);
+        c.entries.appendAssumeCapacity(x);
+        return own;
+    }
+
     /// Keeps a copy of the rows, the oldest out first for room; rows past the cap or a failed copy are not kept.
     pub fn put(c: *RowsCache, gpa: Allocator, digest: *const Digest, tokens: u32, rows: []const u8) void {
         if (rows.len > c.cap or c.find(digest, tokens) != null) return;

@@ -300,6 +300,7 @@ pub const Stream = struct {
     chunks: []const u32,
     reuse: Reuse = .{},
     images: []const Image = &.{},
+    images_streaming: bool = false, // backend still has unloaded image windows to take from the encoder
     cache_key: []const u32 = &.{},
     cache_spans: []const image_key.KeySpan = &.{},
     structure: ?Structure = null,

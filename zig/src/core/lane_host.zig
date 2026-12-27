@@ -615,7 +615,7 @@ pub const LaneHost = struct {
             if (cut) return h.drop(job, "a cut-in's prompt pass paused");
             h.filling = job;
             h.passes += 1;
-            if (h.encoder(r)) |x| x.forget(x.ctx, r.images); // its first slice took the rows (FILL_IMAGES)
+            if (!job.stream.images_streaming) if (h.encoder(r)) |x| x.forget(x.ctx, r.images); // its first slice took all rows (FILL_IMAGES)
             return false;
         }
         return h.entered(job, !cut); // in at its first call: no round ran during it
@@ -639,7 +639,10 @@ pub const LaneHost = struct {
             return;
         };
         job.fill_ns += std.Io.Clock.awake.now(h.io).toNanoseconds() - t0;
-        if (!done) return;
+        if (!done) {
+            if (!job.stream.images_streaming) if (h.encoder(job.request)) |x| x.forget(x.ctx, job.request.images);
+            return;
+        }
         h.filling = null;
         _ = h.entered(job, false);
     }
