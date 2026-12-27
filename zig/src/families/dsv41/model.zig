@@ -845,8 +845,8 @@ pub const Model = struct {
                             if (std.math.isFinite(parsed) and parsed >= 0) res_gib = parsed;
                         }
                     }
-                    // On rank 0 with text_image, reserve 1.5 GiB for the ViT vision tower loaded after Model.open.
-                    const vit_margin: u64 = if (o.rank == 0 and o.modalities == .text_image) (1536 << 20) else 0;
+                    // On rank 0 with text_image, reserve 768 MiB for the W8A8 ViT vision tower (~636 MiB on device) loaded after Model.open.
+                    const vit_margin: u64 = if (o.rank == 0 and o.modalities == .text_image) (768 << 20) else 0;
                     const res_bytes: u64 = @intFromFloat(@round(res_gib * @as(f64, 1 << 30)));
                     const floor = res_bytes +| vit_margin;
                     const headroom: usize = @intCast(hm.nonCma() -| floor);
