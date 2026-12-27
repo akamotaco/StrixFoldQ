@@ -90,4 +90,13 @@ pub const Blas = struct {
         const zero: f32 = 0;
         try b.check(b.api.cublasSgemm_v2(b.handle, .n, .n, 1, @intCast(rows), @intCast(k), &one, v, 1, x, @intCast(k), &zero, out, 1));
     }
+
+    /// Row-major Gram / cross-Gram product: out [ka, kb] fp32 = (accumulate ? out : 0) + A^T @ B.
+    pub fn gramBf16(b: *const Blas, a: u64, lda: usize, b_mat: u64, ldb: usize, out: u64, rows: usize, ka: usize, kb: usize, accumulate: bool) Error!void {
+        const one: f32 = 1;
+        const beta: f32 = if (accumulate) 1 else 0;
+        const bf16_type: c_int = 14; // CUDA_R_16BF
+        const f32_type: c_int = 0; // CUDA_R_32F
+        try b.check(b.api.cublasGemmEx(b.handle, .n, .t, @intCast(kb), @intCast(ka), @intCast(rows), &one, b_mat, bf16_type, @intCast(ldb), a, bf16_type, @intCast(lda), &beta, out, f32_type, @intCast(kb), 68, 99));
+    }
 };

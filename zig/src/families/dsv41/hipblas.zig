@@ -97,6 +97,14 @@ pub const Blas = struct {
         return b.gemmBf16Out(w, x, ldx, out, ldo, rows, k, n, accumulate, false);
     }
 
+    /// Row-major Gram / cross-Gram product: out [ka, kb] fp32 (ldc = kb) = (accumulate ? out : 0) + A^T @ B,
+    /// where A is bf16 [rows, ka] (stride lda) and B is bf16 [rows, kb] (stride ldb).
+    pub fn gramBf16(b: *const Blas, a: u64, lda: usize, b_mat: u64, ldb: usize, out: u64, rows: usize, ka: usize, kb: usize, accumulate: bool) Error!void {
+        const one: f32 = 1;
+        const beta: f32 = if (accumulate) 1 else 0;
+        try check(b.api.hipblasGemmEx(b.handle, .n, .t, @intCast(kb), @intCast(ka), @intCast(rows), &one, @ptrFromInt(b_mat), r_16bf, @intCast(ldb), @ptrFromInt(a), r_16bf, @intCast(lda), &beta, @ptrFromInt(out), r_32f, @intCast(kb), compute_32f, gemm_default), "hipblasGemmEx(gramBf16)");
+    }
+
     /// torch.matmul of x [rows, k] fp32 and v [1, k] fp32 transposed (the DSpark confidence head): out [rows] fp32
     /// (cublas.zig's call: C^T = v^T x^T untransposed, m = 1, n = rows, lda = 1, ldb = k, ldc = 1).
     pub fn xv(b: *const Blas, x: u64, v: u64, out: u64, rows: usize, k: usize) Error!void {

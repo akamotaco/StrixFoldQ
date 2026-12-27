@@ -1063,6 +1063,735 @@ fn fitqBindings(r: *Receipt, e: *const Env) !void {
     r.note("{d} dense/fp8/fitq kit entries bound with the family's parameter lists; glue.l2_prefetch launched on 4096 B", .{n_entries});
 }
 
+// ---- Gate 0: FITQ 2.0.1 Block-128 independent CPU FP64 reference & GPU numerical test
+
+const fq2_k0 = [4]u32{ 0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423 };
+const fq2_k1 = [4]u32{ 0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37 };
+
+fn cpuWht128(v: *[128]f64) void {
+    var h: usize = 1;
+    while (h < 128) : (h <<= 1) {
+        var i: usize = 0;
+        while (i < 128) : (i += h << 1) {
+            for (0..h) |j| {
+                const a = v[i + j];
+                const b = v[i + j + h];
+                v[i + j] = a + b;
+                v[i + j + h] = a - b;
+            }
+        }
+    }
+    const inv = 1.0 / @sqrt(128.0);
+    for (v) |*x| x.* *= inv;
+}
+
+fn cpuDecodeFq2Tile(kind: dsv41.weights.FitqLinearKind, tile: []const u32, out_q: *[16][16]f64) void {
+    const is_3p5 = kind == .fq3p5_b128;
+    const wc: usize = if (is_3p5) 12 else 16;
+    for (0..16) |r| {
+        for (0..4) |s| {
+            const t = 4 * r + s;
+            const st: u32 = if (is_3p5) blk: {
+                const s0: usize = (6 * t + 366) % 384;
+                var acc: u32 = 0;
+                for (0..24) |bit| {
+                    const pos = (s0 + bit) % 384;
+                    const w = tile[pos >> 5];
+                    const b = (w >> @intCast(31 - (pos & 31))) & 1;
+                    acc = (acc << 1) | b;
+                }
+                break :blk acc;
+            } else blk: {
+                const w0 = tile[r];
+                const wm1 = tile[(r + 15) & 15];
+                break :blk switch (s) {
+                    0 => (wm1 << 8) | (w0 >> 24),
+                    1 => (wm1 << 16) | (w0 >> 16),
+                    2 => (wm1 << 24) | (w0 >> 8),
+                    else => w0,
+                };
+            };
+            const a = st *% fq2_k0[s];
+            const b = st *% fq2_k1[s];
+            const cw: u32 = switch (kind) {
+                .fq3p5_b128 => (a & 0x0F0F0F0F) +% ((a >> 4) & 0x0F0F0F0F),
+                .fq4_b128, .fq5_b128 => (a & 0x0F0F0F0F) +% ((a >> 4) & 0x0F0F0F0F) +% (b & 0x0F0F0F0F),
+                .fq6_b128 => (a & 0x0F0F0F0F) +% ((a >> 4) & 0x0F0F0F0F) +% (b & 0x0F0F0F0F) +% ((b >> 4) & 0x0F0F0F0F),
+                else => unreachable,
+            };
+            const fw: u32 = switch (kind) {
+                .fq3p5_b128, .fq4_b128 => (tile[wc + r] >> @intCast(2 * s)) & 0x03030303,
+                .fq5_b128 => blk: {
+                    const g3 = (r >> 1) * 3;
+                    const fu0 = tile[16 + g3 + 0];
+                    const fu1 = tile[16 + g3 + 1];
+                    const fu2 = tile[16 + g3 + 2];
+                    if ((r & 1) == 0) {
+                        break :blk switch (s) {
+                            0 => fu0 & 0x07070707,
+                            1 => (fu0 >> 3) & 0x07070707,
+                            2 => fu1 & 0x07070707,
+                            else => (fu1 >> 3) & 0x07070707,
+                        };
+                    } else {
+                        break :blk switch (s) {
+                            0 => fu2 & 0x07070707,
+                            1 => (fu2 >> 3) & 0x07070707,
+                            2 => ((fu0 >> 6) & 0x03030303) | ((fu1 >> 4) & 0x04040404),
+                            else => ((fu1 >> 7) & 0x01010101) | ((fu2 >> 5) & 0x06060606),
+                        };
+                    }
+                },
+                .fq6_b128 => blk: {
+                    const wf = tile[16 + 2 * r + (s >> 1)];
+                    break :blk if ((s & 1) == 0) (wf & 0x0F0F0F0F) else ((wf >> 4) & 0x0F0F0F0F);
+                },
+                else => unreachable,
+            };
+            for (0..4) |e_i| {
+                const c_byte: f64 = @floatFromInt((cw >> @intCast(8 * e_i)) & 0xFF);
+                const f_byte: f64 = @floatFromInt((fw >> @intCast(8 * e_i)) & 0xFF);
+                out_q[r][4 * s + e_i] = switch (kind) {
+                    .fq3p5_b128, .fq4_b128 => c_byte + 4.0 * f_byte,
+                    .fq5_b128 => 4.0 * c_byte + 7.0 * f_byte,
+                    .fq6_b128 => 3.0 * c_byte + 4.0 * f_byte,
+                    else => unreachable,
+                };
+            }
+        }
+    }
+}
+
+fn bf16ToF64(b: u16) f64 {
+    return @floatCast(@as(f32, @bitCast(@as(u32, b) << 16)));
+}
+
+fn f32ToBf16(v: f32) u16 {
+    return bf16Rne(@bitCast(v));
+}
+
+fn cpuRotQuantRowB128(x_row: []const u16, sign_in: []const u32, a_i8: []i8, a_sc: []f64) void {
+    const k = x_row.len;
+    const nb = k / 128;
+    for (0..nb) |b| {
+        var blk: [128]f64 = undefined;
+        for (0..128) |j| {
+            const col = b * 128 + j;
+            const neg = ((sign_in[col >> 5] >> @intCast(col & 31)) & 1) != 0;
+            const xv = bf16ToF64(x_row[col]);
+            blk[j] = if (neg) -xv else xv;
+        }
+        cpuWht128(&blk);
+        var amax: f64 = 1e-8;
+        for (blk) |v| amax = @max(amax, @abs(v));
+        const sc = amax / 127.0;
+        a_sc[b] = sc;
+        const inv = 127.0 / amax;
+        for (0..128) |j| {
+            const r = @round(blk[j] * inv);
+            const c = @max(-127.0, @min(127.0, r));
+            a_i8[b * 128 + j] = @intFromFloat(c);
+        }
+    }
+}
+
+fn cpuFitq2LinearRef(
+    gpa: std.mem.Allocator,
+    kind: dsv41.weights.FitqLinearKind,
+    streams: []const u32,
+    s_row: []const f32,
+    out_signs: []const u32,
+    sign_in: []const u32,
+    rot_out: u32,
+    unit: f32,
+    centre: f64,
+    x_bf16: []const u16,
+    rows: usize,
+    n: usize,
+    k: usize,
+    out_f64: []f64,
+) !void {
+    const w_words: usize = kind.tileWords();
+    const nt_n = n / 16;
+    const nt_k = k / 16;
+    const qmat = try gpa.alloc(f64, n * k);
+    defer gpa.free(qmat);
+    for (0..nt_n) |ti| {
+        for (0..nt_k) |tj| {
+            var qtile: [16][16]f64 = undefined;
+            const off = (ti * nt_k + tj) * w_words;
+            cpuDecodeFq2Tile(kind, streams[off .. off + w_words], &qtile);
+            for (0..16) |rr| {
+                for (0..16) |cc| {
+                    qmat[(ti * 16 + rr) * k + tj * 16 + cc] = qtile[rr][cc] - centre;
+                }
+            }
+        }
+    }
+    const nb = k / 128;
+    const a_i8 = try gpa.alloc(i8, k);
+    defer gpa.free(a_i8);
+    const a_sc = try gpa.alloc(f64, nb);
+    defer gpa.free(a_sc);
+    for (0..rows) |row| {
+        cpuRotQuantRowB128(x_bf16[row * k ..][0..k], sign_in, a_i8, a_sc);
+        var tmp = try gpa.alloc(f64, n);
+        defer gpa.free(tmp);
+        for (0..n) |ni| {
+            var acc: f64 = 0.0;
+            for (0..nb) |b| {
+                var dot: f64 = 0.0;
+                for (0..128) |j| {
+                    dot += qmat[ni * k + b * 128 + j] * @as(f64, @floatFromInt(a_i8[b * 128 + j]));
+                }
+                acc += dot * a_sc[b];
+            }
+            tmp[ni] = acc * @as(f64, s_row[ni]) * @as(f64, unit);
+        }
+        if (rot_out == 128) {
+            for (0..n / 128) |ob| {
+                var blk: [128]f64 = undefined;
+                @memcpy(&blk, tmp[ob * 128 ..][0..128]);
+                cpuWht128(&blk);
+                for (0..128) |j| {
+                    const idx = ob * 128 + j;
+                    const neg = ((out_signs[idx >> 5] >> @intCast(idx & 31)) & 1) != 0;
+                    out_f64[row * n + idx] = if (neg) -blk[j] else blk[j];
+                }
+            }
+        } else {
+            @memcpy(out_f64[row * n ..][0..n], tmp);
+        }
+    }
+}
+
+fn relL2(got: []const f32, ref: []const f64) f64 {
+    var num: f64 = 0.0;
+    var den: f64 = 0.0;
+    for (got, ref) |g, rf| {
+        const d = @as(f64, g) - rf;
+        num += d * d;
+        den += rf * rf;
+    }
+    return @sqrt(num / @max(den, 1e-30));
+}
+
+fn fitq2LinearGate0(r: *Receipt, e: *const Env) !void {
+    const fql_opt = try hip_load.fitqLinear(e.kit);
+    try r.expect(fql_opt != null, "fitq_linear kernels present", .{});
+    const fql = fql_opt.?;
+    try r.expect(fql.fq2_rot_q_b128 != null and fql.fq2_dec_fq3p5_f32 != null and fql.fq2_dec_fq6_f32 != null and fql.fq2_head_fq6_f32 != null, "all fitq2_linear kernels bound", .{});
+
+    const N: usize = 512;
+    const K: usize = 256;
+    const M_max: usize = 70; // >64 non-multiple to test partial prefill tile boundary
+    const sc_sz = dsv41.fitq_linear.Scratch.sizes(M_max, 16);
+    var d_ai8 = try gpu.DeviceBuffer.alloc(e.d, sc_sz[0]);
+    defer d_ai8.free();
+    var d_asc = try gpu.DeviceBuffer.alloc(e.d, sc_sz[1]);
+    defer d_asc.free();
+    var d_asm = try gpu.DeviceBuffer.alloc(e.d, sc_sz[2]);
+    defer d_asm.free();
+    var d_xrot = try gpu.DeviceBuffer.alloc(e.d, sc_sz[3]);
+    defer d_xrot.free();
+    const sc: dsv41.fitq_linear.Scratch = .{ .cap = M_max, .x_rot_cap = 16, .act_i8 = d_ai8.ptr, .act_scale = d_asc.ptr, .act_sum = d_asm.ptr, .x_rot = d_xrot.ptr };
+
+    // Deterministic random BF16 inputs [M_max, K], FP32 s_row [N], sign_in [K/32], out_signs [N/32]
+    const x_h = try e.gpa.alloc(u16, M_max * K);
+    defer e.gpa.free(x_h);
+    for (x_h, 0..) |*v, idx| {
+        const u = mix(0x12345678 +% idx);
+        const f: f32 = (@as(f32, @floatFromInt(u & 0xFFFF)) / 32768.0) - 1.0;
+        v.* = f32ToBf16(f * 1.3);
+    }
+    var d_x = try upload(e, x_h);
+    defer d_x.free();
+
+    var srow_h: [N]f32 = undefined;
+    for (&srow_h, 0..) |*v, idx| v.* = 0.25 + @as(f32, @floatFromInt(mix(0x999 +% idx) & 0xFF)) / 256.0;
+    var d_srow = try upload(e, &srow_h);
+    defer d_srow.free();
+
+    var si_h: [K / 32]u32 = undefined;
+    for (&si_h, 0..) |*v, idx| v.* = @truncate(mix(0xABCD +% idx));
+    var d_si = try upload(e, &si_h);
+    defer d_si.free();
+
+    var os_h: [N / 32]u32 = undefined;
+    for (&os_h, 0..) |*v, idx| v.* = @truncate(mix(0xBEEF +% idx));
+    var d_os = try upload(e, &os_h);
+    defer d_os.free();
+
+    var d_yf32 = try gpu.DeviceBuffer.alloc(e.d, M_max * N * 4);
+    defer d_yf32.free();
+    var d_ybf16 = try gpu.DeviceBuffer.alloc(e.d, M_max * N * 2);
+    defer d_ybf16.free();
+    const got_f32 = try e.gpa.alloc(f32, M_max * N);
+    defer e.gpa.free(got_f32);
+    const got_bf16 = try e.gpa.alloc(u16, M_max * N);
+    defer e.gpa.free(got_bf16);
+    const ref_f64 = try e.gpa.alloc(f64, M_max * N);
+    defer e.gpa.free(ref_f64);
+
+    const specs = [_]struct {
+        kind: dsv41.weights.FitqLinearKind,
+        name: []const u8,
+        unit: f32,
+        centre: f64,
+        c_shift: f32,
+    }{
+        .{ .kind = .fq3p5_b128, .name = "fq3p5", .unit = 0.14546478, .centre = 21.0, .c_shift = 21.0 },
+        .{ .kind = .fq4_b128, .name = "fq4", .unit = 0.12019884, .centre = 28.5, .c_shift = 28.5 },
+        .{ .kind = .fq5_b128, .name = "fq5", .unit = 0.03301749, .centre = 114.5, .c_shift = -13.5 },
+        .{ .kind = .fq6_b128, .name = "fq6", .unit = 0.035497755, .centre = 120.0, .c_shift = -8.0 },
+    };
+
+    var max_err_all: f64 = 0.0;
+    for (specs) |sp| {
+        const w_words: usize = sp.kind.tileWords();
+        const n_words = (N / 16) * (K / 16) * w_words;
+        const st_h = try e.gpa.alloc(u32, n_words);
+        defer e.gpa.free(st_h);
+        for (st_h, 0..) |*w, idx| w.* = @truncate(mix(0x55550000 +% @as(u64, @intFromEnum(sp.kind)) *% 99991 +% idx));
+        var d_st = try upload(e, st_h);
+        defer d_st.free();
+
+        const lin: dsv41.weights.Linear = .{
+            .k = K,
+            .n = N,
+            .fitq = .{
+                .kind = sp.kind,
+                .streams = d_st.ptr,
+                .s_row = d_srow.ptr,
+                .out_signs = d_os.ptr,
+                .sign_in = d_si.ptr,
+                .sign_in_hash = 0x1234,
+                .rot_in = 128,
+                .rot_out = 128,
+                .unit = sp.unit,
+                .c_shift = sp.c_shift,
+                .stream_bytes = n_words * 4,
+            },
+        };
+
+        try cpuFitq2LinearRef(e.gpa, sp.kind, st_h, &srow_h, &os_h, &si_h, 128, sp.unit, sp.centre, x_h, M_max, N, K, ref_f64);
+
+        // 1) Decode M=1, 4, 8, 16 + 0-bit row-0 invariance
+        var row0_m1: [N]u32 = undefined;
+        for ([_]usize{ 1, 4, 8, 16 }) |m| {
+            try dsv41.fitq_linear.linear(&fql, e.s, lin, sc, d_x.ptr, K, d_yf32.ptr, N, m, false, false);
+            try download(e, d_yf32, 0, got_f32[0 .. m * N]);
+            const err = relL2(got_f32[0 .. m * N], ref_f64[0 .. m * N]);
+            max_err_all = @max(max_err_all, err);
+            try r.expect(err < 5e-4, "{s} dec M={d} f32 rel_err={e:.3}", .{ sp.name, m, err });
+            if (m == 1) {
+                for (0..N) |j| row0_m1[j] = @bitCast(got_f32[j]);
+            } else {
+                for (0..N) |j| {
+                    try r.expect(@as(u32, @bitCast(got_f32[j])) == row0_m1[j], "{s} row-0 invariance broken at M={d} col={d}", .{ sp.name, m, j });
+                }
+            }
+        }
+
+        // 2) Decode accumulate=true (2x ref) & BF16 output
+        try dsv41.fitq_linear.linear(&fql, e.s, lin, sc, d_x.ptr, K, d_yf32.ptr, N, 4, false, false);
+        try dsv41.fitq_linear.linear(&fql, e.s, lin, sc, d_x.ptr, K, d_yf32.ptr, N, 4, false, true);
+        try download(e, d_yf32, 0, got_f32[0 .. 4 * N]);
+        for (0..4 * N) |j| got_f32[j] *= 0.5;
+        const err_acc = relL2(got_f32[0 .. 4 * N], ref_f64[0 .. 4 * N]);
+        try r.expect(err_acc < 5e-4, "{s} dec accumulate rel_err={e:.3}", .{ sp.name, err_acc });
+
+        try dsv41.fitq_linear.linear(&fql, e.s, lin, sc, d_x.ptr, K, d_ybf16.ptr, N, 4, true, false);
+        try download(e, d_ybf16, 0, got_bf16[0 .. 4 * N]);
+        for (0..4 * N) |j| got_f32[j] = @floatCast(bf16ToF64(got_bf16[j]));
+        const err_bf = relL2(got_f32[0 .. 4 * N], ref_f64[0 .. 4 * N]);
+        try r.expect(err_bf < 1e-2, "{s} dec bf16 rel_err={e:.3}", .{ sp.name, err_bf });
+
+        // 3) Prefill M=70 (f32 + accumulate + bf16)
+        try dsv41.fitq_linear.linear(&fql, e.s, lin, sc, d_x.ptr, K, d_yf32.ptr, N, M_max, false, false);
+        try download(e, d_yf32, 0, got_f32[0 .. M_max * N]);
+        const err_pre = relL2(got_f32[0 .. M_max * N], ref_f64[0 .. M_max * N]);
+        max_err_all = @max(max_err_all, err_pre);
+        try r.expect(err_pre < 5e-4, "{s} pre M={d} f32 rel_err={e:.3}", .{ sp.name, M_max, err_pre });
+
+        try dsv41.fitq_linear.linear(&fql, e.s, lin, sc, d_x.ptr, K, d_ybf16.ptr, N, M_max, true, false);
+        try download(e, d_ybf16, 0, got_bf16[0 .. M_max * N]);
+        for (0..M_max * N) |j| got_f32[j] = @floatCast(bf16ToF64(got_bf16[j]));
+        const err_pre_bf = relL2(got_f32[0 .. M_max * N], ref_f64[0 .. M_max * N]);
+        try r.expect(err_pre_bf < 1e-2, "{s} pre M={d} bf16 rel_err={e:.3}", .{ sp.name, M_max, err_pre_bf });
+
+        // 4) Unrotated-output head (rot_out=1) for fq4, fq5, fq6
+        if (sp.kind != .fq3p5_b128) {
+            var hlin = lin;
+            hlin.fitq.?.rot_out = 1;
+            hlin.fitq.?.out_signs = 0;
+            try cpuFitq2LinearRef(e.gpa, sp.kind, st_h, &srow_h, &os_h, &si_h, 1, sp.unit, sp.centre, x_h, 16, N, K, ref_f64);
+            try dsv41.fitq_linear.linear(&fql, e.s, hlin, sc, d_x.ptr, K, d_yf32.ptr, N, 16, false, false);
+            try download(e, d_yf32, 0, got_f32[0 .. 16 * N]);
+            const err_h = relL2(got_f32[0 .. 16 * N], ref_f64[0 .. 16 * N]);
+            max_err_all = @max(max_err_all, err_h);
+            try r.expect(err_h < 5e-4, "{s} head(rot_out=1) M=16 rel_err={e:.3}", .{ sp.name, err_h });
+        }
+
+        // 5) Fused rmsnorm_rot_q_b128 + dec/pre_fq4_bf16_rope on fq4
+        if (sp.kind == .fq4_b128) {
+            var wn_h: [K]u16 = undefined;
+            for (&wn_h, 0..) |*v, idx| v.* = f32ToBf16(0.75 + @as(f32, @floatFromInt(idx & 31)) * 0.02);
+            var d_wn = try upload(e, &wn_h);
+            defer d_wn.free();
+            var d_norm = try gpu.DeviceBuffer.alloc(e.d, M_max * K * 2);
+            defer d_norm.free();
+            // RoPE tables for positions 0..M_max, rd=64
+            const rd: usize = 64;
+            const cos_h = try e.gpa.alloc(f32, M_max * (rd / 2));
+            defer e.gpa.free(cos_h);
+            const sin_h = try e.gpa.alloc(f32, M_max * (rd / 2));
+            defer e.gpa.free(sin_h);
+            var pos_h: [M_max]i64 = undefined;
+            for (0..M_max) |p| {
+                pos_h[p] = @intCast(p);
+                for (0..rd / 2) |j| {
+                    const ang = @as(f64, @floatFromInt(p)) * 0.01 * @as(f64, @floatFromInt(j + 1));
+                    cos_h[p * (rd / 2) + j] = @floatCast(@cos(ang));
+                    sin_h[p * (rd / 2) + j] = @floatCast(@sin(ang));
+                }
+            }
+            var d_cos = try upload(e, cos_h);
+            defer d_cos.free();
+            var d_sin = try upload(e, sin_h);
+            defer d_sin.free();
+            var d_pos = try upload(e, &pos_h);
+            defer d_pos.free();
+
+            // Fused RMSNorm + rot_q_b128 + RoPE vs CPU reference
+            const xnorm_h = try e.gpa.alloc(u16, M_max * K);
+            defer e.gpa.free(xnorm_h);
+            for (0..M_max) |row| {
+                var sq: f64 = 0.0;
+                for (0..K) |j| {
+                    const v = bf16ToF64(x_h[row * K + j]);
+                    sq += v * v;
+                }
+                const rinv: f32 = @floatCast(1.0 / @sqrt(sq / @as(f64, K) + 1e-6));
+                for (0..K) |j| {
+                    const wv: f32 = @floatCast(bf16ToF64(wn_h[j]));
+                    const xv: f32 = @floatCast(bf16ToF64(x_h[row * K + j]));
+                    xnorm_h[row * K + j] = f32ToBf16(wv * (xv * rinv));
+                }
+            }
+            try cpuFitq2LinearRef(e.gpa, .fq4_b128, st_h, &srow_h, &os_h, &si_h, 128, sp.unit, sp.centre, xnorm_h, M_max, N, K, ref_f64);
+            // Apply forward RoPE to last rd=64 dims of head (N=512 = 1 head of 512)
+            for (0..M_max) |row| {
+                for (0..rd / 2) |pair| {
+                    const c0 = @as(f64, cos_h[row * (rd / 2) + pair]);
+                    const s0 = @as(f64, sin_h[row * (rd / 2) + pair]);
+                    const col0 = row * N + (512 - rd) + 2 * pair;
+                    const re = ref_f64[col0];
+                    const im = ref_f64[col0 + 1];
+                    ref_f64[col0] = re * c0 - im * s0;
+                    ref_f64[col0 + 1] = re * s0 + im * c0;
+                }
+            }
+            for ([_]usize{ 4, M_max }) |m| {
+                try dsv41.fitq_linear.rmsnormRot256(&fql, e.s, lin, sc, d_x.ptr, K, d_wn.ptr, d_norm.ptr, K, 1e-6, m);
+                try dsv41.fitq_linear.linearPreRotatedRope(&fql, e.s, lin, sc, d_ybf16.ptr, N, d_cos.ptr, d_sin.ptr, d_pos.ptr, rd, m);
+                try download(e, d_ybf16, 0, got_bf16[0 .. m * N]);
+                for (0..m * N) |j| got_f32[j] = @floatCast(bf16ToF64(got_bf16[j]));
+                const err_r = relL2(got_f32[0 .. m * N], ref_f64[0 .. m * N]);
+                try r.expect(err_r < 1.2e-2, "fq4 rmsnorm+rope M={d} rel_err={e:.3}", .{ m, err_r });
+            }
+        }
+    }
+
+    // 6) Multi-group 4x wo_a (K=4096, N_group=128) decode & prefill + inv-RoPE
+    {
+        const Kw: usize = 4096;
+        const Ng: usize = 128;
+        const G: usize = 4;
+        const Mw: usize = 70;
+        const sc_w = dsv41.fitq_linear.Scratch.sizes(Mw, 16);
+        var dw_ai8 = try gpu.DeviceBuffer.alloc(e.d, sc_w[0]);
+        defer dw_ai8.free();
+        var dw_asc = try gpu.DeviceBuffer.alloc(e.d, sc_w[1]);
+        defer dw_asc.free();
+        var dw_asm = try gpu.DeviceBuffer.alloc(e.d, sc_w[2]);
+        defer dw_asm.free();
+        const scw: dsv41.fitq_linear.Scratch = .{ .cap = Mw, .x_rot_cap = 0, .act_i8 = dw_ai8.ptr, .act_scale = dw_asc.ptr, .act_sum = dw_asm.ptr, .x_rot = 0 };
+
+        const xw_h = try e.gpa.alloc(u16, Mw * G * Kw);
+        defer e.gpa.free(xw_h);
+        for (xw_h, 0..) |*v, idx| v.* = f32ToBf16((@as(f32, @floatFromInt(mix(0x777 +% idx) & 0xFFFF)) / 32768.0 - 1.0) * 0.8);
+        var d_xw = try upload(e, xw_h);
+        defer d_xw.free();
+
+        var siw_h: [Kw / 32]u32 = undefined;
+        for (&siw_h, 0..) |*v, idx| v.* = @truncate(mix(0x3333 +% idx));
+        var d_siw = try upload(e, &siw_h);
+        defer d_siw.free();
+
+        const n_words_g = (Ng / 16) * (Kw / 16) * 32;
+        var d_stg: [G]gpu.DeviceBuffer = undefined;
+        var d_srg: [G]gpu.DeviceBuffer = undefined;
+        var d_osg: [G]gpu.DeviceBuffer = undefined;
+        var ws: [G]dsv41.weights.Linear = undefined;
+        const ref_w = try e.gpa.alloc(f64, Mw * G * Ng);
+        defer e.gpa.free(ref_w);
+        const x_slice = try e.gpa.alloc(u16, Mw * Kw);
+        defer e.gpa.free(x_slice);
+        const ref_g = try e.gpa.alloc(f64, Mw * Ng);
+        defer e.gpa.free(ref_g);
+
+        for (0..G) |g| {
+            const st_h = try e.gpa.alloc(u32, n_words_g);
+            defer e.gpa.free(st_h);
+            for (st_h, 0..) |*w, idx| w.* = @truncate(mix(0x888000 +% g *% 999983 +% idx));
+            var sr_h: [Ng]f32 = undefined;
+            for (&sr_h, 0..) |*v, idx| v.* = 0.5 + @as(f32, @floatFromInt((g * 31 + idx) & 63)) * 0.01;
+            var osg_h: [Ng / 32]u32 = undefined;
+            for (&osg_h, 0..) |*v, idx| v.* = @truncate(mix(0x99900 +% g *% 71 +% idx));
+            d_stg[g] = try upload(e, st_h);
+            d_srg[g] = try upload(e, &sr_h);
+            d_osg[g] = try upload(e, &osg_h);
+            ws[g] = .{
+                .k = Kw,
+                .n = Ng,
+                .fitq = .{
+                    .kind = .fq4_b128,
+                    .streams = d_stg[g].ptr,
+                    .s_row = d_srg[g].ptr,
+                    .out_signs = d_osg[g].ptr,
+                    .sign_in = d_siw.ptr,
+                    .sign_in_hash = 0x4444,
+                    .rot_in = 128,
+                    .rot_out = 128,
+                    .unit = 0.12019884,
+                    .c_shift = 28.5,
+                    .stream_bytes = n_words_g * 4,
+                },
+            };
+            for (0..Mw) |row| @memcpy(x_slice[row * Kw ..][0..Kw], xw_h[row * G * Kw + g * Kw ..][0..Kw]);
+            try cpuFitq2LinearRef(e.gpa, .fq4_b128, st_h, &sr_h, &osg_h, &siw_h, 128, 0.12019884, 28.5, x_slice, Mw, Ng, Kw, ref_g);
+            for (0..Mw) |row| @memcpy(ref_w[row * G * Ng + g * Ng ..][0..Ng], ref_g[row * Ng ..][0..Ng]);
+        }
+        defer for (0..G) |g| {
+            d_stg[g].free();
+            d_srg[g].free();
+            d_osg[g].free();
+        };
+
+        var d_yw = try gpu.DeviceBuffer.alloc(e.d, Mw * G * Ng * 2);
+        defer d_yw.free();
+        const got_wb = try e.gpa.alloc(u16, Mw * G * Ng);
+        defer e.gpa.free(got_wb);
+        const got_wf = try e.gpa.alloc(f32, Mw * G * Ng);
+        defer e.gpa.free(got_wf);
+
+        for ([_]usize{ 4, Mw }) |m| {
+            try dsv41.fitq_linear.woa(&fql, e.s, &ws, scw, d_xw.ptr, G * Kw, d_yw.ptr, G * Ng, m);
+            try download(e, d_yw, 0, got_wb[0 .. m * G * Ng]);
+            for (0..m * G * Ng) |j| got_wf[j] = @floatCast(bf16ToF64(got_wb[j]));
+            const err_w = relL2(got_wf[0 .. m * G * Ng], ref_w[0 .. m * G * Ng]);
+            try r.expect(err_w < 1.2e-2, "fq4 4-group woa M={d} rel_err={e:.3}", .{ m, err_w });
+        }
+    }
+
+    // 4. High-CU small2 fused pair (wq_a+wkv) & fused shared_experts (w1+w3+SwiGLU+rot_q+w2) for fq4 & fq5!
+    inline for (.{ dsv41.weights.FitqLinearKind.fq4_b128, dsv41.weights.FitqLinearKind.fq5_b128 }) |kind| {
+        const wpt: usize = if (kind == .fq4_b128) 32 else 40;
+        const unit: f32 = if (kind == .fq4_b128) 0.12019884 else 0.03097;
+        const c_shift: f32 = if (kind == .fq4_b128) 28.5 else -13.5;
+        const Ks: usize = 512;
+        const N1: usize = 384;
+        const N2: usize = 256;
+        const IW: usize = 256;
+        const Ms: usize = 5;
+
+        const lsz_s = dsv41.fitq_linear.Scratch.sizes(Ms, 16);
+        var d_si_s = try gpu.DeviceBuffer.alloc(e.d, lsz_s[0]);
+        defer d_si_s.free();
+        var d_ss_s = try gpu.DeviceBuffer.alloc(e.d, lsz_s[1]);
+        defer d_ss_s.free();
+        var d_sm_s = try gpu.DeviceBuffer.alloc(e.d, lsz_s[2]);
+        defer d_sm_s.free();
+        var d_xr_s = try gpu.DeviceBuffer.alloc(e.d, lsz_s[3]);
+        defer d_xr_s.free();
+        const scs: dsv41.fitq_linear.Scratch = .{
+            .cap = Ms,
+            .x_rot_cap = 16,
+            .act_i8 = d_si_s.ptr,
+            .act_scale = d_ss_s.ptr,
+            .act_sum = d_sm_s.ptr,
+            .x_rot = d_xr_s.ptr,
+        };
+
+        var rng_s = std.Random.DefaultPrng.init(@as(u64, 0xF172_5511) + @intFromEnum(kind));
+        const rnd_s = rng_s.random();
+        var x_s: [Ms * Ks]u16 = undefined;
+        for (&x_s) |*v| v.* = f32ToBf16((rnd_s.float(f32) - 0.5) * 1.4);
+        var d_xs = try upload(e, &x_s);
+        defer d_xs.free();
+
+        var sin_s: [Ks / 32]u32 = undefined;
+        for (&sin_s) |*w| w.* = rnd_s.int(u32);
+        var d_sins = try upload(e, &sin_s);
+        defer d_sins.free();
+
+        var sin_w2: [IW / 32]u32 = undefined;
+        for (&sin_w2) |*w| w.* = rnd_s.int(u32);
+        var d_sinw2 = try upload(e, &sin_w2);
+        defer d_sinw2.free();
+
+        const makeMat = struct {
+            fn go(
+                env: *const Env,
+                rr: std.Random,
+                knd: dsv41.weights.FitqLinearKind,
+                w_per_tile: usize,
+                u: f32,
+                cs: f32,
+                n_dim: usize,
+                k_dim: usize,
+                sign_ptr: u64,
+                sign_h: u64,
+            ) !struct { l: dsv41.weights.Linear, b0: gpu.DeviceBuffer, b1: gpu.DeviceBuffer, b2: gpu.DeviceBuffer } {
+                const nw = (n_dim / 16) * (k_dim / 16) * w_per_tile;
+                const st = try env.gpa.alloc(u32, nw);
+                defer env.gpa.free(st);
+                for (st) |*w| w.* = rr.int(u32);
+                const sr = try env.gpa.alloc(f32, n_dim);
+                defer env.gpa.free(sr);
+                for (sr) |*v| v.* = 0.015 + rr.float(f32) * 0.03;
+                const os = try env.gpa.alloc(u32, n_dim / 32);
+                defer env.gpa.free(os);
+                for (os) |*w| w.* = rr.int(u32);
+                const b0 = try upload(env, st);
+                const b1 = try upload(env, sr);
+                const b2 = try upload(env, os);
+                return .{
+                    .l = .{
+                        .n = @intCast(n_dim),
+                        .k = @intCast(k_dim),
+                        .fitq = .{
+                            .kind = knd,
+                            .streams = b0.ptr,
+                            .s_row = b1.ptr,
+                            .out_signs = b2.ptr,
+                            .sign_in = sign_ptr,
+                            .sign_in_hash = sign_h,
+                            .rot_in = 128,
+                            .rot_out = 128,
+                            .unit = u,
+                            .c_shift = cs,
+                            .stream_bytes = nw * 4,
+                        },
+                    },
+                    .b0 = b0,
+                    .b1 = b1,
+                    .b2 = b2,
+                };
+            }
+        }.go;
+
+        var m1 = try makeMat(e, rnd_s, kind, wpt, unit, c_shift, N1, Ks, d_sins.ptr, 0x7777);
+        defer { m1.b0.free(); m1.b1.free(); m1.b2.free(); }
+        var m2 = try makeMat(e, rnd_s, kind, wpt, unit * 1.15, c_shift, N2, Ks, d_sins.ptr, 0x7777);
+        defer { m2.b0.free(); m2.b1.free(); m2.b2.free(); }
+
+        // Test pairSmallBf16 vs unfused linear(bf16)
+        try r.expect(dsv41.fitq_linear.canFusePairSmallBf16(&fql, m1.l, m2.l, scs, Ms), "canFusePairSmallBf16 false", .{});
+        var d_o1f = try gpu.DeviceBuffer.alloc(e.d, Ms * N1 * 2);
+        defer d_o1f.free();
+        var d_o2f = try gpu.DeviceBuffer.alloc(e.d, Ms * N2 * 2);
+        defer d_o2f.free();
+        var d_o1r = try gpu.DeviceBuffer.alloc(e.d, Ms * N1 * 2);
+        defer d_o1r.free();
+        var d_o2r = try gpu.DeviceBuffer.alloc(e.d, Ms * N2 * 2);
+        defer d_o2r.free();
+        var g1f: [Ms * N1]u16 = undefined;
+        var g2f: [Ms * N2]u16 = undefined;
+        var g1r: [Ms * N1]u16 = undefined;
+        var g2r: [Ms * N2]u16 = undefined;
+        for ([_]usize{ 1, Ms }) |m| {
+            try dsv41.fitq_linear.pairSmallBf16(&fql, e.s, m1.l, m2.l, scs, d_xs.ptr, Ks, d_o1f.ptr, N1, d_o2f.ptr, N2, m);
+            try dsv41.fitq_linear.linear(&fql, e.s, m1.l, scs, d_xs.ptr, Ks, d_o1r.ptr, N1, m, true, false);
+            try dsv41.fitq_linear.linear(&fql, e.s, m2.l, scs, d_xs.ptr, Ks, d_o2r.ptr, N2, m, true, false);
+            try download(e, d_o1f, 0, g1f[0 .. m * N1]);
+            try download(e, d_o2f, 0, g2f[0 .. m * N2]);
+            try download(e, d_o1r, 0, g1r[0 .. m * N1]);
+            try download(e, d_o2r, 0, g2r[0 .. m * N2]);
+            var f1f: [Ms * N1]f32 = undefined;
+            var f1r: [Ms * N1]f64 = undefined;
+            var f2f: [Ms * N2]f32 = undefined;
+            var f2r: [Ms * N2]f64 = undefined;
+            for (0..m * N1) |j| { f1f[j] = @floatCast(bf16ToF64(g1f[j])); f1r[j] = bf16ToF64(g1r[j]); }
+            for (0..m * N2) |j| { f2f[j] = @floatCast(bf16ToF64(g2f[j])); f2r[j] = bf16ToF64(g2r[j]); }
+            const e1 = relL2(f1f[0 .. m * N1], f1r[0 .. m * N1]);
+            const e2 = relL2(f2f[0 .. m * N2], f2r[0 .. m * N2]);
+            try r.expect(e1 < 1e-3 and e2 < 1e-3, "pairSmallBf16 kind={s} M={d} e1={e:.3} e2={e:.3}", .{ @tagName(kind), m, e1, e2 });
+        }
+
+        // Test sharedSwigluFused (w1+w3+SwiGLU+rot_q+w2(accum)) vs unfused reference
+        var mw1 = try makeMat(e, rnd_s, kind, wpt, unit, c_shift, IW, Ks, d_sins.ptr, 0x8888);
+        defer { mw1.b0.free(); mw1.b1.free(); mw1.b2.free(); }
+        var mw3 = try makeMat(e, rnd_s, kind, wpt, unit * 0.9, c_shift, IW, Ks, d_sins.ptr, 0x8888);
+        defer { mw3.b0.free(); mw3.b1.free(); mw3.b2.free(); }
+        var mw2 = try makeMat(e, rnd_s, .fq5_b128, 40, 0.03097, -13.5, N2, IW, d_sinw2.ptr, 0x9999);
+        defer { mw2.b0.free(); mw2.b1.free(); mw2.b2.free(); }
+
+        try r.expect(dsv41.fitq_linear.canFuseSharedSwiglu(&fql, mw1.l, mw3.l, mw2.l, scs, Ms), "canFuseSharedSwiglu false", .{});
+        var init_out: [Ms * N2]f32 = undefined;
+        for (&init_out) |*v| v.* = (rnd_s.float(f32) - 0.5) * 0.5;
+        var d_shf = try gpu.DeviceBuffer.alloc(e.d, Ms * N2 * 4);
+        defer d_shf.free();
+        var d_shr = try gpu.DeviceBuffer.alloc(e.d, Ms * N2 * 4);
+        defer d_shr.free();
+        var d_g = try gpu.DeviceBuffer.alloc(e.d, Ms * IW * 4);
+        defer d_g.free();
+        var d_u = try gpu.DeviceBuffer.alloc(e.d, Ms * IW * 4);
+        defer d_u.free();
+        var d_h = try gpu.DeviceBuffer.alloc(e.d, Ms * IW * 2);
+        defer d_h.free();
+        var h_g: [Ms * IW]f32 = undefined;
+        var h_u: [Ms * IW]f32 = undefined;
+        var h_h: [Ms * IW]u16 = undefined;
+        var got_shf: [Ms * N2]f32 = undefined;
+        var got_shr: [Ms * N2]f32 = undefined;
+        var row0_sh: [N2]f32 = undefined;
+        for ([_]usize{ 1, Ms }) |m| {
+            try d_shf.upload(0, std.mem.sliceAsBytes(init_out[0 .. m * N2]));
+            try d_shr.upload(0, std.mem.sliceAsBytes(init_out[0 .. m * N2]));
+            try dsv41.fitq_linear.sharedSwigluFused(&fql, e.s, mw1.l, mw3.l, mw2.l, scs, d_xs.ptr, Ks, d_shf.ptr, N2, m, 7.0);
+            try dsv41.fitq_linear.linear(&fql, e.s, mw1.l, scs, d_xs.ptr, Ks, d_g.ptr, IW, m, false, false);
+            try dsv41.fitq_linear.linear(&fql, e.s, mw3.l, scs, d_xs.ptr, Ks, d_u.ptr, IW, m, false, false);
+            try download(e, d_g, 0, h_g[0 .. m * IW]);
+            try download(e, d_u, 0, h_u[0 .. m * IW]);
+            for (0..m * IW) |j| {
+                const gv: f64 = @min(@as(f64, h_g[j]), 7.0);
+                const uv: f64 = @max(-7.0, @min(@as(f64, h_u[j]), 7.0));
+                const silu: f64 = gv / (1.0 + @exp(-gv));
+                h_h[j] = f32ToBf16(@floatCast(silu * uv));
+            }
+            try d_h.upload(0, std.mem.sliceAsBytes(h_h[0 .. m * IW]));
+            try dsv41.fitq_linear.linear(&fql, e.s, mw2.l, scs, d_h.ptr, IW, d_shr.ptr, N2, m, false, true);
+            try download(e, d_shf, 0, got_shf[0 .. m * N2]);
+            try download(e, d_shr, 0, got_shr[0 .. m * N2]);
+            var ref_sh64: [Ms * N2]f64 = undefined;
+            for (0..m * N2) |j| ref_sh64[j] = got_shr[j];
+            const err_sh = relL2(got_shf[0 .. m * N2], ref_sh64[0 .. m * N2]);
+            try r.expect(err_sh < 5e-4, "sharedSwigluFused kind={s} M={d} rel_err={e:.3}", .{ @tagName(kind), m, err_sh });
+            if (m == 1) {
+                @memcpy(&row0_sh, got_shf[0..N2]);
+            } else {
+                var diff_bits: usize = 0;
+                for (0..N2) |j| if (@as(u32, @bitCast(got_shf[j])) != @as(u32, @bitCast(row0_sh[j]))) { diff_bits += 1; };
+                try r.expect(diff_bits == 0, "sharedSwigluFused row0 invariance kind={s} M={d} diff={d}", .{ @tagName(kind), m, diff_bits });
+            }
+        }
+    }
+
+    r.note("Gate 0 PASS: fq3p5/fq4/fq5/fq6 dec(M=1,4,8,16 + 0-bit row0 invariance + acc + bf16), pre(M=70), rmsnorm+rope, 4-group woa, head(rot_out=1), small2+sharedSwigluFused; max f32 rel_err={e:.2}", .{max_err_all});
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.arena.allocator(); // everything here lives until exit
     const io = init.io;
@@ -1108,6 +1837,7 @@ pub fn main(init: std.process.Init) !u8 {
     try r.run("clock", clock, &env);
     try r.run("hipblas_fp64", hipblas, &env);
     try r.run("fitq_bindings", fitqBindings, &env);
+    try r.run("fitq2_linear_gate0", fitq2LinearGate0, &env);
     for (crosses.items) |spec| {
         const eq = std.mem.indexOfScalar(u8, spec, '=') orelse return error.BadCross; // --cross LABEL=DIR
         const cx: Cross = .{ .e = &env, .io = io, .label = spec[0..eq], .dir = spec[eq + 1 ..] };

@@ -11,15 +11,40 @@ const dio = @import("core").direct_io;
 /// The size of one direct read for streaming large rank-cache entries directly to GPU.
 const span_piece = 64 << 20;
 
-pub const FitqLinearKind = enum(u8) { t4 = 0, plain8 = 1 };
+pub const FitqLinearKind = enum(u8) {
+    t4 = 0,
+    plain8 = 1,
+    fq3p5_b128 = 2,
+    fq4_b128 = 3,
+    fq5_b128 = 4,
+    fq6_b128 = 5,
 
-/// A native FITQ linear projection (`t4` packed attention matrix or `plain8` LM head) run by fitq_linear.hip.
+    pub fn isB128(self: FitqLinearKind) bool {
+        return switch (self) {
+            .fq3p5_b128, .fq4_b128, .fq5_b128, .fq6_b128 => true,
+            else => false,
+        };
+    }
+
+    pub fn tileWords(self: FitqLinearKind) u32 {
+        return switch (self) {
+            .fq3p5_b128 => 28,
+            .t4, .fq4_b128 => 32,
+            .fq5_b128 => 40,
+            .fq6_b128 => 48,
+            .plain8 => 0,
+        };
+    }
+};
+
+/// A native FITQ linear projection (`t4`, `plain8`, or FITQ 2.0 Block-128 `fq{3p5,4,5,6}_b128`).
 pub const FitqLinear = struct {
     kind: FitqLinearKind,
-    streams: u64, // t4 packed u32 tiles or plain8 pre-XORed signed int8 [N, K]
-    s_row: u64, // fp16 [N]
-    out_signs: u64, // u32[(N+31)/32] for t4; 0 for plain8
+    streams: u64, // packed u32 tiles or plain8 pre-XORed signed int8 [N, K]
+    s_row: u64, // fp16 [N] for t4/plain8; fp32 [N] for fq*_b128
+    out_signs: u64, // u32[(N+31)/32] when rot_out > 1; 0 for plain8 or rot_out <= 1
     sign_in: u64, // u32[(K+31)/32]
+    sign_in_hash: u64 = 0, // 64-bit Wyhash over sign_in bytes (enables safe shared rot_q_b128!)
     rot_in: u32,
     rot_out: u32,
     unit: f32,
@@ -404,13 +429,117 @@ const Loader = struct {
         };
     }
 
-    /// linear(prefix, cols, rows): native FP8 E4M3+UE8M0 when "fp8_data", dense bf16 when "dense", native FITQ when "fitq_meta_i32".
+    /// linear(prefix, cols, rows): sidecar FITQ override first (allows replacing FP8/BF16/t4/plain8 with FITQ 2.0
+    /// in-place without duplicating base caches), then base FP8 / dense / FITQ.
     fn linear(L: *Loader, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize) !Linear {
         var kb: [256]u8 = undefined;
+        if (L.overrideCache()) |ov| {
+            if (ov.index.get(try plan.partKey(&kb, prefix, cols, rows, "fitq_meta_i32")) != null) {
+                return L.fitqLinearFromOverride(ov, prefix, cols, rows);
+            }
+        }
         if (L.has(try plan.partKey(&kb, prefix, cols, rows, "fp8_data"))) return L.fp8(prefix, cols, rows);
         if (L.has(try plan.partKey(&kb, prefix, cols, rows, "dense"))) return L.dense(prefix, cols, rows);
         if (L.has(try plan.partKey(&kb, prefix, cols, rows, "fitq_meta_i32"))) return L.fitqLinear(prefix, cols, rows);
         return error.MissingEntry;
+    }
+
+    fn readOverride(L: *Loader, ov: OverrideCache, key: []const u8) ![]u8 {
+        const oe = ov.index.get(key) orelse return error.MissingEntry;
+        try L.host.resize(L.gpa, @intCast(oe.bytes));
+        if (try ov.file.readPositionalAll(ov.io, L.host.items, oe.offset) != oe.bytes) return error.ShortRead;
+        L.override_entries += 1;
+        L.override_keys_used += 1;
+        L.override_bytes += oe.bytes;
+        return L.host.items;
+    }
+
+    fn uploadLargeOverride(L: *Loader, ov: OverrideCache, name: []const u8, key: []const u8) !u64 {
+        const oe = ov.index.get(key) orelse return error.MissingEntry;
+        var b = try gpu.DeviceBuffer.alloc(L.d, @intCast(oe.bytes));
+        errdefer b.free();
+        const chunk_max: usize = span_piece;
+        try L.host.resize(L.gpa, @intCast(@min(@as(u64, chunk_max), oe.bytes)));
+        var done_ov: u64 = 0;
+        while (done_ov < oe.bytes) {
+            const want: usize = @intCast(@min(@as(u64, chunk_max), oe.bytes - done_ov));
+            if (try ov.file.readPositionalAll(ov.io, L.host.items[0..want], oe.offset + done_ov) != want) return error.ShortRead;
+            try b.upload(@intCast(done_ov), L.host.items[0..want]);
+            done_ov += want;
+        }
+        L.override_entries += 1;
+        L.override_keys_used += 1;
+        L.override_bytes += oe.bytes;
+        try L.w.buffers.append(L.gpa, b);
+        try L.w.named.append(L.gpa, .{ .name = try L.gpa.dupe(u8, name), .ptr = b.ptr, .len = @intCast(oe.bytes) });
+        L.w.bytes += oe.bytes;
+        return b.ptr;
+    }
+
+    fn parseFitqKind(raw: i32) !FitqLinearKind {
+        return switch (raw) {
+            0 => .t4,
+            1 => .plain8,
+            2 => .fq3p5_b128,
+            3 => .fq4_b128,
+            4 => .fq5_b128,
+            5 => .fq6_b128,
+            else => error.UnexpectedTensor,
+        };
+    }
+
+    /// Loads a native FITQ projection directly from a sidecar override cache (`TF_DS_WEIGHT_OVERRIDE`).
+    fn fitqLinearFromOverride(L: *Loader, ov: OverrideCache, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize) !Linear {
+        var kb: [256]u8 = undefined;
+        var nb: [256]u8 = undefined;
+        const mi_bytes = try L.readOverride(ov, try plan.partKey(&kb, prefix, cols, rows, "fitq_meta_i32"));
+        if (mi_bytes.len != 20) return error.UnexpectedTensor;
+        const kind = try parseFitqKind(std.mem.readInt(i32, mi_bytes[0..4], .little));
+        const n: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[4..8], .little));
+        const k: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[8..12], .little));
+        const rot_in: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[12..16], .little));
+        const rot_out: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[16..20], .little));
+        const mf_bytes = try L.readOverride(ov, try plan.partKey(&kb, prefix, cols, rows, "fitq_meta_f32"));
+        if (mf_bytes.len != 8) return error.UnexpectedTensor;
+        const unit: f32 = @bitCast(std.mem.readInt(u32, mf_bytes[0..4], .little));
+        const c_shift: f32 = @bitCast(std.mem.readInt(u32, mf_bytes[4..8], .little));
+        const st_key = try plan.partKey(&kb, prefix, cols, rows, "fitq_streams");
+        const st_e = ov.index.get(st_key) orelse return error.MissingEntry;
+        const stream_bytes: u64 = st_e.bytes;
+        const streams = if (stream_bytes >= (64 << 20))
+            try L.uploadLargeOverride(ov, try std.fmt.bufPrint(&nb, "{s}.fitq_streams", .{prefix}), st_key)
+        else
+            try L.upload(try std.fmt.bufPrint(&nb, "{s}.fitq_streams", .{prefix}), try L.readOverride(ov, st_key));
+        const sr_bytes = try L.readOverride(ov, try plan.partKey(&kb, prefix, cols, rows, "fitq_s_row"));
+        const want_sr: usize = @as(usize, n) * (if (kind.isB128()) @as(usize, 4) else 2);
+        if (sr_bytes.len != want_sr) return error.BadSize;
+        const s_row = try L.upload(try std.fmt.bufPrint(&nb, "{s}.fitq_s_row", .{prefix}), sr_bytes);
+        const si_bytes = try L.readOverride(ov, try plan.partKey(&kb, prefix, cols, rows, "fitq_sign_in"));
+        const sign_in_hash = std.hash.Wyhash.hash(0, si_bytes);
+        const sign_in = try L.upload(try std.fmt.bufPrint(&nb, "{s}.fitq_sign_in", .{prefix}), si_bytes);
+        const need_out_signs = kind != .plain8 and rot_out > 1;
+        const out_signs: u64 = if (need_out_signs)
+            try L.upload(try std.fmt.bufPrint(&nb, "{s}.fitq_out_signs", .{prefix}), try L.readOverride(ov, try plan.partKey(&kb, prefix, cols, rows, "fitq_out_signs")))
+        else
+            0;
+        return .{
+            .k = k,
+            .n = n,
+            .dense = 0,
+            .fitq = .{
+                .kind = kind,
+                .streams = streams,
+                .s_row = s_row,
+                .out_signs = out_signs,
+                .sign_in = sign_in,
+                .sign_in_hash = sign_in_hash,
+                .rot_in = rot_in,
+                .rot_out = rot_out,
+                .unit = unit,
+                .c_shift = c_shift,
+                .stream_bytes = stream_bytes,
+            },
+        };
     }
 
     /// Whether the source holds `key`.
@@ -476,17 +605,13 @@ const Loader = struct {
         return .{ .k = @intCast(nk[1]), .n = @intCast(nk[0]), .dense = data_ptr, .fp8_scales = sc_ptr };
     }
 
-    /// A native FITQ projection (`t4` packed or `plain8`): `prefix|cols|rows|fitq_*`.
+    /// A native FITQ projection (`t4`, `plain8`, or FITQ 2.0 `fq*_b128`): `prefix|cols|rows|fitq_*`.
     fn fitqLinear(L: *Loader, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize) !Linear {
         var kb: [256]u8 = undefined;
         var nb: [256]u8 = undefined;
         const mi_bytes = try L.entry(try plan.partKey(&kb, prefix, cols, rows, "fitq_meta_i32"));
         if (mi_bytes.len != 20) return error.UnexpectedTensor;
-        const kind: FitqLinearKind = switch (std.mem.readInt(i32, mi_bytes[0..4], .little)) {
-            0 => .t4,
-            1 => .plain8,
-            else => return error.UnexpectedTensor,
-        };
+        const kind = try parseFitqKind(std.mem.readInt(i32, mi_bytes[0..4], .little));
         const n: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[4..8], .little));
         const k: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[8..12], .little));
         const rot_in: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[12..16], .little));
@@ -501,9 +626,15 @@ const Loader = struct {
             try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.fitq_streams", .{prefix}), st_key)
         else
             try L.upload(try std.fmt.bufPrint(&nb, "{s}.fitq_streams", .{prefix}), try L.entry(st_key));
-        const s_row = try L.upload(try std.fmt.bufPrint(&nb, "{s}.fitq_s_row", .{prefix}), try L.entry(try plan.partKey(&kb, prefix, cols, rows, "fitq_s_row")));
-        const sign_in = try L.upload(try std.fmt.bufPrint(&nb, "{s}.fitq_sign_in", .{prefix}), try L.entry(try plan.partKey(&kb, prefix, cols, rows, "fitq_sign_in")));
-        const out_signs: u64 = if (kind == .t4)
+        const sr_bytes = try L.entry(try plan.partKey(&kb, prefix, cols, rows, "fitq_s_row"));
+        const want_sr: usize = @as(usize, n) * (if (kind.isB128()) @as(usize, 4) else 2);
+        if (sr_bytes.len != want_sr) return error.BadSize;
+        const s_row = try L.upload(try std.fmt.bufPrint(&nb, "{s}.fitq_s_row", .{prefix}), sr_bytes);
+        const si_bytes = try L.entry(try plan.partKey(&kb, prefix, cols, rows, "fitq_sign_in"));
+        const sign_in_hash = std.hash.Wyhash.hash(0, si_bytes);
+        const sign_in = try L.upload(try std.fmt.bufPrint(&nb, "{s}.fitq_sign_in", .{prefix}), si_bytes);
+        const need_out_signs = kind != .plain8 and rot_out > 1;
+        const out_signs: u64 = if (need_out_signs)
             try L.upload(try std.fmt.bufPrint(&nb, "{s}.fitq_out_signs", .{prefix}), try L.entry(try plan.partKey(&kb, prefix, cols, rows, "fitq_out_signs")))
         else
             0;
@@ -517,6 +648,7 @@ const Loader = struct {
                 .s_row = s_row,
                 .out_signs = out_signs,
                 .sign_in = sign_in,
+                .sign_in_hash = sign_in_hash,
                 .rot_in = rot_in,
                 .rot_out = rot_out,
                 .unit = unit,

@@ -20,6 +20,7 @@ const engram_cache = @import("engram_cache.zig");
 const dense = @import("dense.zig");
 const fitq_experts = @import("fitq_experts.zig");
 const fitq_linear = @import("fitq_linear.zig");
+const hin_tap = @import("hin_tap.zig");
 const ops_mod = @import("ops.zig");
 const exact = @import("exact.zig");
 const blas = @import("blas.zig");
@@ -198,6 +199,7 @@ pub const Model = struct {
     window_l: ?gpu.DeviceBuffer = null,
     window_g: ?gpu.DeviceBuffer = null,
     window_k: usize = 0,
+    hin: ?*hin_tap.Tap = null,
     caches: prompt.Caches,
     blas: blas.Blas,
     rings: []u64, // each layer's window rings, max_streams slots
@@ -360,9 +362,16 @@ pub const Model = struct {
         m.window_l = null;
         m.window_g = null;
         m.window_k = 0;
+        m.hin = null;
         const d = ctx.d;
         m.cfg = try Config.read(a, io, o.model_dir);
         const c = &m.cfg;
+        if (std.c.getenv("TF_DS_CAPTURE_HIN_DIR")) |v| if (std.mem.trim(u8, std.mem.span(v), " \t\r\n").len > 0) {
+            m.split_min = 0;
+            m.prefill_chunk = chunk_rows;
+            m.engram_rows = false;
+            m.engram_shard = .contiguous;
+        };
         m.stream = try gpu.Stream.init(d, true);
         errdefer m.stream.deinit();
         // 32 MiB: a split prompt half's Engram rows (n x the projection's K bf16, 6 MiB at 1,024 rows) go up in one
@@ -513,7 +522,7 @@ pub const Model = struct {
                 std.log.err("layer {d} has FITQ routed experts and the kit has no fitq.moe.* kernels", .{lay.idx});
                 return error.MissingKernel;
             }
-            const any_fitq_lin = lay.wq_a.fitq != null or lay.wq_b.fitq != null or lay.wkv.fitq != null or lay.wo_a[0].fitq != null or lay.wo_b.fitq != null or (lay.shared != null and (lay.shared.?.w1.fitq != null or lay.shared.?.w2.fitq != null));
+            const any_fitq_lin = lay.wq_a.fitq != null or lay.wq_b.fitq != null or lay.wkv.fitq != null or lay.wo_a[0].fitq != null or lay.wo_b.fitq != null or (lay.shared != null and (lay.shared.?.w1.fitq != null or lay.shared.?.w2.fitq != null)) or (lay.engram_wkv != null and lay.engram_wkv.?.fitq != null);
             if (any_fitq_lin and m.fql == null) {
                 std.log.err("layer {d} has a FITQ linear projection and the kit has no fitq.lin.* kernels", .{lay.idx});
                 return error.MissingKernel;
@@ -831,12 +840,19 @@ pub const Model = struct {
         m.vocab = sp.world * m.w.head.n;
         m.logits = try a.alloc(f32, round.max_rows * m.vocab);
         m.head_meta_host = try a.alloc(u32, sp.world * round.max_rows * 128);
+        m.hin = try hin_tap.Tap.fromEnv(gpa, io, d, c, o.rank, o.world);
+        m.eng.hin_tap = m.hin;
         return m;
     }
 
     pub fn close(m: *Model) void {
         m.joinAhead();
         m.stream.synchronize() catch {};
+        if (m.hin) |ht| {
+            ht.close();
+            m.hin = null;
+            m.eng.hin_tap = null;
+        }
         if (m.img_buf) |*b| b.free();
         if (m.window_l) |*b| b.free();
         if (m.window_g) |*b| b.free();
@@ -1308,9 +1324,10 @@ pub const Model = struct {
         // chunk's start and the next's once the first is applied
         var ahead = m.startEngramAhead(seq, start, n);
         defer if (ahead) |th| th.join();
+        const eff_replay: usize = if (m.hin) |ht| (if (ht.needsFullDecoder(c.layers)) 0 else replay) else replay;
         for (0..c.layers) |li| {
             if (li == c.layers / 2) {
-                if (!try prompt.replayCut(e, ch, &m.view, &shared, li, replay, m.host_pos)) {
+                if (!try prompt.replayCut(e, ch, &m.view, &shared, li, eff_replay, m.host_pos)) {
                     // encoder-only: no synchronize either (as at the chunk's end below), so the next chunk's host steps
                     // run while this one's last layers do; the profile alone waits
                     if (pt) |t| {
@@ -1319,7 +1336,7 @@ pub const Model = struct {
                     }
                     return false;
                 }
-                floor = replay;
+                floor = eff_replay;
                 kv_done = li;
             }
             if (e.w.layers[li].engram_wkv != null) {
@@ -1389,6 +1406,17 @@ pub const Model = struct {
     fn finishChunkTail(m: *Model, ch: *prompt.Chunk, seq: []const i32, copy_head_to_ch0: bool, pt: ?*round.PhaseTimer) !void {
         const e = &m.eng;
         const c = e.c;
+        if (m.hin) |ht| {
+            if (ht.capture_head) {
+                if (ch.pending) {
+                    try @import("tri_basic.zig").hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, ch.n, c.hidden);
+                    ch.pending = false;
+                }
+                try @import("tri_basic.zig").collapseNorm(e.t, ch.h, ch.pre, e.w.norm, ch.x, c.eps, ch.n, c.hidden);
+                try ht.recordHeadIn(e, ch.x, ch.n, c.hidden);
+            }
+            ht.noteDocDone();
+        }
         try m.dumpWindow(ch, seq);
         m.wakeEngramNvme();
         try prompt.head(e, ch);

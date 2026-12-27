@@ -33,6 +33,7 @@ const tri_aux = @import("tri_aux.zig");
 const dense = @import("dense.zig");
 const fitq_experts = @import("fitq_experts.zig");
 const fitq_linear = @import("fitq_linear.zig");
+const hin_tap = @import("hin_tap.zig");
 const rdma = @import("rdma.zig");
 
 /// Output dtype for grouped linear calls.
@@ -134,6 +135,7 @@ pub const Engine = struct {
     dk: ?*const dense.Kernels = null, // dense.hip & fp8.hip kernels
     fk: ?*const fitq_experts.Kernels = null, // fitq_moe.hip's kernels (FITQ t3 routed experts)
     fql: ?*const fitq_linear.Kernels = null, // fitq_linear.hip's kernels (FITQ t4 attention & plain8 head)
+    hin_tap: ?*hin_tap.Tap = null, // TF_DS_CAPTURE_HIN_DIR: offline H_in Gram capture (null in serving)
     // engramHalves' rows exchange (engramPeerLoad), by Engram layer: the peer rank's projection of this rank's column
     // half (colHalf of its linear); null: the fp32 projections exchange
     engram_peer: [2]?weights.Linear = .{ null, null },
@@ -538,7 +540,7 @@ pub fn allocSharedScratch(e: *const Engine, a: *Arena, cap: usize, tokens: usize
     var has_fitq_lin = e.w.head.fitq != null;
     if (!has_fitq_lin) {
         for (e.w.layers) |lay| {
-            if (lay.wq_a.fitq != null or lay.wq_b.fitq != null or lay.wkv.fitq != null or lay.wo_a[0].fitq != null or lay.wo_b.fitq != null) {
+            if (lay.wq_a.fitq != null or lay.wq_b.fitq != null or lay.wkv.fitq != null or lay.wo_a[0].fitq != null or lay.wo_b.fitq != null or (lay.shared != null and (lay.shared.?.w1.fitq != null or lay.shared.?.w2.fitq != null)) or (lay.engram_wkv != null and lay.engram_wkv.?.fitq != null)) {
                 has_fitq_lin = true;
                 break;
             }
@@ -715,13 +717,47 @@ pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights
         for (types, 0..) |dt, i| bf16[i] = dt == .bf16;
         return dense.gemvMulti(e.dk.?, e.s, ls, xs, ldxs, outs, ldos, bf16[0..ls.len], m);
     }
+    // High-CU fused BN=32 KSplit=8 decode for BF16 pairs sharing input x (e.g. wq_a + wkv: 56 WGs across 40 CUs),
+    // including kv-source layers where comp_wkv (+ comp_wgate) follow in ls[2..] (dispatched via dense.gemvMulti).
+    if (ls.len >= 2 and m <= 16 and types[0] == .bf16 and types[1] == .bf16 and xs[0] == xs[1] and ldxs[0] == ldxs[1]) {
+        if (ch.fql) |fsc| {
+            if (fitq_linear.canFusePairSmallBf16(e.fql, ls[0], ls[1], fsc, m)) {
+                try fitq_linear.pairSmallBf16(e.fql.?, e.s, ls[0], ls[1], fsc, xs[0], ldxs[0], outs[0], ldos[0], outs[1], ldos[1], m);
+                if (ls.len > 2) {
+                    return grouped(e, ch, m, ls[2..], xs[2..], ldxs[2..], outs[2..], ldos[2..], types[2..]);
+                }
+                return;
+            }
+        }
+    }
+    // Reuse Block-128 rotated A8 scratch across consecutive FITQ 2.0 linears sharing (x, ldx, k, sign_in_hash)
+    // (e.g. wq_a + wkv and shared.w1 + shared.w3).
+    var last_x: u64 = 0;
+    var last_ldx: usize = 0;
+    var last_k: u32 = 0;
+    var last_hash: u64 = 0;
     for (ls, 0..) |l, i| {
-        if (l.fitq != null) {
+        if (l.fitq) |fl| {
             const fql = e.fql orelse return error.NoFitqLinearKernels;
             const fsc = ch.fql orelse return error.NoFitqLinearScratch;
-            try fitq_linear.linear(fql, e.s, l, fsc, xs[i], ldxs[i], outs[i], ldos[i], m, types[i] == .bf16, false);
+            if (fl.kind.isB128() and fl.rot_in == 128 and fl.sign_in_hash != 0 and
+                xs[i] == last_x and ldxs[i] == last_ldx and l.k == last_k and fl.sign_in_hash == last_hash)
+            {
+                try fitq_linear.linearPreRotated(fql, e.s, l, fsc, outs[i], ldos[i], m, types[i] == .bf16, false);
+            } else {
+                try fitq_linear.linear(fql, e.s, l, fsc, xs[i], ldxs[i], outs[i], ldos[i], m, types[i] == .bf16, false);
+                if (fl.kind.isB128() and fl.rot_in == 128 and fl.sign_in_hash != 0) {
+                    last_x = xs[i];
+                    last_ldx = ldxs[i];
+                    last_k = l.k;
+                    last_hash = fl.sign_in_hash;
+                } else {
+                    last_hash = 0;
+                }
+            }
             continue;
         }
+        last_hash = 0;
         if (l.dense != 0) {
             const out_bf16 = types[i] == .bf16;
             if (m <= 20) {
@@ -908,6 +944,33 @@ pub fn mm(e: *const Engine, ch: *const Chunk, l: weights.Linear, x: u64, ldx: us
     try mmRows(e, ch, ch.n, l, x, ldx, out, out_type, os);
 }
 
+/// Pair of linears sharing the same input `x` (e.g. wq_a + wkv, shared.w1 + w3): shares Block-128 rot+quant when both are FITQ 2.0.
+fn mmPair(
+    e: *const Engine,
+    ch: *const Chunk,
+    l1: weights.Linear,
+    l2: weights.Linear,
+    x: u64,
+    ldx: usize,
+    out1: u64,
+    dt1: tri_markov.OutType,
+    os1: usize,
+    out2: u64,
+    dt2: tri_markov.OutType,
+    os2: usize,
+) !void {
+    if (fitq_linear.canShareRotB128(e.fql, l1, l2)) {
+        const fql = e.fql.?;
+        const fsc = ch.fql orelse return error.NoFitqLinearScratch;
+        try fitq_linear.rotQuantB128(fql, e.s, l1.fitq.?.sign_in, fsc, x, ldx, ch.n, l1.k);
+        try fitq_linear.linearPreRotated(fql, e.s, l1, fsc, out1, os1, ch.n, dt1 == .bf16, false);
+        try fitq_linear.linearPreRotated(fql, e.s, l2, fsc, out2, os2, ch.n, dt2 == .bf16, false);
+        return;
+    }
+    try mm(e, ch, l1, x, ldx, out1, dt1, os1);
+    try mm(e, ch, l2, x, ldx, out2, dt2, os2);
+}
+
 /// TF_DS_REPLAY_FLOOR=1 (model.zig sets it on every rank): a small chunk whose window reaches below the floor reads it
 /// by the gather path (off: ring mode, as the served lane reads, the slot's previous request's keys below the floor).
 pub var replay_floor = false;
@@ -933,13 +996,13 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     const ring_mode = n <= ring_extra and !(replay_floor and below);
     const one_split = !ring_mode and n <= tri.decode_rows;
     // attn_in: wq_a and wkv of x, one prompt GEMM each, or one group up to 128 rows
+    if (e.hin_tap) |ht| try ht.recordAttnIn(e, li, ch.x, n, c.hidden);
     if (n > 128) {
-        try mm(e, ch, lay.wq_a, ch.x, c.hidden, ch.qa, .bf16, lay.wq_a.n);
-        try mm(e, ch, lay.wkv, ch.x, c.hidden, ch.y, .bf16, hd);
+        try mmPair(e, ch, lay.wq_a, lay.wkv, ch.x, c.hidden, ch.qa, .bf16, lay.wq_a.n, ch.y, .bf16, hd);
     } else {
         try grouped(e, ch, n, &.{ lay.wq_a, lay.wkv }, &.{ ch.x, ch.x }, &.{ c.hidden, c.hidden }, &.{ ch.qa, ch.y }, &.{ lay.wq_a.n, hd }, &.{ .bf16, .bf16 });
     }
-    const fused_qnorm = fitq_linear.canFuseRmsnormRot256(e.fql, lay.wq_b, lay.wq_a.n);
+    const fused_qnorm = e.hin_tap == null and fitq_linear.canFuseRmsnormRot256(e.fql, lay.wq_b, lay.wq_a.n);
     const fused_q_rope = fused_qnorm and fitq_linear.canFuseRope(e.fql, lay.wq_b, n, hd, rd);
     if (fused_qnorm) {
         const fql = e.fql.?;
@@ -952,6 +1015,7 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
         }
     } else {
         try tri_basic.rmsnorm(e.t, ch.qa, lay.wq_a.n, lay.q_norm, ch.qr, lay.wq_a.n, c.eps, n, lay.wq_a.n);
+        if (e.hin_tap) |ht| try ht.recordWqbIn(e, li, ch.qr, n, lay.wq_a.n);
         try mm(e, ch, lay.wq_b, ch.qr, lay.wq_a.n, ch.q, .bf16, hl * hd);
     }
     if (!fused_q_rope) {
@@ -1047,7 +1111,7 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
         .one_split = one_split,
     });
     const groups = lay.groups;
-    const fused_woa_rope = lay.wo_a[0].fitq != null and groups <= 4 and fitq_linear.canFuseWoaInvRope(e.fql, lay.wo_a[0..groups], hd, rd);
+    const fused_woa_rope = e.hin_tap == null and lay.wo_a[0].fitq != null and groups <= 4 and fitq_linear.canFuseWoaInvRope(e.fql, lay.wo_a[0..groups], hd, rd);
     if (!fused_woa_rope) {
         try tri_norm.ropeHeads(e.t, ch.o, rope.cos, rope.sin, ch.pos, rd, true, n, hl, hd);
     }
@@ -1068,6 +1132,7 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     // wo_a: each group's column block of o read in place, written into its column block of u; then wo_b to fp32
     const gk = hl * hd / groups;
     const uw = groups * lay.wo_a[0].n;
+    if (e.hin_tap) |ht| try ht.recordWoaIn(e, li, ch.o, hl * hd, groups, gk, n);
     var col: usize = 0;
     if (fused_woa_rope) {
         const fql = e.fql orelse return error.NoFitqLinearKernels;
@@ -1096,6 +1161,7 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
         const dts = [_]DType{ .bf16, .bf16, .bf16, .bf16 };
         try grouped(e, ch, n, lay.wo_a[0..groups], xs[0..groups], lds[0..groups], outs[0..groups], oss[0..groups], dts[0..groups]);
     }
+    if (e.hin_tap) |ht| try ht.recordWobIn(e, li, ch.u, n, uw);
     try mm(e, ch, lay.wo_b, ch.u, uw, ch.attnOut(e), .fp32, c.hidden);
 }
 
@@ -1401,6 +1467,7 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     const n = ch.n;
     const d = c.hidden;
     const sl = e.slots();
+    if (e.hin_tap) |ht| try ht.recordFfnIn(e, li, ch.x, n, d);
     // the shared expert's id, in every row's last slot
     const shared_id: usize = lay.n_experts;
     var kc: usize = 0;
@@ -1427,7 +1494,10 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     } else {
         try fitq_experts.prompt(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
     }
-    if (lay.shared) |sh| try sharedExpert(e, ch, sh, ch.x, n, .{ .g = ch.sh_g, .u = ch.sh_u, .h = ch.sh_h }, ch.moeOut(e), n <= 20);
+    if (lay.shared) |sh| {
+        try sharedExpert(e, ch, sh, ch.x, n, .{ .g = ch.sh_g, .u = ch.sh_u, .h = ch.sh_h }, ch.moeOut(e), n <= 20);
+        if (e.hin_tap) |ht| try ht.recordSharedW2In(e, li, ch.sh_h, n, sh.w1.n);
+    }
 }
 
 /// A shared expert's scratch: gate and up (fp32 [rows, I]) and their activation (bf16 [rows, I]).
@@ -1446,6 +1516,13 @@ pub fn sharedExpert(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x
         dk.fp8_shared_swiglu_pre_128 != null and
         sh.w1.k == d and sh.w3.k == d and sh.w1.n == sh.w3.n and d % 32 == 0 and
         sh.w1.dense % 16 == 0 and sh.w3.dense % 16 == 0 and x % 16 == 0;
+    if (window and n <= 16) {
+        if (ch.fql) |fsc| {
+            if (fitq_linear.canFuseSharedSwiglu(e.fql, sh.w1, sh.w3, sh.w2, fsc, n)) {
+                return fitq_linear.sharedSwigluFused(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, fsc, x, d, out, d, n, e.c.swiglu_limit);
+            }
+        }
+    }
     if (window and n <= 20 and sh.w1.dense != 0 and sh.w3.dense != 0 and has_fused_sh) {
         try dense.sharedSwiglu(dk, e.s, sh.w1, sh.w3, x, d, b.h, iw, n, e.c.swiglu_limit);
     } else if (has_fused_pre) {
@@ -1454,10 +1531,14 @@ pub fn sharedExpert(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x
         if (n <= 128) {
             try grouped(e, ch, n, &.{ sh.w1, sh.w3 }, &.{ x, x }, &.{ d, d }, &.{ b.g, b.u }, &.{ iw, iw }, &.{ .f32, .f32 });
         } else {
-            try mm(e, ch, sh.w1, x, d, b.g, .fp32, iw);
-            try mm(e, ch, sh.w3, x, d, b.u, .fp32, iw);
+            try mmPair(e, ch, sh.w1, sh.w3, x, d, b.g, .fp32, iw, b.u, .fp32, iw);
         }
         try dense.swiglu(dk, e.s, b.g, b.u, iw, b.h, iw, n, iw, e.c.swiglu_limit);
+    }
+    if (sh.w2.fitq != null) {
+        const fql = e.fql orelse return error.NoFitqLinearKernels;
+        const fsc = ch.fql orelse return error.NoFitqLinearScratch;
+        return fitq_linear.linear(fql, e.s, sh.w2, fsc, b.h, iw, out, d, n, false, true);
     }
     if (sh.w2.dense == 0) return error.UnsupportedProjection;
     if (window) return dense.gemv(dk, e.s, sh.w2, b.h, iw, out, d, n, true);
@@ -1744,6 +1825,7 @@ pub fn engramRows(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq:
     const rows_x = halves and engramPeer(e, li) != null; // the rows exchange (engramPeerLoad)
     const own_rows = if (rows_x) engramRowsAt(e, ch, ew.k, e.comm.rank) else ch.eb;
     try upload(e, own_rows, rows.ptr, m * t.row_w * 2);
+    if (e.hin_tap) |ht| try ht.recordEngram(e, li, own_rows, n, ew.k);
     if (prof) eh.p_upload += lap(e, eh, &tq);
     if (rows_x) {
         // rows exchange: this rank's column half into ek; the peer's projection of it after the rows gather (engramSum)
@@ -1811,11 +1893,17 @@ pub fn engramGate(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, gath
 /// of the whole gather, so the same bits. The whole exchange's buffers: ek holds this rank's own half, ekg's first
 /// n x en fp32 the phase-0 gather, the bf16 phase-1 gather after it. engramApply (fillWhole, the layer gate) keeps the
 /// whole exchange.
+fn canSplitEngramLinear(ew: weights.Linear) bool {
+    if (ew.dense != 0) return true;
+    if (ew.fitq) |fl| return fl.kind.isB128() and fl.rot_in == 128 and fl.rot_out == 128 and (ew.n / 2) % 128 == 0;
+    return false;
+}
+
 pub fn engramHalves(e: *const Engine) bool {
     if (gpu.backend != .hip or e.world != 2) return false;
     for (e.c.engram_layers.slice()) |li| {
         if (e.w.layers[li].engram_wkv) |ew| {
-            if (ew.fitq != null or ew.dense == 0) return false;
+            if (!canSplitEngramLinear(ew)) return false;
         }
     }
     return true;
@@ -1929,8 +2017,28 @@ pub fn engramSwapInterleaved(e: *Engine) !void {
     for (c.engram_layers.slice()[0..ne]) |li16| {
         const li: usize = li16;
         const ew = e.w.layers[li].engram_wkv orelse continue;
-        if (ew.fitq != null or ew.dense == 0) return error.BadSetting;
         if (ew.k != 3 * blk_k) return error.EngramShape;
+        if (ew.fitq) |fl| {
+            if (!fl.kind.isB128() or fl.rot_in != 128 or blk_k % 128 != 0) return error.BadSetting;
+            const w_words: usize = fl.kind.tileWords();
+            const k_tiles: usize = ew.k / 16;
+            const blk_tiles: usize = blk_k / 16;
+            const row_stride: usize = k_tiles * w_words * 4;
+            const slice_bytes: usize = blk_tiles * w_words * 4;
+            try swapSlice2D(e, stage.ptr, chunk_cap, li, fl.streams, row_stride, slice_bytes, slice_bytes, ew.n / 16);
+            // Also swap sign_in bits for K=[blk_k..2*blk_k) (blk_k/8 bytes, multiple of 16)
+            const si_slice: usize = blk_k / 8;
+            try swapSlice2D(e, stage.ptr, chunk_cap, li, fl.sign_in, ew.k / 8, si_slice, si_slice, 1);
+            const total_bytes: usize = @as(usize, ew.n / 16) * slice_bytes + si_slice;
+            std.log.info("dsv41: engramSwapInterleaved layer {d}: swapped fitq2 K=[{d}..{d}) ({d:.1} MiB)", .{
+                li,
+                blk_k,
+                2 * blk_k,
+                @as(f64, @floatFromInt(total_bytes)) / (1024.0 * 1024.0),
+            });
+            continue;
+        }
+        if (ew.dense == 0) return error.BadSetting;
         const is_fp8 = ew.fp8_scales != 0;
         const elem_b: usize = if (is_fp8) 1 else 2;
         const slice_bytes: usize = blk_k * elem_b;
@@ -1952,17 +2060,70 @@ pub fn engramSwapInterleaved(e: *Engine) !void {
 }
 
 /// engramHalves' rows exchange (model.zig, TF_DS_ENGRAM_ROWS): each rank keeps the peer's projection of its own column
-/// half, gathered once here (FP8 or BF16 dense column half, chunked to avoid inflating TcpColl staging buffers), so
-/// phase 0 moves n x K bf16 rows instead of n x en / 2 fp32 projections (-88% phase-0 wire traffic, bit-identical math).
+/// half, gathered once here (FP8, BF16 dense, or FITQ 2.0 b128 column half, chunked to avoid inflating TcpColl staging
+/// buffers), so phase 0 moves n x K bf16 rows instead of n x en / 2 fp32 projections (-88% phase-0 wire traffic).
 pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
     const r: usize = e.comm.rank;
     const ne = @min(2, e.c.engram_layers.slice().len);
     for (e.c.engram_layers.slice()[0..ne], 0..) |li16, j| {
         const li: usize = li16;
         const ew = e.w.layers[li].engram_wkv orelse continue;
-        if (ew.fitq != null or ew.dense == 0) continue; // only FP8/BF16 dense engram_wkv uses rows exchange
-        const is_fp8 = ew.fp8_scales != 0;
+        if (!canSplitEngramLinear(ew)) continue;
         const mine = colHalf(ew, 1 - r); // the peer's columns, as the peer projects this rank's rows with them
+        if (mine.fitq) |mfl| {
+            const raw_st: usize = @intCast(mfl.stream_bytes);
+            const raw_sr: usize = @as(usize, mine.n) * 4;
+            const raw_os: usize = (@as(usize, mine.n) / 32) * 4;
+            const raw_si: usize = (@as(usize, ew.k) / 32) * 4;
+            const Hdr = extern struct { k: u32, n: u32, tag: u32, bytes: u32, unit: f32, c_shift: f32, pad: [58]u32 = @splat(0) };
+            const hb = @sizeOf(Hdr);
+            const tag: u32 = 10 + @as(u32, @intFromEnum(mfl.kind));
+            const hdr: Hdr = .{ .k = ew.k, .n = mine.n, .tag = tag, .bytes = @intCast(raw_st), .unit = mfl.unit, .c_shift = mfl.c_shift };
+            const hbuf = try a.take(2 * hb);
+            try upload(e, hbuf + r * hb, &hdr, hb);
+            try e.comm.allGather(.at(.prompt_engram, li), hbuf + r * hb, hbuf, hb / 4, .u32, e.s);
+            try e.s.synchronize();
+            try e.comm.check();
+            var hs: [2]Hdr = undefined;
+            try gpu.copyD2H(e.d, std.mem.asBytes(&hs), hbuf);
+            const ph = hs[1 - r];
+            if (ph.k != hdr.k or ph.n != hdr.n or ph.bytes != hdr.bytes or ph.tag != hdr.tag) continue;
+            if (2 * @as(usize, ew.k) * 2 + @as(usize, ew.n) / 2 * 4 + 256 > @as(usize, ew.n) * 4) continue;
+            const peer_st = try a.take(std.mem.alignForward(usize, raw_st, 256));
+            const peer_sr = try a.take(std.mem.alignForward(usize, raw_sr, 256));
+            const peer_os = try a.take(std.mem.alignForward(usize, raw_os, 256));
+            const peer_si = try a.take(std.mem.alignForward(usize, raw_si, 256));
+            const chunk_cap: usize = 4 * 1024 * 1024;
+            var stage = try gpu.DeviceBuffer.alloc(e.d, 2 * chunk_cap);
+            defer {
+                e.s.synchronize() catch {};
+                stage.free();
+            }
+            try gatherBufChunked(e, stage.ptr, chunk_cap, li, mfl.streams, peer_st, raw_st);
+            try gatherBufChunked(e, stage.ptr, chunk_cap, li, mfl.s_row, peer_sr, raw_sr);
+            try gatherBufChunked(e, stage.ptr, chunk_cap, li, mfl.out_signs, peer_os, raw_os);
+            try gatherBufChunked(e, stage.ptr, chunk_cap, li, mfl.sign_in, peer_si, raw_si);
+            e.engram_peer[j] = .{
+                .k = ph.k,
+                .n = ph.n,
+                .fitq = .{
+                    .kind = mfl.kind,
+                    .streams = peer_st,
+                    .s_row = peer_sr,
+                    .out_signs = peer_os,
+                    .sign_in = peer_si,
+                    .sign_in_hash = 0,
+                    .rot_in = mfl.rot_in,
+                    .rot_out = mfl.rot_out,
+                    .unit = ph.unit,
+                    .c_shift = ph.c_shift,
+                    .stream_bytes = raw_st,
+                },
+            };
+            std.log.info("dsv41: engramPeerLoad layer {d}: fitq2 peer half ({d}x{d}, {d} MiB)", .{ li, ph.n, ph.k, (raw_st + raw_sr + raw_os + raw_si) / (1024 * 1024) });
+            continue;
+        }
+        const is_fp8 = ew.fp8_scales != 0;
         const raw_wb: usize = if (is_fp8)
             @as(usize, mine.n) * @as(usize, ew.k)
         else
@@ -2005,11 +2166,23 @@ pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
     }
 }
 
-/// Column half `half` of a dense/FP8 linear (N a multiple of 256).
+/// Column half `half` of a dense/FP8 or FITQ 2.0 Block-128 linear (N a multiple of 256).
 fn colHalf(l: weights.Linear, half: usize) weights.Linear {
-    std.debug.assert(l.fitq == null and l.dense != 0);
     const hn = l.n / 2;
     var p = l;
+    if (l.fitq) |fl| {
+        std.debug.assert(fl.kind.isB128() and fl.rot_out == 128 and hn % 128 == 0);
+        const half_bytes = fl.stream_bytes / 2;
+        var nfl = fl;
+        nfl.streams = fl.streams + half * half_bytes;
+        nfl.s_row = fl.s_row + half * @as(u64, hn) * 4;
+        nfl.out_signs = fl.out_signs + half * (@as(u64, hn) / 32) * 4;
+        nfl.stream_bytes = half_bytes;
+        p.fitq = nfl;
+        p.n = hn;
+        return p;
+    }
+    std.debug.assert(l.dense != 0);
     if (l.fp8_scales != 0) {
         p.dense = l.dense + half * hn * @as(u64, l.k);
         p.fp8_scales = l.fp8_scales + half * hn * @as(u64, l.k / 32);

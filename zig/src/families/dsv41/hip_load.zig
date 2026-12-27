@@ -87,6 +87,9 @@ pub const params = struct {
     pub const FitqLinPreT4Bf16 = extern struct { streams: u64, s_row: u64, out_signs: u64, act_i8: u64, act_scale: u64, act_sum: u64, y: u64, m: i32, n: i32, k: i32, ldy: i64, unit: f32, c_shift: f32 };
     pub const FitqLinPreT4Bf16Rope = extern struct { streams: u64, s_row: u64, out_signs: u64, act_i8: u64, act_scale: u64, act_sum: u64, y: u64, cos_t: u64, sin_t: u64, pos: u64, m: i32, n: i32, k: i32, rd: i32, ldy: i64, unit: f32, c_shift: f32 };
     pub const FitqHeadPlain8 = extern struct { q8: u64, s_row: u64, x_rot: u64, y: u64, k: i32, n: i32, rows: i32, ldy: i64 };
+    pub const Fitq2DecSmall2 = extern struct { streams1: u64, s_row1: u64, streams2: u64, s_row2: u64, act_i8: u64, act_scale: u64, act_sum: u64, y1_rot: u64, y2_rot: u64, n1: i32, n2: i32, k: i32, rows: i32, unit1: f32, unit2: f32, c_shift: f32 };
+    pub const Fitq2Unrot2Bf16 = extern struct { y1_rot: u64, out_signs1: u64, out1: u64, y2_rot: u64, out_signs2: u64, out2: u64, n1: i32, n2: i32, rows: i32, ldo1: i64, ldo2: i64 };
+    pub const Fitq2UnrotSwigluRotQ = extern struct { y1_rot: u64, out_signs1: u64, y3_rot: u64, out_signs3: u64, sign_in_w2: u64, act_i8: u64, act_scale: u64, act_sum: u64, n: i32, rows: i32, limit: f32 };
 };
 
 /// The by-value kernel arguments have one definition for hipcc and Zig: abi.h's structs. The family's Zig structs must
@@ -216,6 +219,43 @@ pub fn fitqLinear(kit: *const gpu.Kit) !?fitq_linear.Kernels {
         .pre_t4_256_bf16_rope = try optional(kit, "fitq.lin.pre_t4_256_bf16_rope", p.FitqLinPreT4Bf16Rope),
         .woa_pre_t4_256_bf16 = try optional(kit, "fitq.lin.woa_pre_t4_256_bf16", p.FitqWoaDecT4Bf16),
         .head_plain8 = try bind(kit, "fitq.lin.head_plain8", p.FitqHeadPlain8),
+        // FITQ 2.0.1 Block-128 kernels (fitq2_linear.hip)
+        .fq2_rot_q_b128 = try optional(kit, "fitq2.lin.rot_q_b128", p.FitqRotQ),
+        .fq2_rmsnorm_rot_q_b128 = try optional(kit, "fitq2.lin.rmsnorm_rot_q_b128", p.FitqRmsnormRotQ256),
+        .fq2_woa_rot_q_b128 = try optional(kit, "fitq2.lin.woa_rot_q_b128", p.FitqRotQ),
+        .fq2_woa_rot_q_b128_rope = try optional(kit, "fitq2.lin.woa_rot_q_b128_rope", p.FitqRotQRope),
+        .fq2_attn_merge_rope_rot_b128 = try optional(kit, "fitq2.lin.attn_merge_rope_rot_b128", p.FitqAttnRot1024),
+        .fq2_dec_fq3p5_f32 = try optional(kit, "fitq2.lin.dec_fq3p5_f32", p.FitqLinDecT4F32),
+        .fq2_dec_fq3p5_bf16 = try optional(kit, "fitq2.lin.dec_fq3p5_bf16", p.FitqLinDecT4Bf16),
+        .fq2_pre_fq3p5_f32 = try optional(kit, "fitq2.lin.pre_fq3p5_f32", p.FitqLinPreT4F32),
+        .fq2_pre_fq3p5_bf16 = try optional(kit, "fitq2.lin.pre_fq3p5_bf16", p.FitqLinPreT4Bf16),
+        .fq2_dec_fq4_f32 = try optional(kit, "fitq2.lin.dec_fq4_f32", p.FitqLinDecT4F32),
+        .fq2_dec_fq4_bf16 = try optional(kit, "fitq2.lin.dec_fq4_bf16", p.FitqLinDecT4Bf16),
+        .fq2_pre_fq4_f32 = try optional(kit, "fitq2.lin.pre_fq4_f32", p.FitqLinPreT4F32),
+        .fq2_pre_fq4_bf16 = try optional(kit, "fitq2.lin.pre_fq4_bf16", p.FitqLinPreT4Bf16),
+        .fq2_dec_fq5_f32 = try optional(kit, "fitq2.lin.dec_fq5_f32", p.FitqLinDecT4F32),
+        .fq2_dec_fq5_bf16 = try optional(kit, "fitq2.lin.dec_fq5_bf16", p.FitqLinDecT4Bf16),
+        .fq2_pre_fq5_f32 = try optional(kit, "fitq2.lin.pre_fq5_f32", p.FitqLinPreT4F32),
+        .fq2_pre_fq5_bf16 = try optional(kit, "fitq2.lin.pre_fq5_bf16", p.FitqLinPreT4Bf16),
+        .fq2_dec_fq6_f32 = try optional(kit, "fitq2.lin.dec_fq6_f32", p.FitqLinDecT4F32),
+        .fq2_dec_fq6_bf16 = try optional(kit, "fitq2.lin.dec_fq6_bf16", p.FitqLinDecT4Bf16),
+        .fq2_pre_fq6_f32 = try optional(kit, "fitq2.lin.pre_fq6_f32", p.FitqLinPreT4F32),
+        .fq2_pre_fq6_bf16 = try optional(kit, "fitq2.lin.pre_fq6_bf16", p.FitqLinPreT4Bf16),
+        .fq2_dec_fq3p5_bf16_rope = try optional(kit, "fitq2.lin.dec_fq3p5_bf16_rope", p.FitqLinDecT4Bf16Rope),
+        .fq2_pre_fq3p5_bf16_rope = try optional(kit, "fitq2.lin.pre_fq3p5_bf16_rope", p.FitqLinPreT4Bf16Rope),
+        .fq2_dec_fq4_bf16_rope = try optional(kit, "fitq2.lin.dec_fq4_bf16_rope", p.FitqLinDecT4Bf16Rope),
+        .fq2_pre_fq4_bf16_rope = try optional(kit, "fitq2.lin.pre_fq4_bf16_rope", p.FitqLinPreT4Bf16Rope),
+        .fq2_woa_dec_fq3p5_bf16 = try optional(kit, "fitq2.lin.woa_dec_fq3p5_bf16", p.FitqWoaDecT4Bf16),
+        .fq2_woa_pre_fq3p5_bf16 = try optional(kit, "fitq2.lin.woa_pre_fq3p5_bf16", p.FitqWoaDecT4Bf16),
+        .fq2_woa_dec_fq4_bf16 = try optional(kit, "fitq2.lin.woa_dec_fq4_bf16", p.FitqWoaDecT4Bf16),
+        .fq2_woa_pre_fq4_bf16 = try optional(kit, "fitq2.lin.woa_pre_fq4_bf16", p.FitqWoaDecT4Bf16),
+        .fq2_head_fq4_f32 = try optional(kit, "fitq2.lin.head_fq4_f32", p.FitqLinDecT4F32),
+        .fq2_head_fq5_f32 = try optional(kit, "fitq2.lin.head_fq5_f32", p.FitqLinDecT4F32),
+        .fq2_head_fq6_f32 = try optional(kit, "fitq2.lin.head_fq6_f32", p.FitqLinDecT4F32),
+        .fq2_dec_small2_fq4 = try optional(kit, "fitq2.lin.dec_small2_fq4", p.Fitq2DecSmall2),
+        .fq2_dec_small2_fq5 = try optional(kit, "fitq2.lin.dec_small2_fq5", p.Fitq2DecSmall2),
+        .fq2_unrot2_bf16 = try optional(kit, "fitq2.lin.unrot2_bf16", p.Fitq2Unrot2Bf16),
+        .fq2_unrot_swiglu_rot_q_b128 = try optional(kit, "fitq2.lin.unrot_swiglu_rot_q_b128", p.Fitq2UnrotSwigluRotQ),
     };
 }
 
@@ -615,6 +655,17 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
         .pre_t4_128_f32 = fake(&n), .pre_t4_128_bf16 = fake(&n), .pre_t4_128_bf16_rope = fake(&n), .woa_pre_t4_128_bf16 = fake(&n),
         .pre_t4_256_f32 = fake(&n), .pre_t4_256_bf16 = fake(&n), .pre_t4_256_bf16_rope = fake(&n), .woa_pre_t4_256_bf16 = fake(&n),
         .head_plain8 = fake(&n),
+        .fq2_rot_q_b128 = fake(&n), .fq2_rmsnorm_rot_q_b128 = fake(&n),
+        .fq2_woa_rot_q_b128 = fake(&n), .fq2_woa_rot_q_b128_rope = fake(&n), .fq2_attn_merge_rope_rot_b128 = fake(&n),
+        .fq2_dec_fq3p5_f32 = fake(&n), .fq2_dec_fq3p5_bf16 = fake(&n), .fq2_pre_fq3p5_f32 = fake(&n), .fq2_pre_fq3p5_bf16 = fake(&n),
+        .fq2_dec_fq4_f32 = fake(&n), .fq2_dec_fq4_bf16 = fake(&n), .fq2_pre_fq4_f32 = fake(&n), .fq2_pre_fq4_bf16 = fake(&n),
+        .fq2_dec_fq5_f32 = fake(&n), .fq2_dec_fq5_bf16 = fake(&n), .fq2_pre_fq5_f32 = fake(&n), .fq2_pre_fq5_bf16 = fake(&n),
+        .fq2_dec_fq6_f32 = fake(&n), .fq2_dec_fq6_bf16 = fake(&n), .fq2_pre_fq6_f32 = fake(&n), .fq2_pre_fq6_bf16 = fake(&n),
+        .fq2_dec_fq3p5_bf16_rope = fake(&n), .fq2_pre_fq3p5_bf16_rope = fake(&n),
+        .fq2_dec_fq4_bf16_rope = fake(&n), .fq2_pre_fq4_bf16_rope = fake(&n),
+        .fq2_woa_dec_fq3p5_bf16 = fake(&n), .fq2_woa_pre_fq3p5_bf16 = fake(&n),
+        .fq2_woa_dec_fq4_bf16 = fake(&n), .fq2_woa_pre_fq4_bf16 = fake(&n),
+        .fq2_head_fq4_f32 = fake(&n), .fq2_head_fq5_f32 = fake(&n), .fq2_head_fq6_f32 = fake(&n),
     };
     const flsc: fitq_linear.Scratch = .{ .cap = 128, .x_rot_cap = 64, .act_i8 = 0x300000, .act_scale = 0x310000, .act_sum = 0x320000, .x_rot = 0x330000 };
     const fl_wob: weights.Linear = .{ .k = 4096, .n = 5120, .fitq = .{ .kind = .t4, .streams = 0x1000, .s_row = 0x2000, .out_signs = 0x3000, .sign_in = 0x4000, .rot_in = 128, .rot_out = 128, .unit = 0.12, .c_shift = 28.5, .stream_bytes = 10485760 } };
@@ -647,6 +698,24 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(fitq_linear.linear(&flk, s, fl_wqb, flsc_512, 0x1000, 1280, 0x2000, 16384, 512, true, false), .{ .{ flk.rot_q_256, p.FitqRotQ }, .{ flk.pre_t4_256_bf16.?, p.FitqLinPreT4Bf16 } });
     try expectPacked(fitq_linear.woa(&flk, s, &fl_woa, flsc_512, 0x1000, 16384, 0x2000, 4096, 512), .{ .{ flk.rot_q_1024, p.FitqRotQ }, .{ flk.woa_pre_t4_256_bf16.?, p.FitqWoaDecT4Bf16 } });
     try expectPacked(fitq_linear.linear(&flk, s, fl_head, flsc, 0x1000, 5120, 0x2000, 64640, 4, false, false), .{ .{ flk.rot_f32_1024, p.FitqRotF32 }, .{ flk.head_plain8, p.FitqHeadPlain8 } });
+    // fitq2_linear.hip: FITQ 2.0.1 Block-128 (fq3p5, fq4, fq5, fq6, fused wq_b RoPE, fused 4-group wo_a, unrotated head)
+    const fq2_wob: weights.Linear = .{ .k = 4096, .n = 5120, .fitq = .{ .kind = .fq3p5_b128, .streams = 0x1000, .s_row = 0x2000, .out_signs = 0x3000, .sign_in = 0x4000, .sign_in_hash = 0x11, .rot_in = 128, .rot_out = 128, .unit = 0.145, .c_shift = 21.0, .stream_bytes = 9175040 } };
+    const fq2_wqb: weights.Linear = .{ .k = 1280, .n = 16384, .fitq = .{ .kind = .fq4_b128, .streams = 0x1000, .s_row = 0x2000, .out_signs = 0x3000, .sign_in = 0x4000, .sign_in_hash = 0x22, .rot_in = 128, .rot_out = 128, .unit = 0.120, .c_shift = 28.5, .stream_bytes = 10485760 } };
+    const fq2_wqa: weights.Linear = .{ .k = 5120, .n = 1280, .fitq = .{ .kind = .fq5_b128, .streams = 0x1000, .s_row = 0x2000, .out_signs = 0x3000, .sign_in = 0x4000, .sign_in_hash = 0x33, .rot_in = 128, .rot_out = 128, .unit = 0.033, .c_shift = -13.5, .stream_bytes = 4096000 } };
+    const fq2_woa_one: weights.Linear = .{ .k = 4096, .n = 1024, .fitq = .{ .kind = .fq4_b128, .streams = 0x1000, .s_row = 0x2000, .out_signs = 0x3000, .sign_in = 0x4000, .sign_in_hash = 0x44, .rot_in = 128, .rot_out = 128, .unit = 0.120, .c_shift = 28.5, .stream_bytes = 2097152 } };
+    const fq2_woa = [_]weights.Linear{ fq2_woa_one, fq2_woa_one, fq2_woa_one, fq2_woa_one };
+    const fq2_head: weights.Linear = .{ .k = 5120, .n = 64640, .fitq = .{ .kind = .fq6_b128, .streams = 0x1000, .s_row = 0x2000, .out_signs = 0, .sign_in = 0x4000, .sign_in_hash = 0x55, .rot_in = 128, .rot_out = 1, .unit = 0.0355, .c_shift = -8.0, .stream_bytes = 248217600 } };
+    try expectPacked(fitq_linear.linear(&flk, s, fq2_wob, flsc, 0x1000, 4096, 0x2000, 5120, 4, false, false), .{ .{ flk.fq2_rot_q_b128.?, p.FitqRotQ }, .{ flk.fq2_dec_fq3p5_f32.?, p.FitqLinDecT4F32 } });
+    try expectPacked(fitq_linear.linear(&flk, s, fq2_wob, flsc, 0x1000, 4096, 0x2000, 5120, 64, false, true), .{ .{ flk.fq2_rot_q_b128.?, p.FitqRotQ }, .{ flk.fq2_pre_fq3p5_f32.?, p.FitqLinPreT4F32 } });
+    try expectPacked(fitq_linear.linear(&flk, s, fq2_wqa, flsc, 0x1000, 5120, 0x2000, 1280, 4, true, false), .{ .{ flk.fq2_rot_q_b128.?, p.FitqRotQ }, .{ flk.fq2_dec_fq5_bf16.?, p.FitqLinDecT4Bf16 } });
+    try expectPacked(fitq_linear.linear(&flk, s, fq2_wqa, flsc, 0x1000, 5120, 0x2000, 1280, 64, true, false), .{ .{ flk.fq2_rot_q_b128.?, p.FitqRotQ }, .{ flk.fq2_pre_fq5_bf16.?, p.FitqLinPreT4Bf16 } });
+    try expectPacked(fitq_linear.rmsnormRot256(&flk, s, fq2_wqb, flsc, 0x1000, 1280, 0x2000, 0x3000, 1280, 1e-6, 4), .{.{ flk.fq2_rmsnorm_rot_q_b128.?, p.FitqRmsnormRotQ256 }});
+    try expectPacked(fitq_linear.linearPreRotatedRope(&flk, s, fq2_wqb, flsc, 0x2000, 16384, 0x3000, 0x4000, 0x5000, 64, 4), .{.{ flk.fq2_dec_fq4_bf16_rope.?, p.FitqLinDecT4Bf16Rope }});
+    try expectPacked(fitq_linear.linearPreRotatedRope(&flk, s, fq2_wqb, flsc, 0x2000, 16384, 0x3000, 0x4000, 0x5000, 64, 64), .{.{ flk.fq2_pre_fq4_bf16_rope.?, p.FitqLinPreT4Bf16Rope }});
+    try expectPacked(fitq_linear.woa(&flk, s, &fq2_woa, flsc, 0x1000, 16384, 0x2000, 4096, 4), .{ .{ flk.fq2_woa_rot_q_b128.?, p.FitqRotQ }, .{ flk.fq2_woa_dec_fq4_bf16.?, p.FitqWoaDecT4Bf16 } });
+    try expectPacked(fitq_linear.woaInvRope(&flk, s, &fq2_woa, flsc, 0x1000, 16384, 0x3000, 0x4000, 0x5000, 64, 0x2000, 4096, 64), .{ .{ flk.fq2_woa_rot_q_b128_rope.?, p.FitqRotQRope }, .{ flk.fq2_woa_pre_fq4_bf16.?, p.FitqWoaDecT4Bf16 } });
+    try expectPacked(fitq_linear.woaFromAttnParts(&flk, s, &fq2_woa, flsc, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 8, 64, 0x8000, 4096, 4), .{ .{ flk.fq2_attn_merge_rope_rot_b128.?, p.FitqAttnRot1024 }, .{ flk.fq2_woa_dec_fq4_bf16.?, p.FitqWoaDecT4Bf16 } });
+    try expectPacked(fitq_linear.linear(&flk, s, fq2_head, flsc, 0x1000, 5120, 0x2000, 64640, 4, false, false), .{ .{ flk.fq2_rot_q_b128.?, p.FitqRotQ }, .{ flk.fq2_head_fq6_f32.?, p.FitqLinDecT4F32 } });
 
     // vision.hip, on a 1920x1080 picture's shapes (8418 patches, 968 cells) through vit_hip.zig's launchers
     const vk: vit_hip.Kernels = .{ .linear = fake(&n), .rms_norm = fake(&n), .attention = fake(&n), .rope = fake(&n), .add = fake(&n), .silu_mul = fake(&n), .gelu = fake(&n), .unfold = fake(&n), .span = fake(&n) };
