@@ -36,8 +36,13 @@ pub const Core = struct {
     pub fn run(k: *Core) u32 {
         var q: u64 = 1;
         var idle_since: u64 = 0;
-        // one completion per poll: the peer's write of q + 1 may already be in, and that one belongs to the next turn
+        var tx_acked: u64 = 0;
+        var last_tx_dev: u64 = 0;
+        var recv_pending: usize = 0;
+        const tx_window: u64 = @max(@as(u64, 1), @min(@as(u64, k.nslot) -| 1, 16));
+        // one completion per poll on cq_recv: peer's write of q + 1 belongs to the next turn
         var wc: [1]vabi.Wc = undefined;
+        var wc_tx: [16]vabi.Wc = undefined;
         while (k.stop.load(.acquire) == 0) {
             const slot: usize = @intCast(q % k.nslot);
             const r = @atomicLoad(u64, &k.shared.slot[slot].ready, .acquire);
@@ -50,6 +55,18 @@ pub const Core = struct {
                     tcp_proxy.deviceGaveUp(k.shared, k.rank, q, k.nslot, "waiting for its GPU to stage gather");
                     return k.fail(2);
                 }
+                // While waiting for the GPU, opportunistically drain pending TX ACKs and replenish RX WRs.
+                if (tx_acked + 1 < q) {
+                    const dr = k.drainSend(q - 1, 0, 0, 0, &wc_tx, &tx_acked);
+                    if (dr != 0) return dr;
+                }
+                if (recv_pending > 0) {
+                    k.nic.postRecvBatch(recv_pending) catch {
+                        if (k.stop.load(.acquire) != 0) return 0;
+                        return k.fail(5);
+                    };
+                    recv_pending = 0;
+                }
                 tcp_proxy.idleWait(&idle_since);
                 continue;
             }
@@ -58,7 +75,25 @@ pub const Core = struct {
             const site: u32 = @truncate(k.shared.slot[slot].site);
             const direct_dev: u64 = k.shared.slot[slot].pad[0];
             const base: usize = slot * @as(usize, @intCast(k.slot_bytes));
-            const t0 = wire.monotonicNs();
+            const t0: u64 = if (k.warn_ns > 0) wire.monotonicNs() else 0;
+            // Ensure previous send on the same buffer or window-tail slot has completed TX DMA before reuse.
+            if (tx_acked + 1 < q) {
+                const need_ack: u64 = if (direct_dev != 0 and direct_dev == last_tx_dev)
+                    q - 1
+                else if (q - 1 - tx_acked >= tx_window)
+                    q - tx_window
+                else
+                    0;
+                if (need_ack > tx_acked) {
+                    const dr = k.drainSend(q - 1, site, bytes, t0, &wc_tx, &tx_acked);
+                    if (dr != 0) return dr;
+                    if (need_ack > tx_acked) {
+                        const tx_out = k.waitSend(need_ack, site, bytes, t0, &wc_tx, &tx_acked);
+                        if (tx_out != 0) return tx_out;
+                        if (k.stop.load(.acquire) != 0) return 0;
+                    }
+                }
+            }
             var expect_rx_len: usize = undefined;
             var rx_tr_off: usize = undefined;
             if (direct_dev != 0) {
@@ -105,11 +140,11 @@ pub const Core = struct {
                 expect_rx_len = len;
                 rx_tr_off = base + at;
             }
+            last_tx_dev = direct_dev;
             // Wait for peer's RX completion first (polling ONLY cq_recv on the hot path; cq_send is
             // checked periodically for dead-peer errors), verify trailer and publish `done = q` IMMEDIATELY
-            // so the GPU wakes up before we pay for `ibv_post_recv`, logging, or our own TX ACK drain.
-            var have_send = false;
-            const rx_outcome = k.waitRecv(q, site, bytes, expect_rx_len, t0, &wc, &have_send);
+            // so the GPU wakes up before batched RQ replenishment or non-blocking TX ACK draining.
+            const rx_outcome = k.waitRecv(q, site, bytes, expect_rx_len, t0, &wc, &wc_tx, &tx_acked);
             if (rx_outcome != 0) return rx_outcome;
             if (k.stop.load(.acquire) != 0) return 0;
             const got: *const nic.Trailer = @ptrCast(@alignCast(k.rx[rx_tr_off..].ptr));
@@ -124,26 +159,46 @@ pub const Core = struct {
             _ = k.exchanged.fetchAdd(1, .monotonic);
             if (k.warn_ns > 0 and wire.monotonicNs() -| t0 > k.warn_ns) k.logExchange(q, site, bytes, t0, "done (this rank's coll.collect waited for it)");
             if (k.stop.load(.acquire) != 0) return 0;
-            // Replenish RQ off the critical path (recv_depth=256 keeps 255 pre-posted), then drain TX ACK.
-            k.nic.postRecv() catch {
-                if (k.stop.load(.acquire) != 0) return 0;
-                k.logExchange(q, site, bytes, t0, "ibv_post_recv failed");
-                return k.fail(5);
-            };
-            if (!have_send) {
-                const tx_outcome = k.waitSend(q, site, bytes, t0, &wc);
-                if (tx_outcome != 0) return tx_outcome;
-                if (k.stop.load(.acquire) != 0) return 0;
+            // Batch RQ replenishment every 16 gathers (recv_depth=256 keeps >= 240 pre-posted).
+            recv_pending += 1;
+            if (recv_pending >= 16) {
+                k.nic.postRecvBatch(recv_pending) catch {
+                    if (k.stop.load(.acquire) != 0) return 0;
+                    k.logExchange(q, site, bytes, t0, "ibv_post_recv (batch) failed");
+                    return k.fail(5);
+                };
+                recv_pending = 0;
+            }
+            // Non-blocking drain of cq_send (overlaps TX ACK arrival with GPU compute; never stalls hot path).
+            if (tx_acked < q) {
+                const dr = k.drainSend(q, site, bytes, t0, &wc_tx, &tx_acked);
+                if (dr != 0) return dr;
             }
             q += 1;
         }
         return 0;
     }
 
+    /// Non-blocking drain of up to 16 TX completions from cq_send, advancing `tx_acked`.
+    fn drainSend(k: *Core, q: u64, site: u32, bytes: u64, t0: u64, wc_tx: *[16]vabi.Wc, tx_acked: *u64) u32 {
+        const ns = k.nic.poll(k.nic.cq_send, wc_tx);
+        if (ns < 0) return if (k.stop.load(.acquire) != 0) 0 else k.fail(5);
+        for (wc_tx[0..@intCast(ns)]) |w| {
+            if (w.status != vabi.wc_success) {
+                if (k.stop.load(.acquire) != 0) return 0;
+                k.logExchange(q, site, bytes, t0, k.nic.statusText(w.status));
+                return k.fail(nic.statusCode(w.status));
+            }
+            k.sends += 1;
+            if (w.wr_id > tx_acked.*) tx_acked.* = w.wr_id;
+        }
+        return 0;
+    }
+
     /// Wait for the peer's RX completion of gather q: poll ONLY cq_recv on the hot path, and check cq_send
     /// periodically (every 256 spins) so dead-peer RETRY_EXC / stalled-peer send completions still surface promptly.
-    fn waitRecv(k: *Core, q: u64, site: u32, bytes: u64, len: usize, t0: u64, wc: *[1]vabi.Wc, have_send: *bool) u32 {
-        var last = t0;
+    fn waitRecv(k: *Core, q: u64, site: u32, bytes: u64, len: usize, t0: u64, wc: *[1]vabi.Wc, wc_tx: *[16]vabi.Wc, tx_acked: *u64) u32 {
+        var last: u64 = t0;
         var spins: u32 = 0;
         while (true) {
             {
@@ -168,19 +223,11 @@ pub const Core = struct {
             }
             spins +%= 1;
             if (spins % 256 == 0) {
-                if (!have_send.*) {
-                    const ns = k.nic.poll(k.nic.cq_send, wc);
-                    if (ns < 0) return if (k.stop.load(.acquire) != 0) 0 else k.fail(5);
-                    for (wc[0..@intCast(ns)]) |w| {
-                        if (w.status != vabi.wc_success) {
-                            if (k.stop.load(.acquire) != 0) return 0;
-                            k.logExchange(q, site, bytes, t0, k.nic.statusText(w.status));
-                            return k.fail(nic.statusCode(w.status));
-                        }
-                        k.sends += 1;
-                        if (w.wr_id == q) have_send.* = true;
-                    }
-                    if (ns > 0) last = wire.monotonicNs();
+                if (tx_acked.* < q) {
+                    const prev = tx_acked.*;
+                    const dr = k.drainSend(q, site, bytes, t0, wc_tx, tx_acked);
+                    if (dr != 0) return dr;
+                    if (tx_acked.* > prev) last = wire.monotonicNs();
                 }
                 if (k.stop.load(.acquire) != 0) return 0;
                 if (@atomicLoad(u32, &k.shared.abort, .acquire) != 0) {
@@ -188,7 +235,9 @@ pub const Core = struct {
                     return k.fail(2);
                 }
                 const now = wire.monotonicNs();
-                if (now -| last > k.progress_ns) {
+                if (last == 0) {
+                    last = now;
+                } else if (now -| last > k.progress_ns) {
                     k.logExchange(q, site, bytes, t0, "no write from the peer within the progress deadline (Timeout)");
                     return k.fail(2);
                 }
@@ -201,27 +250,20 @@ pub const Core = struct {
         }
     }
 
-    /// Drain the local TX completion of gather q after `done = q` has already been published to the GPU.
-    fn waitSend(k: *Core, q: u64, site: u32, bytes: u64, t0: u64, wc: *[1]vabi.Wc) u32 {
+    /// Block until `tx_acked >= target_q` (only hit when TX pipeline window fills or same direct buffer is reused back-to-back).
+    fn waitSend(k: *Core, target_q: u64, site: u32, bytes: u64, t0: u64, wc_tx: *[16]vabi.Wc, tx_acked: *u64) u32 {
         var last: u64 = 0;
         var spins: u32 = 0;
-        while (true) {
+        while (tx_acked.* < target_q) {
             if (k.stop.load(.acquire) != 0) return 0;
-            const n = k.nic.poll(k.nic.cq_send, wc);
-            if (n < 0) return if (k.stop.load(.acquire) != 0) 0 else k.fail(5);
-            for (wc[0..@intCast(n)]) |w| {
-                if (w.status != vabi.wc_success) {
-                    if (k.stop.load(.acquire) != 0) return 0;
-                    k.logExchange(q, site, bytes, t0, k.nic.statusText(w.status));
-                    return k.fail(nic.statusCode(w.status));
-                }
-                k.sends += 1;
-                if (w.wr_id == q) return 0;
-            }
-            if (n > 0) last = wire.monotonicNs();
+            const prev = tx_acked.*;
+            const dr = k.drainSend(target_q, site, bytes, t0, wc_tx, tx_acked);
+            if (dr != 0) return dr;
+            if (tx_acked.* >= target_q) return 0;
+            if (tx_acked.* > prev) last = wire.monotonicNs();
             if (k.stop.load(.acquire) != 0) return 0;
             if (@atomicLoad(u32, &k.shared.abort, .acquire) != 0) {
-                tcp_proxy.deviceGaveUp(k.shared, k.rank, q, k.nslot, "waiting for the send completion of gather");
+                tcp_proxy.deviceGaveUp(k.shared, k.rank, target_q, k.nslot, "waiting for the send completion of gather");
                 return k.fail(2);
             }
             spins +%= 1;
@@ -230,16 +272,17 @@ pub const Core = struct {
                 if (last == 0) {
                     last = now;
                 } else if (now -| last > k.progress_ns) {
-                    k.logExchange(q, site, bytes, t0, "no send completion within the progress deadline (Timeout)");
+                    k.logExchange(target_q, site, bytes, t0, "no send completion within the progress deadline (Timeout)");
                     return k.fail(2);
                 }
                 if (k.peer_fd >= 0 and spins % 4096 == 0 and peerGone(k.peer_fd)) {
-                    k.logExchange(q, site, bytes, t0, "the peer closed its control socket (PeerLost)");
+                    k.logExchange(target_q, site, bytes, t0, "the peer closed its control socket (PeerLost)");
                     return k.fail(1);
                 }
             }
             std.atomic.spinLoopHint();
         }
+        return 0;
     }
 
     fn fail(k: *Core, code: u32) u32 {
@@ -248,8 +291,9 @@ pub const Core = struct {
     }
 
     fn logExchange(k: *const Core, q: u64, site: u32, bytes: u64, t0: u64, outcome: []const u8) void {
+        const ms = if (t0 != 0) (wire.monotonicNs() -| t0) / std.time.ns_per_ms else 0;
         std.log.warn("collectives: rank {d} rdma proxy exchange of gather {d} ({s} layer {d}, {d} bytes) after {d} ms: {s}", .{
-            k.rank, q, tcp_proxy.phaseName(site), site & 0xffff, bytes, (wire.monotonicNs() -| t0) / std.time.ns_per_ms, outcome,
+            k.rank, q, tcp_proxy.phaseName(site), site & 0xffff, bytes, ms, outcome,
         });
     }
 };

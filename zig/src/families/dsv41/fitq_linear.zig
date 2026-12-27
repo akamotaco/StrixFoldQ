@@ -36,6 +36,7 @@ pub const Kernels = struct {
     dec_t4_bf16: gpu.Function,
     dec_t4_bf16_rope: ?gpu.Function = null,
     woa_dec_t4_bf16: gpu.Function,
+    woa_dec_t4_rot_q_b128: ?gpu.Function = null,
     pre_t4_f32: gpu.Function,
     pre_t4_bf16: gpu.Function,
     pre_t4_bf16_rope: ?gpu.Function = null,
@@ -994,6 +995,125 @@ fn validateWoa(ws: []const weights.Linear, sc: Scratch, rows: usize, ldy: usize)
     return fl0;
 }
 
+/// Whether decode (`rows <= 16`) can fuse `attn_merge_rope_rot1024 -> woa_dec_t4_rot_q_b128 (into buf_u) -> wo_b`,
+/// eliminating `rd.u` BF16 roundtrip + `fq2_rot_q_b128(wo_b)` (-40 launches/round, 0-bit identical).
+pub fn canFuseWoaWobDec(
+    k: ?*const Kernels,
+    ws: []const weights.Linear,
+    wob: weights.Linear,
+    sc: Scratch,
+    rows: usize,
+    h: usize,
+    hd: usize,
+    rd: usize,
+) bool {
+    const fql = k orelse return false;
+    if (rows == 0 or rows > 16 or rows > sc.cap or ws.len != 4 or h != 32 or hd != 512 or rd == 0 or rd > 512 or (rd & 7) != 0) {
+        return false;
+    }
+    if (fql.attn_merge_rope_rot1024 == null or fql.woa_dec_t4_rot_q_b128 == null) return false;
+    const fl0 = ws[0].fitq orelse return false;
+    const flb = wob.fitq orelse return false;
+    if (fl0.kind != .t4 or ws[0].k != 4096 or fl0.rot_in != 1024 or fl0.rot_out != 128) return false;
+    if (!flb.kind.isB128() or fq2DecKernel(fql, flb.kind, flb.rot_out, false) == null) return false;
+    const uw = ws.len * ws[0].n;
+    if (wob.k != uw or wob.n == 0 or wob.n % 128 != 0 or flb.rot_in != 128 or flb.rot_out != 128) return false;
+    _ = validateWoa(ws, sc, rows, uw) catch return false;
+    const i8_bytes = std.mem.alignForward(usize, rows * uw, 256);
+    const sc_bytes = std.mem.alignForward(usize, rows * (uw / 128) * 4, 256);
+    return i8_bytes + 2 * sc_bytes <= rows * uw * 2;
+}
+
+/// Fused decode attention output projection:
+/// attn_merge_rope_rot1024 -> woa_dec_t4_rot_q_b128 (writing wo_b's Block-128 A8 into `buf_u`) -> wo_b (fq2_dec).
+pub fn woaWobDecFromAttnParts(
+    k: *const Kernels,
+    s: gpu.Stream,
+    ws: []const weights.Linear,
+    wob: weights.Linear,
+    sc: Scratch,
+    pm: u64,
+    pl: u64,
+    po: u64,
+    sink: u64,
+    cos_t: u64,
+    sin_t: u64,
+    pos: u64,
+    splits: usize,
+    rd: usize,
+    buf_u: u64,
+    out: u64,
+    ldo: usize,
+    rows: usize,
+) !void {
+    if (rows == 0 or ws.len == 0) return;
+    if (ws.len != 4 or splits == 0 or splits > 8 or rd == 0 or rd > 512 or (rd & 7) != 0) return error.UnsupportedShape;
+    const n_group: u32 = @intCast(ws[0].n);
+    const uw: usize = ws.len * ws[0].n;
+    const fl0 = try validateWoa(ws, sc, rows, uw);
+    const flb = wob.fitq orelse return error.NotFitqLinear;
+    if (fl0.kind != .t4 or !flb.kind.isB128() or wob.k != uw) return error.UnsupportedShape;
+
+    const f_merge = k.attn_merge_rope_rot1024 orelse return error.MissingKernel;
+    const f_woa = k.woa_dec_t4_rot_q_b128 orelse return error.MissingKernel;
+    {
+        var a: gpu.Args = .{};
+        a.add(AttnRot1024Args{
+            .pm = pm, .pl = pl, .po = po, .sink = sink, .cos_t = cos_t, .sin_t = sin_t, .pos = pos,
+            .sign_in = fl0.sign_in, .act_i8 = sc.act_i8, .act_scale = sc.act_scale, .act_sum = sc.act_sum,
+            .rows = @intCast(rows), .groups = @intCast(ws.len), .splits = @intCast(splits), .rd = @intCast(rd),
+        });
+        try gpu.launch.launch(f_merge, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(ws.len) }, .block = .{ .x = 512 } }, s, &a);
+    }
+
+    const i8_bytes = std.mem.alignForward(usize, rows * uw, 256);
+    const sc_bytes = std.mem.alignForward(usize, rows * (uw / 128) * 4, 256);
+    const out_act_i8: u64 = buf_u;
+    const out_act_scale: u64 = buf_u + i8_bytes;
+    const out_act_sum: u64 = buf_u + i8_bytes + sc_bytes;
+
+    var st = [_]u64{ fl0.streams, fl0.streams, fl0.streams, fl0.streams };
+    var sr = [_]u64{ fl0.s_row, fl0.s_row, fl0.s_row, fl0.s_row };
+    var os = [_]u64{ fl0.out_signs, fl0.out_signs, fl0.out_signs, fl0.out_signs };
+    for (ws, 0..) |w, g| {
+        const fl = w.fitq orelse return error.NotFitqLinear;
+        st[g] = fl.streams;
+        sr[g] = fl.s_row;
+        os[g] = fl.out_signs;
+    }
+    {
+        var a: gpu.Args = .{};
+        for (st) |p| a.add(p);
+        for (sr) |p| a.add(p);
+        for (os) |p| a.add(p);
+        a.add(flb.sign_in);
+        a.add(sc.act_i8);
+        a.add(sc.act_scale);
+        a.add(sc.act_sum);
+        a.add(out_act_i8);
+        a.add(out_act_scale);
+        a.add(out_act_sum);
+        a.add(@as(i32, @intCast(n_group)));
+        a.add(@as(i32, 4096));
+        a.add(@as(i32, @intCast(ws.len)));
+        a.add(@as(i32, @intCast(rows)));
+        a.add(@as(i64, @intCast(uw)));
+        a.add(fl0.unit);
+        a.add(fl0.c_shift);
+        try gpu.launch.launch(f_woa, .{ .grid = .{ .x = n_group / 128, .y = @intCast(ws.len) }, .block = .{ .x = 512 } }, s, &a);
+    }
+
+    const sc_wob: Scratch = .{
+        .cap = sc.cap,
+        .x_rot_cap = sc.x_rot_cap,
+        .act_i8 = out_act_i8,
+        .act_scale = out_act_scale,
+        .act_sum = out_act_sum,
+        .x_rot = sc.x_rot,
+    };
+    try launchFq2(k, s, wob, flb, sc_wob, out, ldo, rows, false, false);
+}
+
 /// Fused sparse-attn split merge + inverse RoPE + rot+A8 quant + FITQ wo_a decode projection.
 pub fn woaFromAttnParts(
     k: *const Kernels,
@@ -1246,13 +1366,33 @@ pub fn sharedSwigluFused(
     rows: usize,
     limit: f32,
 ) !void {
+    return sharedSwigluFusedOpt(k, s, w1, w3, w2, sc, x, ldx, out, ldo, rows, limit, true, false);
+}
+
+/// Same as `sharedSwigluFused`, with explicit `accumulate` and `pre_rotated` (skips `rotQuantB128` when already emitted).
+pub fn sharedSwigluFusedOpt(
+    k: *const Kernels,
+    s: gpu.Stream,
+    w1: weights.Linear,
+    w3: weights.Linear,
+    w2: weights.Linear,
+    sc: Scratch,
+    x: u64,
+    ldx: usize,
+    out: u64,
+    ldo: usize,
+    rows: usize,
+    limit: f32,
+    accumulate: bool,
+    pre_rotated: bool,
+) !void {
     if (rows == 0) return;
     const fl1 = w1.fitq orelse return error.NotFitqLinear;
     const fl3 = w3.fitq orelse return error.NotFitqLinear;
     const fl2 = w2.fitq orelse return error.NotFitqLinear;
     const f_dec = fq2Small2Kernel(k, fl1.kind) orelse return error.MissingKernel;
     const f_ep = k.fq2_unrot_swiglu_rot_q_b128 orelse return error.MissingKernel;
-    try rotQuantB128(k, s, fl1.sign_in, sc, x, ldx, rows, w1.k);
+    if (!pre_rotated) try rotQuantB128(k, s, fl1.sign_in, sc, x, ldx, rows, w1.k);
     const y1_rot = sc.x_rot;
     const y3_rot = sc.x_rot + @as(u64, @intCast(rows)) * @as(u64, w1.n) * 4;
     {
@@ -1290,7 +1430,7 @@ pub fn sharedSwigluFused(
         a.add(limit);
         try gpu.launch.launch(f_ep, .{ .grid = .{ .x = @intCast(rows), .y = w1.n / 128 }, .block = .{ .x = 32 } }, s, &a);
     }
-    try launchFq2(k, s, w2, fl2, sc, out, ldo, rows, false, true);
+    try launchFq2(k, s, w2, fl2, sc, out, ldo, rows, false, accumulate);
 }
 
 /// Whether shared_experts prefill (`rows > 16`) can run the fused 3-in-1 INT8-WMMA kernel

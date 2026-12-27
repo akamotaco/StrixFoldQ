@@ -642,3 +642,60 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_glue_l2_prefetch(tf_ds_p
         asm volatile("" ::"v"(acc));
     }
 }
+
+// Fused DSpark confidence head: conf[i * steps + j] = dot(bf16->f32(xc[i * xc_stride + j]), confw[0..d])
+//   + dot(bf16->f32(markov_embed[out[i * (steps + 1) + j]]), confw[d..d+rank]).
+// Replaces 9-13 launches + hipBLAS xv per draft pass with 1 kernel (Grid: (N * steps, 1, 1), Block: 256).
+extern "C" __global__ void __launch_bounds__(256) tf_ds_glue_dspark_conf(
+    const uint16_t* xc, const uint16_t* markov_embed, const int64_t* out_ids,
+    const float* confw, float* conf_out,
+    int32_t d, int32_t rank, int32_t steps, int32_t xc_stride, int32_t n_streams, int64_t vocab) {
+    const int idx = (int)blockIdx.x;
+    const int total = n_streams * steps;
+    if (idx >= total) return;
+    const int stream = idx / steps;
+    const int step = idx - stream * steps;
+    const int tid = (int)threadIdx.x;
+
+    const __attribute__((address_space(1))) uint16_t* xrow =
+        gl(xc) + (int64_t)(stream * xc_stride + step) * d;
+    const __attribute__((address_space(1))) float* wd = gl(confw);
+    const int64_t tok = gl(out_ids)[(int64_t)stream * (steps + 1) + step];
+    const bool tok_ok = (tok >= 0 && tok < vocab);
+    const __attribute__((address_space(1))) uint16_t* erow =
+        tok_ok ? (gl(markov_embed) + tok * rank) : gl(markov_embed);
+    const __attribute__((address_space(1))) float* wr = wd + d;
+
+    float acc = 0.0f;
+    const int d4 = d >> 2;
+    const __attribute__((address_space(1))) uint2* x4 =
+        reinterpret_cast<const __attribute__((address_space(1))) uint2*>(xrow);
+    const __attribute__((address_space(1))) float4* wd4 =
+        reinterpret_cast<const __attribute__((address_space(1))) float4*>(wd);
+    for (int i = tid; i < d4; i += 256) {
+        const uint2 x = x4[i];
+        const float4 w = wd4[i];
+        acc = fmaf(__uint_as_float(x.x << 16), w.x, acc);
+        acc = fmaf(__uint_as_float(x.x & 0xFFFF0000u), w.y, acc);
+        acc = fmaf(__uint_as_float(x.y << 16), w.z, acc);
+        acc = fmaf(__uint_as_float(x.y & 0xFFFF0000u), w.w, acc);
+    }
+    if (tok_ok) {
+        for (int i = tid; i < rank; i += 256) {
+            acc = fmaf(__uint_as_float((uint32_t)erow[i] << 16), wr[i], acc);
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32);
+    __shared__ float s_w[8];
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) s_w[wave] = acc;
+    __syncthreads();
+    if (wave == 0) {
+        float v = (lane < 8) ? s_w[lane] : 0.0f;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
+        if (lane == 0) ((__attribute__((address_space(1))) float*)conf_out)[idx] = v;
+    }
+}

@@ -106,6 +106,47 @@ pub fn decodePng(a: Allocator, data: []const u8) Error!Rgb {
     }
     idat.clearAndFree(a);
 
+    // Fast path for 8-bit non-interlaced RGB/RGBA (99% of inputs): unfilter directly into output RGB without u16 samples buffer.
+    if (interlace == 0 and depth == 8 and (ctype == 2 or ctype == 6)) {
+        const px = try a.alloc(u8, w * h * 3);
+        errdefer a.free(px);
+        const stride = w * channels;
+        const zeros = try a.alloc(u8, stride);
+        defer a.free(zeros);
+        @memset(zeros, 0);
+        var off: usize = 0;
+        if (ctype == 2) {
+            for (0..h) |row| {
+                if (off + 1 + stride > zdata.len) return error.BadPng;
+                const filter = zdata[off];
+                const line = zdata[off + 1 .. off + 1 + stride];
+                off += 1 + stride;
+                const prev_row = if (row == 0) zeros else px[(row - 1) * stride ..][0..stride];
+                const dst_row = px[row * stride ..][0..stride];
+                try unfilterLine(filter, line, prev_row, dst_row, 3);
+            }
+        } else {
+            var prev = try a.alloc(u8, stride);
+            defer a.free(prev);
+            @memset(prev, 0);
+            var cur = try a.alloc(u8, stride);
+            defer a.free(cur);
+            for (0..h) |row| {
+                if (off + 1 + stride > zdata.len) return error.BadPng;
+                const filter = zdata[off];
+                const line = zdata[off + 1 .. off + 1 + stride];
+                off += 1 + stride;
+                try unfilterLine(filter, line, prev, cur, 4);
+                const dst_row = px[row * w * 3 ..][0 .. w * 3];
+                for (0..w) |col| {
+                    dst_row[col * 3 ..][0..3].* = cur[col * 4 ..][0..3].*;
+                }
+                std.mem.swap([]u8, &prev, &cur);
+            }
+        }
+        return .{ .w = w, .h = h, .px = px };
+    }
+
     // samples per pixel at full depth for the whole image: [h][w][channels] as u16
     const samples = try a.alloc(u16, w * h * channels);
     defer a.free(samples);
@@ -133,19 +174,7 @@ pub fn decodePng(a: Allocator, data: []const u8) Error!Rgb {
             off += 1 + stride;
             const c = cur.items;
             const p = prev.items;
-            for (0..stride) |i| {
-                const left: u8 = if (i >= bpp) c[i - bpp] else 0;
-                const up = p[i];
-                const ul: u8 = if (i >= bpp) p[i - bpp] else 0;
-                c[i] = switch (filter) {
-                    0 => line[i],
-                    1 => line[i] +% left,
-                    2 => line[i] +% up,
-                    3 => line[i] +% @as(u8, @intCast((@as(u16, left) + up) / 2)),
-                    4 => line[i] +% paeth(left, up, ul),
-                    else => return error.BadPng,
-                };
-            }
+            try unfilterLine(filter, line, p, c, bpp);
             // samples of this row's pixels
             const y = y0 + row * dy;
             for (0..pw) |col| {
@@ -179,6 +208,30 @@ pub fn decodePng(a: Allocator, data: []const u8) Error!Rgb {
         px[i * 3 ..][0..3].* = rgb;
     }
     return .{ .w = w, .h = h, .px = px };
+}
+
+fn unfilterLine(filter: u8, line: []const u8, p: []const u8, c: []u8, bpp: usize) Error!void {
+    const stride = line.len;
+    const head = @min(bpp, stride);
+    switch (filter) {
+        0 => @memcpy(c, line),
+        1 => {
+            @memcpy(c[0..head], line[0..head]);
+            for (head..stride) |i| c[i] = line[i] +% c[i - bpp];
+        },
+        2 => {
+            for (0..stride) |i| c[i] = line[i] +% p[i];
+        },
+        3 => {
+            for (0..head) |i| c[i] = line[i] +% (p[i] >> 1);
+            for (head..stride) |i| c[i] = line[i] +% @as(u8, @intCast((@as(u16, c[i - bpp]) + p[i]) >> 1));
+        },
+        4 => {
+            for (0..head) |i| c[i] = line[i] +% paeth(0, p[i], 0);
+            for (head..stride) |i| c[i] = line[i] +% paeth(c[i - bpp], p[i], p[i - bpp]);
+        },
+        else => return error.BadPng,
+    }
 }
 
 fn paeth(a: u8, b: u8, c: u8) u8 {

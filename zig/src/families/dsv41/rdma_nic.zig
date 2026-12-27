@@ -123,6 +123,7 @@ pub const Nic = struct {
     psn: u32,
     rx_base: u64,
     rx_len: u64,
+    inline_max: u32 = 0,
     name: [64]u8 = @splat(0),
 
     /// Context, PD, two CQs, two MRs (TX local write; RX local and remote write), the QP in INIT, receives posted.
@@ -153,15 +154,25 @@ pub const Nic = struct {
         };
         errdefer _ = api.ibv_dereg_mr(mr_rx);
         const gid = try v.gid(ctx, 1, gid_index);
-        var init: vabi.QpInitAttr = .{ .send_cq = cq_send, .recv_cq = cq_recv, .cap = .{ .max_send_wr = send_depth, .max_recv_wr = recv_depth, .max_send_sge = 1, .max_recv_sge = 1, .max_inline_data = 0 }, .qp_type = vabi.qpt_rc };
-        const qp = api.ibv_create_qp(pd, &init) orelse return error.VerbsFailed;
-        errdefer _ = api.ibv_destroy_qp(qp);
+        var init: vabi.QpInitAttr = .{ .send_cq = cq_send, .recv_cq = cq_recv, .cap = .{ .max_send_wr = send_depth, .max_recv_wr = recv_depth, .max_send_sge = 1, .max_recv_sge = 1, .max_inline_data = trailer_bytes }, .qp_type = vabi.qpt_rc };
+        var qp = api.ibv_create_qp(pd, &init);
+        if (qp == null) {
+            init.cap.max_inline_data = 0;
+            qp = api.ibv_create_qp(pd, &init);
+        }
+        const qp_ok = qp orelse return error.VerbsFailed;
+        errdefer _ = api.ibv_destroy_qp(qp_ok);
         var a: vabi.QpAttr = .{ .qp_state = vabi.qps_init, .port_num = 1, .qp_access_flags = vabi.access_local_write | vabi.access_remote_write };
         const m = vabi.mask;
-        if (api.ibv_modify_qp(qp, &a, m.state | m.pkey_index | m.port | m.access_flags) != 0) return error.VerbsFailed;
-        var n: Nic = .{ .api = api, .ctx = ctx, .pd = pd, .cq_send = cq_send, .cq_recv = cq_recv, .mr_tx = mr_tx, .mr_rx = mr_rx, .qp = qp, .gid = gid.raw, .gid_index = gid_index, .active_mtu = active_mtu, .psn = (qp.qp_num *% 2654435761) & 0xFF_FFFF, .rx_base = @intFromPtr(rx.ptr), .rx_len = rx.len };
+        if (api.ibv_modify_qp(qp_ok, &a, m.state | m.pkey_index | m.port | m.access_flags) != 0) return error.VerbsFailed;
+        var n: Nic = .{ .api = api, .ctx = ctx, .pd = pd, .cq_send = cq_send, .cq_recv = cq_recv, .mr_tx = mr_tx, .mr_rx = mr_rx, .qp = qp_ok, .gid = gid.raw, .gid_index = gid_index, .active_mtu = active_mtu, .psn = (qp_ok.qp_num *% 2654435761) & 0xFF_FFFF, .rx_base = @intFromPtr(rx.ptr), .rx_len = rx.len, .inline_max = init.cap.max_inline_data };
         @memcpy(n.name[0..@min(name.len, 63)], name[0..@min(name.len, 63)]);
-        for (0..recv_depth) |_| try n.postRecv();
+        var rem: usize = recv_depth;
+        while (rem > 0) {
+            const batch = @min(rem, 16);
+            try n.postRecvBatch(batch);
+            rem -= batch;
+        }
         return n;
     }
 
@@ -208,21 +219,41 @@ pub const Nic = struct {
         if (n.ctx.ops.post_recv(n.qp, &wr, &bad) != 0) return error.PostFailed;
     }
 
+    /// Post `count` (1..16) linked receive WRs in a single `ibv_post_recv` doorbell.
+    pub fn postRecvBatch(n: *Nic, count: usize) Error!void {
+        if (count == 0) return;
+        std.debug.assert(count <= 16);
+        var sge: vabi.Sge = .{ .addr = n.rx_base, .length = recv_sge_bytes, .lkey = n.mr_rx.lkey };
+        var wrs: [16]vabi.RecvWr = undefined;
+        for (0..count) |i| {
+            wrs[i] = .{
+                .wr_id = 0,
+                .next = if (i + 1 < count) &wrs[i + 1] else null,
+                .sg_list = @ptrCast(&sge),
+                .num_sge = 1,
+            };
+        }
+        var bad: ?*vabi.RecvWr = null;
+        if (n.ctx.ops.post_recv(n.qp, &wrs[0], &bad) != 0) return error.PostFailed;
+    }
+
     /// One signaled write with immediate of `local` (in the TX MR) to `remote` under `rkey`; wr_id and imm carry q.
     pub fn postWrite(n: *Nic, local: []const u8, remote: u64, rkey: u32, q: u64) Error!void {
         var sge: vabi.Sge = .{ .addr = @intFromPtr(local.ptr), .length = @intCast(local.len), .lkey = n.mr_tx.lkey };
-        var wr: vabi.SendWr = .{ .wr_id = q, .sg_list = @ptrCast(&sge), .num_sge = 1, .opcode = vabi.wr_rdma_write_imm, .send_flags = vabi.send_signaled, .imm_data = immediate(q), .remote_addr = remote, .rkey = rkey };
+        const flags: c_uint = vabi.send_signaled | (if (n.inline_max >= local.len) @as(c_uint, vabi.send_inline) else @as(c_uint, 0));
+        var wr: vabi.SendWr = .{ .wr_id = q, .sg_list = @ptrCast(&sge), .num_sge = 1, .opcode = vabi.wr_rdma_write_imm, .send_flags = flags, .imm_data = immediate(q), .remote_addr = remote, .rkey = rkey };
         var bad: ?*vabi.SendWr = null;
         if (n.ctx.ops.post_send(n.qp, &wr, &bad) != 0) return error.PostFailed;
     }
 
     /// Direct zero-copy gather: WR1 (unsignaled RDMA_WRITE) moves `payload` from `mr_rx` to peer's `mr_rx`,
-    /// chained to WR2 (signaled RDMA_WRITE_WITH_IMM) moving the 64-byte `trailer` from `mr_tx` to peer's `mr_rx`
-    /// slot with `imm_data = immediate(q)`. RC QP PSN ordering guarantees WR1 lands before WR2's CQE fires.
+    /// chained to WR2 (signaled RDMA_WRITE_WITH_IMM, inline when NIC supports >= 64B) moving the 64-byte `trailer`
+    /// from `mr_tx` to peer's `mr_rx` slot with `imm_data = immediate(q)`. RC QP PSN ordering guarantees WR1 lands before WR2.
     pub fn postWriteDirect(n: *Nic, payload: []const u8, remote_payload: u64, trailer: []const u8, remote_trailer: u64, rkey: u32, q: u64) Error!void {
         var sge_data: vabi.Sge = .{ .addr = @intFromPtr(payload.ptr), .length = @intCast(payload.len), .lkey = n.mr_rx.lkey };
         var sge_tr: vabi.Sge = .{ .addr = @intFromPtr(trailer.ptr), .length = @intCast(trailer.len), .lkey = n.mr_tx.lkey };
-        var wr_tr: vabi.SendWr = .{ .wr_id = q, .next = null, .sg_list = @ptrCast(&sge_tr), .num_sge = 1, .opcode = vabi.wr_rdma_write_imm, .send_flags = vabi.send_signaled, .imm_data = immediate(q), .remote_addr = remote_trailer, .rkey = rkey };
+        const tr_flags: c_uint = vabi.send_signaled | (if (n.inline_max >= trailer.len) @as(c_uint, vabi.send_inline) else @as(c_uint, 0));
+        var wr_tr: vabi.SendWr = .{ .wr_id = q, .next = null, .sg_list = @ptrCast(&sge_tr), .num_sge = 1, .opcode = vabi.wr_rdma_write_imm, .send_flags = tr_flags, .imm_data = immediate(q), .remote_addr = remote_trailer, .rkey = rkey };
         var wr_data: vabi.SendWr = .{ .wr_id = q, .next = &wr_tr, .sg_list = @ptrCast(&sge_data), .num_sge = 1, .opcode = vabi.wr_rdma_write, .send_flags = 0, .remote_addr = remote_payload, .rkey = rkey };
         var bad: ?*vabi.SendWr = null;
         if (n.ctx.ops.post_send(n.qp, &wr_data, &bad) != 0) return error.PostFailed;

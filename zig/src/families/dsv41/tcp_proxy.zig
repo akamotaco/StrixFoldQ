@@ -85,6 +85,9 @@ pub fn idleWait(idle_since: *u64) void {
 const StageK = gpu.Kernel("coll.stage", params.Stage);
 const CollectK = gpu.Kernel("coll.collect", params.Collect);
 const AllGatherK = gpu.Kernel("coll.allgather", params.AllGather);
+const DirectStageK = gpu.Kernel("coll.direct_stage", params.Stage);
+const DirectCollectK = gpu.Kernel("coll.direct_collect", params.Collect);
+const DirectAllGatherK = gpu.Kernel("coll.direct_allgather", params.AllGather);
 /// Upper byte bound for fused single-launch `coll.allgather` (grid capped at <= 16 co-resident WGs).
 pub const fused_allgather_max_bytes: usize = 2 * 1024 * 1024;
 
@@ -308,6 +311,9 @@ pub const ProxySlab = struct {
     stage: StageK,
     collect: CollectK,
     allgather: ?AllGatherK = null,
+    direct_stage: ?DirectStageK = null,
+    direct_collect: ?DirectCollectK = null,
+    direct_allgather: ?DirectAllGatherK = null,
     begun: ?Begun = null,
 
     pub const Begun = struct { host: bool, direct: bool = false, recv: u64, bytes: usize, stream: gpu.Stream };
@@ -321,6 +327,9 @@ pub const ProxySlab = struct {
         const stage = try StageK.bind(kit, &.{});
         const collect = try CollectK.bind(kit, &.{});
         const allgather: ?AllGatherK = if (kit.find("coll.allgather", &.{}) != null) try AllGatherK.bind(kit, &.{}) else null;
+        const direct_stage: ?DirectStageK = if (kit.find("coll.direct_stage", &.{}) != null) try DirectStageK.bind(kit, &.{}) else null;
+        const direct_collect: ?DirectCollectK = if (kit.find("coll.direct_collect", &.{}) != null) try DirectCollectK.bind(kit, &.{}) else null;
+        const direct_allgather: ?DirectAllGatherK = if (kit.find("coll.direct_allgather", &.{}) != null) try DirectAllGatherK.bind(kit, &.{}) else null;
         const caps = try ctx.caps();
         const tx_off: u64 = 4096;
         const rx_off: u64 = tx_off + nslot * slot_bytes;
@@ -346,6 +355,9 @@ pub const ProxySlab = struct {
             .stage = stage,
             .collect = collect,
             .allgather = allgather,
+            .direct_stage = direct_stage,
+            .direct_collect = direct_collect,
+            .direct_allgather = direct_allgather,
         };
     }
 
@@ -421,6 +433,28 @@ pub const ProxySlab = struct {
         if (ps.begun != null) return misuse(poison_ctx, poison_fn, "an all-gather while a begun gather is pending");
         if (bytes == 0) return;
         const direct = ps.isDirect(rank, send, recv, bytes);
+        if (direct) if (ps.direct_allgather) |dag| {
+            const site_word = (@as(u32, @intFromEnum(site.phase)) << 16) | site.layer;
+            const peer: u64 = 1 - rank;
+            const cfg: gpu.Config = .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } };
+            dag.launch(stream, cfg, .{
+                .s = ps.dev,
+                .send = send,
+                .tx = 0,
+                .own = recv + @as(u64, rank) * bytes,
+                .rx = 0,
+                .peer = recv + peer * bytes,
+                .bytes = bytes,
+                .slot_bytes = ps.slot_bytes,
+                .nslot = ps.nslot,
+                .site = site_word,
+                .deadline = ps.deadline_ticks,
+            }) catch {
+                poison_fn(poison_ctx, 5);
+                return error.CollectiveFailed;
+            };
+            return;
+        };
         if (ps.allgather) |ag| if (direct or (bytes <= ps.max_payload and bytes <= fused_allgather_max_bytes)) {
             const site_word = (@as(u32, @intFromEnum(site.phase)) << 16) | site.layer;
             const peer: u64 = 1 - rank;
@@ -478,6 +512,24 @@ pub const ProxySlab = struct {
         ps.begun = .{ .host = false, .direct = direct, .recv = recv, .bytes = bytes, .stream = stream };
         if (bytes == 0) return;
         const site_word = (@as(u32, @intFromEnum(site.phase)) << 16) | site.layer;
+        if (direct) if (ps.direct_stage) |ds| {
+            const cfg: gpu.Config = .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } };
+            ds.launch(stream, cfg, .{
+                .s = ps.dev,
+                .send = send,
+                .tx = 0,
+                .own = recv + @as(u64, rank) * bytes,
+                .bytes = bytes,
+                .slot_bytes = ps.slot_bytes,
+                .nslot = ps.nslot,
+                .site = site_word,
+                .deadline = ps.deadline_ticks,
+            }) catch {
+                poison_fn(poison_ctx, 5);
+                return error.CollectiveFailed;
+            };
+            return;
+        };
         const gx: u32 = if (direct) 1 else TcpProxy.blocks(bytes);
         const cfg: gpu.Config = .{ .grid = .{ .x = gx, .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
         ps.stage.launch(stream, cfg, .{
@@ -512,6 +564,22 @@ pub const ProxySlab = struct {
         if (ps.status(failed)) |e| return e;
         if (b.bytes == 0) return;
         const peer: u64 = 1 - rank;
+        if (b.direct) if (ps.direct_collect) |dc| {
+            const cfg: gpu.Config = .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } };
+            dc.launch(stream, cfg, .{
+                .s = ps.dev,
+                .rx = 0,
+                .peer = b.recv + peer * b.bytes,
+                .bytes = b.bytes,
+                .slot_bytes = ps.slot_bytes,
+                .nslot = ps.nslot,
+                .deadline = ps.deadline_ticks,
+            }) catch {
+                poison_fn(poison_ctx, 5);
+                return error.CollectiveFailed;
+            };
+            return;
+        };
         const gx: u32 = if (b.direct) 1 else TcpProxy.blocks(b.bytes);
         const cfg: gpu.Config = .{ .grid = .{ .x = gx, .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
         ps.collect.launch(stream, cfg, .{

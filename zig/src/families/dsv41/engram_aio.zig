@@ -36,6 +36,19 @@ const Iocb = extern struct {
 /// struct io_event.
 const IoEvent = extern struct { data: u64, obj: u64, res: i64, res2: i64 };
 
+/// Linux kernel userspace struct aio_ring mapped at `ctx` (fs/aio.c): allows zero-syscall empty-ring checks.
+const aio_ring_magic: u32 = 0xa10a10a1;
+const AioRing = extern struct {
+    id: u32,
+    nr: u32,
+    head: u32,
+    tail: u32,
+    magic: u32,
+    compat_features: u32,
+    incompat_features: u32,
+    header_length: u32,
+};
+
 fn ioSetup(n: u32, ctx: *aio_context_t) usize {
     return linux.syscall2(.io_setup, n, @intFromPtr(ctx));
 }
@@ -180,6 +193,13 @@ pub const Aio = struct {
     /// Whatever has completed (no wait): rows copied out, batches counted down. Holds `mutex`.
     /// Returns the number of events reaped.
     fn reap(a: *Aio) usize {
+        // Fast zero-syscall check against the kernel-mapped userspace aio_ring head/tail.
+        if (a.ctx >= 4096 and (a.ctx & 4095) == 0) {
+            const ring: *const AioRing = @ptrFromInt(a.ctx);
+            if (ring.magic == aio_ring_magic and ring.incompat_features == 0) {
+                if (@atomicLoad(u32, &ring.head, .monotonic) == @atomicLoad(u32, &ring.tail, .acquire)) return 0;
+            }
+        }
         var ev: [256]IoEvent = undefined;
         var zero: linux.timespec = .{ .sec = 0, .nsec = 0 };
         var total: usize = 0;

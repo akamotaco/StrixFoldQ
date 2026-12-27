@@ -632,6 +632,11 @@ pub const EngramCache = struct {
         defer if (has_cache) lc.mutex.unlock(ec.io);
 
         for (ids, 0..) |raw_id, i| {
+            if (has_cache and i + 4 < ids.len) {
+                const pf_s = lc.setOf(@intCast(ids[i + 4]));
+                @prefetch(&lc.tags[pf_s * 2], .{ .rw = .read, .locality = 1, .cache = .data });
+                @prefetch(&lc.w_buf[pf_s * 2 * lc.row_w], .{ .rw = .read, .locality = 1, .cache = .data });
+            }
             const row: u64 = @intCast(raw_id);
             const dw = out_w[i * t.row_w ..][0..t.row_w];
             const ds = out_s[i * t.row_s ..][0..t.row_s];
@@ -686,6 +691,11 @@ pub const EngramCache = struct {
             lc.mutex.lockUncancelable(ec.io);
             defer lc.mutex.unlock(ec.io);
             for (0..plan.n_miss) |u| {
+                if (u + 4 < plan.n_miss) {
+                    const pf_s = lc.setOf(@intCast(plan.miss_ids[u + 4]));
+                    @prefetch(&lc.tags[pf_s * 2], .{ .rw = .write, .locality = 1, .cache = .data });
+                    @prefetch(&lc.w_buf[pf_s * 2 * lc.row_w], .{ .rw = .write, .locality = 1, .cache = .data });
+                }
                 const dst_i: usize = plan.miss_dst[u];
                 const sw = plan.miss_w[u * rw ..][0..rw];
                 @memcpy(out_w[dst_i * rw ..][0..rw], sw);
@@ -696,6 +706,11 @@ pub const EngramCache = struct {
             }
         } else {
             for (0..plan.n_miss) |u| {
+                if (u + 4 < plan.n_miss) {
+                    const pf_s = lc.setOf(@intCast(plan.miss_ids[u + 4]));
+                    @prefetch(&lc.tags[pf_s * 2], .{ .rw = .write, .locality = 1, .cache = .data });
+                    @prefetch(&lc.w_buf[pf_s * 2 * lc.row_w], .{ .rw = .write, .locality = 1, .cache = .data });
+                }
                 const dst_i: usize = plan.miss_dst[u];
                 @memcpy(out_w[dst_i * rw ..][0..rw], plan.miss_w[u * rw ..][0..rw]);
                 if (copy_s) @memcpy(out_s[dst_i * rs ..][0..rs], plan.miss_s[u * rs ..][0..rs]);

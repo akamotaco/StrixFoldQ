@@ -452,7 +452,7 @@ pub const Chunk = struct {
             ch.tmax = sh.tmax;
             ch.cidx = try a.take(cap * c.index_topk * 8);
             ch.ktop = sh.ktop;
-            ch.cidxp = try a.take(cap * (c.index_topk + 16) * 8);
+            ch.cidxp = sh.cidxp;
             const cb = c.candidate_block;
             ch.pool_ms = (ch.max_comp + cb - 1) / cb;
             if (ch.pool_ms > c.candidate_blocks) {
@@ -472,7 +472,7 @@ pub const Chunk = struct {
             ch.eb = sh.eb;
             // On TP2 HIP, engramHalves uses ch.ek strictly for this rank's ew.n/2 column half; non-halves HIP uses ch.ekg in place.
             ch.ek = if (engramHalves(e)) try a.take(cap * (ew.n / 2) * 4) else if (gpu.backend == .hip) 0 else try a.take(cap * ew.n * 4);
-            if (direct) |dg| if (engramHalves(e) and dg.ekg_p0 != 0 and dg.ekg_p1 != 0 and dg.ekg_other != 0) {
+            if (direct) |dg| if (engramHalves(e) and dg.ekg_p0 != 0 and dg.ekg_p1 != 0) {
                 ch.ekg_p0 = dg.ekg_p0;
                 ch.ekg_p1 = dg.ekg_p1;
                 ch.ekg_other = dg.ekg_other;
@@ -542,6 +542,7 @@ pub const SharedScratch = struct {
     score: u64 = 0,
     tmax: u64 = 0,
     ktop: u64 = 0,
+    cidxp: u64 = 0,
     bmax: u64 = 0,
     pidx: u64 = 0,
     every: u64 = 0,
@@ -588,8 +589,11 @@ pub fn allocSharedScratch(e: *const Engine, a: *Arena, cap: usize, tokens: usize
         };
     }
     const need_gate_fallback = e.t.aux == null or e.t.aux.?.gate == null or e.t.aux.?.gate32 == null;
+    const q_bytes = cap * hl * hd * 2;
+    const o_bytes = cap * hl * hd * 2;
+    const u_bytes = cap * groups * o_lora * 2;
     var sh: SharedScratch = .{
-        .fitq = try allocFitqScratch(e, a, cap),
+        .fitq = null,
         .fql = fql,
         .blas_ws = try a.take(blas.Blas.workspace_bytes),
         .x = try a.take(cap * d * 2),
@@ -597,10 +601,10 @@ pub fn allocSharedScratch(e: *const Engine, a: *Arena, cap: usize, tokens: usize
         .qa = try a.take(cap * l0.wq_a.n * 2),
         .y = try a.take(cap * hd * 2),
         .qr = try a.take(cap * l0.wq_a.n * 2),
-        .q = try a.take(cap * hl * hd * 2),
+        .q = try a.take(q_bytes),
         .wsrc = try a.take((c.window - 1 + cap) * hd * 2),
-        .o = try a.take(cap * hl * hd * 2),
-        .u = try a.take(cap * groups * o_lora * 2),
+        .o = try a.take(o_bytes),
+        .u = try a.take(u_bytes),
         .pm_ = try a.take(ring_extra * hl * tri_attn.attn_splits * 4),
         .pl_ = try a.take(ring_extra * hl * tri_attn.attn_splits * 4),
         .po_ = try a.take(ring_extra * hl * tri_attn.attn_splits * hd * 4),
@@ -615,17 +619,29 @@ pub fn allocSharedScratch(e: *const Engine, a: *Arena, cap: usize, tokens: usize
         .pick_vl = try a.take(cap * sl * 4),
         .wts_vl = try a.take(cap * sl * 4),
     };
+    // attention() and moe() run strictly sequentially on the single stream, so ephemeral MoE scratch
+    // (sh_g/u/h, fitq.act_i8/mid/down_out) safely aliases ephemeral attention buffers (sh.q, sh.u, sh.o, sh.keys).
     for (e.w.layers) |lay| {
         const sf = lay.shared orelse continue;
-        sh.sh_g = try a.take(cap * sf.w1.n * 4);
-        sh.sh_u = try a.take(cap * sf.w3.n * 4);
-        sh.sh_h = try a.take(cap * sf.w1.n * 2);
+        const g_b = std.mem.alignForward(usize, cap * sf.w1.n * 4, 256);
+        const u_b = std.mem.alignForward(usize, cap * sf.w3.n * 4, 256);
+        const h_b = std.mem.alignForward(usize, cap * sf.w1.n * 2, 256);
+        if (q_bytes >= g_b + u_b + h_b) {
+            sh.sh_g = sh.q;
+            sh.sh_u = sh.q + g_b;
+            sh.sh_h = sh.q + g_b + u_b;
+        } else {
+            sh.sh_g = try a.take(cap * sf.w1.n * 4);
+            sh.sh_u = try a.take(cap * sf.w3.n * 4);
+            sh.sh_h = try a.take(cap * sf.w1.n * 2);
+        }
         break;
     }
     var min_ratio: usize = 0;
     for (e.w.layers) |lay| {
         if (lay.ratio != 0 and (min_ratio == 0 or lay.ratio < min_ratio)) min_ratio = lay.ratio;
     }
+    var keys_bytes: usize = 0;
     if (min_ratio != 0) {
         const ih = c.index_heads * c.index_head_dim;
         const max_comp = tokens / min_ratio;
@@ -639,12 +655,14 @@ pub fn allocSharedScratch(e: *const Engine, a: *Arena, cap: usize, tokens: usize
         sh.wl = try a.take(cap * c.index_heads * 4);
         sh.iw = try a.take(cap * c.index_heads * 2);
         const ke: usize = @min(cap * max_comp, key_elems);
+        keys_bytes = ke * 8;
         // sh.keys (ke * 8 B = 128 MiB) holds either ke int64 keys or 2 * ke fp32 scores (aux.index_rows_st);
         // sh.score aliases sh.keys since keyed and non-keyed indexer layers never execute concurrently (-64 MiB VRAM).
-        sh.keys = try a.take(ke * 8);
+        sh.keys = try a.take(keys_bytes);
         sh.score = sh.keys;
         sh.tmax = try a.take(((2 * ke) / tri_index.tile + cap) * 8);
         sh.ktop = try a.take(cap * c.index_topk * 8);
+        sh.cidxp = try a.take(cap * (c.index_topk + 16) * 8);
         const cb = c.candidate_block;
         const pool_ms = (max_comp + cb - 1) / cb;
         if (pool_ms > c.candidate_blocks) {
@@ -683,11 +701,26 @@ pub fn allocSharedScratch(e: *const Engine, a: *Arena, cap: usize, tokens: usize
         sh.head_g = try a.take(e.world * l.n * 4);
     }
     sh.taps = try a.take(@max(c.dspark_taps.slice().len, 1) * cap * d * 2);
+    sh.fitq = try allocFitqScratchReuse(e, a, cap, .{
+        .act_i8 = .{ sh.u, u_bytes },
+        .mid = .{ sh.o, o_bytes },
+        .down_out = .{ sh.keys, keys_bytes },
+    });
     return sh;
 }
 
+const FitqReuse = struct {
+    act_i8: [2]u64 = .{ 0, 0 },
+    mid: [2]u64 = .{ 0, 0 },
+    down_out: [2]u64 = .{ 0, 0 },
+};
+
 /// Allocates one FITQ routed-expert scratch sized for `cap` rows (or null if no layer has FITQ experts).
 pub fn allocFitqScratch(e: *const Engine, a: *Arena, cap: usize) !?fitq_experts.Scratch {
+    return allocFitqScratchReuse(e, a, cap, .{});
+}
+
+fn allocFitqScratchReuse(e: *const Engine, a: *Arena, cap: usize, reuse: FitqReuse) !?fitq_experts.Scratch {
     var has_fitq = false;
     var fex_proto: weights.FitqExperts = undefined;
     for (e.w.layers) |lay| {
@@ -716,7 +749,15 @@ pub fn allocFitqScratch(e: *const Engine, a: *Arena, cap: usize) !?fitq_experts.
         .counters = 0,
     };
     inline for (.{ "act_i8", "act_scale", "act_sum", "mid", "down_out", "rows_token", "rows_expert", "slot_to_pos", "groups", "bounds", "counters" }, 0..) |f, j| {
-        @field(fsc, f) = try a.take(fsz[j]);
+        if (comptime std.mem.eql(u8, f, "act_i8")) {
+            fsc.act_i8 = if (reuse.act_i8[0] != 0 and reuse.act_i8[1] >= fsz[j]) reuse.act_i8[0] else try a.take(fsz[j]);
+        } else if (comptime std.mem.eql(u8, f, "mid")) {
+            fsc.mid = if (reuse.mid[0] != 0 and reuse.mid[1] >= fsz[j]) reuse.mid[0] else try a.take(fsz[j]);
+        } else if (comptime std.mem.eql(u8, f, "down_out")) {
+            fsc.down_out = if (reuse.down_out[0] != 0 and reuse.down_out[1] >= fsz[j]) reuse.down_out[0] else try a.take(fsz[j]);
+        } else {
+            @field(fsc, f) = try a.take(fsz[j]);
+        }
     }
     return fsc;
 }
@@ -744,6 +785,13 @@ pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights
         var bf16: [4]bool = undefined;
         for (types, 0..) |dt, i| bf16[i] = dt == .bf16;
         return dense.gemvMulti(e.dk.?, e.s, ls, xs, ldxs, outs, ldos, bf16[0..ls.len], m);
+    }
+    // KV-source layers (L2/8/14/20) have FP8 wq_a+wkv in ls[0..2] followed by BF16 comp_wkv[+comp_wgate] in ls[2..]:
+    // fuse the FP8 prefix into one gemvMulti launch and dispatch the trailing BF16 projections (-4 launches/round).
+    if (ls.len > 2 and m <= 20 and dense.canGemvMulti(e.dk, ls[0..2], xs[0..2], ldxs[0..2], ldos[0..2], m)) {
+        const bf16 = [2]bool{ types[0] == .bf16, types[1] == .bf16 };
+        try dense.gemvMulti(e.dk.?, e.s, ls[0..2], xs[0..2], ldxs[0..2], outs[0..2], ldos[0..2], &bf16, m);
+        return grouped(e, ch, m, ls[2..], xs[2..], ldxs[2..], outs[2..], ldos[2..], types[2..]);
     }
     // High-CU fused BN=32 KSplit=8 decode for BF16 pairs sharing input x (e.g. wq_a + wkv: 56 WGs across 40 CUs),
     // including kv-source layers where comp_wkv (+ comp_wgate) follow in ls[2..] (dispatched via dense.gemvMulti).
@@ -1667,7 +1715,7 @@ fn routeSpans(e: *const Engine, ch: *Chunk, lay: weights.Layer, shared_id: usize
 pub const EngramHost = struct {
     hasher: engram.Hasher,
     tables: *const engram_io.Tables,
-    pool: *engram_io.Pool,
+    pool: ?*engram_io.Pool = null,
     lo: usize,
     hi: usize,
     cols_map: [engram.max_cols]u8 = undefined,
@@ -1757,11 +1805,11 @@ pub const EngramHost = struct {
         eh.locked = false;
     }
 
-    pub fn init(gpa: std.mem.Allocator, c: *const Config, hasher: engram.Hasher, tables: *const engram_io.Tables, pool: *engram_io.Pool, rank: usize, world: usize, cap: usize) !EngramHost {
+    pub fn init(gpa: std.mem.Allocator, c: *const Config, hasher: engram.Hasher, tables: *const engram_io.Tables, pool: ?*engram_io.Pool, rank: usize, world: usize, cap: usize) !EngramHost {
         return initWithShard(gpa, c, hasher, tables, pool, rank, world, cap, .contiguous);
     }
 
-    pub fn initWithShard(gpa: std.mem.Allocator, c: *const Config, hasher: engram.Hasher, tables: *const engram_io.Tables, pool: *engram_io.Pool, rank: usize, world: usize, cap: usize, shard: engram.Shard) !EngramHost {
+    pub fn initWithShard(gpa: std.mem.Allocator, c: *const Config, hasher: engram.Hasher, tables: *const engram_io.Tables, pool: ?*engram_io.Pool, rank: usize, world: usize, cap: usize, shard: engram.Shard) !EngramHost {
         const cols = hasher.cols();
         const lo = rank * cols / world;
         const hi = (rank + 1) * cols / world;
@@ -1844,13 +1892,15 @@ fn readEngramBatch(eh: *EngramHost, j: usize, t: engram_io.Table, ids: []const i
         if (plan.n_miss > 0) {
             if (eh.paio) |aio|
                 try aioGatherOpt(aio, t, plan.missIds(), plan.missW(), plan.missS())
+            else if (eh.pool) |p|
+                try p.gatherOpt(t, plan.missIds(), plan.missW(), plan.missS())
             else
-                try eh.pool.gatherOpt(t, plan.missIds(), plan.missW(), plan.missS());
+                return error.AioUnavailable;
         }
         ec.finish(j, t, out_w, out_s, plan);
         return;
     }
-    if (eh.paio) |aio| try aioGatherOpt(aio, t, ids, out_w, out_s) else try eh.pool.gather(t, ids, out_w, out_s);
+    if (eh.paio) |aio| try aioGatherOpt(aio, t, ids, out_w, out_s) else if (eh.pool) |p| try p.gather(t, ids, out_w, out_s) else return error.AioUnavailable;
 }
 
 /// Layer li's Engram on the chunk (engram_apply, no image span), as _forward_k runs it before the attention mixes: a
@@ -2077,12 +2127,17 @@ pub fn engramSum(e: *const Engine, ch: *const Chunk, li: usize) !void {
     const en: usize = ew.n;
     const r: u64 = e.comm.rank;
     const per = ch.n * (en / 2);
+    const out = halvesSums(ch, en) + r * per * 2;
     var other = ch.ekg + (1 - r) * per * 4;
     if (engramPeer(e, li)) |pl| {
+        const peer_x = engramRowsAt(e, ch, ew.k, 1 - r);
+        // Fused FP8 peer GEMM + rank-sum -> BF16: skips ekg_other (200 MiB/rank) + glue.add2_bf16 (0-bit exact).
+        if (dense.canGemmAddBf16(e.dk, pl, peer_x, pl.k, en / 2, ch.n)) {
+            return dense.gemmAddBf16(e.dk.?, e.s, pl, peer_x, pl.k, ch.ek, out, en / 2, ch.n);
+        }
         other = engramRowsAt(e, ch, ew.k, e.world);
-        try mm(e, ch, pl, engramRowsAt(e, ch, ew.k, 1 - r), pl.k, other, .fp32, en / 2);
+        try mm(e, ch, pl, peer_x, pl.k, other, .fp32, en / 2);
     }
-    const out = halvesSums(ch, en) + r * per * 2;
     if (r == 0) try e.ops.add2Bf16(e.s, ch.ek, other, out, per) else try e.ops.add2Bf16(e.s, other, ch.ek, out, per);
 }
 

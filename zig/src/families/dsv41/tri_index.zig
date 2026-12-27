@@ -71,6 +71,49 @@ pub fn canPruneF32(t: Tri, k: IndexK, n: usize, kk: usize, ih: usize, id: usize)
         tile == tri_aux.topk_pruned_bn and kk <= tri_aux.topk_pruned_max_k;
 }
 
+/// True when the decode indexer can emit 4B fp32 scores + 8B int64 tmax (`aux.index_dec` flags bit 1 without bit 0)
+/// into `aux.topk_pruned_f32` (halves decode score DRAM traffic, eliminates Triton `_score_keys` on candidate_source).
+pub fn canDecPruneF32(t: Tri, k: IndexK, n: usize, kk: usize, ih: usize, id: usize) bool {
+    const x = t.aux orelse return false;
+    return x.index_dec != null and x.topk_pruned_f32 != null and prunes(n, kk) and k == .fp4 and
+        ih == tri_aux.index_heads and id == tri_aux.index_dim and
+        tile == tri_aux.topk_pruned_bn and kk <= tri_aux.topk_pruned_max_k;
+}
+
+/// Decode indexer emitting 4B fp32 scores to `out` [rows, n] and 8B int64 tile maxima to `tmax` [rows, ceil(n/64)].
+pub fn indexScoreTmaxF32Dec(
+    t: Tri,
+    q: u64,
+    k: IndexK,
+    w: u64,
+    vis: u64,
+    n: usize,
+    base: ?u64,
+    cand: ?Cand,
+    cand_block: usize,
+    tmax: u64,
+    dead_pad: bool,
+    out: u64,
+    rows: usize,
+    ih: usize,
+    id: usize,
+) !void {
+    const x = t.aux orelse return error.MissingKernel;
+    const f = x.index_dec orelse return error.MissingKernel;
+    std.debug.assert(rows <= tri.decode_rows and k == .fp4 and ih == tri_aux.index_heads and id == tri_aux.index_dim);
+    const nt = tri.cdiv(n, tile);
+    const flags: i32 = 2 |
+        (@as(i32, @intFromBool(base != null)) << 2) |
+        (@as(i32, @intFromBool(cand != null)) << 3) |
+        (@as(i32, @intFromBool(dead_pad)) << 4);
+    try t.runHip("aux.index_dec", f, tri_aux.indexDecGrid(rows, nt), tri_aux.IndexDecArgs{
+        .q = q, .k = k.codes(), .ks = k.scales(), .w = w, .vis = vis, .kb = base orelse vis,
+        .cand = if (cand) |m| m.mask else vis, .out = out, .tmax = tmax,
+        .rows = @intCast(rows), .n = @intCast(n), .nout = @intCast(n), .nt = @intCast(nt),
+        .cs = @intCast(if (cand) |m| m.stride else 0), .cb = @intCast(cand_block), .flags = flags,
+    });
+}
+
 /// Long-context prompt indexer: writes 4B fp32 scores to `out` [rows, n] and 8B int64 tile maxima to `tmax` [rows, nt].
 pub fn indexScoreTmaxF32(t: Tri, q: u64, k: IndexK, w: u64, vis: u64, n: usize, out: u64, tmax: u64, rows: usize, ih: usize, id: usize) !void {
     const x = t.aux orelse return error.MissingKernel;

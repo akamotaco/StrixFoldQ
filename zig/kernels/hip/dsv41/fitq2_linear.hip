@@ -523,9 +523,9 @@ static __device__ __forceinline__ void Fq2UnrotateStore(
     void* __restrict__ dst_row, uint32_t row_base, uint32_t out_col_base,
     int32_t accumulate, int lane,
     const float* __restrict__ cos_t = nullptr, const float* __restrict__ sin_t = nullptr,
-    const int64_t* __restrict__ pos = nullptr, uint64_t row_idx = 0, int32_t rd = 0) {
+    const int64_t* __restrict__ pos = nullptr, uint64_t row_idx = 0, int32_t rd = 0, int epi_swz = 0) {
     float v[4];
-    const float4 fv = reinterpret_cast<const float4*>(epi_row)[lane];
+    const float4 fv = reinterpret_cast<const float4*>(epi_row)[lane ^ epi_swz];
     v[0] = fv.x; v[1] = fv.y; v[2] = fv.z; v[3] = fv.w;
     if constexpr (HasRotOut) {
         constexpr float kInvSqrt128 = 0.08838834764831844f;
@@ -596,8 +596,8 @@ static __device__ __forceinline__ void Fq2DotRawTile(
     Fq2UnpackTile<Code>(raw, r_in_tile, half_base, q);
     tf_ds_cgptr_t<tf_ds_u32x4_t> act_0 = act_r0 + tj;
     tf_ds_cgptr_t<tf_ds_u32x4_t> act_b = act_0;
-    constexpr int kChunk = (MConst <= 4) ? MConst : 4;
-    constexpr int kKnown = (MConst == 8) ? 5 : ((MConst == 4) ? 2 : 1);
+    constexpr int kChunk = (MConst == 16 && Code == kFq6) ? 2 : ((MConst <= 4) ? MConst : 4);
+    constexpr int kKnown = (MConst == 16) ? 9 : ((MConst == 8) ? 5 : ((MConst == 4) ? 2 : 1));
 #pragma unroll
     for (int mb = 0; mb < MConst; mb += kChunk) {
         tf_ds_u32x4_t av[kChunk];
@@ -630,7 +630,7 @@ static __device__ __forceinline__ void Fq2DecBlock128Loop(
     tf_ds_cgptr_t<uint32_t> row_tiles, tf_ds_cgptr_t<tf_ds_u32x4_t> act_v4,
     const float* __restrict__ act_scale, const int32_t* __restrict__ act_sum,
     uint32_t nt_k, uint32_t n_blk, uint32_t ks_uni, uint32_t blk_start,
-    int r_in_tile, int half_base, int r0, int rr, float c_shift, float f_acc[8]) {
+    int r_in_tile, int half_base, int r0, int rr, float c_shift, float f_acc[16]) {
     constexpr uint32_t kW = Fq2TileWords<Code>();
 #pragma unroll
     for (int i = 0; i < MConst; ++i) f_acc[i] = 0.0f;
@@ -674,6 +674,15 @@ static __device__ __forceinline__ void Fq2DecBlock128Loop(
     }
 }
 
+template <bool HasRotOut> struct Fq2DecEp;
+template <> struct Fq2DecEp<false> {
+    float tmp[3][8][128];
+};
+template <> struct Fq2DecEp<true> {
+    float tmp[3][8][128];
+    float y[8][128];
+};
+
 template <int Code, bool OutBf16, bool WithRope = false, bool HasRotOut = true>
 static __device__ __forceinline__ void tf_ds_fq2_dec_body(
     const uint32_t* __restrict__ streams, const float* __restrict__ s_row,
@@ -696,10 +705,7 @@ static __device__ __forceinline__ void tf_ds_fq2_dec_body(
     const int r_in_tile = row_local & 15;
     const int half_base = tid & 16;
 
-    __shared__ struct {
-        float tmp[3][8][128];
-        float y[8][128];
-    } ep;
+    __shared__ Fq2DecEp<HasRotOut> ep;
 
     const float sr_v = s_row[blk_id * 128u + static_cast<uint32_t>(row_local)] * unit;
     tf_ds_cgptr_t<uint32_t> row_tiles =
@@ -709,44 +715,70 @@ static __device__ __forceinline__ void tf_ds_fq2_dec_body(
         tf_ds_gconst<tf_ds_u32x4_t>(reinterpret_cast<uintptr_t>(act_i8));
     const uint32_t blk_start = (blk_id * 3u) % n_blk;
 
-    for (int r0 = 0; r0 < rows; r0 += 8) {
-        const int rr = min(8, rows - r0);
-        float f_acc[8];
+    constexpr int kMaxPass = (Code == kFq5 && HasRotOut) ? 8 : 16;
+    for (int r0 = 0; r0 < rows; r0 += kMaxPass) {
+        const int rr = min(kMaxPass, rows - r0);
+        float f_acc[16];
         if (rr == 1) {
             Fq2DecBlock128Loop<Code, 1>(row_tiles, act_v4, act_scale, act_sum, nt_k, n_blk, ks, blk_start, r_in_tile, half_base, r0, rr, c_shift, f_acc);
         } else if (rr <= 4) {
             Fq2DecBlock128Loop<Code, 4>(row_tiles, act_v4, act_scale, act_sum, nt_k, n_blk, ks, blk_start, r_in_tile, half_base, r0, rr, c_shift, f_acc);
-        } else {
+        } else if (rr <= 8 || kMaxPass == 8) {
             Fq2DecBlock128Loop<Code, 8>(row_tiles, act_v4, act_scale, act_sum, nt_k, n_blk, ks, blk_start, r_in_tile, half_base, r0, rr, c_shift, f_acc);
+        } else {
+            Fq2DecBlock128Loop<Code, 16>(row_tiles, act_v4, act_scale, act_sum, nt_k, n_blk, ks, blk_start, r_in_tile, half_base, r0, rr, c_shift, f_acc);
         }
 
-        if (ks > 0u) {
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                if (i < rr) ep.tmp[ks - 1u][i][row_local] = f_acc[i];
-            }
-        }
-        __syncthreads();
-        if (ks == 0u) {
+        for (int pass = 0; pass < (kMaxPass / 8); ++pass) {
+            const int sub = pass * 8;
+            if (sub >= rr) break;
+            const int sr_n = min(8, rr - sub);
+            if (ks > 0u) {
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                if (i < rr) {
-                    const float tot = f_acc[i] + ep.tmp[0][i][row_local] + ep.tmp[1][i][row_local] + ep.tmp[2][i][row_local];
-                    ep.y[i][row_local] = tot * sr_v;
+                for (int i = 0; i < 8; ++i) {
+                    if (i < sr_n) ep.tmp[ks - 1u][i][row_local] = f_acc[pass * 8 + i];
                 }
             }
+            __syncthreads();
+            if constexpr (HasRotOut) {
+                if (ks == 0u) {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        if (i < sr_n) {
+                            const float tot = f_acc[pass * 8 + i] + ep.tmp[0][i][row_local] + ep.tmp[1][i][row_local] + ep.tmp[2][i][row_local];
+                            ep.y[i][row_local] = tot * sr_v;
+                        }
+                    }
+                }
+                __syncthreads();
+                if (wave < sr_n) {
+                    const uint64_t row_idx = static_cast<uint64_t>(r0 + sub + wave);
+                    void* dst_row = OutBf16
+                        ? static_cast<void*>(reinterpret_cast<__hip_bfloat16*>(y) + row_idx * ldy)
+                        : static_cast<void*>(reinterpret_cast<float*>(y) + row_idx * ldy);
+                    Fq2UnrotateStore<OutBf16, WithRope, true>(
+                        ep.y[wave], out_signs, dst_row, blk_id * 128u, out_col_base,
+                        accumulate, lane, cos_t, sin_t, pos, row_idx, rd);
+                }
+            } else {
+                // Unrotated-output LM head (rot_out=1, FP32): ks==0 stores directly (0 ep.y LDS, -1 barrier).
+                if (ks == 0u) {
+                    const uint32_t col = out_col_base + blk_id * 128u + static_cast<uint32_t>(row_local);
+                    float* y_ptr = reinterpret_cast<float*>(y);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        if (i < sr_n) {
+                            const float tot = f_acc[pass * 8 + i] + ep.tmp[0][i][row_local] + ep.tmp[1][i][row_local] + ep.tmp[2][i][row_local];
+                            const float val = tot * sr_v;
+                            const uint64_t idx = static_cast<uint64_t>(r0 + sub + i) * static_cast<uint64_t>(ldy) + col;
+                            y_ptr[idx] = accumulate ? (y_ptr[idx] + val) : val;
+                        }
+                    }
+                }
+            }
+            if ((pass == 0 && rr > 8) || (r0 + kMaxPass < rows && (pass + 1 == (kMaxPass / 8) || rr <= 8))) __syncthreads();
         }
-        __syncthreads();
-        if (wave < rr) {
-            const uint64_t row_idx = static_cast<uint64_t>(r0 + wave);
-            void* dst_row = OutBf16
-                ? static_cast<void*>(reinterpret_cast<__hip_bfloat16*>(y) + row_idx * ldy)
-                : static_cast<void*>(reinterpret_cast<float*>(y) + row_idx * ldy);
-            Fq2UnrotateStore<OutBf16, WithRope, HasRotOut>(
-                ep.y[wave], out_signs, dst_row, blk_id * 128u, out_col_base,
-                accumulate, lane, cos_t, sin_t, pos, row_idx, rd);
-        }
-        if (r0 + 8 < rows) __syncthreads();
     }
 }
 
@@ -959,7 +991,7 @@ static __device__ __forceinline__ Fq2WoaGroup Fq2WoaSelectGroup(
 
 /* Instantiate Decode + Prefill entry points for fq3p5, fq4, fq5, fq6 */
 #define DEFINE_FQ2_KERNELS(NAME, CODE)                                                              \
-extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512)))                   \
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16))) \
 tf_ds_fq2_dec_##NAME##_f32(                                                                         \
     const uint32_t* streams, const float* s_row, const uint32_t* out_signs,                         \
     const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,                           \
@@ -969,7 +1001,7 @@ tf_ds_fq2_dec_##NAME##_f32(                                                     
         streams, s_row, out_signs, act_i8, act_scale, act_sum,                                      \
         y, n, k, rows, ldy, unit, c_shift, accumulate, blockIdx.x, 0u);                             \
 }                                                                                                   \
-extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512)))                   \
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16))) \
 tf_ds_fq2_dec_##NAME##_bf16(                                                                        \
     const uint32_t* streams, const float* s_row, const uint32_t* out_signs,                         \
     const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,                           \
@@ -1007,7 +1039,7 @@ DEFINE_FQ2_KERNELS(fq6,   kFq6)
 
 /* Fused wq_b forward RoPE (fq4 & fq3p5) */
 #define DEFINE_FQ2_ROPE_KERNELS(NAME, CODE)                                                         \
-extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512)))                   \
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16))) \
 tf_ds_fq2_dec_##NAME##_bf16_rope(                                                                   \
     const uint32_t* streams, const float* s_row, const uint32_t* out_signs,                         \
     const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,                           \
@@ -1033,7 +1065,7 @@ DEFINE_FQ2_ROPE_KERNELS(fq4,   kFq4)
 
 /* Fused 4-group wo_a (fq3p5 & fq4) decode & prefill */
 #define DEFINE_FQ2_WOA_KERNELS(NAME, CODE)                                                          \
-extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512)))                   \
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16))) \
 tf_ds_fq2_woa_dec_##NAME##_bf16(                                                                    \
     const uint32_t* st0, const uint32_t* st1, const uint32_t* st2, const uint32_t* st3,             \
     const float* sr0, const float* sr1, const float* sr2, const float* sr3,                         \
@@ -1072,7 +1104,7 @@ DEFINE_FQ2_WOA_KERNELS(fq3p5, kFq3p5)
 DEFINE_FQ2_WOA_KERNELS(fq4,   kFq4)
 
 /* Unrotated-output LM head (rot_out=1, out_signs unused) for fq4, fq5 & fq6 -> FP32 logits */
-extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512)))
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16)))
 tf_ds_fq2_head_fq4_f32(
     const uint32_t* streams, const float* s_row, const uint32_t* out_signs,
     const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,
@@ -1083,7 +1115,7 @@ tf_ds_fq2_head_fq4_f32(
         y, n, k, rows, ldy, unit, c_shift, accumulate, blockIdx.x, 0u);
 }
 
-extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512)))
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16)))
 tf_ds_fq2_head_fq5_f32(
     const uint32_t* streams, const float* s_row, const uint32_t* out_signs,
     const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,
@@ -1094,7 +1126,7 @@ tf_ds_fq2_head_fq5_f32(
         y, n, k, rows, ldy, unit, c_shift, accumulate, blockIdx.x, 0u);
 }
 
-extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512)))
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16)))
 tf_ds_fq2_head_fq6_f32(
     const uint32_t* streams, const float* s_row, const uint32_t* out_signs,
     const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,
@@ -1119,7 +1151,7 @@ static __device__ __forceinline__ void Fq2DecSmallLoop(
     tf_ds_cgptr_t<uint32_t> row_tiles, tf_ds_cgptr_t<tf_ds_u32x4_t> act_v4,
     const float* __restrict__ act_scale, const int32_t* __restrict__ act_sum,
     uint32_t nt_k, uint32_t n_blk, uint32_t ks_uni, uint32_t blk_start,
-    int r_in_tile, int half_base, int r0, int rr, float c_shift, float f_acc[8]) {
+    int r_in_tile, int half_base, int r0, int rr, float c_shift, float f_acc[16]) {
     constexpr uint32_t kW = Fq2TileWords<Code>();
 #pragma unroll
     for (int i = 0; i < MConst; ++i) f_acc[i] = 0.0f;
@@ -1197,36 +1229,41 @@ static __device__ __forceinline__ void tf_ds_fq2_dec_small2_body(
         tf_ds_gconst<tf_ds_u32x4_t>(reinterpret_cast<uintptr_t>(act_i8));
     const uint32_t blk_start = (blk32 * 3u) % n_blk;
 
-    for (int r0 = 0; r0 < rows; r0 += 8) {
-        const int rr = min(8, rows - r0);
-        float f_acc[8];
+    for (int r0 = 0; r0 < rows; r0 += 16) {
+        const int rr = min(16, rows - r0);
+        float f_acc[16];
         if (rr == 1) {
             Fq2DecSmallLoop<Code, 1>(row_tiles, act_v4, act_scale, act_sum, nt_k, n_blk, ks, blk_start, r_in_tile, half_base, r0, rr, c_shift, f_acc);
         } else if (rr <= 4) {
             Fq2DecSmallLoop<Code, 4>(row_tiles, act_v4, act_scale, act_sum, nt_k, n_blk, ks, blk_start, r_in_tile, half_base, r0, rr, c_shift, f_acc);
-        } else {
+        } else if (rr <= 8) {
             Fq2DecSmallLoop<Code, 8>(row_tiles, act_v4, act_scale, act_sum, nt_k, n_blk, ks, blk_start, r_in_tile, half_base, r0, rr, c_shift, f_acc);
+        } else {
+            Fq2DecSmallLoop<Code, 16>(row_tiles, act_v4, act_scale, act_sum, nt_k, n_blk, ks, blk_start, r_in_tile, half_base, r0, rr, c_shift, f_acc);
         }
-        if (ks > 0u) {
+        for (int sub = 0; sub < rr; sub += 8) {
+            const int sr_n = min(8, rr - sub);
+            if (ks > 0u) {
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                if (i < rr) s_tmp[ks - 1u][i][lane] = f_acc[i];
-            }
-        }
-        __syncthreads();
-        if (ks == 0u) {
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                if (i < rr) {
-                    const float tot = f_acc[i] +
-                        s_tmp[0][i][lane] + s_tmp[1][i][lane] + s_tmp[2][i][lane] +
-                        s_tmp[3][i][lane] + s_tmp[4][i][lane] + s_tmp[5][i][lane] +
-                        s_tmp[6][i][lane];
-                    y_rot[static_cast<uint64_t>(r0 + i) * n_cur + blk32 * 32u + static_cast<uint32_t>(lane)] = tot * sr_v;
+                for (int i = 0; i < 8; ++i) {
+                    if (i < sr_n) s_tmp[ks - 1u][i][lane] = f_acc[sub + i];
                 }
             }
+            __syncthreads();
+            if (ks == 0u) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    if (i < sr_n) {
+                        const float tot = f_acc[sub + i] +
+                            s_tmp[0][i][lane] + s_tmp[1][i][lane] + s_tmp[2][i][lane] +
+                            s_tmp[3][i][lane] + s_tmp[4][i][lane] + s_tmp[5][i][lane] +
+                            s_tmp[6][i][lane];
+                        y_rot[static_cast<uint64_t>(r0 + sub + i) * n_cur + blk32 * 32u + static_cast<uint32_t>(lane)] = tot * sr_v;
+                    }
+                }
+            }
+            if (sub + 8 < rr || r0 + 16 < rows) __syncthreads();
         }
-        if (r0 + 8 < rows) __syncthreads();
     }
 }
 
@@ -1414,7 +1451,7 @@ static __device__ __forceinline__ void tf_ds_fq2_pre_wide_body(
     constexpr int B_XOR_SHIFT = (BM == 256) ? 1 : 0;
 
     const int tid = threadIdx.x;
-    const int wave = tid >> 5;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
     const int wm = wave >> 2;
     const int wn = wave & 3;
     const int lane = tid & 31;
@@ -1427,6 +1464,8 @@ static __device__ __forceinline__ void tf_ds_fq2_pre_wide_body(
     const int bid = blockIdx.x;
     int tile_m, tile_n;
     if (!tf_ds_tile_swizzle(bid, num_m, num_n, 4, tile_m, tile_n)) return;
+    tile_m = __builtin_amdgcn_readfirstlane(tile_m);
+    tile_n = __builtin_amdgcn_readfirstlane(tile_n);
 
     const int row0_blk = tile_m * BM;
     const int m_rows_blk = min(BM, m - row0_blk);
@@ -2112,8 +2151,9 @@ tf_ds_fq2_shared_swiglu_rot_q_pre128_fq4(
  *    rescale FMAs, 0 B register spill, BM=256 @ 12 waves/SIMD, BM=128 @ 16 wv/SIMD).
  * ============================================================================ */
 
-/* 9a. Per-row WHT128 input rotation + A8 quantization (any K % 128 == 0, K <= 5120).
- * Grid: (rows, 1, 1), Block: 256 (8 waves, 20 KiB LDS s_x[5120]). */
+/* 9a. Register-only Per-row WHT128 input rotation + A8 quantization (any K % 128 == 0, K <= 5120).
+ * Keeps up to 5 blocks/wave (rv[5][4]) in registers -> 64 B LDS (down from 20.5 KiB -> 16 waves/SIMD!).
+ * Grid: (rows, 1, 1), Block: 256 (8 waves). */
 extern "C" __global__ void __launch_bounds__(256) tf_ds_fq2_rot_q_row(
     const uint16_t* __restrict__ x, const uint32_t* __restrict__ sign_in,
     int8_t* __restrict__ act_i8, float* __restrict__ act_scale, int32_t* __restrict__ act_sum,
@@ -2125,29 +2165,31 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fq2_rot_q_row(
     const uint32_t n_blocks = static_cast<uint32_t>(k) >> 7;
     const uint16_t* x_row = x + static_cast<uint64_t>(row) * ldx;
 
-    __shared__ float s_x[5120];
     __shared__ float s_max[8];
     __shared__ int32_t s_sum[8];
 
     constexpr float kInvSqrt128 = 0.08838834764831844f;
+    float rv[5][4];
     float lmax = 0.0f;
-    for (uint32_t b = static_cast<uint32_t>(wave); b < n_blocks; b += 8u) {
-        const uint32_t col0 = b * 128u + static_cast<uint32_t>(lane) * 4u;
-        float v[4];
-        tf_ds_load_bf16x4(x_row + col0, v);
-        const uint32_t sw = sign_in[col0 >> 5];
-        const uint32_t sb = col0 & 31u;
-        v[0] = ((sw >> (sb + 0u)) & 1u) ? -v[0] : v[0];
-        v[1] = ((sw >> (sb + 1u)) & 1u) ? -v[1] : v[1];
-        v[2] = ((sw >> (sb + 2u)) & 1u) ? -v[2] : v[2];
-        v[3] = ((sw >> (sb + 3u)) & 1u) ? -v[3] : v[3];
-        tf_ds_wht128(v);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            v[i] *= kInvSqrt128;
-            lmax = fmaxf(lmax, fabsf(v[i]));
+    for (uint32_t it = 0; it < 5u; ++it) {
+        const uint32_t b = it * 8u + static_cast<uint32_t>(wave);
+        if (b < n_blocks) {
+            const uint32_t col0 = b * 128u + static_cast<uint32_t>(lane) * 4u;
+            tf_ds_load_bf16x4(x_row + col0, rv[it]);
+            const uint32_t sw = sign_in[col0 >> 5];
+            const uint32_t sb = col0 & 31u;
+            rv[it][0] = ((sw >> (sb + 0u)) & 1u) ? -rv[it][0] : rv[it][0];
+            rv[it][1] = ((sw >> (sb + 1u)) & 1u) ? -rv[it][1] : rv[it][1];
+            rv[it][2] = ((sw >> (sb + 2u)) & 1u) ? -rv[it][2] : rv[it][2];
+            rv[it][3] = ((sw >> (sb + 3u)) & 1u) ? -rv[it][3] : rv[it][3];
+            tf_ds_wht128(rv[it]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                rv[it][i] *= kInvSqrt128;
+                lmax = fmaxf(lmax, fabsf(rv[it][i]));
+            }
         }
-        reinterpret_cast<float4*>(s_x)[col0 >> 2] = make_float4(v[0], v[1], v[2], v[3]);
     }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) lmax = fmaxf(lmax, __shfl_xor(lmax, off, 32));
@@ -2165,19 +2207,21 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fq2_rot_q_row(
     const float inv_s = 127.0f / amax;
     uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(act_i8 + static_cast<uint64_t>(row) * static_cast<uint64_t>(k));
     int32_t lsum = 0;
-    for (uint32_t b = static_cast<uint32_t>(wave); b < n_blocks; b += 8u) {
-        const uint32_t col0 = b * 128u + static_cast<uint32_t>(lane) * 4u;
-        const float4 fv = reinterpret_cast<const float4*>(s_x)[col0 >> 2];
-        const int q0 = max(-127, min(127, __float2int_rn(fv.x * inv_s)));
-        const int q1 = max(-127, min(127, __float2int_rn(fv.y * inv_s)));
-        const int q2 = max(-127, min(127, __float2int_rn(fv.z * inv_s)));
-        const int q3 = max(-127, min(127, __float2int_rn(fv.w * inv_s)));
-        lsum += q0 + q1 + q2 + q3;
-        dst_u32[b * 32u + static_cast<uint32_t>(lane)] =
-            static_cast<uint32_t>(static_cast<uint8_t>(q0)) |
-            (static_cast<uint32_t>(static_cast<uint8_t>(q1)) << 8) |
-            (static_cast<uint32_t>(static_cast<uint8_t>(q2)) << 16) |
-            (static_cast<uint32_t>(static_cast<uint8_t>(q3)) << 24);
+#pragma unroll
+    for (uint32_t it = 0; it < 5u; ++it) {
+        const uint32_t b = it * 8u + static_cast<uint32_t>(wave);
+        if (b < n_blocks) {
+            const int q0 = max(-127, min(127, __float2int_rn(rv[it][0] * inv_s)));
+            const int q1 = max(-127, min(127, __float2int_rn(rv[it][1] * inv_s)));
+            const int q2 = max(-127, min(127, __float2int_rn(rv[it][2] * inv_s)));
+            const int q3 = max(-127, min(127, __float2int_rn(rv[it][3] * inv_s)));
+            lsum += q0 + q1 + q2 + q3;
+            dst_u32[b * 32u + static_cast<uint32_t>(lane)] =
+                static_cast<uint32_t>(static_cast<uint8_t>(q0)) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(q1)) << 8) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(q2)) << 16) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(q3)) << 24);
+        }
     }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) lsum += __shfl_xor(lsum, off, 32);
@@ -2194,9 +2238,9 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fq2_rot_q_row(
     }
 }
 
-/* 9b. Fused RMSNorm + Per-Row WHT128 Rotation + A8 Quantization (q_norm -> wq_b, K=1280).
- * Writes exact BF16 out_norm AND per-row A8 in one launch.
- * Grid: (rows, 1, 1), Block: 256 (8 waves, 20 KiB LDS). */
+/* 9b. Register-only Fused RMSNorm + Per-Row WHT128 Rotation + A8 Quantization (q_norm -> wq_b, K <= 5120).
+ * Reads x_row ONCE into registers rv[5][4] (down from 2x reads + 20.5 KiB LDS -> 64 B LDS, 16 waves/SIMD!).
+ * Grid: (rows, 1, 1), Block: 256 (8 waves). */
 extern "C" __global__ void __launch_bounds__(256) tf_ds_fq2_rmsnorm_rot_q_row(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ w_norm,
     uint16_t* __restrict__ out_norm, const uint32_t* __restrict__ sign_in,
@@ -2210,17 +2254,20 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fq2_rmsnorm_rot_q_row(
     const uint16_t* x_row = x + static_cast<uint64_t>(row) * ldx;
     uint16_t* o_row = out_norm + static_cast<uint64_t>(row) * ldo;
 
-    __shared__ float s_x[5120];
     __shared__ float s_red[8];
     __shared__ int32_t s_sum[8];
 
+    float rv[5][4];
     float local_sq = 0.0f;
-    for (uint32_t b = static_cast<uint32_t>(wave); b < n_blocks; b += 8u) {
-        const uint32_t col0 = b * 128u + static_cast<uint32_t>(lane) * 4u;
-        float v[4];
-        tf_ds_load_bf16x4(x_row + col0, v);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) local_sq = fmaf(v[i], v[i], local_sq);
+    for (uint32_t it = 0; it < 5u; ++it) {
+        const uint32_t b = it * 8u + static_cast<uint32_t>(wave);
+        if (b < n_blocks) {
+            const uint32_t col0 = b * 128u + static_cast<uint32_t>(lane) * 4u;
+            tf_ds_load_bf16x4(x_row + col0, rv[it]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) local_sq = fmaf(rv[it][i], rv[it][i], local_sq);
+        }
     }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) local_sq += __shfl_xor(local_sq, off, 32);
@@ -2237,35 +2284,37 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fq2_rmsnorm_rot_q_row(
     const float rinv = s_red[0];
     constexpr float kInvSqrt128 = 0.08838834764831844f;
     float lmax = 0.0f;
-    for (uint32_t b = static_cast<uint32_t>(wave); b < n_blocks; b += 8u) {
-        const uint32_t col0 = b * 128u + static_cast<uint32_t>(lane) * 4u;
-        float v[4], wv[4];
-        tf_ds_load_bf16x4(x_row + col0, v);
-        tf_ds_load_bf16x4(w_norm + col0, wv);
-        uint32_t p0 = 0u, p1 = 0u;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const uint32_t q = tf_ds_bf16_rne(wv[i] * (v[i] * rinv));
-            v[i] = __uint_as_float(q << 16);
-            if (i == 0) p0 = q;
-            else if (i == 1) p0 |= q << 16;
-            else if (i == 2) p1 = q;
-            else p1 |= q << 16;
-        }
-        reinterpret_cast<uint2*>(o_row + col0)[0] = make_uint2(p0, p1);
-        const uint32_t sw = sign_in[col0 >> 5];
-        const uint32_t sb = col0 & 31u;
-        v[0] = ((sw >> (sb + 0u)) & 1u) ? -v[0] : v[0];
-        v[1] = ((sw >> (sb + 1u)) & 1u) ? -v[1] : v[1];
-        v[2] = ((sw >> (sb + 2u)) & 1u) ? -v[2] : v[2];
-        v[3] = ((sw >> (sb + 3u)) & 1u) ? -v[3] : v[3];
-        tf_ds_wht128(v);
+    for (uint32_t it = 0; it < 5u; ++it) {
+        const uint32_t b = it * 8u + static_cast<uint32_t>(wave);
+        if (b < n_blocks) {
+            const uint32_t col0 = b * 128u + static_cast<uint32_t>(lane) * 4u;
+            float wv[4];
+            tf_ds_load_bf16x4(w_norm + col0, wv);
+            uint32_t p0 = 0u, p1 = 0u;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            v[i] *= kInvSqrt128;
-            lmax = fmaxf(lmax, fabsf(v[i]));
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t q = tf_ds_bf16_rne(wv[i] * (rv[it][i] * rinv));
+                rv[it][i] = __uint_as_float(q << 16);
+                if (i == 0) p0 = q;
+                else if (i == 1) p0 |= q << 16;
+                else if (i == 2) p1 = q;
+                else p1 |= q << 16;
+            }
+            reinterpret_cast<uint2*>(o_row + col0)[0] = make_uint2(p0, p1);
+            const uint32_t sw = sign_in[col0 >> 5];
+            const uint32_t sb = col0 & 31u;
+            rv[it][0] = ((sw >> (sb + 0u)) & 1u) ? -rv[it][0] : rv[it][0];
+            rv[it][1] = ((sw >> (sb + 1u)) & 1u) ? -rv[it][1] : rv[it][1];
+            rv[it][2] = ((sw >> (sb + 2u)) & 1u) ? -rv[it][2] : rv[it][2];
+            rv[it][3] = ((sw >> (sb + 3u)) & 1u) ? -rv[it][3] : rv[it][3];
+            tf_ds_wht128(rv[it]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                rv[it][i] *= kInvSqrt128;
+                lmax = fmaxf(lmax, fabsf(rv[it][i]));
+            }
         }
-        reinterpret_cast<float4*>(s_x)[col0 >> 2] = make_float4(v[0], v[1], v[2], v[3]);
     }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) lmax = fmaxf(lmax, __shfl_xor(lmax, off, 32));
@@ -2283,19 +2332,21 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fq2_rmsnorm_rot_q_row(
     const float inv_s = 127.0f / amax;
     uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(act_i8 + static_cast<uint64_t>(row) * static_cast<uint64_t>(k));
     int32_t lsum = 0;
-    for (uint32_t b = static_cast<uint32_t>(wave); b < n_blocks; b += 8u) {
-        const uint32_t col0 = b * 128u + static_cast<uint32_t>(lane) * 4u;
-        const float4 fv = reinterpret_cast<const float4*>(s_x)[col0 >> 2];
-        const int q0 = max(-127, min(127, __float2int_rn(fv.x * inv_s)));
-        const int q1 = max(-127, min(127, __float2int_rn(fv.y * inv_s)));
-        const int q2 = max(-127, min(127, __float2int_rn(fv.z * inv_s)));
-        const int q3 = max(-127, min(127, __float2int_rn(fv.w * inv_s)));
-        lsum += q0 + q1 + q2 + q3;
-        dst_u32[b * 32u + static_cast<uint32_t>(lane)] =
-            static_cast<uint32_t>(static_cast<uint8_t>(q0)) |
-            (static_cast<uint32_t>(static_cast<uint8_t>(q1)) << 8) |
-            (static_cast<uint32_t>(static_cast<uint8_t>(q2)) << 16) |
-            (static_cast<uint32_t>(static_cast<uint8_t>(q3)) << 24);
+#pragma unroll
+    for (uint32_t it = 0; it < 5u; ++it) {
+        const uint32_t b = it * 8u + static_cast<uint32_t>(wave);
+        if (b < n_blocks) {
+            const int q0 = max(-127, min(127, __float2int_rn(rv[it][0] * inv_s)));
+            const int q1 = max(-127, min(127, __float2int_rn(rv[it][1] * inv_s)));
+            const int q2 = max(-127, min(127, __float2int_rn(rv[it][2] * inv_s)));
+            const int q3 = max(-127, min(127, __float2int_rn(rv[it][3] * inv_s)));
+            lsum += q0 + q1 + q2 + q3;
+            dst_u32[b * 32u + static_cast<uint32_t>(lane)] =
+                static_cast<uint32_t>(static_cast<uint8_t>(q0)) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(q1)) << 8) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(q2)) << 16) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(q3)) << 24);
+        }
     }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) lsum += __shfl_xor(lsum, off, 32);
@@ -2333,7 +2384,7 @@ static __device__ __forceinline__ void tf_ds_fq2_pre_row_wide_body(
     constexpr int B_XOR_SHIFT = (BM == 256) ? 1 : 0;
 
     const int tid = threadIdx.x;
-    const int wave = tid >> 5;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
     const int wm = wave >> 2;
     const int wn = wave & 3;
     const int lane = tid & 31;
@@ -2346,6 +2397,8 @@ static __device__ __forceinline__ void tf_ds_fq2_pre_row_wide_body(
     const int bid = blockIdx.x;
     int tile_m, tile_n;
     if (!tf_ds_tile_swizzle(bid, num_m, num_n, 4, tile_m, tile_n)) return;
+    tile_m = __builtin_amdgcn_readfirstlane(tile_m);
+    tile_n = __builtin_amdgcn_readfirstlane(tile_n);
 
     const int row0_blk = tile_m * BM;
     const int m_rows_blk = min(BM, m - row0_blk);
@@ -2463,11 +2516,13 @@ static __device__ __forceinline__ void tf_ds_fq2_pre_row_wide_body(
             const float sc = act_scale[row0_blk + ml] * unit;
             const float ct = c_shift * static_cast<float>(act_sum[row0_blk + ml]);
             const int epi_r = wm * 16 + sub_lane;
+            const int sw_epi = (epi_r & 7) << 2;
 #pragma unroll
             for (int in = 0; in < 2; ++in) {
 #pragma unroll
                 for (int l = 0; l < 8; ++l) {
-                    sh.epi[epi_r][(nb + in) * 16 + 2 * l + half_id] =
+                    const int c = (nb + in) * 16 + 2 * l + half_id;
+                    sh.epi[epi_r][c ^ sw_epi] =
                         (static_cast<float>(acc[im][in][l]) - ct) * sc * sr_reg[in][l];
                 }
             }
@@ -2484,7 +2539,7 @@ static __device__ __forceinline__ void tf_ds_fq2_pre_row_wide_body(
                     : static_cast<void*>(reinterpret_cast<float*>(y) + row_idx * ldy);
                 Fq2UnrotateStore<OutBf16, WithRope, true>(
                     sh.epi[epi_r], out_signs, dst_row, static_cast<uint32_t>(tile_n) * 128u,
-                    0u, accumulate, lane, cos_t, sin_t, pos, row_idx, rd);
+                    0u, accumulate, lane, cos_t, sin_t, pos, row_idx, rd, epi_r & 7);
             }
         }
         if (im + 1 < IM_TILES) tf_ds_lds_sync();
@@ -2578,8 +2633,9 @@ static __device__ __forceinline__ void tf_ds_fq2_shared_swiglu_pre128_row_fq4_bo
 
     __shared__ union {
         struct {
-            tf_ds_i32x4_t b[8][8][16];
-            tf_ds_i32x4_t a[8][8][16];
+            tf_ds_i32x4_t b[4][8][16];
+            tf_ds_i32x4_t a1[4][8][16];
+            tf_ds_i32x4_t a3[4][8][16];
         } k;
         struct {
             float g[32][128];
@@ -2587,20 +2643,17 @@ static __device__ __forceinline__ void tf_ds_fq2_shared_swiglu_pre128_row_fq4_bo
         } epi;
     } sh;
 
-    const uint32_t hw = static_cast<uint32_t>(tid >> 4);
+    const uint32_t hw = static_cast<uint32_t>(tid >> 4); // 0..31 -> exact 1:1 with (dec_dt=0..3, dec_ti=0..7)
     const uint32_t dec_ti_loc = hw & 7u;
-    const uint32_t dec_dt0 = hw >> 3;
-    const uint32_t dec_dt1 = dec_dt0 + 4u;
+    const uint32_t dec_dt = hw >> 3;
     const uint64_t w_off = static_cast<uint64_t>(static_cast<uint32_t>(tile_n) * 8u + dec_ti_loc) * nt_k * kW;
     tf_ds_cgptr_t<uint32_t> row_tiles1 = tf_ds_gconst<uint32_t>(reinterpret_cast<uintptr_t>(streams1)) + w_off;
     tf_ds_cgptr_t<uint32_t> row_tiles3 = tf_ds_gconst<uint32_t>(reinterpret_cast<uintptr_t>(streams3)) + w_off;
     tf_ds_cgptr_t<tf_ds_i32x4_t> act_v4 = tf_ds_gconst<tf_ds_i32x4_t>(reinterpret_cast<uintptr_t>(act_i8));
 
-    const uint32_t rm0 = static_cast<uint32_t>(tid) >> 3;
-    const uint32_t dt_b = static_cast<uint32_t>(tid) & 7u;
-    const uint32_t rm1 = rm0 + 64u;
-    const bool v_rm0 = (static_cast<int>(rm0) < m_rows_blk);
-    const bool v_rm1 = (static_cast<int>(rm1) < m_rows_blk);
+    const uint32_t rm = static_cast<uint32_t>(tid) >> 2;  // 0..127 -> exact 1:1 with (rm=0..127, dt_b=0..3)
+    const uint32_t dt_b = static_cast<uint32_t>(tid) & 3u;
+    const bool v_rm = (static_cast<int>(rm) < m_rows_blk);
 
     tf_ds_i32x8_t acc1[2][2];
     tf_ds_i32x8_t acc3[2][2];
@@ -2612,81 +2665,56 @@ static __device__ __forceinline__ void tf_ds_fq2_shared_swiglu_pre128_row_fq4_bo
             acc3[im][in] = {0, 0, 0, 0, 0, 0, 0, 0};
         }
 
-    uint32_t bi = (static_cast<uint32_t>(bid) * 5u) % n_blk;
-    const uint32_t tj_init = bi << 3;
-    Fq2RawTile<kFq4> r_a = Fq2FetchRaw<kFq4>(row_tiles1 + static_cast<uint64_t>(tj_init + dec_dt0) * kW, sub_lane);
-    Fq2RawTile<kFq4> r_b = Fq2FetchRaw<kFq4>(row_tiles1 + static_cast<uint64_t>(tj_init + dec_dt1) * kW, sub_lane);
-    tf_ds_i32x4_t rx0 = v_rm0 ? act_v4[static_cast<uint64_t>(row0_blk + static_cast<int>(rm0)) * nt_k + tj_init + dt_b]
-                              : tf_ds_i32x4_t{0, 0, 0, 0};
-    tf_ds_i32x4_t rx1 = v_rm1 ? act_v4[static_cast<uint64_t>(row0_blk + static_cast<int>(rm1)) * nt_k + tj_init + dt_b]
-                              : tf_ds_i32x4_t{0, 0, 0, 0};
+    const uint32_t n_chunks = nt_k >> 2;
+    uint32_t ci = (((static_cast<uint32_t>(bid) * 5u) % n_blk) << 1);
+    auto prefetch_64 = [&](uint32_t c_idx, Fq2RawTile<kFq4>& r1, Fq2RawTile<kFq4>& r3, tf_ds_i32x4_t& rx) {
+        const uint32_t tj0 = c_idx << 2;
+        r1 = Fq2FetchRaw<kFq4>(row_tiles1 + static_cast<uint64_t>(tj0 + dec_dt) * kW, sub_lane);
+        r3 = Fq2FetchRaw<kFq4>(row_tiles3 + static_cast<uint64_t>(tj0 + dec_dt) * kW, sub_lane);
+        rx = v_rm ? act_v4[static_cast<uint64_t>(row0_blk + static_cast<int>(rm)) * nt_k + tj0 + dt_b]
+                  : tf_ds_i32x4_t{0, 0, 0, 0};
+    };
 
-    for (uint32_t bs = 0; bs < n_blk; ++bs) {
-        const uint32_t tj0 = bi << 3;
-        sh.k.b[dt_b][rm0 >> 4][(rm0 & 15u) ^ dt_b] = rx0;
-        sh.k.b[dt_b][rm1 >> 4][(rm1 & 15u) ^ dt_b] = rx1;
-        uint32_t q0[4], q1[4];
-        Fq2UnpackTile<kFq4>(r_a, sub_lane, half_base, q0);
-        sh.k.a[dec_dt0][dec_ti_loc][sub_lane] = {
-            static_cast<int>(q0[0]), static_cast<int>(q0[1]), static_cast<int>(q0[2]), static_cast<int>(q0[3])};
-        Fq2UnpackTile<kFq4>(r_b, sub_lane, half_base, q1);
-        sh.k.a[dec_dt1][dec_ti_loc][sub_lane] = {
+    Fq2RawTile<kFq4> r1, r3;
+    tf_ds_i32x4_t rx;
+    prefetch_64(ci, r1, r3, rx);
+
+    for (uint32_t cs = 0; cs < n_chunks; ++cs) {
+        sh.k.b[dt_b][rm >> 4][(rm & 15u) ^ (dt_b << 1)] = rx;
+        uint32_t q1[4], q3[4];
+        Fq2UnpackTile<kFq4>(r1, sub_lane, half_base, q1);
+        sh.k.a1[dec_dt][dec_ti_loc][sub_lane] = {
             static_cast<int>(q1[0]), static_cast<int>(q1[1]), static_cast<int>(q1[2]), static_cast<int>(q1[3])};
+        Fq2UnpackTile<kFq4>(r3, sub_lane, half_base, q3);
+        sh.k.a3[dec_dt][dec_ti_loc][sub_lane] = {
+            static_cast<int>(q3[0]), static_cast<int>(q3[1]), static_cast<int>(q3[2]), static_cast<int>(q3[3])};
         tf_ds_lds_sync();
 
-        r_a = Fq2FetchRaw<kFq4>(row_tiles3 + static_cast<uint64_t>(tj0 + dec_dt0) * kW, sub_lane);
-        r_b = Fq2FetchRaw<kFq4>(row_tiles3 + static_cast<uint64_t>(tj0 + dec_dt1) * kW, sub_lane);
-
-#pragma unroll
-        for (uint32_t d = 0; d < 8u; ++d) {
-            const uint32_t sl = static_cast<uint32_t>(sub_lane) ^ d;
-            const tf_ds_i32x4_t a0 = sh.k.a[d][nb + 0][sub_lane];
-            const tf_ds_i32x4_t a1 = sh.k.a[d][nb + 1][sub_lane];
-            const tf_ds_i32x4_t b0 = sh.k.b[d][jb + 0][sl];
-            const tf_ds_i32x4_t b1 = sh.k.b[d][jb + 1][sl];
-            __builtin_amdgcn_sched_barrier(0);
-            acc1[0][0] = tf_ds_wmma_i8(a0, b0, acc1[0][0]);
-            acc1[0][1] = tf_ds_wmma_i8(a1, b0, acc1[0][1]);
-            __builtin_amdgcn_sched_barrier(0);
-            acc1[1][0] = tf_ds_wmma_i8(a0, b1, acc1[1][0]);
-            acc1[1][1] = tf_ds_wmma_i8(a1, b1, acc1[1][1]);
-            __builtin_amdgcn_sched_barrier(0);
-        }
-        tf_ds_lds_sync();
-
-        Fq2UnpackTile<kFq4>(r_a, sub_lane, half_base, q0);
-        sh.k.a[dec_dt0][dec_ti_loc][sub_lane] = {
-            static_cast<int>(q0[0]), static_cast<int>(q0[1]), static_cast<int>(q0[2]), static_cast<int>(q0[3])};
-        Fq2UnpackTile<kFq4>(r_b, sub_lane, half_base, q1);
-        sh.k.a[dec_dt1][dec_ti_loc][sub_lane] = {
-            static_cast<int>(q1[0]), static_cast<int>(q1[1]), static_cast<int>(q1[2]), static_cast<int>(q1[3])};
-        tf_ds_lds_sync();
-
-        if (bs + 1u < n_blk) {
-            bi += 1u;
-            if (bi >= n_blk) bi -= n_blk;
-            const uint32_t tj_n = bi << 3;
-            r_a = Fq2FetchRaw<kFq4>(row_tiles1 + static_cast<uint64_t>(tj_n + dec_dt0) * kW, sub_lane);
-            r_b = Fq2FetchRaw<kFq4>(row_tiles1 + static_cast<uint64_t>(tj_n + dec_dt1) * kW, sub_lane);
-            rx0 = v_rm0 ? act_v4[static_cast<uint64_t>(row0_blk + static_cast<int>(rm0)) * nt_k + tj_n + dt_b]
-                        : tf_ds_i32x4_t{0, 0, 0, 0};
-            rx1 = v_rm1 ? act_v4[static_cast<uint64_t>(row0_blk + static_cast<int>(rm1)) * nt_k + tj_n + dt_b]
-                        : tf_ds_i32x4_t{0, 0, 0, 0};
+        if (cs + 1u < n_chunks) {
+            ci += 1u;
+            if (ci >= n_chunks) ci -= n_chunks;
+            prefetch_64(ci, r1, r3, rx);
         }
 
 #pragma unroll
-        for (uint32_t d = 0; d < 8u; ++d) {
-            const uint32_t sl = static_cast<uint32_t>(sub_lane) ^ d;
-            const tf_ds_i32x4_t a0 = sh.k.a[d][nb + 0][sub_lane];
-            const tf_ds_i32x4_t a1 = sh.k.a[d][nb + 1][sub_lane];
+        for (uint32_t d = 0; d < 4u; ++d) {
+            const uint32_t sl = static_cast<uint32_t>(sub_lane) ^ (d << 1);
             const tf_ds_i32x4_t b0 = sh.k.b[d][jb + 0][sl];
             const tf_ds_i32x4_t b1 = sh.k.b[d][jb + 1][sl];
+            const tf_ds_i32x4_t a1_0 = sh.k.a1[d][nb + 0][sub_lane];
+            const tf_ds_i32x4_t a1_1 = sh.k.a1[d][nb + 1][sub_lane];
             __builtin_amdgcn_sched_barrier(0);
-            acc3[0][0] = tf_ds_wmma_i8(a0, b0, acc3[0][0]);
-            acc3[0][1] = tf_ds_wmma_i8(a1, b0, acc3[0][1]);
+            acc1[0][0] = tf_ds_wmma_i8(a1_0, b0, acc1[0][0]);
+            acc1[0][1] = tf_ds_wmma_i8(a1_1, b0, acc1[0][1]);
+            acc1[1][0] = tf_ds_wmma_i8(a1_0, b1, acc1[1][0]);
+            acc1[1][1] = tf_ds_wmma_i8(a1_1, b1, acc1[1][1]);
+            const tf_ds_i32x4_t a3_0 = sh.k.a3[d][nb + 0][sub_lane];
+            const tf_ds_i32x4_t a3_1 = sh.k.a3[d][nb + 1][sub_lane];
             __builtin_amdgcn_sched_barrier(0);
-            acc3[1][0] = tf_ds_wmma_i8(a0, b1, acc3[1][0]);
-            acc3[1][1] = tf_ds_wmma_i8(a1, b1, acc3[1][1]);
+            acc3[0][0] = tf_ds_wmma_i8(a3_0, b0, acc3[0][0]);
+            acc3[0][1] = tf_ds_wmma_i8(a3_1, b0, acc3[0][1]);
+            acc3[1][0] = tf_ds_wmma_i8(a3_0, b1, acc3[1][0]);
+            acc3[1][1] = tf_ds_wmma_i8(a3_1, b1, acc3[1][1]);
             __builtin_amdgcn_sched_barrier(0);
         }
         tf_ds_lds_sync();
@@ -2695,7 +2723,11 @@ static __device__ __forceinline__ void tf_ds_fq2_shared_swiglu_pre128_row_fq4_bo
     const uint32_t col_base = static_cast<uint32_t>(tile_n) * 128u;
     const uint32_t col0 = col_base + static_cast<uint32_t>(lane) * 4u;
     const uint32_t sb = col0 & 31u;
+    const uint32_t sw1 = out_signs1[col0 >> 5];
+    const uint32_t sw3 = out_signs3[col0 >> 5];
     constexpr float kInvSqrt128 = 0.08838834764831844f;
+    tf_ds_cgptr_t<float> sr1_blk = tf_ds_gconst<float>(reinterpret_cast<uintptr_t>(s_row1)) + col_base;
+    tf_ds_cgptr_t<float> sr3_blk = tf_ds_gconst<float>(reinterpret_cast<uintptr_t>(s_row3)) + col_base;
 
 #pragma unroll
     for (int im = 0; im < 2; ++im) {
@@ -2705,17 +2737,18 @@ static __device__ __forceinline__ void tf_ds_fq2_shared_swiglu_pre128_row_fq4_bo
                 const int ml = wm * 32 + im * 16 + sub_lane;
                 if (ml < m_rows_blk) {
                     const int epi_r = (wm & 1) * 16 + sub_lane;
+                    const int sw_epi = (epi_r & 7) << 2;
                     const float sc = act_scale[row0_blk + ml];
-                    const float ct = c_shift * static_cast<float>(act_sum[row0_blk + ml]);
                     const float sc1 = sc * unit1;
                     const float sc3 = sc * unit3;
+                    const float ct = c_shift * static_cast<float>(act_sum[row0_blk + ml]);
 #pragma unroll
                     for (int in = 0; in < 2; ++in) {
 #pragma unroll
                         for (int l = 0; l < 8; ++l) {
-                            const uint32_t c = static_cast<uint32_t>((nb + in) * 16 + 2 * l + half_id);
-                            sh.epi.g[epi_r][c] = (static_cast<float>(acc1[im][in][l]) - ct) * (s_row1[col_base + c] * sc1);
-                            sh.epi.u[epi_r][c] = (static_cast<float>(acc3[im][in][l]) - ct) * (s_row3[col_base + c] * sc3);
+                            const int c = (nb + in) * 16 + 2 * l + half_id;
+                            sh.epi.g[epi_r][c ^ sw_epi] = (static_cast<float>(acc1[im][in][l]) - ct) * (sr1_blk[c] * sc1);
+                            sh.epi.u[epi_r][c ^ sw_epi] = (static_cast<float>(acc3[im][in][l]) - ct) * (sr3_blk[c] * sc3);
                         }
                     }
                 }
@@ -2728,14 +2761,11 @@ static __device__ __forceinline__ void tf_ds_fq2_shared_swiglu_pre128_row_fq4_bo
                 const int out_wm = wm_hi * 2 + (epi_r >> 4);
                 const int out_ml = out_wm * 32 + im * 16 + (epi_r & 15);
                 if (out_ml < m_rows_blk) {
-                    const uint32_t sw1 = out_signs1[col0 >> 5];
-                    const uint32_t sw3 = out_signs3[col0 >> 5];
-                    float g[4], uv[4];
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        g[i] = sh.epi.g[epi_r][lane * 4 + i];
-                        uv[i] = sh.epi.u[epi_r][lane * 4 + i];
-                    }
+                    const int sw_w = epi_r & 7;
+                    const float4 fg = reinterpret_cast<const float4*>(sh.epi.g[epi_r])[lane ^ sw_w];
+                    const float4 fu = reinterpret_cast<const float4*>(sh.epi.u[epi_r])[lane ^ sw_w];
+                    float g[4] = {fg.x, fg.y, fg.z, fg.w};
+                    float uv[4] = {fu.x, fu.y, fu.z, fu.w};
                     tf_ds_wht128(g);
                     tf_ds_wht128(uv);
                     const uint64_t row_idx = static_cast<uint64_t>(row0_blk + out_ml);

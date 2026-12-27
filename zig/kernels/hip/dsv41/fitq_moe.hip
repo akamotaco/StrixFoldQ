@@ -220,21 +220,28 @@ __device__ __forceinline__ void WmmaChunkT3(
             a0[k] = static_cast<int>(half_id == 0 ? qm[k] : qo[k]);
             a1[k] = static_cast<int>(half_id == 0 ? qo[k] : qm[k]);
         }
+        const uint32_t sl0 = static_cast<uint32_t>(sub_lane) ^ (d & 7u);
+        const uint32_t sl1 = static_cast<uint32_t>(sub_lane) ^ ((d + 1u) & 7u);
+        int32x4_t b0_cur = s_b[d][0][sl0];
+        int32x4_t b1_cur = s_b[d + 1u][0][sl1];
 #pragma unroll
         for (int j = 0; j < 3; ++j) {
-            const int32x4_t b0 = s_b[d][j][sub_lane];
-            const int32x4_t b1 = s_b[d + 1u][j][sub_lane];
+            int32x4_t b0_nxt, b1_nxt;
+            if (j < 2 || has_t3) {
+                b0_nxt = s_b[d][j + 1][sl0];
+                b1_nxt = s_b[d + 1u][j + 1][sl1];
+            }
             __builtin_amdgcn_sched_barrier(0);
-            acc[j] = tf_ds_wmma_i8(a0, b0, acc[j]);
-            acc[j] = tf_ds_wmma_i8(a1, b1, acc[j]);
+            acc[j] = tf_ds_wmma_i8(a0, b0_cur, acc[j]);
+            acc[j] = tf_ds_wmma_i8(a1, b1_cur, acc[j]);
             __builtin_amdgcn_sched_barrier(0);
+            b0_cur = b0_nxt;
+            b1_cur = b1_nxt;
         }
         if (has_t3) {
-            const int32x4_t b0 = s_b[d][3][sub_lane];
-            const int32x4_t b1 = s_b[d + 1u][3][sub_lane];
             __builtin_amdgcn_sched_barrier(0);
-            acc[3] = tf_ds_wmma_i8(a0, b0, acc[3]);
-            acc[3] = tf_ds_wmma_i8(a1, b1, acc[3]);
+            acc[3] = tf_ds_wmma_i8(a0, b0_cur, acc[3]);
+            acc[3] = tf_ds_wmma_i8(a1, b1_cur, acc[3]);
             __builtin_amdgcn_sched_barrier(0);
         }
     };
@@ -255,9 +262,9 @@ __device__ __forceinline__ void WmmaChunkT3(
 
 static __device__ __forceinline__ void UnrotateOut128Reg(
     const float* __restrict__ y, tf_ds_cgptr_t<uint32_t> out_signs,
-    uint32_t row_base, int lane, float v[4]) {
+    uint32_t row_base, int lane, float v[4], int swz = 0) {
     constexpr float kInvSqrt128 = 0.08838834764831844f;
-    const float4 fv = reinterpret_cast<const float4*>(y)[lane];
+    const float4 fv = reinterpret_cast<const float4*>(y)[lane ^ swz];
     v[0] = fv.x;
     v[1] = fv.y;
     v[2] = fv.z;
@@ -295,10 +302,12 @@ __device__ __forceinline__ void WmmaWidePipe2T3(
             a0[k] = static_cast<int>(half_id == 0 ? qm[k] : qo[k]);
             a1[k] = static_cast<int>(half_id == 0 ? qo[k] : qm[k]);
         }
+        const uint32_t sl0 = static_cast<uint32_t>(sub_lane) ^ (d & 7u);
+        const uint32_t sl1 = static_cast<uint32_t>(sub_lane) ^ ((d + 1u) & 7u);
 #pragma unroll
         for (int j = 0; j < LT; ++j) {
-            acc[j] = tf_ds_wmma_i8(a0, s_b_flat[(d * static_cast<uint32_t>(LT) + static_cast<uint32_t>(j)) * 16u + static_cast<uint32_t>(sub_lane)], acc[j]);
-            acc[j] = tf_ds_wmma_i8(a1, s_b_flat[((d + 1u) * static_cast<uint32_t>(LT) + static_cast<uint32_t>(j)) * 16u + static_cast<uint32_t>(sub_lane)], acc[j]);
+            acc[j] = tf_ds_wmma_i8(a0, s_b_flat[(d * static_cast<uint32_t>(LT) + static_cast<uint32_t>(j)) * 16u + sl0], acc[j]);
+            acc[j] = tf_ds_wmma_i8(a1, s_b_flat[((d + 1u) * static_cast<uint32_t>(LT) + static_cast<uint32_t>(j)) * 16u + sl1], acc[j]);
         }
     };
 #pragma clang loop unroll(disable)
@@ -409,47 +418,67 @@ static __device__ __forceinline__ void FitqPrefillT3Body(tf_ds_fitq_moe_args a) 
         if (sub_lane < n_grp) {
             const float sc = s_sc[base_m + sub_lane];
             const float ct = s_ct[base_m + sub_lane];
+            const int sw_epi = (sub_lane & 7) << 2;
             float* dst = sh.epi[half_blk][sub_lane];
 #pragma unroll
             for (int l = 0; l < 8; ++l) {
                 const int rl = r_wave * 16 + 2 * l + half_id;
-                dst[rl] = (static_cast<float>(acc_j[l]) - ct) * sc * sr_half[rl];
+                dst[rl ^ sw_epi] = (static_cast<float>(acc_j[l]) - ct) * sc * sr_half[rl];
             }
         }
         __syncthreads();
         if (wave < n_grp) {
+            const int sw_w = wave & 7;
+            const bool use_nt = (a.rows > 256u);
             if constexpr (!IsDown) {
                 tf_ds_cgptr_t<uint32_t> os_e = tf_ds_gconst<uint32_t>(a.gu_out_signs) +
                                                static_cast<uint64_t>(le) * ((full_n + 31u) >> 5);
                 tf_ds_gptr_t<float> mid = tf_ds_gmut<float>(a.mid);
                 float vg[4], vu[4];
-                UnrotateOut128Reg(sh.epi[0][wave], os_e, blk * 128u, lane, vg);
-                UnrotateOut128Reg(sh.epi[1][wave], os_e, half_n + blk * 128u, lane, vu);
+                UnrotateOut128Reg(sh.epi[0][wave], os_e, blk * 128u, lane, vg, sw_w);
+                UnrotateOut128Reg(sh.epi[1][wave], os_e, half_n + blk * 128u, lane, vu, sw_w);
                 const uint64_t out_base = static_cast<uint64_t>(row0 + base_m + wave) * half_n + blk * 128u;
-                reinterpret_cast<tf_ds_gptr_t<tf_ds_f32x4_t>>(mid + out_base)[lane] = tf_ds_f32x4_t{
+                const tf_ds_f32x4_t out_v = tf_ds_f32x4_t{
                     tf_ds_act_swiglu_clamp(vg[0], vu[0], a.swiglu_limit),
                     tf_ds_act_swiglu_clamp(vg[1], vu[1], a.swiglu_limit),
                     tf_ds_act_swiglu_clamp(vg[2], vu[2], a.swiglu_limit),
                     tf_ds_act_swiglu_clamp(vg[3], vu[3], a.swiglu_limit)};
+                tf_ds_gptr_t<tf_ds_f32x4_t> dst4 = reinterpret_cast<tf_ds_gptr_t<tf_ds_f32x4_t>>(mid + out_base) + lane;
+                if (use_nt) __builtin_nontemporal_store(out_v, dst4);
+                else *dst4 = out_v;
             } else {
                 tf_ds_cgptr_t<uint32_t> os_e = tf_ds_gconst<uint32_t>(a.down_out_signs) +
                                                static_cast<uint64_t>(le) * ((a.d + 31u) >> 5);
                 const uint64_t out_base = static_cast<uint64_t>(row0 + base_m + wave) * a.d + blk * 256u;
                 float v0[4], v1[4];
-                UnrotateOut128Reg(sh.epi[0][wave], os_e, blk * 256u, lane, v0);
-                UnrotateOut128Reg(sh.epi[1][wave], os_e, blk * 256u + 128u, lane, v1);
+                UnrotateOut128Reg(sh.epi[0][wave], os_e, blk * 256u, lane, v0, sw_w);
+                UnrotateOut128Reg(sh.epi[1][wave], os_e, blk * 256u + 128u, lane, v1, sw_w);
                 if constexpr (Bf16Out) {
                     tf_ds_gptr_t<uint16_t> down_out = tf_ds_gmut<uint16_t>(a.down_out);
-                    reinterpret_cast<tf_ds_gptr_t<tf_ds_u32x2_t>>(down_out + out_base)[lane] =
-                        PackBf16x4(v0[0], v0[1], v0[2], v0[3]);
-                    reinterpret_cast<tf_ds_gptr_t<tf_ds_u32x2_t>>(down_out + out_base + 128u)[lane] =
-                        PackBf16x4(v1[0], v1[1], v1[2], v1[3]);
+                    const tf_ds_u32x2_t p0 = PackBf16x4(v0[0], v0[1], v0[2], v0[3]);
+                    const tf_ds_u32x2_t p1 = PackBf16x4(v1[0], v1[1], v1[2], v1[3]);
+                    tf_ds_gptr_t<tf_ds_u32x2_t> d0 = reinterpret_cast<tf_ds_gptr_t<tf_ds_u32x2_t>>(down_out + out_base) + lane;
+                    tf_ds_gptr_t<tf_ds_u32x2_t> d1 = reinterpret_cast<tf_ds_gptr_t<tf_ds_u32x2_t>>(down_out + out_base + 128u) + lane;
+                    if (use_nt) {
+                        __builtin_nontemporal_store(p0, d0);
+                        __builtin_nontemporal_store(p1, d1);
+                    } else {
+                        *d0 = p0;
+                        *d1 = p1;
+                    }
                 } else {
                     tf_ds_gptr_t<float> down_out = tf_ds_gmut<float>(a.down_out);
-                    reinterpret_cast<tf_ds_gptr_t<tf_ds_f32x4_t>>(down_out + out_base)[lane] =
-                        tf_ds_f32x4_t{v0[0], v0[1], v0[2], v0[3]};
-                    reinterpret_cast<tf_ds_gptr_t<tf_ds_f32x4_t>>(down_out + out_base + 128u)[lane] =
-                        tf_ds_f32x4_t{v1[0], v1[1], v1[2], v1[3]};
+                    const tf_ds_f32x4_t f0 = tf_ds_f32x4_t{v0[0], v0[1], v0[2], v0[3]};
+                    const tf_ds_f32x4_t f1 = tf_ds_f32x4_t{v1[0], v1[1], v1[2], v1[3]};
+                    tf_ds_gptr_t<tf_ds_f32x4_t> d0 = reinterpret_cast<tf_ds_gptr_t<tf_ds_f32x4_t>>(down_out + out_base) + lane;
+                    tf_ds_gptr_t<tf_ds_f32x4_t> d1 = reinterpret_cast<tf_ds_gptr_t<tf_ds_f32x4_t>>(down_out + out_base + 128u) + lane;
+                    if (use_nt) {
+                        __builtin_nontemporal_store(f0, d0);
+                        __builtin_nontemporal_store(f1, d1);
+                    } else {
+                        *d0 = f0;
+                        *d1 = f1;
+                    }
                 }
             }
         }
@@ -471,7 +500,7 @@ static __device__ __forceinline__ void FitqPrefillT3Body(tf_ds_fitq_moe_args a) 
             for (uint32_t idx = static_cast<uint32_t>(tid); idx < total_ld; idx += 512u) {
                 const uint32_t m = (!IsDown) ? (idx >> 6) : ((bk1 == 36u) ? (idx / 36u) : (idx / bk1));
                 const uint32_t dt = (!IsDown) ? (idx & 63u) : (idx - m * bk1);
-                sh.flat[dt * 16u + m] =
+                sh.flat[dt * 16u + (m ^ (dt & 7u))] =
                     (static_cast<int>(m) < m_rows)
                         ? act_v4[static_cast<uint64_t>(s_tok[m]) * nt_k + tj0 + dt]
                         : int32x4_t{0, 0, 0, 0};
@@ -497,7 +526,7 @@ static __device__ __forceinline__ void FitqPrefillT3Body(tf_ds_fitq_moe_args a) 
             for (uint32_t idx = static_cast<uint32_t>(tid); idx < total_ld; idx += 512u) {
                 const uint32_t m = (!IsDown) ? (idx >> 5) : ((bk2 == 36u) ? (idx / 36u) : ((bk2 == 24u) ? (idx / 24u) : (idx / bk2)));
                 const uint32_t dt = (!IsDown) ? (idx & 31u) : (idx - m * bk2);
-                sh.flat[(dt * 2u + (m >> 4)) * 16u + (m & 15u)] =
+                sh.flat[(dt * 2u + (m >> 4)) * 16u + ((m & 15u) ^ (dt & 7u))] =
                     (static_cast<int>(m) < m_rows)
                         ? act_v4[static_cast<uint64_t>(s_tok[m]) * nt_k + tj0 + dt]
                         : int32x4_t{0, 0, 0, 0};
@@ -525,7 +554,7 @@ static __device__ __forceinline__ void FitqPrefillT3Body(tf_ds_fitq_moe_args a) 
             for (uint32_t idx = static_cast<uint32_t>(tid); idx < total_ld; idx += 512u) {
                 const uint32_t m = (bk3 == 24u) ? (idx / 24u) : (idx / 20u);
                 const uint32_t dt = idx - m * bk3;
-                sh.flat[(dt * 3u + (m >> 4)) * 16u + (m & 15u)] =
+                sh.flat[(dt * 3u + (m >> 4)) * 16u + ((m & 15u) ^ (dt & 7u))] =
                     (static_cast<int>(m) < m_rows)
                         ? act_v4[static_cast<uint64_t>(s_tok[m]) * nt_k + tj0 + dt]
                         : int32x4_t{0, 0, 0, 0};
@@ -557,7 +586,7 @@ static __device__ __forceinline__ void FitqPrefillT3Body(tf_ds_fitq_moe_args a) 
             const uint32_t m = static_cast<uint32_t>(tid) >> 4;
             const uint32_t dt = static_cast<uint32_t>(tid) & 15u;
             if (m < live_m_padded && dt < n_tj) {
-                sh.b16[dt][m >> 4][m & 15u] =
+                sh.b16[dt][m >> 4][(m & 15u) ^ (dt & 7u)] =
                     (static_cast<int>(m) < m_rows)
                         ? act_v4[static_cast<uint64_t>(s_tok[m]) * nt_k + tj0 + dt]
                         : int32x4_t{0, 0, 0, 0};
@@ -568,7 +597,7 @@ static __device__ __forceinline__ void FitqPrefillT3Body(tf_ds_fitq_moe_args a) 
             const uint32_t m = idx >> 4;
             const uint32_t dt = idx & 15u;
             if (m < live_m_padded && dt < n_tj) {
-                sh.b16[dt][m >> 4][m & 15u] =
+                sh.b16[dt][m >> 4][(m & 15u) ^ (dt & 7u)] =
                     (static_cast<int>(m) < m_rows)
                         ? act_v4[static_cast<uint64_t>(s_tok[m]) * nt_k + tj0 + dt]
                         : int32x4_t{0, 0, 0, 0};
@@ -604,77 +633,8 @@ static __device__ __forceinline__ void FitqRotQuantInBlock(
     tf_ds_cgptr_t<uint32_t> sig = tf_ds_gconst<uint32_t>(a.gu_sign_in);
 
     const uint32_t b1024 = static_cast<uint32_t>(blk5) * 1024u;
-    if constexpr (SharedMode == 2) {
-        // Per-row WHT128 A8 for FITQ 2.0 shared_experts, reusing s_x[5120] before MoE's rot_in=1024 pass.
-        constexpr float kInvSqrt128 = 0.08838834764831844f;
-        float sh_lmax = 0.0f;
-#pragma unroll
-        for (int it = 0; it < 2; ++it) {
-            const uint32_t s = static_cast<uint32_t>(it * 4 + sub_wave);
-            const uint32_t col0 = b1024 + s * 128u + static_cast<uint32_t>(lane) * 4u;
-            const uint32_t ssw = sh_sign_in[col0 >> 5];
-            const uint32_t sb = col0 & 31u;
-            float sv[4];
-            tf_ds_load_bf16x4(x_row + col0, sv);
-            sv[0] = ((ssw >> (sb + 0u)) & 1u) ? -sv[0] : sv[0];
-            sv[1] = ((ssw >> (sb + 1u)) & 1u) ? -sv[1] : sv[1];
-            sv[2] = ((ssw >> (sb + 2u)) & 1u) ? -sv[2] : sv[2];
-            sv[3] = ((ssw >> (sb + 3u)) & 1u) ? -sv[3] : sv[3];
-            tf_ds_wht128(sv);
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                sv[i] *= kInvSqrt128;
-                sh_lmax = fmaxf(sh_lmax, fabsf(sv[i]));
-            }
-            reinterpret_cast<float4*>(s_x)[col0 >> 2] = make_float4(sv[0], sv[1], sv[2], sv[3]);
-        }
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) sh_lmax = fmaxf(sh_lmax, __shfl_xor(sh_lmax, off, 32));
-        if (lane == 0) s_max[wave] = sh_lmax;
-        __syncthreads();
-        if (wave == 0) {
-            float wm = (lane < 20) ? s_max[lane] : 0.0f;
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1) wm = fmaxf(wm, __shfl_xor(wm, off, 32));
-            if (lane == 0) s_max[0] = fmaxf(wm, 1e-8f);
-        }
-        __syncthreads();
-        const float amax_s = s_max[0];
-        const float inv_ss = 127.0f / amax_s;
-        uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(sh_act_i8 + static_cast<uint64_t>(row) * 5120ULL);
-        int32_t sh_lsum = 0;
-#pragma unroll
-        for (int it = 0; it < 2; ++it) {
-            const uint32_t s = static_cast<uint32_t>(it * 4 + sub_wave);
-            const uint32_t b128 = static_cast<uint32_t>(blk5) * 8u + s;
-            const uint32_t col0 = b1024 + s * 128u + static_cast<uint32_t>(lane) * 4u;
-            const float4 fv = reinterpret_cast<const float4*>(s_x)[col0 >> 2];
-            const int q0 = max(-127, min(127, __float2int_rn(fv.x * inv_ss)));
-            const int q1 = max(-127, min(127, __float2int_rn(fv.y * inv_ss)));
-            const int q2 = max(-127, min(127, __float2int_rn(fv.z * inv_ss)));
-            const int q3 = max(-127, min(127, __float2int_rn(fv.w * inv_ss)));
-            sh_lsum += q0 + q1 + q2 + q3;
-            dst_u32[b128 * 32u + static_cast<uint32_t>(lane)] =
-                static_cast<uint32_t>(static_cast<uint8_t>(q0)) |
-                (static_cast<uint32_t>(static_cast<uint8_t>(q1)) << 8) |
-                (static_cast<uint32_t>(static_cast<uint8_t>(q2)) << 16) |
-                (static_cast<uint32_t>(static_cast<uint8_t>(q3)) << 24);
-        }
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) sh_lsum += __shfl_xor(sh_lsum, off, 32);
-        if (lane == 0) s_sum[wave] = sh_lsum;
-        __syncthreads();
-        if (wave == 0) {
-            int32_t ws = (lane < 20) ? s_sum[lane] : 0;
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1) ws += __shfl_xor(ws, off, 32);
-            if (lane == 0) {
-                sh_act_scale[row] = amax_s / 127.0f;
-                sh_act_sum[row] = ws;
-            }
-        }
-        __syncthreads();
-    }
+    float sv_reg[2][4];
+    float sh_lmax = 0.0f;
 #pragma unroll
     for (int it = 0; it < 2; ++it) {
         const uint32_t s = static_cast<uint32_t>(it * 4 + sub_wave);
@@ -683,7 +643,21 @@ static __device__ __forceinline__ void FitqRotQuantInBlock(
         const uint32_t sb = col0 & 31u;
         float v[4];
         tf_ds_load_bf16x4(x_row + col0, v);
-        if constexpr (SharedMode == 1) {
+        if constexpr (SharedMode == 2) {
+            // Single-read register-only per-row WHT128 A8 for FITQ 2.0 shared_experts (0 s_x roundtrip!).
+            constexpr float kInvSqrt128 = 0.08838834764831844f;
+            const uint32_t ssw = sh_sign_in[col0 >> 5];
+            sv_reg[it][0] = ((ssw >> (sb + 0u)) & 1u) ? -v[0] : v[0];
+            sv_reg[it][1] = ((ssw >> (sb + 1u)) & 1u) ? -v[1] : v[1];
+            sv_reg[it][2] = ((ssw >> (sb + 2u)) & 1u) ? -v[2] : v[2];
+            sv_reg[it][3] = ((ssw >> (sb + 3u)) & 1u) ? -v[3] : v[3];
+            tf_ds_wht128(sv_reg[it]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                sv_reg[it][i] *= kInvSqrt128;
+                sh_lmax = fmaxf(sh_lmax, fabsf(sv_reg[it][i]));
+            }
+        } else if constexpr (SharedMode == 1) {
             constexpr float kInvSqrt128 = 0.08838834764831844f;
             const uint32_t b128 = static_cast<uint32_t>(blk5) * 8u + s;
             const uint32_t ssw = sh_sign_in[col0 >> 5];
@@ -727,7 +701,54 @@ static __device__ __forceinline__ void FitqRotQuantInBlock(
         tf_ds_wht128(v);
         reinterpret_cast<float4*>(s_x)[col0 >> 2] = make_float4(v[0], v[1], v[2], v[3]);
     }
+    if constexpr (SharedMode == 2) {
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sh_lmax = fmaxf(sh_lmax, __shfl_xor(sh_lmax, off, 32));
+        if (lane == 0) s_max[wave] = sh_lmax;
+    }
     __syncthreads();
+    if constexpr (SharedMode == 2) {
+        if (wave == 0) {
+            float wm = (lane < 20) ? s_max[lane] : 0.0f;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) wm = fmaxf(wm, __shfl_xor(wm, off, 32));
+            if (lane == 0) s_max[0] = fmaxf(wm, 1e-8f);
+        }
+        __syncthreads();
+        const float amax_s = s_max[0];
+        const float inv_ss = 127.0f / amax_s;
+        uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(sh_act_i8 + static_cast<uint64_t>(row) * 5120ULL);
+        int32_t sh_lsum = 0;
+#pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const uint32_t s = static_cast<uint32_t>(it * 4 + sub_wave);
+            const uint32_t b128 = static_cast<uint32_t>(blk5) * 8u + s;
+            const int q0 = max(-127, min(127, __float2int_rn(sv_reg[it][0] * inv_ss)));
+            const int q1 = max(-127, min(127, __float2int_rn(sv_reg[it][1] * inv_ss)));
+            const int q2 = max(-127, min(127, __float2int_rn(sv_reg[it][2] * inv_ss)));
+            const int q3 = max(-127, min(127, __float2int_rn(sv_reg[it][3] * inv_ss)));
+            sh_lsum += q0 + q1 + q2 + q3;
+            dst_u32[b128 * 32u + static_cast<uint32_t>(lane)] =
+                static_cast<uint32_t>(static_cast<uint8_t>(q0)) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(q1)) << 8) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(q2)) << 16) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(q3)) << 24);
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sh_lsum += __shfl_xor(sh_lsum, off, 32);
+        if (lane == 0) s_sum[wave] = sh_lsum;
+        __syncthreads();
+        if (wave == 0) {
+            int32_t ws = (lane < 20) ? s_sum[lane] : 0;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) ws += __shfl_xor(ws, off, 32);
+            if (lane == 0) {
+                sh_act_scale[row] = amax_s / 127.0f;
+                sh_act_sum[row] = ws;
+            }
+        }
+        __syncthreads();
+    }
 
     const uint32_t base = b1024 + static_cast<uint32_t>(ltid);
     float o[8];
@@ -811,7 +832,7 @@ static __device__ __forceinline__ void FitqRouteBlock(
     uint32_t cnt = 0u, ng = 0u, scan_c = 0u, scan_g = 0u;
     if (active) {
         cnt = (static_cast<uint32_t>(tid) < a.e_local) ? s_cnt[tid] : 0u;
-        const uint32_t chunk = Prefill ? kPrefillTileRows : a.max_group;
+        const uint32_t chunk = a.max_group;
         ng = (cnt > 0u) ? ((cnt + chunk - 1u) / chunk) : 0u;
         scan_c = cnt;
         scan_g = ng;
@@ -965,6 +986,34 @@ extern "C" __global__ void __launch_bounds__(640) tf_ds_fitq_rot_quant_in_route_
     FitqRotQuantInBlock(a, bid, sh.rot.x, sh.rot.max_w, sh.rot.sum_w);
 }
 
+/* 1e. Fused Decode Dual Input Rotation (MoE rot_in=1024 + FITQ 2.0 shared_experts Block-128) + Decode Routing.
+ * Grid: (rows + 1, 1, 1), Block: 640. Eliminates 40 fq2_rot_q_b128 launches/round (0-bit identical). */
+extern "C" __global__ void __launch_bounds__(640) tf_ds_fitq_rot_quant_in_route_dual_bf16(
+    tf_ds_fitq_moe_args a, const uint32_t* sh_sign_in,
+    int8_t* sh_act_i8, float* sh_act_scale, int32_t* sh_act_sum) {
+    const uint32_t bid = blockIdx.x;
+    if (bid > a.rows) return;
+    __shared__ union {
+        struct {
+            float x[5120];
+            float max_w[20];
+            int32_t sum_w[20];
+        } rot;
+        struct {
+            uint32_t cnt[512];
+            uint32_t off[512];
+            uint32_t wave_c[16];
+            uint32_t wave_g[16];
+        } rt;
+    } sh;
+
+    if (bid == a.rows) {
+        FitqRouteBlock<false, true>(a, sh.rt.cnt, sh.rt.off, sh.rt.wave_c, sh.rt.wave_g);
+        return;
+    }
+    FitqRotQuantInBlock<1>(a, bid, sh.rot.x, sh.rot.max_w, sh.rot.sum_w, sh_sign_in, sh_act_i8, sh_act_scale, sh_act_sum);
+}
+
 /* 2. Mid Hadamard rot_in=128 + dynamic A8 quantize on compacted FP32 mid [total_active, inter] (per-expert sign_in).
  * Grid: (max_slots, 1, 1), Block: 288 (9 waves; 1 iter for TP2 inter=1152, 2 iters for EP2 inter=2304, zero WHT LDS). */
 extern "C" __global__ void __launch_bounds__(288) tf_ds_fitq_rot_quant_mid_f32(tf_ds_fitq_moe_args a) {
@@ -995,7 +1044,9 @@ extern "C" __global__ void __launch_bounds__(288) tf_ds_fitq_rot_quant_mid_f32(t
         const uint32_t b = static_cast<uint32_t>(wave * n_it + it);
         if (b < n_blocks) {
             const uint32_t col0 = b * 128u + static_cast<uint32_t>(lane) * 4u;
-            const tf_ds_f32x4_t f = x_row4[col0 >> 2];
+            const tf_ds_f32x4_t f = (a.rows > 256u)
+                ? __builtin_nontemporal_load(x_row4 + (col0 >> 2))
+                : x_row4[col0 >> 2];
             const uint32_t sw = sig[col0 >> 5];
             const uint32_t sb = col0 & 31u;
             float v[4];
@@ -1291,12 +1342,358 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
     FitqPrefillT3Body<true, true>(a);
 }
 
+/* 8c. Prefill Compacted Gate+Up 128-token Tile WMMA (2wm x 8wn, M=128, N=128G+128U, BK=4, 24 KiB sh.k, 1 barrier/BK).
+ * Halves expert weight DRAM loads for experts with 65..128 tokens and halves weight decode ALU via shared sh.ag/sh.au.
+ * Grid: (inter / 128, max_tiles, 1), Block: 512. */
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512))) tf_ds_fitq_gateup_pre128_t3(tf_ds_fitq_moe_args a) {
+    if (blockIdx.y >= __builtin_amdgcn_readfirstlane(tf_ds_gconst<uint32_t>(a.counters)[0])) return;
+
+    const uint32_t blk = blockIdx.x;
+    const int32_t tile_code = __builtin_amdgcn_readfirstlane(tf_ds_gconst<int32_t>(a.groups)[blockIdx.y]);
+    const uint32_t le = static_cast<uint32_t>(tile_code & 0xFFFF);
+    const uint32_t t_idx = static_cast<uint32_t>(tile_code >> 16);
+    const int tid = threadIdx.x;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int wm = wave >> 3;  // 0..1 (each covers 64 tokens = 4 tiles of 16)
+    const int wn = wave & 7;   // 0..7 (each covers 16 output cols)
+    const int lane = tid & 31;
+    const int sub_lane = lane & 15;
+    const int half_id = lane >> 4;
+    const int half_base = lane & 16;
+
+    tf_ds_cgptr_t<int32_t> bounds = tf_ds_gconst<int32_t>(a.bounds);
+    const int32_t b_start = __builtin_amdgcn_readfirstlane(bounds[le]);
+    const int32_t b_end = __builtin_amdgcn_readfirstlane(bounds[le + 1u]);
+    const int32_t row0 = b_start + static_cast<int32_t>(t_idx * 128u);
+    const int m_rows = min(128, max(0, static_cast<int>(b_end - row0)));
+    if (m_rows <= 0) return;
+
+    const uint32_t half_n = a.inter;
+    const uint32_t full_n = half_n * 2u;
+    const uint32_t nt_k = a.d >> 4;
+    const uint64_t expert_stride_words = static_cast<uint64_t>(full_n >> 4) * nt_k * 24ULL;
+
+    __shared__ union {
+        struct {
+            int32x4_t b[4][8][16];
+            int32x4_t ag[4][8][16];
+            int32x4_t au[4][8][16];
+        } k;
+        float epi[2][16][128];
+    } sh;
+    __shared__ int32_t s_tok[128];
+    __shared__ float s_sc[128];
+    __shared__ float s_ct[128];
+    __shared__ float s_sr[256];
+
+    if (tid < 128) {
+        if (tid < m_rows) {
+            const int32_t idx_r = tf_ds_gconst<int32_t>(a.rows_token)[row0 + tid];
+            s_tok[tid] = idx_r;
+            s_sc[tid] = tf_ds_gconst<float>(a.act_scale)[idx_r] * a.unit_gu;
+            s_ct[tid] = a.c_shift * static_cast<float>(tf_ds_gconst<int32_t>(a.act_sum)[idx_r]);
+        } else {
+            s_tok[tid] = -1;
+            s_sc[tid] = 0.0f;
+            s_ct[tid] = 0.0f;
+        }
+        tf_ds_cgptr_t<uint16_t> sr_e = tf_ds_gconst<uint16_t>(a.gu_s_row) + static_cast<uint64_t>(le) * full_n;
+        const uint32_t rg = blk * 128u + static_cast<uint32_t>(tid);
+        s_sr[tid] = __half2float(__ushort_as_half(sr_e[rg]));
+        s_sr[128 + tid] = __half2float(__ushort_as_half(sr_e[half_n + rg]));
+    }
+    __syncthreads();
+
+    const uint32_t hw = static_cast<uint32_t>(tid >> 4); // 0..31 -> exact 1:1 with (dt=0..3, ti_loc=0..7)
+    const uint32_t dec_ti = hw & 7u;
+    const uint32_t dec_dt = hw >> 3;
+    const uint32_t m_ld = static_cast<uint32_t>(tid) >> 2;  // 0..127 -> exact 1:1 with (m=0..127, dt=0..3)
+    const uint32_t dt_ld = static_cast<uint32_t>(tid) & 3u;
+    const bool v_mld = (static_cast<int>(m_ld) < m_rows);
+    const int32_t tok_ld = v_mld ? s_tok[m_ld] : 0;
+
+    tf_ds_cgptr_t<uint32_t> e_streams = tf_ds_gconst<uint32_t>(a.gu_streams) +
+                                        static_cast<uint64_t>(le) * expert_stride_words;
+    tf_ds_cgptr_t<uint32_t> row_g = e_streams + static_cast<uint64_t>(blk * 8u + dec_ti) * nt_k * 24ULL;
+    tf_ds_cgptr_t<uint32_t> row_u = e_streams + static_cast<uint64_t>((half_n >> 4) + blk * 8u + dec_ti) * nt_k * 24ULL;
+    tf_ds_cgptr_t<int32x4_t> act_v4 = tf_ds_gconst<int32x4_t>(a.act_i8);
+
+    const int live_tok_tiles = (m_rows + 15) >> 4;
+    const int my_tiles = min(4, max(0, live_tok_tiles - wm * 4));
+    int32x8_t acc_g[4], acc_u[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        acc_g[j] = {0, 0, 0, 0, 0, 0, 0, 0};
+        acc_u[j] = {0, 0, 0, 0, 0, 0, 0, 0};
+    }
+
+    const uint32_t n_chunks = nt_k >> 2;
+    uint32_t ci = (blk * 3u + blockIdx.y) % n_chunks;
+
+    auto fetch_all = [&](uint32_t c_idx, TileWordsT3& rg_out, TileWordsT3& ru_out, int32x4_t& rx_out) {
+        const uint32_t tj0 = c_idx << 2;
+        rg_out = LoadTileT3(row_g + static_cast<uint64_t>(tj0 + dec_dt) * 24ULL, sub_lane);
+        ru_out = LoadTileT3(row_u + static_cast<uint64_t>(tj0 + dec_dt) * 24ULL, sub_lane);
+        rx_out = v_mld ? act_v4[static_cast<uint64_t>(tok_ld) * nt_k + tj0 + dt_ld] : int32x4_t{0, 0, 0, 0};
+    };
+
+    TileWordsT3 rg, ru;
+    int32x4_t rx;
+    fetch_all(ci, rg, ru, rx);
+
+    for (uint32_t cs = 0; cs < n_chunks; ++cs) {
+        sh.k.b[dt_ld][m_ld >> 4][(m_ld & 15u) ^ (dt_ld << 1)] = rx;
+        uint32_t qg[4], qu[4];
+        DecodeTileT3(rg, sub_lane, half_base, qg);
+        sh.k.ag[dec_dt][dec_ti][sub_lane] = {
+            static_cast<int>(qg[0]), static_cast<int>(qg[1]), static_cast<int>(qg[2]), static_cast<int>(qg[3])};
+        DecodeTileT3(ru, sub_lane, half_base, qu);
+        sh.k.au[dec_dt][dec_ti][sub_lane] = {
+            static_cast<int>(qu[0]), static_cast<int>(qu[1]), static_cast<int>(qu[2]), static_cast<int>(qu[3])};
+        __syncthreads();
+
+        if (cs + 1u < n_chunks) {
+            ci += 1u;
+            if (ci >= n_chunks) ci -= n_chunks;
+            fetch_all(ci, rg, ru, rx);
+        }
+
+        if (my_tiles > 0) {
+            const int jb = wm * 4;
+#pragma unroll
+            for (uint32_t d = 0; d < 4u; ++d) {
+                const uint32_t sl = static_cast<uint32_t>(sub_lane) ^ (d << 1);
+                const int32x4_t ag_v = sh.k.ag[d][wn][sub_lane];
+                const int32x4_t au_v = sh.k.au[d][wn][sub_lane];
+                int32x4_t b_cur = sh.k.b[d][jb + 0][sl];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    int32x4_t b_nxt;
+                    if (j + 1 < 4) b_nxt = sh.k.b[d][jb + j + 1][sl];
+                    __builtin_amdgcn_sched_barrier(0);
+                    acc_g[j] = tf_ds_wmma_i8(ag_v, b_cur, acc_g[j]);
+                    acc_u[j] = tf_ds_wmma_i8(au_v, b_cur, acc_u[j]);
+                    __builtin_amdgcn_sched_barrier(0);
+                    if (j + 1 < 4) b_cur = b_nxt;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    tf_ds_cgptr_t<uint32_t> os_e = tf_ds_gconst<uint32_t>(a.gu_out_signs) +
+                                   static_cast<uint64_t>(le) * ((full_n + 31u) >> 5);
+    tf_ds_gptr_t<float> mid = tf_ds_gmut<float>(a.mid);
+    const bool use_nt = (a.rows > 256u);
+
+    for (int wm_p = 0; wm_p < 2; ++wm_p) {
+        if (wm_p == 1 && m_rows <= 64) break;
+        const int wm_base = wm_p * 64;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int base_m = wm_base + j * 16;
+            if (base_m >= m_rows) break;
+            const int n_grp = min(16, m_rows - base_m);
+            if (wm == wm_p && sub_lane < n_grp) {
+                const float sc = s_sc[base_m + sub_lane];
+                const float ct = s_ct[base_m + sub_lane];
+                const int sw_epi = (sub_lane & 7) << 2;
+                float* dg = sh.epi[0][sub_lane];
+                float* du = sh.epi[1][sub_lane];
+#pragma unroll
+                for (int l = 0; l < 8; ++l) {
+                    const int rl = wn * 16 + 2 * l + half_id;
+                    dg[rl ^ sw_epi] = (static_cast<float>(acc_g[j][l]) - ct) * sc * s_sr[rl];
+                    du[rl ^ sw_epi] = (static_cast<float>(acc_u[j][l]) - ct) * sc * s_sr[128 + rl];
+                }
+            }
+            __syncthreads();
+            if (wave < n_grp) {
+                const int sw_w = wave & 7;
+                float vg[4], vu[4];
+                UnrotateOut128Reg(sh.epi[0][wave], os_e, blk * 128u, lane, vg, sw_w);
+                UnrotateOut128Reg(sh.epi[1][wave], os_e, half_n + blk * 128u, lane, vu, sw_w);
+                const uint64_t out_base = static_cast<uint64_t>(row0 + base_m + wave) * half_n + blk * 128u;
+                const tf_ds_f32x4_t out_v = tf_ds_f32x4_t{
+                    tf_ds_act_swiglu_clamp(vg[0], vu[0], a.swiglu_limit),
+                    tf_ds_act_swiglu_clamp(vg[1], vu[1], a.swiglu_limit),
+                    tf_ds_act_swiglu_clamp(vg[2], vu[2], a.swiglu_limit),
+                    tf_ds_act_swiglu_clamp(vg[3], vu[3], a.swiglu_limit)};
+                tf_ds_gptr_t<tf_ds_f32x4_t> dst4 = reinterpret_cast<tf_ds_gptr_t<tf_ds_f32x4_t>>(mid + out_base) + lane;
+                if (use_nt) __builtin_nontemporal_store(out_v, dst4);
+                else *dst4 = out_v;
+            }
+            if (base_m + 16 < m_rows) __syncthreads();
+        }
+    }
+}
+
+/* 8d. Prefill Compacted Down 128-token Tile WMMA writing BF16 down_out (2wm x 8wn, M=128, N=128, BK=4, 18 KiB LDS -> 16 waves/SIMD!).
+ * Halves weight DRAM loads for experts with 65..128 tokens AND halves weight decode ALU via shared sh.a[4][8][16].
+ * Grid: (d / 128 = 40, max_tiles, 1), Block: 512. */
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16))) tf_ds_fitq_down_pre128_bf16_t3(tf_ds_fitq_moe_args a) {
+    if (blockIdx.y >= __builtin_amdgcn_readfirstlane(tf_ds_gconst<uint32_t>(a.counters)[0])) return;
+
+    const uint32_t blk = blockIdx.x;
+    const int32_t tile_code = __builtin_amdgcn_readfirstlane(tf_ds_gconst<int32_t>(a.groups)[blockIdx.y]);
+    const uint32_t le = static_cast<uint32_t>(tile_code & 0xFFFF);
+    const uint32_t t_idx = static_cast<uint32_t>(tile_code >> 16);
+    const int tid = threadIdx.x;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int wm = wave >> 3;
+    const int wn = wave & 7;
+    const int lane = tid & 31;
+    const int sub_lane = lane & 15;
+    const int half_id = lane >> 4;
+    const int half_base = lane & 16;
+
+    tf_ds_cgptr_t<int32_t> bounds = tf_ds_gconst<int32_t>(a.bounds);
+    const int32_t b_start = __builtin_amdgcn_readfirstlane(bounds[le]);
+    const int32_t b_end = __builtin_amdgcn_readfirstlane(bounds[le + 1u]);
+    const int32_t row0 = b_start + static_cast<int32_t>(t_idx * 128u);
+    const int m_rows = min(128, max(0, static_cast<int>(b_end - row0)));
+    if (m_rows <= 0) return;
+
+    const uint32_t nt_k = a.inter >> 4;
+    const uint64_t expert_stride_words = static_cast<uint64_t>(a.d >> 4) * nt_k * 24ULL;
+
+    __shared__ union {
+        struct {
+            int32x4_t b[4][8][16];
+            int32x4_t a[4][8][16];
+        } k;
+        float epi[32][128];
+    } sh;
+    __shared__ float s_sc[128];
+    __shared__ float s_ct[128];
+    __shared__ float s_sr[128];
+
+    if (tid < 128) {
+        if (tid < m_rows) {
+            const int32_t idx_r = row0 + tid;
+            s_sc[tid] = tf_ds_gconst<float>(a.act_scale)[idx_r] * a.unit_down;
+            s_ct[tid] = a.c_shift * static_cast<float>(tf_ds_gconst<int32_t>(a.act_sum)[idx_r]);
+        } else {
+            s_sc[tid] = 0.0f;
+            s_ct[tid] = 0.0f;
+        }
+        tf_ds_cgptr_t<uint16_t> sr_e = tf_ds_gconst<uint16_t>(a.down_s_row) + static_cast<uint64_t>(le) * a.d;
+        s_sr[tid] = __half2float(__ushort_as_half(sr_e[blk * 128u + static_cast<uint32_t>(tid)]));
+    }
+    __syncthreads();
+
+    const uint32_t hw = static_cast<uint32_t>(tid >> 4);
+    const uint32_t dec_ti = hw & 7u;
+    const uint32_t dec_dt = hw >> 3;
+    const uint32_t m_ld = static_cast<uint32_t>(tid) >> 2;
+    const uint32_t dt_ld = static_cast<uint32_t>(tid) & 3u;
+    const bool v_mld = (static_cast<int>(m_ld) < m_rows);
+
+    tf_ds_cgptr_t<uint32_t> row_w = tf_ds_gconst<uint32_t>(a.down_streams) +
+                                    static_cast<uint64_t>(le) * expert_stride_words +
+                                    static_cast<uint64_t>(blk * 8u + dec_ti) * nt_k * 24ULL;
+    tf_ds_cgptr_t<int32x4_t> act_v4 = tf_ds_gconst<int32x4_t>(a.act_i8);
+
+    const int live_tok_tiles = (m_rows + 15) >> 4;
+    const int my_tiles = min(4, max(0, live_tok_tiles - wm * 4));
+    int32x8_t acc[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) acc[j] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    const uint32_t n_chunks = nt_k >> 2;
+    uint32_t ci = (blk * 3u + blockIdx.y) % n_chunks;
+
+    auto fetch_all = [&](uint32_t c_idx, TileWordsT3& rw_out, int32x4_t& rx_out) {
+        const uint32_t tj0 = c_idx << 2;
+        rw_out = LoadTileT3(row_w + static_cast<uint64_t>(tj0 + dec_dt) * 24ULL, sub_lane);
+        rx_out = v_mld ? act_v4[static_cast<uint64_t>(row0 + static_cast<int32_t>(m_ld)) * nt_k + tj0 + dt_ld]
+                       : int32x4_t{0, 0, 0, 0};
+    };
+
+    TileWordsT3 rw;
+    int32x4_t rx;
+    fetch_all(ci, rw, rx);
+
+    for (uint32_t cs = 0; cs < n_chunks; ++cs) {
+        sh.k.b[dt_ld][m_ld >> 4][(m_ld & 15u) ^ (dt_ld << 1)] = rx;
+        uint32_t qw[4];
+        DecodeTileT3(rw, sub_lane, half_base, qw);
+        sh.k.a[dec_dt][dec_ti][sub_lane] = {
+            static_cast<int>(qw[0]), static_cast<int>(qw[1]), static_cast<int>(qw[2]), static_cast<int>(qw[3])};
+        __syncthreads();
+
+        if (cs + 1u < n_chunks) {
+            ci += 1u;
+            if (ci >= n_chunks) ci -= n_chunks;
+            fetch_all(ci, rw, rx);
+        }
+
+        if (my_tiles > 0) {
+            const int jb = wm * 4;
+#pragma unroll
+            for (uint32_t d = 0; d < 4u; ++d) {
+                const uint32_t sl = static_cast<uint32_t>(sub_lane) ^ (d << 1);
+                const int32x4_t a_v = sh.k.a[d][wn][sub_lane];
+                int32x4_t b_cur = sh.k.b[d][jb + 0][sl];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    int32x4_t b_nxt;
+                    if (j + 1 < 4) b_nxt = sh.k.b[d][jb + j + 1][sl];
+                    __builtin_amdgcn_sched_barrier(0);
+                    acc[j] = tf_ds_wmma_i8(a_v, b_cur, acc[j]);
+                    __builtin_amdgcn_sched_barrier(0);
+                    if (j + 1 < 4) b_cur = b_nxt;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    tf_ds_cgptr_t<uint32_t> os_e = tf_ds_gconst<uint32_t>(a.down_out_signs) +
+                                   static_cast<uint64_t>(le) * ((a.d + 31u) >> 5);
+    tf_ds_gptr_t<uint16_t> down_out = tf_ds_gmut<uint16_t>(a.down_out);
+    const bool use_nt = (a.rows > 256u);
+
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int ml = wm * 64 + j * 16 + sub_lane;
+        if (ml < m_rows) {
+            const float sc = s_sc[ml];
+            const float ct = s_ct[ml];
+            const int epi_r = wm * 16 + sub_lane;
+            const int sw_epi = (epi_r & 7) << 2;
+            float* dst = sh.epi[epi_r];
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const int rl = wn * 16 + 2 * l + half_id;
+                dst[rl ^ sw_epi] = (static_cast<float>(acc[j][l]) - ct) * sc * s_sr[rl];
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int epi_r = wave * 2 + u;
+            const int out_ml = (epi_r >> 4) * 64 + j * 16 + (epi_r & 15);
+            if (out_ml < m_rows) {
+                float v[4];
+                UnrotateOut128Reg(sh.epi[epi_r], os_e, blk * 128u, lane, v, epi_r & 7);
+                const uint64_t out_base = static_cast<uint64_t>(row0 + out_ml) * a.d + blk * 128u;
+                const tf_ds_u32x2_t p = PackBf16x4(v[0], v[1], v[2], v[3]);
+                tf_ds_gptr_t<tf_ds_u32x2_t> dst2 = reinterpret_cast<tf_ds_gptr_t<tf_ds_u32x2_t>>(down_out + out_base) + lane;
+                if (use_nt) __builtin_nontemporal_store(p, dst2);
+                else *dst2 = p;
+            }
+        }
+        if (j + 1 < 4) __syncthreads();
+    }
+}
+
 /* 9. EP=2/TP=2 Vectorized Weighted Combine: out[r, col] = sum_{k=0..top_k-1, local} wts[r, k] * down_out[pos, col].
  * Writes 0.0f if no local experts were selected for token r. Requires d % 4 == 0 and ldo % 4 == 0.
  * Prefill (rows > 256) uses non-temporal streaming loads/stores + unrolled top_k==6 parallel-load MLP to avoid
  * polluting L2 and hide DRAM latency; decode (rows <= 256) stays cached. Exact k=0..top_k-1 FMA order (0-bit).
  * Grid: (((d / 4) + 255) / 256 = 5, rows, 1), Block: 256. */
-template <bool NT, bool Bf16In = false>
+template <bool NT, bool Bf16In = false, bool Accumulate = false>
 static __device__ __forceinline__ void FitqCombineBody(tf_ds_fitq_moe_args a) {
     const uint32_t r = blockIdx.y;
     const uint32_t col4 = blockIdx.x * 256u + static_cast<uint32_t>(threadIdx.x);
@@ -1381,16 +1778,28 @@ static __device__ __forceinline__ void FitqCombineBody(tf_ds_fitq_moe_args a) {
         }
     }
     tf_ds_gptr_t<tf_ds_f32x4_t> dst = out + static_cast<uint64_t>(r) * (a.ldo >> 2) + col4;
+    if constexpr (Accumulate) {
+        const tf_ds_f32x4_t cur = *dst;
+        acc[0] = cur[0] + acc[0];
+        acc[1] = cur[1] + acc[1];
+        acc[2] = cur[2] + acc[2];
+        acc[3] = cur[3] + acc[3];
+    }
     if constexpr (NT) __builtin_nontemporal_store(acc, dst);
     else *dst = acc;
 }
 
 extern "C" __global__ void __launch_bounds__(256) tf_ds_fitq_combine(tf_ds_fitq_moe_args a) {
-    if (a.rows > 256u) FitqCombineBody<true, false>(a);
-    else FitqCombineBody<false, false>(a);
+    if (a.rows > 256u) FitqCombineBody<true, false, false>(a);
+    else FitqCombineBody<false, false, false>(a);
+}
+
+extern "C" __global__ void __launch_bounds__(256) tf_ds_fitq_combine_add(tf_ds_fitq_moe_args a) {
+    if (a.rows > 256u) FitqCombineBody<true, false, true>(a);
+    else FitqCombineBody<false, false, true>(a);
 }
 
 extern "C" __global__ void __launch_bounds__(256) tf_ds_fitq_combine_bf16(tf_ds_fitq_moe_args a) {
-    if (a.rows > 256u) FitqCombineBody<true, true>(a);
-    else FitqCombineBody<false, true>(a);
+    if (a.rows > 256u) FitqCombineBody<true, true, false>(a);
+    else FitqCombineBody<false, true, false>(a);
 }

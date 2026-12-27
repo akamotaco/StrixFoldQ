@@ -87,33 +87,71 @@ fn clip8(ss: i64) u8 {
 
 /// One BICUBIC pass over RGB rows: horizontal (input rows y0.. of the source, out w_out x h_out) or vertical.
 fn passH(src: Rgb, y0: usize, out: *Rgb, c: Coeffs) void {
+    const src_row_bytes = src.w * 3;
+    const out_row_bytes = out.w * 3;
     for (0..out.h) |yy| {
-        const row = src.px[(yy + y0) * src.w * 3 ..];
+        const row = src.px[(yy + y0) * src_row_bytes ..];
+        const dst = out.px[yy * out_row_bytes ..];
         for (0..out.w) |xx| {
             const xmin = c.bounds[2 * xx];
             const xmax = c.bounds[2 * xx + 1];
             const k = c.k[xx * c.ksize ..];
-            var s: [3]i64 = @splat(@as(i64, 1) << (precision_bits - 1));
+            var s0: i64 = @as(i64, 1) << (precision_bits - 1);
+            var s1: i64 = s0;
+            var s2: i64 = s0;
+            const base = xmin * 3;
             for (0..xmax) |x| {
-                for (0..3) |ch| s[ch] += @as(i64, row[(x + xmin) * 3 + ch]) * k[x];
+                const kv: i64 = k[x];
+                const p = row[base + x * 3 ..][0..3];
+                s0 += @as(i64, p[0]) * kv;
+                s1 += @as(i64, p[1]) * kv;
+                s2 += @as(i64, p[2]) * kv;
             }
-            for (0..3) |ch| out.px[(yy * out.w + xx) * 3 + ch] = clip8(s[ch]);
+            dst[xx * 3 + 0] = clip8(s0);
+            dst[xx * 3 + 1] = clip8(s1);
+            dst[xx * 3 + 2] = clip8(s2);
         }
     }
 }
 
-fn passV(src: Rgb, out: *Rgb, c: Coeffs) void {
+/// Cache-friendly SIMD vertical BICUBIC pass (0-bit exact to per-pixel inner-y sum): streams sequentially along rows.
+fn passV(a: Allocator, src: Rgb, out: *Rgb, c: Coeffs) !void {
+    const row_bytes = out.w * 3;
+    const acc = try a.alloc(i64, row_bytes);
+    defer a.free(acc);
+    const Vec8i = @Vector(8, i64);
+    const Vec8u = @Vector(8, u8);
+    const init_val: i64 = @as(i64, 1) << (precision_bits - 1);
+    const shift_v: @Vector(8, u6) = @splat(precision_bits);
+    const zero_v: Vec8i = @splat(0);
+    const max_v: Vec8i = @splat(255);
     for (0..out.h) |yy| {
         const ymin = c.bounds[2 * yy];
         const ymax = c.bounds[2 * yy + 1];
         const k = c.k[yy * c.ksize ..];
-        for (0..out.w) |xx| {
-            var s: [3]i64 = @splat(@as(i64, 1) << (precision_bits - 1));
-            for (0..ymax) |y| {
-                for (0..3) |ch| s[ch] += @as(i64, src.px[((y + ymin) * src.w + xx) * 3 + ch]) * k[y];
+        @memset(acc, init_val);
+        for (0..ymax) |y| {
+            const kv: i64 = k[y];
+            const kv8: Vec8i = @splat(kv);
+            const srow = src.px[(y + ymin) * row_bytes ..][0..row_bytes];
+            var i: usize = 0;
+            while (i + 8 <= row_bytes) : (i += 8) {
+                const p8: Vec8u = srow[i..][0..8].*;
+                const cur: Vec8i = acc[i..][0..8].*;
+                acc[i..][0..8].* = cur + @as(Vec8i, p8) * kv8;
             }
-            for (0..3) |ch| out.px[(yy * out.w + xx) * 3 + ch] = clip8(s[ch]);
+            while (i < row_bytes) : (i += 1) acc[i] += @as(i64, srow[i]) * kv;
         }
+        const drow = out.px[yy * row_bytes ..][0..row_bytes];
+        var i: usize = 0;
+        while (i + 8 <= row_bytes) : (i += 8) {
+            const cur: Vec8i = acc[i..][0..8].*;
+            const shifted = cur >> shift_v;
+            const clamped = @min(@max(shifted, zero_v), max_v);
+            const u8v: Vec8u = @intCast(clamped);
+            drow[i..][0..8].* = u8v;
+        }
+        while (i < row_bytes) : (i += 1) drow[i] = clip8(acc[i]);
     }
 }
 
@@ -141,7 +179,8 @@ fn resampleBox(a: Allocator, src: Rgb, xsize: usize, ysize: usize, box: [4]f64) 
     }
     if (need_v) {
         var out: Rgb = .{ .w = cur.w, .h = ysize, .px = try a.alloc(u8, cur.w * ysize * 3) };
-        passV(cur, &out, cv);
+        errdefer out.deinit(a);
+        try passV(a, cur, &out, cv);
         if (owned) |*o| o.deinit(a);
         return out;
     }

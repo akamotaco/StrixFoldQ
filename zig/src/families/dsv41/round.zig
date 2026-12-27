@@ -19,6 +19,7 @@ const tri_basic = @import("tri_basic.zig");
 const tri_hc = @import("tri_hc.zig");
 const tri_norm = @import("tri_norm.zig");
 const tri_attn = @import("tri_attn.zig");
+const tri_aux = @import("tri_aux.zig");
 const tri_index = @import("tri_index.zig");
 const dense = @import("dense.zig");
 const fitq_experts = @import("fitq_experts.zig");
@@ -167,7 +168,8 @@ pub const Round = struct {
     iq4: u64, // its fp4_qd bytes
     iw: u64, // bf16 [R, index_heads]
     keys: u64, // int64 [R, nb]
-    score: u64, // fp32 [R, nb]
+    score: u64, // fp32 [R, nb] (aliases keys when nb_max > topk_fused_max & aux.topk_pruned_f32 is bound)
+    score_small: u64, // fp32 [R, <= topk_fused_max] disjoint from keys[0..R*topk_fused_max*8) for small buckets
     cand: u64, // u8 [R, nb / candidate_block]
     has_cand: bool = false,
     // past candidate_blocks blocks (TF_DS_CAND_ONLY, served on): the candidate source's block maxima, their top blocks
@@ -305,7 +307,16 @@ pub const Round = struct {
         rd.iq4 = try a.take(R * c.index_heads * c.index_head_dim * 2);
         rd.iw = try a.take(R * c.index_heads * 2);
         rd.keys = try a.take(R * nb_max * 8);
-        rd.score = try a.take(R * nb_max * 4);
+        const max_unpruned = @max(tri_index.topk_fused_max, c.index_topk * tri_index.tile);
+        const can_alias_score = nb_max >= max_unpruned + (max_unpruned + 1) / 2 and
+            tri_index.canDecPruneF32(e.t, .{ .fp4 = .{ .codes = 0, .scales = 0 } }, nb_max, @min(c.index_topk, nb_max), c.index_heads, c.index_head_dim);
+        if (can_alias_score) {
+            rd.score = rd.keys;
+            rd.score_small = rd.keys + R * max_unpruned * 8;
+        } else {
+            rd.score = try a.take(R * nb_max * 4);
+            rd.score_small = rd.score;
+        }
         rd.cand = try a.take(R * (nb_max / c.candidate_block + 1));
         rd.bmax = try a.take(R * (nb_max / c.candidate_block + 1) * 4);
         rd.pidx = try a.take(R * c.candidate_blocks * 8);
@@ -314,7 +325,12 @@ pub const Round = struct {
         rd.cidx = try a.take(R * c.index_topk * 8);
         rd.ktop = try a.take(R * c.index_topk * 8);
         rd.tmax = try a.take(R * (nb_max / tri_index.tile + 1) * 8);
-        rd.pbufs = .{ .tpos = try a.take(R * c.index_topk * 8), .cand = try a.take(R * c.index_topk * tri_index.tile * 8), .every = try a.take(R * 8) };
+        const fused_pruned = e.t.aux != null and e.t.aux.?.topk_pruned != null and c.index_topk <= tri_aux.topk_pruned_max_k;
+        rd.pbufs = .{
+            .tpos = if (fused_pruned) 0 else try a.take(R * c.index_topk * 8),
+            .cand = if (fused_pruned) 0 else try a.take(R * c.index_topk * tri_index.tile * 8),
+            .every = try a.take(R * 8),
+        };
         {
             // topk_select_pruned's `every`: a visible count past every tile position (torch.full, each call)
             var ev: [max_rows]i64 = @splat(tri_index.every_vis);
@@ -727,36 +743,49 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
                 if (after_src and nb > c.candidate_blocks * c.candidate_block) return error.NoCandidatePool;
                 const cand: ?tri_index.Cand = if (after_src) (if (rd.has_cand) .{ .mask = rd.cand, .stride = nb / c.candidate_block } else return error.NoCandidatePool) else null;
                 if (nb > tri_index.topk_fused_max) {
-                    // long buckets: each 64-key tile's maximum too; topk_select_pruned (the k best tiles, or torch's
-                    // top-k of every key when there are no more tiles than k)
-                    try tri_index.indexKeys(t, rd.iq4, k, rd.iw, vis, nb, cbase, cand, c.candidate_block, rd.tmax, kk, rd.keys, R, ih, id);
-                    try tri_index.topkSelectPruned(t, rd.keys, nb, rd.tmax, kk, vis, rd.cidx, rd.pbufs, top, R, nb);
+                    if (tri_index.canDecPruneF32(t, k, nb, kk, ih, id)) {
+                        try tri_index.indexScoreTmaxF32Dec(t, rd.iq4, k, rd.iw, vis, nb, cbase, cand, c.candidate_block, rd.tmax, true, rd.score, R, ih, id);
+                        try tri_index.topkSelectPrunedF32(t, rd.score, nb, rd.tmax, kk, vis, rd.cidx, R, nb);
+                    } else {
+                        // long buckets: each 64-key tile's maximum too; topk_select_pruned (the k best tiles, or torch's
+                        // top-k of every key when there are no more tiles than k)
+                        try tri_index.indexKeys(t, rd.iq4, k, rd.iw, vis, nb, cbase, cand, c.candidate_block, rd.tmax, kk, rd.keys, R, ih, id);
+                        try tri_index.topkSelectPruned(t, rd.keys, nb, rd.tmax, kk, vis, rd.cidx, rd.pbufs, top, R, nb);
+                    }
                 } else {
                     try tri_index.indexKeys(t, rd.iq4, k, rd.iw, vis, nb, cbase, cand, c.candidate_block, null, kk, rd.keys, R, ih, id);
                     try tri_index.topkSelect(t, rd.keys, nb, kk, vis, rd.cidx, top, R, nb);
                 }
             } else if (pow2 and li == c.candidate_source) {
                 // the candidate source: the scores, the pool from them, then their keys' top-k
-                try tri_index.indexScore(t, rd.iq4, k, rd.iw, vis, nb, rd.score, cbase, false, null, false, R, ih, id);
+                const dec_f32_tmax = nb > tri_index.topk_fused_max and tri_index.canDecPruneF32(t, k, nb, kk, ih, id);
+                const sbuf = if (dec_f32_tmax) rd.score else rd.score_small;
+                if (dec_f32_tmax) {
+                    try tri_index.indexScoreTmaxF32Dec(t, rd.iq4, k, rd.iw, vis, nb, cbase, null, c.candidate_block, rd.tmax, false, sbuf, R, ih, id);
+                } else {
+                    try tri_index.indexScore(t, rd.iq4, k, rd.iw, vis, nb, sbuf, cbase, false, null, false, R, ih, id);
+                }
                 const cb = c.candidate_block;
                 if (nb > c.candidate_blocks * cb) {
                     // _candidate_blocks: the block maxima (the newest pinned), their candidate_blocks best (ties to the
                     // lower block, ascending), those with a finite maximum as block ids, the rest -1
                     const nbk = (nb + cb - 1) / cb;
-                    try e.ops.blockMax(e.s, rd.score, nb, nb, cb, vis, rd.bmax, nbk, R);
+                    try e.ops.blockMax(e.s, sbuf, nb, nb, cb, vis, rd.bmax, nbk, R);
                     try e.ops.topkIndices(e.s, rd.bmax, nbk, R, nbk, c.candidate_blocks, rd.pbufs.every, rd.pidx);
                     try e.ops.poolPick(e.s, rd.bmax, nbk, nbk, rd.pidx, c.candidate_blocks, 0, 0, rd.cblk, R);
                     rd.has_cblk = true;
                 } else {
                     if (nb % cb != 0) return notPorted(@src()); // _candidates' padded path (buckets are whole blocks)
-                    try e.ops.candFast(e.s, rd.score, nb, nb / cb, cb, vis, rd.cand, nb / cb, R);
+                    try e.ops.candFast(e.s, sbuf, nb, nb / cb, cb, vis, rd.cand, nb / cb, R);
                     rd.has_cand = true;
                 }
-                if (nb > tri_index.topk_fused_max) {
-                    try tri_index.scoreKeys(t, rd.score, rd.tmax, rd.keys, R, nb);
+                if (dec_f32_tmax) {
+                    try tri_index.topkSelectPrunedF32(t, sbuf, nb, rd.tmax, kk, vis, rd.cidx, R, nb);
+                } else if (nb > tri_index.topk_fused_max) {
+                    try tri_index.scoreKeys(t, sbuf, rd.tmax, rd.keys, R, nb);
                     try tri_index.topkSelectPruned(t, rd.keys, nb, rd.tmax, kk, vis, rd.cidx, rd.pbufs, top, R, nb);
                 } else {
-                    try tri_index.scoreKeys(t, rd.score, null, rd.keys, R, nb);
+                    try tri_index.scoreKeys(t, sbuf, null, rd.keys, R, nb);
                     try tri_index.topkSelect(t, rd.keys, nb, kk, vis, rd.cidx, top, R, nb);
                 }
             } else return notPorted(@src()); // the scores' topk_indices path (a top-k of no power of two)
@@ -793,36 +822,47 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     if (!fused_woa) try tri_norm.ropeHeads(t, rd.o, rope.cos, rope.sin, pos, rd_dim, true, R, hl, hd);
     try rd.mark(e, .a_core);
     const uw = lay.groups * lay.wo_a[0].n;
-    if (fused_woa) {
+    const fused_woa_wob = fused_woa and ch.fql != null and
+        fitq_linear.canFuseWoaWobDec(e.fql, lay.wo_a[0..lay.groups], lay.wo_b, ch.fql.?, R, hl, hd, rd_dim);
+    if (fused_woa_wob) {
         const fql = e.fql.?;
-        const fsc = ch.fql orelse return error.NoFitqLinearScratch;
-        try fitq_linear.woaFromAttnParts(fql, e.s, lay.wo_a[0..lay.groups], fsc, rd.pm_, rd.pl_, rd.po_, lay.sink, rope.cos, rope.sin, pos, tri_attn.attn_splits, rd_dim, rd.u, uw, R);
-    } else if (lay.wo_a[0].fitq != null) {
-        const fql = e.fql orelse return error.NoFitqLinearKernels;
-        const fsc = ch.fql orelse return error.NoFitqLinearScratch;
-        try fitq_linear.woa(fql, e.s, lay.wo_a[0..lay.groups], fsc, rd.o, hl * hd, rd.u, uw, R);
-    } else if (lay.wo_a[0].dense != 0) {
-        const dk = e.dk orelse return error.NoDenseKernels;
-        var col: usize = 0;
-        for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
-            try dense.gemvBf16(dk, e.s, wo, rd.o + gi * gk * 2, hl * hd, rd.u + col * 2, uw, R);
-            col += wo.n;
-        }
-    } else return error.UnsupportedProjection;
-    try rd.mark(e, .a_woa);
-    try rd.mark(e, .a_x);
-    if (lay.wo_b.fitq != null) {
-        const fql = e.fql orelse return error.NoFitqLinearKernels;
-        const fsc = ch.fql orelse return error.NoFitqLinearScratch;
-        try fitq_linear.linear(fql, e.s, lay.wo_b, fsc, rd.u, uw, rd.attnOut(e), c.hidden, R, false, false);
-    } else if (lay.wo_b.dense != 0) {
-        try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, lay.wo_b, rd.u, uw, rd.attnOut(e), c.hidden, R, false);
-    } else return error.UnsupportedProjection;
-    // the prefetch behind wo_b: the ffn mix's weights, the router, the shared expert's weights
+        const fsc = ch.fql.?;
+        try fitq_linear.woaWobDecFromAttnParts(fql, e.s, lay.wo_a[0..lay.groups], lay.wo_b, fsc, rd.pm_, rd.pl_, rd.po_, lay.sink, rope.cos, rope.sin, pos, tri_attn.attn_splits, rd_dim, rd.u, rd.attnOut(e), c.hidden, R);
+        try rd.mark(e, .a_woa);
+        try rd.mark(e, .a_x);
+    } else {
+        if (fused_woa) {
+            const fql = e.fql.?;
+            const fsc = ch.fql orelse return error.NoFitqLinearScratch;
+            try fitq_linear.woaFromAttnParts(fql, e.s, lay.wo_a[0..lay.groups], fsc, rd.pm_, rd.pl_, rd.po_, lay.sink, rope.cos, rope.sin, pos, tri_attn.attn_splits, rd_dim, rd.u, uw, R);
+        } else if (lay.wo_a[0].fitq != null) {
+            const fql = e.fql orelse return error.NoFitqLinearKernels;
+            const fsc = ch.fql orelse return error.NoFitqLinearScratch;
+            try fitq_linear.woa(fql, e.s, lay.wo_a[0..lay.groups], fsc, rd.o, hl * hd, rd.u, uw, R);
+        } else if (lay.wo_a[0].dense != 0) {
+            const dk = e.dk orelse return error.NoDenseKernels;
+            var col: usize = 0;
+            for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
+                try dense.gemvBf16(dk, e.s, wo, rd.o + gi * gk * 2, hl * hd, rd.u + col * 2, uw, R);
+                col += wo.n;
+            }
+        } else return error.UnsupportedProjection;
+        try rd.mark(e, .a_woa);
+        try rd.mark(e, .a_x);
+        if (lay.wo_b.fitq != null) {
+            const fql = e.fql orelse return error.NoFitqLinearKernels;
+            const fsc = ch.fql orelse return error.NoFitqLinearScratch;
+            try fitq_linear.linear(fql, e.s, lay.wo_b, fsc, rd.u, uw, rd.attnOut(e), c.hidden, R, false, false);
+        } else if (lay.wo_b.dense != 0) {
+            try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, lay.wo_b, rd.u, uw, rd.attnOut(e), c.hidden, R, false);
+        } else return error.UnsupportedProjection;
+    }
+    // the prefetch behind wo_b: the ffn mix's weights, the router, and the shared expert's weights
+    // (full 16 MiB budget so shared.{w1,w3,w2} warm in MALL before running ahead of routed MoE)
     const sh_g = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w1) else [2]u64{ 0, 0 };
     const sh_u = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w3) else [2]u64{ 0, 0 };
     const sh_d = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w2) else [2]u64{ 0, 0 };
-    try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, sh_g, sh_u, sh_d }, prefetch_budget / 2);
+    try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, sh_g, sh_u, sh_d }, prefetch_budget);
 }
 
 /// Model.moe of a decode window: gate chunk sums (rowmm_gate), routing, FITQ routed experts, standalone shared expert.
@@ -837,8 +877,28 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
     const fex = lay.fitq_experts orelse return error.MissingExperts;
     const fk = e.fk orelse return error.NoFitqKernels;
     const fsc = ch.fitq orelse return error.NoFitqScratch;
-    try fitq_experts.decode(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit);
-    if (lay.shared) |sh| try prompt.sharedExpert(e, ch, sh, rd.x, R, .{ .g = rd.sh_g, .u = rd.sh_u, .h = rd.sh_h }, rd.moeOut(e), true);
+    const fuse_dual_shared = lay.shared != null and ch.fql != null and
+        fk.rot_quant_in_route_dual != null and fk.combine_add != null and
+        fitq_linear.canFuseSharedSwiglu(e.fql, lay.shared.?.w1, lay.shared.?.w3, lay.shared.?.w2, ch.fql.?, R);
+    if (fuse_dual_shared) {
+        const sh = lay.shared.?;
+        const fql_sc = ch.fql.?;
+        const fl1 = sh.w1.fitq.?;
+        // 1. Single launch: MoE rot_in=1024 + decode route + FITQ2 shared b128 A8 (-40 launches/round).
+        try fitq_experts.decodePrepDual(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit, .{
+            .sign_in = fl1.sign_in,
+            .act_i8 = fql_sc.act_i8,
+            .act_scale = fql_sc.act_scale,
+            .act_sum = fql_sc.act_sum,
+        });
+        // 2. Shared expert FIRST (accumulate=false) while shared.{w1,w3,w2} are hot in MALL from wo_b prefetch!
+        try fitq_linear.sharedSwigluFusedOpt(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, fql_sc, rd.x, c.hidden, rd.moeOut(e), c.hidden, R, c.swiglu_limit, false, true);
+        // 3. Routed MoE experts accumulating onto shared output (FP32 addition is bit-exact commutative).
+        try fitq_experts.decodeRunPrepped(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit, true);
+    } else {
+        try fitq_experts.decode(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit);
+        if (lay.shared) |sh| try prompt.sharedExpert(e, ch, sh, rd.x, R, .{ .g = rd.sh_g, .u = rd.sh_u, .h = rd.sh_h }, rd.moeOut(e), true);
+    }
     // the prefetch behind the experts: the next layer's attention mix and input linears (an Engram layer: the first
     // 4 MiB of its wkv), after the last layer the head
     if (li + 1 < e.w.layers.len) {
@@ -1303,9 +1363,11 @@ fn engramLand(e: *const Engine, rd: *Round, eh: *prompt.EngramHost, ah: *Ahead, 
     } else if (eh.cache) |ec| {
         const plan = &ec.decode_plans[j];
         try ec.prepare(j, tbl, eh.flat[f0..][0..m], out_w, out_s, plan);
-        if (plan.n_miss > 0) try eh.pool.gatherOpt(tbl, plan.missIds(), plan.missW(), plan.missS());
+        if (plan.n_miss > 0) {
+            if (eh.pool) |p| try p.gatherOpt(tbl, plan.missIds(), plan.missW(), plan.missS()) else return error.AioUnavailable;
+        }
         ec.finish(j, tbl, out_w, out_s, plan);
-    } else try eh.pool.gather(tbl, eh.flat[f0..][0..m], out_w, out_s);
+    } else if (eh.pool) |p| try p.gather(tbl, eh.flat[f0..][0..m], out_w, out_s) else return error.AioUnavailable;
     const t2 = stamp(eh);
     for (0..m) |i| engram.decodeRowFmt(tbl.format, out_w[i * tbl.row_w ..][0..tbl.row_w], out_s[i * tbl.row_s ..][0..tbl.row_s], eh.rows[w0 + i * tbl.row_w ..][0..tbl.row_w]);
     const t3 = stamp(eh);

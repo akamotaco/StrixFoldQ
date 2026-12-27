@@ -22,8 +22,10 @@ pub const Kernels = struct {
     fp8_shared_swiglu_pre_128: ?gpu.Function = null,
     fp8_gemm_wmma_128_f32: ?gpu.Function = null,
     fp8_gemm_wmma_128_bf16: ?gpu.Function = null,
+    fp8_gemm_wmma_128_add_bf16: ?gpu.Function = null,
     fp8_gemm_wmma_64_f32: ?gpu.Function = null,
     fp8_gemm_wmma_64_bf16: ?gpu.Function = null,
+    fp8_gemm_wmma_64_add_bf16: ?gpu.Function = null,
     fp8_moe_q4_gateup: ?gpu.Function = null,
     fp8_moe_q4_down: ?gpu.Function = null,
 };
@@ -254,6 +256,37 @@ pub fn gemmOut(dk: ?*const Kernels, s: gpu.Stream, b: *const blas.Blas, l: weigh
         }
         try b.gemmBf16Out(l.dense, x, ldx, y, ldy, rows, l.k, l.n, accumulate, out_bf16);
     } else return error.NotPortedYet;
+}
+
+/// Whether `y[r,c] = bf16(x.w^T + add_src[r,c])` can run in a single fused FP8 WMMA launch (engramSum).
+pub fn canGemmAddBf16(dk: ?*const Kernels, l: weights.Linear, x: u64, ldx: usize, ldy: usize, rows: usize) bool {
+    if (comptime gpu.backend != .hip) return false;
+    const k = dk orelse return false;
+    if (rows == 0 or l.dense == 0 or l.fp8_scales == 0 or l.k == 0 or l.n == 0) return false;
+    if (l.k % 32 != 0 or ldx < l.k or ldx % 8 != 0 or ldy < l.n or l.dense % 16 != 0 or x % 16 != 0) return false;
+    return k.fp8_gemm_wmma_128_add_bf16 != null and k.fp8_gemm_wmma_64_add_bf16 != null;
+}
+
+/// Fused FP8 GEMM + FP32 residual add -> BF16: y[r,c] = bf16((x @ w^T)[r,c] + add_src[r,c]), 0-bit identical to gemm + add2_bf16.
+pub fn gemmAddBf16(k: *const Kernels, s: gpu.Stream, l: weights.Linear, x: u64, ldx: usize, add_src: u64, y: u64, ldy: usize, rows: usize) !void {
+    if (rows == 0) return;
+    if (!canGemmAddBf16(k, l, x, ldx, ldy, rows)) return error.UnsupportedShape;
+    const g128 = ((rows + 127) / 128) * ((l.n + 127) / 128);
+    const want_64 = g128 < 32 or (rows <= 64 and l.n < 8192);
+    const g64 = ((rows + 63) / 64) * ((l.n + 63) / 64);
+    const f = if (want_64) k.fp8_gemm_wmma_64_add_bf16.? else k.fp8_gemm_wmma_128_add_bf16.?;
+    var a: gpu.Args = .{};
+    a.add(l.dense);
+    a.add(l.fp8_scales);
+    a.add(x);
+    a.add(add_src);
+    a.add(y);
+    a.add(@as(i32, @intCast(rows)));
+    a.add(@as(i32, @intCast(l.n)));
+    a.add(@as(i32, @intCast(l.k)));
+    a.add(@as(i64, @intCast(ldx)));
+    a.add(@as(i64, @intCast(ldy)));
+    try gpu.launch.launch(f, .{ .grid = .{ .x = @intCast(if (want_64) g64 else g128) }, .block = .{ .x = 256 } }, s, &a);
 }
 
 /// Prompt-chunk dense GEMM with FP32 output.

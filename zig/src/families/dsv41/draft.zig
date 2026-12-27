@@ -391,10 +391,11 @@ pub const Drafter = struct {
         dr.out = try a.take(max_streams * (max_block + 1) * 8);
         // the confidence head
         const rank = c.markov_rank;
-        dr.embs = try a.take(R * rank * 2);
-        dr.xcf = try a.take(R * d * 4);
-        dr.ef = try a.take(R * rank * 4);
-        dr.conf_in = try a.take(R * (d + rank) * 4);
+        const fused_conf = e.ops.dspark_conf != null;
+        dr.embs = if (fused_conf) 0 else try a.take(R * rank * 2);
+        dr.xcf = if (fused_conf) 0 else try a.take(R * d * 4);
+        dr.ef = if (fused_conf) 0 else try a.take(R * rank * 4);
+        dr.conf_in = if (fused_conf) 0 else try a.take(R * (d + rank) * 4);
         dr.confw = try a.take((d + rank) * 4);
         try e.ops.f16ToF32(e.s, ds.conf, dr.confw, d + rank);
         dr.conf = try a.take(R * 4);
@@ -501,11 +502,23 @@ pub const Drafter = struct {
         const MR = dr.max_r;
         if (N == 0 or N > max_streams or R > MR or q0.len != N or slots.len != N) return notPorted(@src());
         if (steps == 0 or steps > n) return error.BadDraftPass;
-        const race = if (keys) |k| blk: {
-            if (k.len != N) return error.BadDraftPass;
+        // Use native HIP aux.markov_race for both sampled AND greedy passes (inv_t=0.0f is 0-bit identical to
+        // Triton _score + _finish and removes 2 Triton launches/step in greedy drafting).
+        const race = blk: {
+            if (keys) |k| {
+                if (k.len != N) return error.BadDraftPass;
+                break :blk dr.races(e);
+            }
             break :blk dr.races(e);
-        } else false;
-        if (race) try prompt.upload(e, dr.keys, keys.?.ptr, N * @sizeOf(SampleKey));
+        };
+        if (race) {
+            if (keys) |k| {
+                try prompt.upload(e, dr.keys, k.ptr, N * @sizeOf(SampleKey));
+            } else {
+                const greedy_keys: [max_streams]SampleKey = @splat(.{ .seed = 0, .position = 0, .inv_t = 0.0 });
+                try prompt.upload(e, dr.keys, &greedy_keys, N * @sizeOf(SampleKey));
+            }
+        }
         // _body's index rows: ids [token, noise ...], positions q0 + j, window positions q0 - 1, ring bases
         const RS = rowStride(MR);
         var hv: [6 * max_rows]i64 = @splat(0);
@@ -606,17 +619,21 @@ pub const Drafter = struct {
         try Probe.check(probe, .markov, S, dr.out);
         // the confidence head: [xc (fp32), the embedding rows the steps read (fp32)] @ conf^T, a stream's first steps rows
         const rank = c.markov_rank;
-        const w = d + rank;
-        try gpu.fill8Async(e.d, e.s.handle, ch.invalid, 0, 4);
-        for (0..N) |i| {
-            try e.ops.gatherRows(e.s, dr.ds.markov_embed, c.vocab, dr.out + i * ts * 8, dr.embs + i * steps * rank * 2, rank * 2, steps, ch.invalid);
-            if (!compact) try e.ops.toF32(e.s, dr.xc + i * n * d * 2, dr.xcf + i * steps * d * 4, steps * d);
+        if (e.ops.dspark_conf != null) {
+            try e.ops.dsparkConf(e.s, head_src, dr.ds.markov_embed, dr.out, dr.confw, dr.conf, d, rank, steps, mk_block, N, c.vocab);
+        } else {
+            const w = d + rank;
+            try gpu.fill8Async(e.d, e.s.handle, ch.invalid, 0, 4);
+            for (0..N) |i| {
+                try e.ops.gatherRows(e.s, dr.ds.markov_embed, c.vocab, dr.out + i * ts * 8, dr.embs + i * steps * rank * 2, rank * 2, steps, ch.invalid);
+                if (!compact) try e.ops.toF32(e.s, dr.xc + i * n * d * 2, dr.xcf + i * steps * d * 4, steps * d);
+            }
+            if (compact) try e.ops.toF32(e.s, dr.x, dr.xcf, N * steps * d);
+            try e.ops.toF32(e.s, dr.embs, dr.ef, N * steps * rank);
+            try e.ops.copyRows(e.s, dr.xcf, d * 4, dr.conf_in, w * 4, d * 4, N * steps);
+            try e.ops.copyRows(e.s, dr.ef, rank * 4, dr.conf_in + d * 4, w * 4, rank * 4, N * steps);
+            try e.blas.xv(dr.conf_in, dr.confw, dr.conf, N * steps, w);
         }
-        if (compact) try e.ops.toF32(e.s, dr.x, dr.xcf, N * steps * d);
-        try e.ops.toF32(e.s, dr.embs, dr.ef, N * steps * rank);
-        try e.ops.copyRows(e.s, dr.xcf, d * 4, dr.conf_in, w * 4, d * 4, N * steps);
-        try e.ops.copyRows(e.s, dr.ef, rank * 4, dr.conf_in + d * 4, w * 4, rank * 4, N * steps);
-        try e.blas.xv(dr.conf_in, dr.confw, dr.conf, N * steps, w);
     }
 
     /// pre_mix of _stages_fused: hc_pre2 of the streams h with the pending gathered partials posted in (into the spare

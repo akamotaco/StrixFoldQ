@@ -907,7 +907,46 @@ static __device__ __forceinline__ void FqlDecDot4Loop(
     }
 }
 
-template <bool OutBf16, bool WithRope = false>
+static __device__ __forceinline__ void FqlWaveRotQuantBlock128(
+    float v[4], const uint32_t* __restrict__ sign_in, uint32_t col0,
+    uint32_t* __restrict__ dst_u32_blk, float* __restrict__ dst_scale, int32_t* __restrict__ dst_sum,
+    int lane) {
+    constexpr float kInvSqrt128 = 0.08838834764831844f;
+    const uint32_t sw = sign_in[col0 >> 5];
+    const uint32_t sb = col0 & 31u;
+    v[0] = ((sw >> (sb + 0u)) & 1u) ? -v[0] : v[0];
+    v[1] = ((sw >> (sb + 1u)) & 1u) ? -v[1] : v[1];
+    v[2] = ((sw >> (sb + 2u)) & 1u) ? -v[2] : v[2];
+    v[3] = ((sw >> (sb + 3u)) & 1u) ? -v[3] : v[3];
+    tf_ds_wht128(v);
+    float lmax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        v[i] *= kInvSqrt128;
+        lmax = fmaxf(lmax, fabsf(v[i]));
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) lmax = fmaxf(lmax, __shfl_xor(lmax, off, 32));
+    const float amax = fmaxf(lmax, 1e-8f);
+    const float inv_s = 127.0f / amax;
+    uint32_t packed = 0u;
+    int32_t lsum = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int q = max(-127, min(127, __float2int_rn(v[i] * inv_s)));
+        lsum += q;
+        packed |= static_cast<uint32_t>(static_cast<uint8_t>(q)) << (8 * i);
+    }
+    dst_u32_blk[lane] = packed;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) lsum += __shfl_xor(lsum, off, 32);
+    if (lane == 0) {
+        *dst_scale = amax / 127.0f;
+        *dst_sum = lsum;
+    }
+}
+
+template <bool OutBf16, bool WithRope = false, bool RotOutA8 = false>
 static __device__ __forceinline__ void tf_ds_fitq_lin_dec_t4_body(
     const uint32_t* __restrict__ streams, const __half* __restrict__ s_row,
     const uint32_t* __restrict__ out_signs, const int8_t* __restrict__ act_i8,
@@ -915,7 +954,9 @@ static __device__ __forceinline__ void tf_ds_fitq_lin_dec_t4_body(
     void* __restrict__ y, int32_t n, int32_t k, int32_t rows, int64_t ldy,
     float unit, float c_shift, int32_t accumulate, uint32_t blk_id, uint32_t out_col_base,
     const float* __restrict__ cos_t = nullptr, const float* __restrict__ sin_t = nullptr,
-    const int64_t* __restrict__ pos = nullptr, int32_t rd = 0) {
+    const int64_t* __restrict__ pos = nullptr, int32_t rd = 0,
+    const uint32_t* __restrict__ sign_in_next = nullptr,
+    float* __restrict__ out_act_scale = nullptr, int32_t* __restrict__ out_act_sum = nullptr) {
     (void)n;
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
@@ -954,12 +995,15 @@ static __device__ __forceinline__ void tf_ds_fitq_lin_dec_t4_body(
             FqlDecDot4Loop<16>(row_tiles, act_v4, nt_k, ks, tj_start, r_in_tile, half_base, r0, rr, acc);
         }
 
-        for (int sub = 0; sub < rr; sub += 8) {
+#pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int sub = pass * 8;
+            if (sub >= rr) break;
             const int sr_n = min(8, rr - sub);
             if (ks > 0u) {
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    if (i < sr_n) ep.tmp[ks - 1u][i][row_local] = acc[sub + i];
+                    if (i < sr_n) ep.tmp[ks - 1u][i][row_local] = acc[pass * 8 + i];
                 }
             }
             __syncthreads();
@@ -968,7 +1012,7 @@ static __device__ __forceinline__ void tf_ds_fitq_lin_dec_t4_body(
                 for (int i = 0; i < 8; ++i) {
                     if (i < sr_n) {
                         const float tot = static_cast<float>(
-                            acc[sub + i] + ep.tmp[0][i][row_local] + ep.tmp[1][i][row_local] + ep.tmp[2][i][row_local]);
+                            acc[pass * 8 + i] + ep.tmp[0][i][row_local] + ep.tmp[1][i][row_local] + ep.tmp[2][i][row_local]);
                         const float sc = act_scale[r0 + sub + i] * unit;
                         const float ct = c_shift * static_cast<float>(act_sum[r0 + sub + i]);
                         ep.y[i][row_local] = (tot - ct) * sc * sr_v;
@@ -978,14 +1022,39 @@ static __device__ __forceinline__ void tf_ds_fitq_lin_dec_t4_body(
             __syncthreads();
             if (wave < sr_n) {
                 const uint64_t row_idx = static_cast<uint64_t>(r0 + sub + wave);
-                void* dst_row = OutBf16
-                    ? static_cast<void*>(reinterpret_cast<__hip_bfloat16*>(y) + row_idx * ldy)
-                    : static_cast<void*>(reinterpret_cast<float*>(y) + row_idx * ldy);
-                FqlUnrotateStore<OutBf16, WithRope>(ep.y[wave], out_signs, dst_row, blk_id * 128u, out_col_base,
-                                                    accumulate, lane, cos_t, sin_t, pos, row_idx, rd);
+                if constexpr (RotOutA8) {
+                    constexpr float kInvSqrt128 = 0.08838834764831844f;
+                    const float4 fv = reinterpret_cast<const float4*>(ep.y[wave])[lane];
+                    float v[4] = {fv.x, fv.y, fv.z, fv.w};
+                    tf_ds_wht128(v);
+                    const uint32_t idx0 = blk_id * 128u + static_cast<uint32_t>(lane) * 4u;
+                    const uint32_t sw = out_signs[idx0 >> 5];
+                    const uint32_t sb = idx0 & 31u;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const float s = ((sw >> (sb + static_cast<uint32_t>(i))) & 1u) ? -kInvSqrt128 : kInvSqrt128;
+                        v[i] = tf_ds_bf16_round_f32(v[i] * s);
+                    }
+                    const uint32_t b_out = (out_col_base >> 7) + blk_id;
+                    const uint32_t col_out = b_out * 128u + static_cast<uint32_t>(lane) * 4u;
+                    const uint32_t n_out_blk = static_cast<uint32_t>(ldy) >> 7;
+                    uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(
+                        reinterpret_cast<int8_t*>(y) + row_idx * static_cast<uint64_t>(ldy));
+                    float* dst_sc = out_act_scale + row_idx * n_out_blk;
+                    int32_t* dst_sm = out_act_sum + row_idx * n_out_blk;
+                    FqlWaveRotQuantBlock128(
+                        v, sign_in_next, col_out, dst_u32 + b_out * 32u, dst_sc + b_out, dst_sm + b_out, lane);
+                } else {
+                    void* dst_row = OutBf16
+                        ? static_cast<void*>(reinterpret_cast<__hip_bfloat16*>(y) + row_idx * ldy)
+                        : static_cast<void*>(reinterpret_cast<float*>(y) + row_idx * ldy);
+                    FqlUnrotateStore<OutBf16, WithRope>(ep.y[wave], out_signs, dst_row, blk_id * 128u, out_col_base,
+                                                        accumulate, lane, cos_t, sin_t, pos, row_idx, rd);
+                }
             }
-            if (sub + 8 < rr || r0 + 16 < rows) __syncthreads();
+            if ((pass == 0 && rr > 8) || (!RotOutA8 && ((pass == 1 && r0 + 16 < rows) || (pass == 0 && rr <= 8 && r0 + 16 < rows)))) __syncthreads();
         }
+        if constexpr (RotOutA8) break;
     }
 }
 
@@ -1037,6 +1106,27 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
     tf_ds_fitq_lin_dec_t4_body<true>(
         wg.st, wg.sr, wg.os, wg.act_i8, wg.act_scale, wg.act_sum,
         y, n_group, k, rows, ldy, unit, c_shift, 0, blockIdx.x, wg.out_col_base);
+}
+
+/* Fused 4-group wo_a decode t4 -> wo_b Block-128 rotated A8 (eliminates 40 fq2_rot_q_b128 launches/round, 0-bit exact). */
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16))) tf_ds_fitq_woa_dec_t4_rot_q_b128(
+    const uint32_t* st0, const uint32_t* st1, const uint32_t* st2, const uint32_t* st3,
+    const __half* sr0, const __half* sr1, const __half* sr2, const __half* sr3,
+    const uint32_t* os0, const uint32_t* os1, const uint32_t* os2, const uint32_t* os3,
+    const uint32_t* sign_in_wob,
+    const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,
+    int8_t* out_act_i8, float* out_act_scale, int32_t* out_act_sum,
+    int32_t n_group, int32_t k, int32_t groups, int32_t rows,
+    int64_t ldy, float unit, float c_shift) {
+    const uint32_t g = blockIdx.y;
+    if (g >= static_cast<uint32_t>(groups)) return;
+    const FqlWoaGroup wg = FqlWoaSelectGroup(
+        g, st0, st1, st2, st3, sr0, sr1, sr2, sr3, os0, os1, os2, os3,
+        act_i8, act_scale, act_sum, n_group, k, rows);
+    tf_ds_fitq_lin_dec_t4_body<false, false, true>(
+        wg.st, wg.sr, wg.os, wg.act_i8, wg.act_scale, wg.act_sum,
+        out_act_i8, n_group, k, rows, ldy, unit, c_shift, 0, blockIdx.x, wg.out_col_base,
+        nullptr, nullptr, nullptr, 0, sign_in_wob, out_act_scale, out_act_sum);
 }
 
 /* ============================================================================
@@ -1260,45 +1350,6 @@ tf_ds_fitq_woa_pre_t4_bf16(
  * - BM=256: 32 half-waves decode 32 tiles (1/half-wave) -> 2x less decode & 2x weight reuse (K % 64 == 0).
  * Grid: (((m + BM - 1) / BM) * (n / 128), 1, 1), Block: 512.
  * ============================================================================ */
-static __device__ __forceinline__ void FqlWaveRotQuantBlock128(
-    float v[4], const uint32_t* __restrict__ sign_in, uint32_t col0,
-    uint32_t* __restrict__ dst_u32_blk, float* __restrict__ dst_scale, int32_t* __restrict__ dst_sum,
-    int lane) {
-    constexpr float kInvSqrt128 = 0.08838834764831844f;
-    const uint32_t sw = sign_in[col0 >> 5];
-    const uint32_t sb = col0 & 31u;
-    v[0] = ((sw >> (sb + 0u)) & 1u) ? -v[0] : v[0];
-    v[1] = ((sw >> (sb + 1u)) & 1u) ? -v[1] : v[1];
-    v[2] = ((sw >> (sb + 2u)) & 1u) ? -v[2] : v[2];
-    v[3] = ((sw >> (sb + 3u)) & 1u) ? -v[3] : v[3];
-    tf_ds_wht128(v);
-    float lmax = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        v[i] *= kInvSqrt128;
-        lmax = fmaxf(lmax, fabsf(v[i]));
-    }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) lmax = fmaxf(lmax, __shfl_xor(lmax, off, 32));
-    const float amax = fmaxf(lmax, 1e-8f);
-    const float inv_s = 127.0f / amax;
-    uint32_t packed = 0u;
-    int32_t lsum = 0;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int q = max(-127, min(127, __float2int_rn(v[i] * inv_s)));
-        lsum += q;
-        packed |= static_cast<uint32_t>(static_cast<uint8_t>(q)) << (8 * i);
-    }
-    dst_u32_blk[lane] = packed;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) lsum += __shfl_xor(lsum, off, 32);
-    if (lane == 0) {
-        *dst_scale = amax / 127.0f;
-        *dst_sum = lsum;
-    }
-}
-
 template <bool OutBf16, int BM, bool WithRope = false, bool RotOutA8 = false>
 static __device__ __forceinline__ void tf_ds_fitq_lin_pre_t4_wide_body(
     const uint32_t* __restrict__ streams, const __half* __restrict__ s_row,

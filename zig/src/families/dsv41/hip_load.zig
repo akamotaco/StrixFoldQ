@@ -32,6 +32,7 @@ pub const params = struct {
     pub const CopyRows16 = extern struct { src: u64, src_ld: u64, dst: u64, dst_ld: u64, n16: u64 };
     pub const ArgmaxRows = extern struct { logits: u64, ld: u64, n: i32, out: u64 };
     pub const HeadLocal = extern struct { logits: u64, ld: u64, n: i32, id_base: u32, out: u64 };
+    pub const DsparkConf = extern struct { xc: u64, markov_embed: u64, out_ids: u64, confw: u64, conf_out: u64, d: i32, rank: i32, steps: i32, xc_stride: i32, n_streams: i32, vocab: i64 };
     pub const Clock = extern struct { buf: u64, tag: u32, reset: u32, cap: u32, ns_q32: u64 };
     pub const L2Prefetch = extern struct { pf: ops_mod.Prefetch, delay_ns: i64, wave_ns: i64 };
     pub const RmsNorm = extern struct { x: u64, ldx: i64, w: u64, out: u64, ldo: i64, rows: i32, d: i32, factor: f32, eps: f32 };
@@ -72,6 +73,7 @@ pub const params = struct {
     pub const Fp8SharedSwigluPre = extern struct { w1: u64, s1: u64, w3: u64, s3: u64, x: u64, h: u64, m: i32, n: i32, k: i32, ldx: i64, ldh: i64, limit: f32 };
     pub const Fp8GemmWmmaF32 = extern struct { w: u64, scales: u64, x: u64, y: u64, m: i32, n: i32, k: i32, ldx: i64, ldy: i64, accumulate: i32 };
     pub const Fp8GemmWmmaBf16 = extern struct { w: u64, scales: u64, x: u64, y: u64, m: i32, n: i32, k: i32, ldx: i64, ldy: i64 };
+    pub const Fp8GemmWmmaAddBf16 = extern struct { w: u64, scales: u64, x: u64, add_src: u64, y: u64, m: i32, n: i32, k: i32, ldx: i64, ldy: i64 };
     pub const DenseSwiglu = extern struct { g: u64, u: u64, ld: i64, h: u64, ldh: i64, rows: i32, width: i32, limit: f32 };
     // fitq_experts.zig: every fitq.moe.* kernel takes tf_ds_fitq_moe_args (240 B)
     pub const FitqMoe = extern struct { a: fitq_experts.Args };
@@ -193,8 +195,10 @@ pub fn dense(kit: *const gpu.Kit) !?dense_mod.Kernels {
         .fp8_shared_swiglu_pre_128 = try optional(kit, "fp8.shared_swiglu_pre_128", params.Fp8SharedSwigluPre),
         .fp8_gemm_wmma_128_f32 = try optional(kit, "fp8.gemm_wmma_128_f32", params.Fp8GemmWmmaF32),
         .fp8_gemm_wmma_128_bf16 = try optional(kit, "fp8.gemm_wmma_128_bf16", params.Fp8GemmWmmaBf16),
+        .fp8_gemm_wmma_128_add_bf16 = try optional(kit, "fp8.gemm_wmma_128_add_bf16", params.Fp8GemmWmmaAddBf16),
         .fp8_gemm_wmma_64_f32 = try optional(kit, "fp8.gemm_wmma_64_f32", params.Fp8GemmWmmaF32),
         .fp8_gemm_wmma_64_bf16 = try optional(kit, "fp8.gemm_wmma_64_bf16", params.Fp8GemmWmmaBf16),
+        .fp8_gemm_wmma_64_add_bf16 = try optional(kit, "fp8.gemm_wmma_64_add_bf16", params.Fp8GemmWmmaAddBf16),
         .fp8_moe_q4_gateup = try optional(kit, "fp8.moe_q4_gateup", params.FitqMoe),
         .fp8_moe_q4_down = try optional(kit, "fp8.moe_q4_down", params.FitqMoe),
     };
@@ -209,15 +213,19 @@ pub fn fitqExperts(kit: *const gpu.Kit) !?fitq_experts.Kernels {
         .rot_quant_in_dual = try optional(kit, "fitq.moe.rot_in_dual", params.FitqMoeRotDual),
         .rot_quant_in_dual_row = try optional(kit, "fitq.moe.rot_in_dual_row", params.FitqMoeRotDual),
         .rot_quant_in_route = try optional(kit, "fitq.moe.rot_in_route", p),
+        .rot_quant_in_route_dual = try optional(kit, "fitq.moe.rot_in_route_dual", params.FitqMoeRotDual),
         .rot_quant_mid = try bind(kit, "fitq.moe.rot_mid", p),
         .decode_route = try bind(kit, "fitq.moe.dec_route", p),
         .prefill_route = try bind(kit, "fitq.moe.pre_route", p),
         .gateup_dec_ks4 = try bind(kit, "fitq.moe.gateup_dec_ks4", p),
         .down_dec = try bind(kit, "fitq.moe.down_dec", p),
         .gateup_pre = try bind(kit, "fitq.moe.gateup_pre", p),
+        .gateup_pre128 = try optional(kit, "fitq.moe.gateup_pre128", p),
         .down_pre = try bind(kit, "fitq.moe.down_pre", p),
         .down_pre_bf16 = try optional(kit, "fitq.moe.down_pre_bf16", p),
+        .down_pre128_bf16 = try optional(kit, "fitq.moe.down_pre128_bf16", p),
         .combine = try bind(kit, "fitq.moe.combine", p),
+        .combine_add = try optional(kit, "fitq.moe.combine_add", p),
         .combine_bf16 = try optional(kit, "fitq.moe.combine_bf16", p),
     };
 }
@@ -238,6 +246,7 @@ pub fn fitqLinear(kit: *const gpu.Kit) !?fitq_linear.Kernels {
         .dec_t4_bf16 = try bind(kit, "fitq.lin.dec_t4_bf16", p.FitqLinDecT4Bf16),
         .dec_t4_bf16_rope = try optional(kit, "fitq.lin.dec_t4_bf16_rope", p.FitqLinDecT4Bf16Rope),
         .woa_dec_t4_bf16 = try bind(kit, "fitq.lin.woa_dec_t4_bf16", p.FitqWoaDecT4Bf16),
+        .woa_dec_t4_rot_q_b128 = try optional(kit, "fitq.lin.woa_dec_t4_rot_q_b128", p.Fitq2WoaRotQ),
         .pre_t4_f32 = try bind(kit, "fitq.lin.pre_t4_f32", p.FitqLinPreT4F32),
         .pre_t4_bf16 = try bind(kit, "fitq.lin.pre_t4_bf16", p.FitqLinPreT4Bf16),
         .pre_t4_bf16_rope = try optional(kit, "fitq.lin.pre_t4_bf16_rope", p.FitqLinPreT4Bf16Rope),
@@ -394,6 +403,7 @@ pub fn ops(kit: *const gpu.Kit, wall_clock_hz: u64) !ops_mod.Ops {
         .argmax_rows = try bind(kit, "glue.argmax_rows", p.ArgmaxRows),
         .head_argmax_local = try optional(kit, "glue.head_argmax_local", p.HeadLocal),
         .head_topk64_local = try optional(kit, "glue.head_topk64_local", p.HeadLocal),
+        .dspark_conf = try optional(kit, "glue.dspark_conf", p.DsparkConf),
         .gpu_clock = try optional(kit, "glue.clock", p.Clock), // profiles only
         .clock_ns_q32 = nsPerTickQ32(wall_clock_hz),
     };
@@ -586,7 +596,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
         .to_f32 = fake(&n), .f16_to_f32 = fake(&n), .add2_bf16 = fake(&n), .topk_i64 = fake(&n), .topk_indices = fake(&n),
         .scatter = fake(&n), .cand_fast = fake(&n), .iota_vis = fake(&n), .l2_prefetch = fake(&n), .block_max = fake(&n),
         .pool_pick = fake(&n), .apply_pool = fake(&n), .strided = fake(&n), .gather = fake(&n),
-        .copy16 = fake(&n), .argmax_rows = fake(&n), .head_argmax_local = fake(&n), .head_topk64_local = fake(&n), .gpu_clock = fake(&n), .clock_ns_q32 = 1,
+        .copy16 = fake(&n), .argmax_rows = fake(&n), .head_argmax_local = fake(&n), .head_topk64_local = fake(&n), .dspark_conf = fake(&n), .gpu_clock = fake(&n), .clock_ns_q32 = 1,
     };
     const x: exact_mod.Exact = .{
         .module = undefined, .kit_owned = true, .k_rms_norm = fake(&n), .k_compress2 = fake(&n), .k_rope = fake(&n),
@@ -610,6 +620,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(o.argmaxRows(s, 16, 129280, 129280, 2, 32), .{.{ o.argmax_rows, p.ArgmaxRows }});
     try expectPacked(o.headArgmaxLocal(s, 16, 64640, 64640, 0, 2, 32), .{.{ o.head_argmax_local.?, p.HeadLocal }});
     try expectPacked(o.headTopk64Local(s, 16, 64640, 64640, 64640, 4, 32), .{.{ o.head_topk64_local.?, p.HeadLocal }});
+    try expectPacked(o.dsparkConf(s, 16, 32, 48, 64, 80, 5120, 256, 3, 4, 2, 129280), .{.{ o.dspark_conf.?, p.DsparkConf }});
     try expectPacked(o.gpuClock(s, 16, 7, true, 512), .{.{ o.gpu_clock.?, p.Clock }});
     var pf_arg: ops_mod.Prefetch = .{};
     pf_arg.ptr[0] = 0x1000;
@@ -675,8 +686,8 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
         .fp8_gemv_bf16_wmma_ks8 = fake(&n), .fp8_gemv_multi_wmma_ks8 = fake(&n),
         .fp8_shared_swiglu_wmma_ks8 = fake(&n),
         .fp8_shared_swiglu_pre_128 = fake(&n),
-        .fp8_gemm_wmma_128_f32 = fake(&n), .fp8_gemm_wmma_128_bf16 = fake(&n),
-        .fp8_gemm_wmma_64_f32 = fake(&n), .fp8_gemm_wmma_64_bf16 = fake(&n),
+        .fp8_gemm_wmma_128_f32 = fake(&n), .fp8_gemm_wmma_128_bf16 = fake(&n), .fp8_gemm_wmma_128_add_bf16 = fake(&n),
+        .fp8_gemm_wmma_64_f32 = fake(&n), .fp8_gemm_wmma_64_bf16 = fake(&n), .fp8_gemm_wmma_64_add_bf16 = fake(&n),
         .fp8_moe_q4_gateup = fake(&n), .fp8_moe_q4_down = fake(&n),
     };
     const dl: @import("weights.zig").Linear = .{ .k = 4096, .n = 5120, .dense = 0x10000 };
@@ -700,12 +711,14 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(dense_mod.gemmOut(&dk, s, &fake_blas, fp8_lg, 0x1000, 3072, 0x2000, 12800, 256, false, true), .{.{ dk.fp8_gemm_wmma_128_bf16.?, p.Fp8GemmWmmaBf16 }});
     try expectPacked(dense_mod.gemmOut(&dk, s, &fake_blas, fp8_sh, 0x1000, 5120, 0x2000, 1152, 64, true, false), .{.{ dk.fp8_gemm_wmma_64_f32.?, p.Fp8GemmWmmaF32 }});
     try expectPacked(dense_mod.gemmOut(&dk, s, &fake_blas, fp8_sh, 0x1000, 5120, 0x2000, 1152, 64, false, true), .{.{ dk.fp8_gemm_wmma_64_bf16.?, p.Fp8GemmWmmaBf16 }});
+    try expectPacked(dense_mod.gemmAddBf16(&dk, s, fp8_lg, 0x1000, 3072, 0x2000, 0x3000, 12800, 256), .{.{ dk.fp8_gemm_wmma_128_add_bf16.?, p.Fp8GemmWmmaAddBf16 }});
+    try expectPacked(dense_mod.gemmAddBf16(&dk, s, fp8_sh, 0x1000, 5120, 0x2000, 0x3000, 1152, 64), .{.{ dk.fp8_gemm_wmma_64_add_bf16.?, p.Fp8GemmWmmaAddBf16 }});
     try expectPacked(dense_mod.swiglu(&dk, s, 0x1000, 0x2000, 1152, 0x3000, 1152, 6, 1152, 10.0), .{.{ dk.swiglu, p.DenseSwiglu }});
     // fitq_moe.hip, on EP=2 DeepSeek-V4.1 shapes (decode and prefill paths)
     const fk: fitq_experts.Kernels = .{
-        .rot_quant_in = fake(&n), .rot_quant_mid = fake(&n), .decode_route = fake(&n), .prefill_route = fake(&n),
+        .rot_quant_in = fake(&n), .rot_quant_in_route_dual = fake(&n), .rot_quant_mid = fake(&n), .decode_route = fake(&n), .prefill_route = fake(&n),
         .gateup_dec_ks4 = fake(&n), .down_dec = fake(&n), .gateup_pre = fake(&n),
-        .down_pre = fake(&n), .combine = fake(&n),
+        .down_pre = fake(&n), .combine = fake(&n), .combine_add = fake(&n),
     };
     const fex: @import("weights.zig").FitqExperts = .{
         .gu_streams = 0x100000, .gu_s_row = 0x110000, .gu_out_signs = 0x120000, .gu_sign_in = 0x130000,
@@ -745,7 +758,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     const flk: fitq_linear.Kernels = .{
         .rot_q_128 = fake(&n), .rot_q_256 = fake(&n), .rmsnorm_rot_q_256 = fake(&n),
         .rot_q_1024 = fake(&n), .rot_q_1024_rope = fake(&n), .attn_merge_rope_rot1024 = fake(&n), .rot_f32_1024 = fake(&n),
-        .dec_t4_f32 = fake(&n), .dec_t4_bf16 = fake(&n), .dec_t4_bf16_rope = fake(&n), .woa_dec_t4_bf16 = fake(&n),
+        .dec_t4_f32 = fake(&n), .dec_t4_bf16 = fake(&n), .dec_t4_bf16_rope = fake(&n), .woa_dec_t4_bf16 = fake(&n), .woa_dec_t4_rot_q_b128 = fake(&n),
         .pre_t4_f32 = fake(&n), .pre_t4_bf16 = fake(&n), .pre_t4_bf16_rope = fake(&n), .woa_pre_t4_bf16 = fake(&n),
         .pre_t4_128_f32 = fake(&n), .pre_t4_128_bf16 = fake(&n), .pre_t4_128_bf16_rope = fake(&n), .woa_pre_t4_128_bf16 = fake(&n),
         .pre_t4_256_f32 = fake(&n), .pre_t4_256_bf16 = fake(&n), .pre_t4_256_bf16_rope = fake(&n), .woa_pre_t4_256_bf16 = fake(&n),
@@ -864,6 +877,10 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     // Hybrid FITQ 1.5 Pro Apex: t4(rot_in=1024) wo_a -> fq3p5_b128 wo_b fused prefill!
     try expectPacked(fitq_linear.woaWobPreFused(&flk, s, &fl_woa, fq2_wob, flsc, 0x1000, 16384, 0x3000, 0x4000, 0x5000, 64, true, 0x600000, 0x700000, 5120, 128), .{ .{ flk.rot_q_1024_rope.?, p.FitqRotQRope }, .{ flk.woa_pre_t4_128_rot_q_b128.?, p.Fitq2WoaRotQ }, .{ flk.fq2_pre128_fq3p5_f32.?, p.FitqLinPreT4F32 } });
     try expectPacked(fitq_linear.woaWobPreFused(&flk, s, &fl_woa, fq2_wob, flsc_512, 0x1000, 16384, 0x3000, 0x4000, 0x5000, 64, true, 0x600000, 0x700000, 5120, 512), .{ .{ flk.rot_q_1024_rope.?, p.FitqRotQRope }, .{ flk.woa_pre_t4_256_rot_q_b128.?, p.Fitq2WoaRotQ }, .{ flk.fq2_pre128_fq3p5_f32.?, p.FitqLinPreT4F32 } });
+    // Hybrid FITQ 1.5 decode fused wo_a -> wo_b + dual MoE route/combine_add packing checks
+    try expectPacked(fitq_linear.woaWobDecFromAttnParts(&flk, s, &fl_woa, fq2_wob, flsc, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 8, 64, 0x8000, 0x9000, 5120, 4), .{ .{ flk.attn_merge_rope_rot1024.?, p.FitqAttnRot1024 }, .{ flk.woa_dec_t4_rot_q_b128.?, p.Fitq2WoaRotQ }, .{ flk.fq2_dec_fq3p5_f32.?, p.FitqLinDecT4F32 } });
+    try expectPacked(fitq_experts.decodePrepDual(&fk, s, fex_tp2, fsc_tp2, 0x1000, 5120, 0x2000, 0x3000, 7, 0x4000, 5120, 4, 6, 10.0, .{ .sign_in = 0x5000, .act_i8 = 0x6000, .act_scale = 0x7000, .act_sum = 0x8000 }), .{.{ fk.rot_quant_in_route_dual.?, p.FitqMoeRotDual }});
+    try expectPacked(fitq_experts.decodeRunPrepped(&fk, s, fex_tp2, fsc_tp2, 0x1000, 5120, 0x2000, 0x3000, 7, 0x4000, 5120, 4, 6, 10.0, true), .{ .{ fk.gateup_dec_ks4, F }, .{ fk.rot_quant_mid, F }, .{ fk.down_dec, F }, .{ fk.combine_add.?, F } });
 
     // vision.hip, on a 1920x1080 picture's shapes (8418 patches, 968 cells) through vit_hip.zig's launchers
     const vk: vit_hip.Kernels = .{ .linear = fake(&n), .rms_norm = fake(&n), .attention = fake(&n), .rope = fake(&n), .add = fake(&n), .silu_mul = fake(&n), .gelu = fake(&n), .unfold = fake(&n), .span = fake(&n) };

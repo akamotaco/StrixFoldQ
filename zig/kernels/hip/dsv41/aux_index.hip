@@ -707,19 +707,17 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_dec_h32_d128(t
     for (int kt = tb; kt < te; ++kt) {
         const int64_t t0 = (int64_t)kt * NT;
         if (!cand_blks && kt >= live_tiles) {
-            if (keys) {
-                if (dead_pad) {
-                    if (tid == 0 && tmax_on) gp<int64_t>(a.tmax)[(int64_t)row * nt + kt] = INT64_MIN;
-                } else {
-                    if (g == 0 && hi == 0) {
-                        const int64_t t = t0 + j * 16 + l16;
-                        if (t < n) gp<int64_t>(a.out)[(int64_t)row * n + t] = score_key(-__builtin_inff(), t);
+            if (dead_pad) {
+                if (tid == 0 && tmax_on) gp<int64_t>(a.tmax)[(int64_t)row * nt + kt] = INT64_MIN;
+            } else {
+                if (g == 0 && hi == 0) {
+                    const int64_t t = t0 + j * 16 + l16;
+                    if (t < n) {
+                        if (keys) gp<int64_t>(a.out)[(int64_t)row * n + t] = score_key(-__builtin_inff(), t);
+                        else gp<float>(a.out)[(int64_t)row * n + t] = -__builtin_inff();
                     }
-                    if (tid == 0 && tmax_on) gp<int64_t>(a.tmax)[(int64_t)row * nt + kt] = score_key(-__builtin_inff(), t0);
                 }
-            } else if (g == 0 && hi == 0) {
-                const int64_t t = t0 + j * 16 + l16;
-                if (t < n) gp<float>(a.out)[(int64_t)row * n + t] = -__builtin_inff();
+                if (tid == 0 && tmax_on) gp<int64_t>(a.tmax)[(int64_t)row * nt + kt] = score_key(-__builtin_inff(), t0);
             }
             continue;
         }
@@ -770,20 +768,20 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_dec_h32_d128(t
                         gp<int64_t>(a.out)[(int64_t)row * n + t] = key;
                     }
                     if (tmax_on) {
-                        int64_t best = key;
-#pragma unroll
-                        for (int o = 1; o < 16; o <<= 1) {
-                            const int64_t oth = __shfl_xor(best, o, 32);
-                            best = oth > best ? oth : best;
-                        }
+                        const int64_t best = max16_i64(key);
                         if (l16 == 0) s_tmax[j] = best;
                     }
-                } else if (t < n) {
-                    gp<float>(a.out)[(int64_t)row * n + t] = sc;
+                } else {
+                    if (t < n) gp<float>(a.out)[(int64_t)row * n + t] = sc;
+                    if (tmax_on) {
+                        const int64_t key = (t < n) ? score_key(sc, t) : INT64_MIN;
+                        const int64_t best = max16_i64(key);
+                        if (l16 == 0) s_tmax[j] = best;
+                    }
                 }
             }
         }
-        if (!cand_blks && keys && tmax_on) {
+        if (!cand_blks && tmax_on) {
             lds_sync();
             if (tid == 0) {
                 int64_t best = s_tmax[0];

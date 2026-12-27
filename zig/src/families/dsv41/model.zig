@@ -629,7 +629,17 @@ pub const Model = struct {
         const engram_direct_need = p0_0 + p1_0 + (if (caps[1] > 0) p0_1 + p1_1 else 0);
         const use_direct_engram = use_direct and m.engram_rows and ew_n > 0 and prompt.engramHalves(&m.eng) and
             m.coll.direct_engram_base != 0 and m.coll.direct_engram_bytes >= engram_direct_need;
-        const engram_other: u64 = if (use_direct_engram) try m.arena.take(@max(caps[0], caps[1]) * (ew_n / 2) * 4) else 0;
+        var all_engram_fp8_add = use_direct_engram and m.dk != null and
+            m.dk.?.fp8_gemm_wmma_128_add_bf16 != null and m.dk.?.fp8_gemm_wmma_64_add_bf16 != null;
+        if (all_engram_fp8_add) {
+            for (m.w.layers) |lay| if (lay.engram_wkv) |ew| {
+                if (ew.dense == 0 or ew.fp8_scales == 0 or ew.k % 32 != 0 or ew.dense % 16 != 0 or ew.n % 2 != 0) {
+                    all_engram_fp8_add = false;
+                    break;
+                }
+            };
+        }
+        const engram_other: u64 = if (use_direct_engram and !all_engram_fp8_add) try m.arena.take(@max(caps[0], caps[1]) * (ew_n / 2) * 4) else 0;
         const dir0: ?prompt.Chunk.Direct = if (use_direct) .{
             .ga = m.coll.direct_bufs[0],
             .gm = m.coll.direct_bufs[1],
@@ -762,8 +772,8 @@ pub const Model = struct {
                 mult[l][k] = v;
             };
             m.tables = try engram_io.Tables.open(gpa, io, edir);
-            m.epool = try engram_io.Pool.init(gpa, io, 64);
-            m.eh = try prompt.EngramHost.initWithShard(a, c, engram.Hasher.init(c.*, map, mult), &m.tables.?, m.epool.?, sp.rank, sp.world, m.prefill_chunk, m.engram_shard);
+            if (!o.engram_aio) m.epool = try engram_io.Pool.init(gpa, io, 64);
+            m.eh = try prompt.EngramHost.initWithShard(a, c, engram.Hasher.init(c.*, map, mult), &m.tables.?, m.epool, sp.rank, sp.world, m.prefill_chunk, m.engram_shard);
             if (o.engram_aio) {
                 // a round's reads, 2 x 12 x its rows at most: 1,024 slots for each 16 rows of the round-row setting
                 m.aio = try engram_aio.Aio.init(gpa, io, 1024 * ((o.round_rows + 15) / 16));

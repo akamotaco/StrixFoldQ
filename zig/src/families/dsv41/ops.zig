@@ -37,6 +37,7 @@ pub const Ops = struct {
     argmax_rows: gpu.Function,
     head_argmax_local: ?gpu.Function = null,
     head_topk64_local: ?gpu.Function = null,
+    dspark_conf: ?gpu.Function = null,
     gpu_clock: ?gpu.Function, // profiles only
     /// HIP: nanoseconds a tick of the device's constant wall clock in 32.32 fixed point, glue.clock's last parameter
     /// (CUDA's %globaltimer counts nanoseconds itself).
@@ -314,6 +315,41 @@ pub const Ops = struct {
         a.add(@as(u32, @intCast(id_base)));
         a.add(out);
         try go(f, s, rows, 512, &a);
+    }
+
+    /// Fused DSpark confidence head: conf[i * steps + j] = dot(bf16->f32(xc[i * xc_stride + j]), confw[0..d])
+    ///   + dot(bf16->f32(markov_embed[out_ids[i * (steps + 1) + j]]), confw[d..d+rank]).
+    pub fn dsparkConf(
+        o: *const Ops,
+        s: gpu.Stream,
+        xc: u64,
+        markov_embed: u64,
+        out_ids: u64,
+        confw: u64,
+        conf_out: u64,
+        d: usize,
+        rank: usize,
+        steps: usize,
+        xc_stride: usize,
+        n_streams: usize,
+        vocab: usize,
+    ) !void {
+        const total = n_streams * steps;
+        if (total == 0) return;
+        const f = o.dspark_conf orelse return error.MissingKernel;
+        var a: gpu.Args = .{};
+        a.add(xc);
+        a.add(markov_embed);
+        a.add(out_ids);
+        a.add(confw);
+        a.add(conf_out);
+        a.add(@as(i32, @intCast(d)));
+        a.add(@as(i32, @intCast(rank)));
+        a.add(@as(i32, @intCast(steps)));
+        a.add(@as(i32, @intCast(xc_stride)));
+        a.add(@as(i32, @intCast(n_streams)));
+        a.add(@as(i64, @intCast(vocab)));
+        try go(f, s, total, 256, &a);
     }
 
     /// The GPU clock (ns) into buf[i] when the stream reaches it (a profile; on HIP the wall clock scaled to ns).

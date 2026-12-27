@@ -237,3 +237,57 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_coll_allgather(tf_ds_col
         return;
     tf_ds_coll_collect_copy_release(s, rx, peer, bytes, slot_bytes, q, slot);
 }
+
+/* Zero-LDS, zero-barrier 1-wave direct RDMA synchronization kernels (direct == true: no copy, grid={1}, block={32}). */
+extern "C" __global__ void __launch_bounds__(32) tf_ds_coll_direct_stage(tf_ds_coll_shared* s, const uint8_t* send,
+        uint8_t* tx, uint8_t* own, uint64_t bytes, uint64_t slot_bytes, uint32_t nslot, uint32_t site,
+        uint64_t deadline_ticks) {
+    (void)tx;
+    (void)own;
+    (void)slot_bytes;
+    if (threadIdx.x != 0) return;
+    const uint64_t q = __hip_atomic_load(&s->seq, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) + 1;
+    const uint32_t slot = tf_ds_coll_slot_of(q, nslot);
+    if (!tf_ds_coll_wait_slot_free(s, q, slot, nslot, deadline_ticks)) return;
+    __threadfence_system();
+    s->slot[slot].bytes = bytes;
+    s->slot[slot].site = site;
+    s->slot[slot].pad[0] = (uint64_t)(uintptr_t)send;
+    __hip_atomic_store(&s->seq, q, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __hip_atomic_store(&s->slot[slot].ready, q, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+extern "C" __global__ void __launch_bounds__(32) tf_ds_coll_direct_collect(tf_ds_coll_shared* s, const uint8_t* rx,
+        uint8_t* peer, uint64_t bytes, uint64_t slot_bytes, uint32_t nslot, uint64_t deadline_ticks) {
+    (void)rx;
+    (void)peer;
+    (void)bytes;
+    (void)slot_bytes;
+    if (threadIdx.x != 0) return;
+    const uint64_t q = __hip_atomic_load(&s->seq, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    const uint32_t slot = tf_ds_coll_slot_of(q, nslot);
+    if (!tf_ds_coll_wait_done(s, q, slot, deadline_ticks, true)) return;
+    __hip_atomic_store(&s->slot[slot].consumed, q, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+extern "C" __global__ void __launch_bounds__(32) tf_ds_coll_direct_allgather(tf_ds_coll_shared* s, const uint8_t* send,
+        uint8_t* tx, uint8_t* own, const uint8_t* rx, uint8_t* peer, uint64_t bytes, uint64_t slot_bytes,
+        uint32_t nslot, uint32_t site, uint64_t deadline_ticks) {
+    (void)tx;
+    (void)own;
+    (void)rx;
+    (void)peer;
+    (void)slot_bytes;
+    if (threadIdx.x != 0) return;
+    const uint64_t q = __hip_atomic_load(&s->seq, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) + 1;
+    const uint32_t slot = tf_ds_coll_slot_of(q, nslot);
+    if (!tf_ds_coll_wait_slot_free(s, q, slot, nslot, deadline_ticks)) return;
+    __threadfence_system();
+    s->slot[slot].bytes = bytes;
+    s->slot[slot].site = site;
+    s->slot[slot].pad[0] = (uint64_t)(uintptr_t)send;
+    __hip_atomic_store(&s->seq, q, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __hip_atomic_store(&s->slot[slot].ready, q, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    if (!tf_ds_coll_wait_done(s, q, slot, deadline_ticks, false)) return;
+    __hip_atomic_store(&s->slot[slot].consumed, q, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
