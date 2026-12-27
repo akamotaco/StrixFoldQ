@@ -43,12 +43,12 @@ DEFAULT_FREQUENCY_PENALTY="0.15"
 DEFAULT_PRESENCE_PENALTY="0"
 DEFAULT_REPETITION_PENALTY="1.0"
 DEFAULT_PENALTY_WINDOW="128"
-# 비전 메모리·동시성 안전 기본값: 반복 턴 이미지 재디코딩 방지(IMAGE_MEMO=4096 ≈ 400 KiB) + 인코더 RAM 예산(1 GiB) + ViT 행 캐시(512 MiB ≈ 50장, 반복/KV미스 시 0.001초 스킵) + 이미지 프리필 슬라이스/새치기(FILL_IMAGES=1) + 요청당 이미지 토큰(96K)/픽셀(256M) 상한
+# 비전 메모리·동시성 안전 기본값: 반복 턴 이미지 재디코딩 방지(IMAGE_MEMO=4096 ≈ 400 KiB) + 인코더 RAM 예산(1408 MiB) + ViT 행 캐시(512 MiB ≈ 50장, 반복/KV미스 시 0.001초 스킵) + 이미지 프리필 슬라이스/새치기(FILL_IMAGES=1) + 요청당 이미지 토큰(128K)/픽셀(256M) 상한
 DEFAULT_IMAGE_MEMO="4096"
-DEFAULT_IMAGE_ROWS_BUDGET_MIB="1024"
+DEFAULT_IMAGE_ROWS_BUDGET_MIB="1408"
 DEFAULT_IMAGE_ROWS_CACHE_MIB="512"
 DEFAULT_FILL_IMAGES="1"
-DEFAULT_MAX_IMAGE_TOKENS="98304"
+DEFAULT_MAX_IMAGE_TOKENS="131072"
 DEFAULT_MAX_IMAGE_PIXELS="268435456"
 # OPT-1 + mlock 스왑 방지 + L1 우선(80%) 캐시: rank 0(2g+3g, ViT 상주) 512 MiB / rank 1(3g+4g) 768 MiB (L1 614 MiB RAM 고정 > 기존 클램핑 L1 566 MiB, RAM -365 MiB 절감으로 VmSwap=0 유지)
 DEFAULT_ENGRAM_CACHE_R0="512"
@@ -329,21 +329,22 @@ parse_max_pixels() {
 parse_max_image_tokens() {
   local raw="${1,,}"
   case "$raw" in
-    ""|default|96k) echo "98304" ;;
-    64k)            echo "65536" ;;
-    32k)            echo "32768" ;;
-    16k)            echo "16384" ;;
-    4k)             echo "4096" ;;
+    ""|default|128k) echo "131072" ;;
+    96k)             echo "98304" ;;
+    64k)             echo "65536" ;;
+    32k)             echo "32768" ;;
+    16k)             echo "16384" ;;
+    4k)              echo "4096" ;;
     *k)
       local num="${raw%k}"
-      if [[ "$num" =~ ^[0-9]{1,2}$ ]] && [ "$((10#$num))" -ge 1 ] && [ "$((10#$num))" -le 96 ]; then
+      if [[ "$num" =~ ^[0-9]{1,3}$ ]] && [ "$((10#$num))" -ge 1 ] && [ "$((10#$num))" -le 128 ]; then
         echo "$((10#$num * 1024))"
       else
         return 1
       fi
       ;;
     *)
-      if [[ "$raw" =~ ^[0-9]{4,5}$ ]] && [ "$((10#$raw))" -ge 1024 ] && [ "$((10#$raw))" -le 98304 ]; then
+      if [[ "$raw" =~ ^[0-9]{4,6}$ ]] && [ "$((10#$raw))" -ge 1024 ] && [ "$((10#$raw))" -le 131072 ]; then
         echo "$((10#$raw))"
       else
         return 1
@@ -714,8 +715,8 @@ build_profile_conf() {
     524k)
       upsert_conf_key "$out_conf" "CONTEXT" "524288"
       upsert_conf_key "$out_conf" "POOL" "1048576"
-      upsert_conf_key "$out_conf" "MAX_IMAGES" "128"
-      upsert_conf_key "$out_conf" "MAX_IMAGE_TOKENS" "98304"
+      upsert_conf_key "$out_conf" "MAX_IMAGES" "160"
+      upsert_conf_key "$out_conf" "MAX_IMAGE_TOKENS" "131072"
       upsert_conf_key "$out_conf" "PROMPT_CACHE_GIB" "0.5"
       upsert_conf_key "$out_conf" "MEMORY_LIMIT_GB" "111"
       upsert_conf_key "$out_conf" "MEMORY_RESERVE_GIB" "7"
@@ -724,8 +725,8 @@ build_profile_conf() {
     1m)
       upsert_conf_key "$out_conf" "CONTEXT" "1046528"
       upsert_conf_key "$out_conf" "POOL" "2097152"
-      upsert_conf_key "$out_conf" "MAX_IMAGES" "128"
-      upsert_conf_key "$out_conf" "MAX_IMAGE_TOKENS" "98304"
+      upsert_conf_key "$out_conf" "MAX_IMAGES" "160"
+      upsert_conf_key "$out_conf" "MAX_IMAGE_TOKENS" "131072"
       upsert_conf_key "$out_conf" "PROMPT_CACHE_GIB" "0.5"
       upsert_conf_key "$out_conf" "MEMORY_LIMIT_GB" "113"
       upsert_conf_key "$out_conf" "MEMORY_RESERVE_GIB" "6"
@@ -734,8 +735,8 @@ build_profile_conf() {
     wide)
       upsert_conf_key "$out_conf" "CONTEXT" "524288"
       upsert_conf_key "$out_conf" "POOL" "2097152"
-      upsert_conf_key "$out_conf" "MAX_IMAGES" "128"
-      upsert_conf_key "$out_conf" "MAX_IMAGE_TOKENS" "98304"
+      upsert_conf_key "$out_conf" "MAX_IMAGES" "160"
+      upsert_conf_key "$out_conf" "MAX_IMAGE_TOKENS" "131072"
       upsert_conf_key "$out_conf" "PROMPT_CACHE_GIB" "1.0"
       upsert_conf_key "$out_conf" "MEMORY_LIMIT_GB" "113"
       upsert_conf_key "$out_conf" "MEMORY_RESERVE_GIB" "6"
@@ -1098,7 +1099,7 @@ cmd_start() {
   local penalty_window="$DEFAULT_PENALTY_WINDOW"
   local max_pixels_opt="256m"
   local max_image_pixels="$DEFAULT_MAX_IMAGE_PIXELS"
-  local max_tokens_opt="96k"
+  local max_tokens_opt="128k"
   local max_image_tokens="$DEFAULT_MAX_IMAGE_TOKENS"
   local conf=""
   local base_conf=""
@@ -1147,6 +1148,7 @@ cmd_start() {
       --image-tokens=*)             max_tokens_opt="${arg#--image-tokens=}" ;;
       --image-tokens-64k)           max_tokens_opt="64k" ;;
       --image-tokens-96k)           max_tokens_opt="96k" ;;
+      --image-tokens-128k)          max_tokens_opt="128k" ;;
       --thinking|--thinking=on|--thinking=1)         thinking_val="1" ;;
       --no-thinking|--thinking=off|--thinking=0)     thinking_val="0" ;;
       --thinking-budget=*)                           thinking_budget_opt="${arg#--thinking-budget=}" ;;
@@ -1162,7 +1164,7 @@ cmd_start() {
       --no-penalty|--no-penalties)                   freq_penalty="0"; pres_penalty="0"; rep_penalty="1.0" ;;
       "") ;;
       *)
-        err "알 수 없는 옵션/프로필: $arg (사용 가능: [524k|1m|wide|16k] [--stock|--unbound|--fitq15|--fitq15-unbound] [--fq2-prefill-row=0..3] [--thermal=off|boost-140w|summer-120w|summer-140w] [--prefill-chunk=8192|4096|2048|--chunk-8k|--chunk-4k|--chunk-2k] [--index-approx=0..5|off|safe|fast|--no-index-approx] [--thinking|--no-thinking] [--thinking-budget=N] [--thinking-budget-mode=hard|soft|--soft-cut|--hard-cut] [--thinking-budget-auto|--no-thinking-budget-auto] [--freq-penalty=X] [--pres-penalty=X] [--rep-penalty=X] [--penalty-window=N] [--no-penalty] [--cut-in=on|off|토큰수 | --no-cut-in] [--body-mib=32|128] [--image-tokens=64k|96k] [--max-pixels=128m|256m|512m])"
+        err "알 수 없는 옵션/프로필: $arg (사용 가능: [524k|1m|wide|16k] [--stock|--unbound|--fitq15|--fitq15-unbound] [--fq2-prefill-row=0..3] [--thermal=off|boost-140w|summer-120w|summer-140w] [--prefill-chunk=8192|4096|2048|--chunk-8k|--chunk-4k|--chunk-2k] [--index-approx=0..5|off|safe|fast|--no-index-approx] [--thinking|--no-thinking] [--thinking-budget=N] [--thinking-budget-mode=hard|soft|--soft-cut|--hard-cut] [--thinking-budget-auto|--no-thinking-budget-auto] [--freq-penalty=X] [--pres-penalty=X] [--rep-penalty=X] [--penalty-window=N] [--no-penalty] [--cut-in=on|off|토큰수 | --no-cut-in] [--body-mib=32|128] [--image-tokens=64k|96k|128k] [--max-pixels=128m|256m|512m])"
         return 2
         ;;
     esac
@@ -1249,7 +1251,7 @@ cmd_start() {
     return 2
   fi
   if ! max_image_tokens=$(parse_max_image_tokens "$max_tokens_opt"); then
-    err "알 수 없는 --image-tokens 값: '${max_tokens_opt}' (사용 가능: 64k | 96k | 1024..98304)"
+    err "알 수 없는 --image-tokens 값: '${max_tokens_opt}' (사용 가능: 64k | 96k | 128k | 1024..131072)"
     return 2
   fi
 
@@ -1389,7 +1391,7 @@ cmd_start() {
   info "반복 루프 방지: LoopGuard ON (사고 128t / 답변 192t 컷) · 패널티 ${pen_desc}"
   info "HTTP 요청 본문 상한: ${body_limit_mib} MiB (--body-mib=32|128 변경 가능)"
   if [ "$profile" != "16k" ]; then
-    info "이미지 상한: ${max_image_tokens} 토큰 ($((max_image_tokens / 1024))K) · $((max_image_pixels / 1048576)) Mi 픽셀 | IMAGE_MEMO=${DEFAULT_IMAGE_MEMO} | ViT 행 캐시=${DEFAULT_IMAGE_ROWS_CACHE_MIB} MiB | 인코더 RAM 예산=${DEFAULT_IMAGE_ROWS_BUDGET_MIB} MiB (--image-tokens=64k|96k --max-pixels=128m|256m|512m)"
+    info "이미지 상한: ${max_image_tokens} 토큰 ($((max_image_tokens / 1024))K) · $((max_image_pixels / 1048576)) Mi 픽셀 | IMAGE_MEMO=${DEFAULT_IMAGE_MEMO} | ViT 행 캐시=${DEFAULT_IMAGE_ROWS_CACHE_MIB} MiB | 인코더 RAM 예산=${DEFAULT_IMAGE_ROWS_BUDGET_MIB} MiB (--image-tokens=64k|96k|128k --max-pixels=128m|256m|512m)"
   fi
   wait_node0 || return 1
 
@@ -1711,7 +1713,7 @@ menu_start_deepseek() {
 
   local tmode="off" cut_in_arg="on" body_arg="128"
   local th_args=("--no-thinking")
-  local img_tok_arg="96k" px_arg="256m"
+  local img_tok_arg="128k" px_arg="256m"
   local idx_arg="3" chunk_arg="8192" fq2_row_arg=""
 
   echo ""
@@ -1835,17 +1837,18 @@ menu_start_deepseek() {
       if [ "$prof" != "16k" ]; then
         echo ""
         echo "  요청당 이미지 토큰 / 픽셀 상한 (IMAGE_MEMO=${DEFAULT_IMAGE_MEMO} · 인코더 예산 ${DEFAULT_IMAGE_ROWS_BUDGET_MIB}MiB 자동 적용):"
-        echo "    1) 96K 토큰 / 256M 픽셀 (~100~150장 FHD)             [기본]"
+        echo "    1) 128K 토큰 / 256M 픽셀 (~128~160장 FHD)            [기본]"
         echo "    2) 64K 토큰 / 128M 픽셀 (절약 안전 ~64~84장 FHD)"
-        echo "    3) 96K 토큰 / 512M 픽셀 (초다수 고해상도 이미지용)"
+        echo "    3) 128K 토큰 / 512M 픽셀 (초다수 고해상도 이미지용)"
         echo "    0) 취소"
         local pchoice
-        read -r -p "  이미지 상한 선택 [1-3, 기본 1(96K/256M)]: " pchoice || return 0
+        read -r -p "  이미지 상한 선택 [1-3, 기본 1(128K/256M)]: " pchoice || return 0
         pchoice="${pchoice:-1}"
         case "$pchoice" in
-          1|256|256m|96k) img_tok_arg="96k"; px_arg="256m" ;;
-          2|128|128m|64k) img_tok_arg="64k"; px_arg="128m" ;;
-          3|512|512m)     img_tok_arg="96k"; px_arg="512m" ;;
+          1|256|256m|128k) img_tok_arg="128k"; px_arg="256m" ;;
+          2|128|128m|64k)  img_tok_arg="64k"; px_arg="128m" ;;
+          3|512|512m)      img_tok_arg="128k"; px_arg="512m" ;;
+          96k)             img_tok_arg="96k"; px_arg="256m" ;;
           0|q)            return 0 ;;
           *) warn "잘못된 선택입니다: $pchoice"; return 0 ;;
         esac
