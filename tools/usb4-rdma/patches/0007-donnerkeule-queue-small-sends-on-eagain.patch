@@ -1,0 +1,35 @@
+ibdev: defer small retryable sends to build_work when TX staging pool is full
+
+In tbv_native_send_ctx_post_frames(), sends larger than TBV_SEND_BUILD_CHUNK
+(64 frames) are queued asynchronously onto path->build_work, which drains the
+path's TX staging frame pool in chunks. However, a small send (nfrags <= 64),
+such as a 64-byte RDMA_WRITE_WITH_IMM trailer chained right behind a large
+RDMA_WRITE in a single ibv_post_send(), takes the synchronous
+tbv_native_send_build_chunk() path.
+
+When path->build_work currently holds all free TX staging frames,
+tbv_path_claim_tx_frames() returns -ENOMEM -> -EAGAIN, which
+tbv_native_send_ctx_post_frames() converts to -ENOMEM and fails ibv_post_send()
+synchronously (leaving the already-queued WR1 orphaned on the QP).
+
+Mirror the RDMA READ response handling (01e5603e17): when a retryable send hits
+-EAGAIN before any frames are queued, hand it to tbv_native_send_queue_blocks()
+so path->build_work sends it automatically as soon as TX completions return
+staging frames, keeping zero overhead on the uncontended fast path.
+
+--- a/kernel/ibdev.c
++++ b/kernel/ibdev.c
+@@ -4499,6 +4499,13 @@ static int tbv_native_send_ctx_post_frames(struct tbv_send_ctx *ctx,
+ 			queued += count;
+ 			continue;
+ 		}
++		if (ret == -EAGAIN && !queued && ctx->retryable) {
++			atomic_sub(nfrags, &ctx->tx_pending);
++			tbv_native_send_queue_blocks(ctx, paths, path_count,
++						     nfrags, fragment_striping,
++						     block_striping);
++			return 0;
++		}
+ 		if (ret == -EAGAIN) {
+ 			atomic64_inc(&tqp->owner->data_wr_no_path);
+ 			ret = -ENOMEM;

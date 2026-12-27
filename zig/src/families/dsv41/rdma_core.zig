@@ -33,11 +33,35 @@ pub const Core = struct {
     sends: u64 = 0,
     recvs: u64 = 0,
 
+    /// Gathers >= 1 MiB (prefill/Engram bulk transfers) already saturate both 40G USB4 rails; drain the previous TX
+    /// before posting so back-to-back 80 MiB gathers never exhaust the driver's TX staging pool or trigger retransmits.
+    /// All decode/draft gathers (<= 320 KiB) stay on the non-blocking pipelined cq_send fast path.
+    pub const bulk_sync_bytes: u64 = 1 << 20;
+
+    pub const DirectUse = struct { dev: u64 = 0, q: u64 = 0 };
+
+    /// Minimum `tx_acked` required before posting gather `q`:
+    /// - Wait for `q - 1` when either this or the previous gather is bulk (>= bulk_sync_bytes).
+    /// - Wait for any earlier unacked gather that used the same `direct_dev` buffer (covers all 4 direct bufs even when tx_window > 4).
+    /// - Otherwise enforce the sliding TX pipeline window (`tx_window`).
+    pub fn needTxAck(q: u64, tx_acked: u64, tx_window: u64, bytes: u64, last_tx_bytes: u64, direct_dev: u64, direct_hist: []const DirectUse) u64 {
+        if (tx_acked + 1 >= q) return 0;
+        if (bytes >= bulk_sync_bytes or last_tx_bytes >= bulk_sync_bytes) return q - 1;
+        var need: u64 = if (q - 1 - tx_acked >= tx_window) q - tx_window else 0;
+        if (direct_dev != 0) {
+            for (direct_hist) |h| {
+                if (h.dev == direct_dev and h.q > tx_acked and h.q > need) need = h.q;
+            }
+        }
+        return need;
+    }
+
     pub fn run(k: *Core) u32 {
         var q: u64 = 1;
         var idle_since: u64 = 0;
         var tx_acked: u64 = 0;
-        var last_tx_dev: u64 = 0;
+        var last_tx_bytes: u64 = 0;
+        var direct_hist: [16]DirectUse = @splat(.{});
         var recv_pending: usize = 0;
         const tx_window: u64 = @max(@as(u64, 1), @min(@as(u64, k.nslot) -| 1, 16));
         // one completion per poll on cq_recv: peer's write of q + 1 belongs to the next turn
@@ -76,22 +100,15 @@ pub const Core = struct {
             const direct_dev: u64 = k.shared.slot[slot].pad[0];
             const base: usize = slot * @as(usize, @intCast(k.slot_bytes));
             const t0: u64 = if (k.warn_ns > 0) wire.monotonicNs() else 0;
-            // Ensure previous send on the same buffer or window-tail slot has completed TX DMA before reuse.
-            if (tx_acked + 1 < q) {
-                const need_ack: u64 = if (direct_dev != 0 and direct_dev == last_tx_dev)
-                    q - 1
-                else if (q - 1 - tx_acked >= tx_window)
-                    q - tx_window
-                else
-                    0;
+            // Ensure previous bulk TX, same direct buffer, or window-tail slot has completed TX DMA before posting.
+            const need_ack = needTxAck(q, tx_acked, tx_window, bytes, last_tx_bytes, direct_dev, &direct_hist);
+            if (need_ack > tx_acked) {
+                const dr = k.drainSend(q - 1, site, bytes, t0, &wc_tx, &tx_acked);
+                if (dr != 0) return dr;
                 if (need_ack > tx_acked) {
-                    const dr = k.drainSend(q - 1, site, bytes, t0, &wc_tx, &tx_acked);
-                    if (dr != 0) return dr;
-                    if (need_ack > tx_acked) {
-                        const tx_out = k.waitSend(need_ack, site, bytes, t0, &wc_tx, &tx_acked);
-                        if (tx_out != 0) return tx_out;
-                        if (k.stop.load(.acquire) != 0) return 0;
-                    }
+                    const tx_out = k.waitSend(need_ack, site, bytes, t0, &wc_tx, &tx_acked);
+                    if (tx_out != 0) return tx_out;
+                    if (k.stop.load(.acquire) != 0) return 0;
                 }
             }
             var expect_rx_len: usize = undefined;
@@ -111,17 +128,23 @@ pub const Core = struct {
                 tr.* = .{ .magic = nic.trailer_magic, .epoch = k.epoch, .q = q, .bytes = bytes, .site = site, .rank = k.rank };
                 const off_usize: usize = @intCast(dir_off);
                 const bytes_usize: usize = @intCast(bytes);
-                k.nic.postWriteDirect(
+                var sge_data: vabi.Sge = undefined;
+                var sge_tr: vabi.Sge = undefined;
+                var wr_tr: vabi.SendWr = undefined;
+                var wr_data = k.nic.initWriteDirectWrs(
                     k.rx[off_usize..][0..bytes_usize],
                     k.peer_rx + dir_off,
                     k.tx[base..][0..nic.trailer_bytes],
                     k.peer_rx + base,
                     k.peer_rkey,
                     q,
-                ) catch {
-                    k.logExchange(q, site, bytes, t0, "ibv_post_send (direct) failed");
-                    return k.fail(5);
-                };
+                    &sge_data,
+                    &sge_tr,
+                    &wr_tr,
+                );
+                const ps_out = k.postSendRetry(&wr_data, q, site, bytes, t0, &wc_tx, &tx_acked, "ibv_post_send (direct)");
+                if (ps_out != 0) return ps_out;
+                if (k.stop.load(.acquire) != 0) return 0;
                 expect_rx_len = nic.trailer_bytes;
                 rx_tr_off = base;
             } else {
@@ -133,14 +156,16 @@ pub const Core = struct {
                 const tr: *nic.Trailer = @ptrCast(@alignCast(k.tx[base + at ..].ptr));
                 tr.* = .{ .magic = nic.trailer_magic, .epoch = k.epoch, .q = q, .bytes = bytes, .site = site, .rank = k.rank };
                 const len: usize = @intCast(nic.wireLen(bytes));
-                k.nic.postWrite(k.tx[base..][0..len], k.peer_rx + base, k.peer_rkey, q) catch {
-                    k.logExchange(q, site, bytes, t0, "ibv_post_send failed");
-                    return k.fail(5);
-                };
+                var sge: vabi.Sge = undefined;
+                var wr = k.nic.initWriteWr(k.tx[base..][0..len], k.peer_rx + base, k.peer_rkey, q, &sge);
+                const ps_out = k.postSendRetry(&wr, q, site, bytes, t0, &wc_tx, &tx_acked, "ibv_post_send");
+                if (ps_out != 0) return ps_out;
+                if (k.stop.load(.acquire) != 0) return 0;
                 expect_rx_len = len;
                 rx_tr_off = base + at;
             }
-            last_tx_dev = direct_dev;
+            last_tx_bytes = bytes;
+            direct_hist[@intCast(q & 15)] = .{ .dev = direct_dev, .q = q };
             // Wait for peer's RX completion first (polling ONLY cq_recv on the hot path; cq_send is
             // checked periodically for dead-peer errors), verify trailer and publish `done = q` IMMEDIATELY
             // so the GPU wakes up before batched RQ replenishment or non-blocking TX ACK draining.
@@ -177,6 +202,67 @@ pub const Core = struct {
             q += 1;
         }
         return 0;
+    }
+
+    /// Post `first` (a 1-WR or 2-WR chain) with verbs-compliant retry from `bad_wr` on transient ENOMEM/EAGAIN
+    /// (e.g. if the driver's TX staging pool is momentarily saturated by an async build worker), draining `cq_send`
+    /// and respecting `stop`, `shared.abort`, `peerGone`, and `progress_ns`.
+    fn postSendRetry(k: *Core, first: *vabi.SendWr, q: u64, site: u32, bytes: u64, t0: u64, wc_tx: *[16]vabi.Wc, tx_acked: *u64, label: []const u8) u32 {
+        var cur: *vabi.SendWr = first;
+        var bad: ?*vabi.SendWr = null;
+        var rc = k.nic.postSendList(cur, &bad);
+        if (rc == 0) return 0;
+        const start = wire.monotonicNs();
+        var retries: u32 = 0;
+        while (true) {
+            const err_code: c_int = if (rc > 0) rc else c._errno().*;
+            const is_transient = err_code == @intFromEnum(std.posix.E.NOMEM) or err_code == @intFromEnum(std.posix.E.AGAIN);
+            if (!is_transient) {
+                var msg_buf: [96]u8 = undefined;
+                const msg = std.fmt.bufPrint(&msg_buf, "{s} failed (errno {d})", .{ label, err_code }) catch label;
+                k.logExchange(q, site, bytes, t0, msg);
+                return k.fail(5);
+            }
+            if (bad) |b| cur = b;
+            if (tx_acked.* < q) {
+                const dr = k.drainSend(q, site, bytes, t0, wc_tx, tx_acked);
+                if (dr != 0) return dr;
+            }
+            if (k.stop.load(.acquire) != 0) return 0;
+            if (@atomicLoad(u32, &k.shared.abort, .acquire) != 0) {
+                tcp_proxy.deviceGaveUp(k.shared, k.rank, q, k.nslot, "posting send of gather");
+                return k.fail(2);
+            }
+            const now = wire.monotonicNs();
+            if (now -| start > k.progress_ns) {
+                var msg_buf: [128]u8 = undefined;
+                const msg = std.fmt.bufPrint(&msg_buf, "{s} timed out on transient errno {d} after {d} retries", .{ label, err_code, retries }) catch label;
+                k.logExchange(q, site, bytes, t0, msg);
+                return k.fail(2);
+            }
+            if (k.peer_fd >= 0 and (retries & 63) == 63 and peerGone(k.peer_fd)) {
+                k.logExchange(q, site, bytes, t0, "the peer closed its control socket (PeerLost)");
+                return k.fail(1);
+            }
+            retries +%= 1;
+            if (retries < 16) {
+                std.atomic.spinLoopHint();
+            } else {
+                var ts: c.timespec = .{ .sec = 0, .nsec = 50 * std.time.ns_per_us };
+                _ = c.nanosleep(&ts, null);
+            }
+            bad = null;
+            rc = k.nic.postSendList(cur, &bad);
+            if (rc == 0) {
+                const waited_ms = (wire.monotonicNs() -| start) / std.time.ns_per_ms;
+                if (retries >= 16 or waited_ms > 0) {
+                    std.log.info("collectives: rank {d} rdma proxy {s} gather {d} ({d} bytes) recovered from transient errno {d} after {d} retries ({d} ms)", .{
+                        k.rank, label, q, bytes, err_code, retries, waited_ms,
+                    });
+                }
+                return 0;
+            }
+        }
     }
 
     /// Non-blocking drain of up to 16 TX completions from cq_send, advancing `tx_acked`.

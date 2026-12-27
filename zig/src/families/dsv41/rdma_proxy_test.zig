@@ -59,6 +59,36 @@ test "the Info a peer reads is a plain extern struct" {
     try testing.expectEqual(@as(usize, 40), @offsetOf(nic.Info, "rx_base"));
 }
 
+test "needTxAck serializes bulk gathers and protects all 4 rotating direct buffers even when tx_window > 4" {
+    var hist: [16]Core.DirectUse = @splat(.{});
+    const b0: u64 = 0x1000_0000;
+    const b1: u64 = 0x2000_0000;
+    const b2: u64 = 0x3000_0000;
+    const b3: u64 = 0x4000_0000;
+    const small: u64 = 20_480;
+    const bulk: u64 = 83_886_080; // 80 MiB (8K split-zip direct gather)
+
+    // 4 small decode direct gathers rotating across b0..b3: no wait while each buffer is distinct and < tx_window=7
+    hist[1] = .{ .dev = b0, .q = 1 };
+    try testing.expectEqual(@as(u64, 0), Core.needTxAck(2, 0, 7, small, small, b1, &hist));
+    hist[2] = .{ .dev = b1, .q = 2 };
+    try testing.expectEqual(@as(u64, 0), Core.needTxAck(3, 0, 7, small, small, b2, &hist));
+    hist[3] = .{ .dev = b2, .q = 3 };
+    try testing.expectEqual(@as(u64, 0), Core.needTxAck(4, 0, 7, small, small, b3, &hist));
+    hist[4] = .{ .dev = b3, .q = 4 };
+    // 5th gather reuses b0 while q=1 is still unacked (even though 4 < tx_window=7 and last_tx_dev was b3!): must wait for q=1
+    try testing.expectEqual(@as(u64, 1), Core.needTxAck(5, 0, 7, small, small, b0, &hist));
+    // Once tx_acked >= 1, b0 is safe to reuse without waiting
+    try testing.expectEqual(@as(u64, 0), Core.needTxAck(5, 1, 7, small, small, b0, &hist));
+
+    // Bulk prefill gather (>= 1 MiB) MUST wait for q - 1 even when rotating onto a distinct direct buffer
+    try testing.expectEqual(@as(u64, 4), Core.needTxAck(5, 1, 7, bulk, small, b0, &hist));
+    // And a gather immediately following a bulk gather MUST also wait for the bulk gather's TX ACK
+    try testing.expectEqual(@as(u64, 5), Core.needTxAck(6, 4, 7, small, bulk, b1, &hist));
+    // Sliding tx_window cap still applies for non-direct small gathers
+    try testing.expectEqual(@as(u64, 1), Core.needTxAck(8, 0, 7, small, small, 0, &hist));
+}
+
 test "an idle rdma proxy sleeps instead of spinning: its CPU time stays far under the wall clock (no device)" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     // nothing is staged, so the loop never reaches the NIC: it only waits for ready
