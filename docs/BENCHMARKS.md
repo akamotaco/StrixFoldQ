@@ -4,7 +4,52 @@ Verified measurements on **2 × Beelink GTR9 Pro** (AMD Ryzen AI Max+ 395 / Rade
 
 ---
 
-## 1. Cold Prefill 4K Split-Zip + Zero-Copy Direct RDMA A/B Suite (`d6d8e8c56161`)
+## 0. Latest 120W Balanced Suite — Pack A–D (`8K` Split-Zip + Kernel Fusions + W8A8 Vision, `367d5097f261`)
+
+Measured on **`deploy 367d5097f261` / `kit a9b8c9517604`** (80G USB4-over-RDMA + `amd_iommu=off`, `wide --unbound` `524K ctx / 2M pool / 4 streams`, **120W Balanced quiet mode**, `PREFILL_CHUNK=8192` `2×4096` split-zip, compact RDMA slab `COLL_SLOT_KIB=4352` + `COLL_DIRECT_KIB=163840` (`4×160 MiB + 496 MiB` Engram direct), `DECODE_DIRECT=1`, `MOE_PREFILL_BF16=1`, `INDEX_APPROX=3`, `temperature=0`, `THINKING=0`, **`211/211` native HIP kernels `0` scratch spills**, `isa-lint: 212 functions / 0 fp16 mix`, `ENGRAM_PIN_SCALES=732.4 MiB` active on both ranks, **`104,073` RDMA collectives with `host = 0` and `0` warnings**, `rx_lost_frames` `node0 Δ=0` / `node1 Δ=+1`):
+
+### Cold Prefill Scaling (`8K` → `429K`, `cached=0`, 120W Balanced)
+
+| Benchmark | Prompt Tokens | Prior `4K` 120W (`d6d8e8c56` / `48498e7c`) | Prior `4K` 140W (`d6d8e8c56`) | **Latest `8K` + Pack A–D 120W (`367d5097f`)** | **Latest TTFT (120W)** | vs Prior 120W |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`code_8k`** *(Zig/HIP)* | `7,532` | `1,867.8 tok/s` (`4.54 s`) | `2,086.2 tok/s` | **`2,103.3 tok/s`** | **`3.58 s`** | **`+12.6%`** |
+| **`code_16k`** *(Zig/HIP)* | `18,430` | `2,081.7 tok/s` (`7.92 s`) | `2,181.8 tok/s` | **`2,199.4 tok/s`** | **`8.38 s`** | **`+5.7%`** *(22.8K: `2,305.5`)* |
+| **`code_32k`** *(Zig/HIP)* | `32,533` | `2,099.3 tok/s` (`15.45 s`) | `2,211.4 tok/s` | **`2,321.3 tok/s`** | **`14.02 s`** | **`+10.6%`** (`-1.43 s`) |
+| **`code_64k`** *(Zig/HIP)* | `68,153` | `2,092.9 tok/s` (`32.38 s`) | `2,210.4 tok/s` | **`2,293.7 tok/s`** | **`29.71 s`** | **`+9.6%`** (`-2.67 s`) |
+| **`code_128k`** *(Zig/HIP)* | `141,683` | `2,046.7 tok/s` (`68.41 s`) | `2,164.7 tok/s` | **`2,299.7 tok/s`** | **`61.61 s`** | **`+12.4%`** (`-6.80 s`) |
+| **`synth_64k`** *(Log)* | `59,154` | `2,204.9 tok/s` (`26.77 s`) | `2,328.8 tok/s` | **`2,351.8 tok/s`** | **`25.15 s`** | **`+6.7%`** (`-1.62 s`) |
+| **`code_290k`** *(Zig/HIP)* | `296,727` | `1,966.7 tok/s` (`147.59 s`) | — | **`2,264.4 tok/s`** | **`131.04 s`** | **`+15.1%`** (`-16.5 s`) |
+| **`code_432k`** *(Zig/HIP)* | `429,074` | `1,859.9 tok/s` (`232.45 s`) | — | **`2,212.2 tok/s`** | **`193.96 s`** | **`+18.9%`** (`-38.5 s`) |
+
+### Decode, Parallel, Context Depth & Vision E2E (`367d5097f261`, 120W Balanced)
+
+| Workload | Throughput / Latency | Verification & Notes |
+| --- | ---: | --- |
+| **0K Code (`400t` LRU / `128t` RB-Tree, MTP)** | **`86.84` / `66.61 tok/s`** | `AR==MTP` 0-bit SHA match (`35.2–35.4 tok/s` AR via LAN proxy) |
+| **0K Prose (`300t` Raft) / Korean (`200t`, MTP)** | **`54.10` / `45.68 tok/s`** | `AR==MTP` 0-bit SHA match |
+| **Parallel Decode (`2×200t` / `4×200t`, MTP)** | **`95.51` / `119.02 agg tok/s`** | Sum `104.90` / `132.58 tok/s`, **`2/2` & `4/4` `B4==B1`** 0-bit match |
+| **Context Depth AR (`2K` / `16K` / `64K` / `142K`)** | **`34.65` / `36.05` / `35.98` / `34.34 tok/s`** | Warm KV-hit TTFT `0.55–1.35 s` (`0.57 s` at `142K`) |
+| **Context Depth MTP (`2K` → `142K`, `tg128`)** | **`83.71` – `96.79 tok/s`** | **`6/6` `AR==MTP`** 0-bit match (`85.82 tok/s` at `142K`) |
+| **Vision E2E (`1680×1050` PNG, W8A8 WMMA)** | **`1.45 s` cold / `0.77 s` hit / `3.51 s` (`3×`)** | ViT tower `636 ms` (`3×` `1,790 ms` = `596.7 ms/img`), **`636 MiB`** on GPU |
+| **Short-Request Cut-In (`81.7K` cold prefill)** | **`4.57 s` TTFT** (`36.1 s` bg total) | `8K` chunk boundary (`--prefill-chunk=4096` restores `~2.1 s` cut-in) |
+
+### Pack A–D Offline TP=2 Progression (`tf-dsv41-lanes`, FITQ 1.5 Pro Apex vs. FITQ 1.0)
+
+| Stage | Configuration | `code_8k` (`8,192t`) | `code_16k` (`16,384t`) | `code_64k` (`65,536t`) | Verification |
+| --- | :--- | ---: | ---: | ---: | :--- |
+| **Baseline** | FITQ 1.5 Pro (`4K` split-zip) | `4.13 s` (`1,984 tok/s`) | `7.83 s` (`2,092 tok/s`) | — | FITQ 1.0 @ 16K: `7.44 s` |
+| **+ Pack A** | Compact RDMA slab (`4352 KiB`) + ZC direct | `3.86 s` (`2,122 tok/s`) | `7.54 s` (`2,173 tok/s`) | `30.17 s` (`2,172 tok/s`) | `0-bit SHA`, `-1 GiB/node` RAM |
+| **+ Pack B** | FITQ 1.5 V8 per-row A8 (`Mode 2`, `M>64`) | `3.81 s` (`2,150 tok/s`) | `7.42 s` (`2,208 tok/s`) | `29.68 s` (`2,208 tok/s`) | Gate-1 `HC_flips 0/211`, `PPL -1.23%` |
+| **+ Pack C** | `PREFILL_CHUNK=8192` (`2×4096`, `160 MiB` dir) | `3.55 s` (`2,308 tok/s`) | `6.89 s` (`2,378 tok/s`) | `27.53 s` (`2,381 tok/s`) | `HC_flips 0/211`, `PPL -1.24%/-1.41%` |
+| **+ Pack D** | Fused `sparse_attn_rot1024` + `hc_mix_pf_c` (1.5) | **`3.50 s` (`2,341 tok/s`)** | **`6.82 s` (`2,402 tok/s`)** | **`27.22 s` (`2,408 tok/s`)** | **10/10 `0-bit SHA` match** vs Pack C |
+| **+ Pack D** | Same Pack A/C/D on **FITQ 1.0** (`8K`) | `4.80 s` *(cold)* | **`6.86 s` (`2,388 tok/s`)** | **`27.37 s` (`2,394 tok/s`)** | **0-bit SHA match** vs Pack C |
+
+- **Pack D Kernel Fusions (0-bit exact)**: `aux.sparse_attn_rot1024` fuses 1-pass sparse attention + inv-RoPE + `rot_q_1024` A8 quantization inside the existing `42,752 B` LDS envelope with an explicit gfx11 `s_waitcnt vmcnt(0)` prefetch barrier (`-0.485` to `-0.606 ms/layer` @ 4096 rows); `aux.hc_mix_pf_c` + `aux.hc_finish_c` emit `c_out` post-mix from LDS via 16B `__builtin_nontemporal_store` (`-0.276 ms/sublayer` @ 4096 rows).
+- **Rank-0 W8A8 ViT Headroom Fix (`367d5097f`)**: Reduced stale FP16 `vit_margin` (`1536 → 768 MiB`) to match the `636 MiB` W8A8 Vision tower so `ENGRAM_PIN_SCALES=732.4 MiB` stays pinned on Rank 0 under `wide` + `PREFILL_CHUNK=8192` (`NonCmaAvail 6.70 GiB` post-init, `4.84 / 5.41 GiB` free after `1.1M+` tokens stress).
+
+---
+
+## 1. Historical: Cold Prefill 4K Split-Zip + Zero-Copy Direct RDMA A/B Suite (`d6d8e8c56161`)
 
 Measured on **`deploy d6d8e8c56161` / `kit b0747fbf0283`** (80G USB4-over-RDMA + `amd_iommu=off`, `wide --unbound` `524K ctx / 2M pool / 4 streams`, `PREFILL_CHUNK=4096` `2×2048` split-zip, `COLL_SLOT_KIB=51264` + `4×80 MiB` zero-copy direct RDMA gather buffers, `temperature=0`, `THINKING=0`, **`cached_tokens = 0`** on every case, **`112/112` native HIP kernels `0` spills**, **`7/7` 0-bit SHA-256 parity** vs `d11d7e703de7`, **`host = 0`** across `38,688` collectives, **`rx_lost_frames Δ = 0`** across all 8 RDMA rails):
 
