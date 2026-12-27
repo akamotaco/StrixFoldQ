@@ -11,7 +11,7 @@
 | Role | Hugging Face Repository | Format & Notes |
 | --- | --- | --- |
 | **Base Model (Required)** | [`AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw`](https://huggingface.co/AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw) | Standalone `model.fitq` (**439.75 GiB**, SHA-256 `29d25450320eec702b5e39d417ff70cceb3676acf827a3e984d9eb8d7b288dc4`), quantized from `deepseek-ai/DeepSeek-V4.1-Flash-1214`. |
-| **FITQ 1.5 Pro Overlay (Optional)** | [`akamotaco/DeepSeek-V4.1-Flash-1214-FITQ15-Pro`](https://huggingface.co/akamotaco/DeepSeek-V4.1-Flash-1214-FITQ15-Pro) | Compact **3.52 GB** FITQ 2.0.1 overlay (`1.7 GiB`/node sidecar via `--fitq15`): **`+5.5%` AR / `+6.6%` MTP decode**, **`2,408 tok/s` @ 64K prefill** (beats Base 1.0), **`-461 MiB`/rank weights**, 100% lossless 1.0↔1.5 switching. |
+| **FITQ 1.5 Pro Overlay (Optional)** | [`akamotaco/DeepSeek-V4.1-Flash-1214-FITQ15-Pro`](https://huggingface.co/akamotaco/DeepSeek-V4.1-Flash-1214-FITQ15-Pro) | Compact **3.52 GB** FITQ 2.0.1 overlay (`1.64 GiB`/node Stock via `--fitq15`) + optional **678 MiB** `unbound_v2/` delta (`5.46 GiB`/node Unbound v2 via `--fitq15-unbound` & [`merge_fitq15_unbound.py`](tools/dsv41-hip/merge_fitq15_unbound.py)): **`+5.5%` AR / `+6.6%` MTP decode**, **`2,408 tok/s` @ 64K prefill** (beats Base 1.0), **`-461 MiB`/rank weights**, 100% lossless 1.0↔1.5 switching. |
 | **Uncensored Sidecar (Optional)** | [`nokeepai/DeepSeek-V4.1-Flash-1214-Unbound`](https://huggingface.co/nokeepai/DeepSeek-V4.1-Flash-1214-Unbound) | `4.25 GiB`/node FITQ 1.0 Q-bit override via [`make_unbound_override.hip`](tools/dsv41-hip/make_unbound_override.hip): **0.0% speed loss**, **0 MiB extra VRAM**. |
 
 ### Why FITQ 1.5 (1.0 + 2.0 Hybrid) Instead of Full FITQ 2.0?
@@ -20,7 +20,7 @@ Re-quantizing all 560B parameters of DeepSeek-V4.1-Flash-1214 (384 routed MoE ex
 
 - **90/10 Storage-vs-Bandwidth Asymmetry**: Routed MoE experts (`t3`, 3.0 bpw) occupy **~90% of checkpoint storage (>200 GB)**, yet only 6/384 experts activate per token and StrixFold's native `t3` `sdot4`/`WMMA_I8` kernels already saturate LPDDR5X bandwidth. Meanwhile, the 241 dense/attention/LM-head projections represent **<10% of storage** yet dominate dense per-token decode bandwidth (`shared_experts` FP8, `head` `plain8`, `attn.{wq_b,wo_a,wo_b}` `t4`).
 - **Avoiding Full FITQ 2.0 Format Overhead on MoE & KV-Critical Layers**: Full FITQ 2.0.1 requires Block-128 dynamic A8 rescaling (`a8_block_size = 128`) and FP32 `s_row` everywhere — adding extra per-block dequant/rescaling work inside 384 routed MoE GEMMs and forfeiting StrixFold's 1-launch fused FP8 WMMA kernel on tiny KV-critical projections (`attn.wq_a`, `attn.wkv`, `engram.wkv`).
-- **Best of Both Worlds (`1.0 + 2.0` Hybrid)**: **FITQ 1.5 Pro** leaves the untouched Base FITQ 1.0 routed MoE (`t3`) and lossless FP8 KV/Engram projections intact on disk, upgrades **only the 241 highest-leverage projections** directly from original FP8/BF16 weights into FITQ 2.0.1 (including `wo_a` `rot_in=1024`, `+2.9–4.9 dB` SQNR) on a single workstation GPU (~15 min), and delivers **faster decode (`+5.5%` AR / `+6.6%` MTP), faster prefill (`2,408 tok/s` @ 64K with Pack A–D), lower VRAM (`-461 MiB/rank`), and instant lossless 1.0 ↔ 1.5 switching** (`~/llm.sh start wide --fitq15` vs `--stock` / `--unbound`) via a compact `1.7 GiB`/rank sidecar.
+- **Best of Both Worlds (`1.0 + 2.0` Hybrid)**: **FITQ 1.5 Pro** leaves the untouched Base FITQ 1.0 routed MoE (`t3`) and lossless FP8 KV/Engram projections intact on disk, upgrades **only the 241 highest-leverage projections** directly from original FP8/BF16 weights into FITQ 2.0.1 (including `wo_a` `rot_in=1024`, `+2.9–4.9 dB` SQNR) on a single workstation GPU (~15 min), and delivers **faster decode (`+5.5%` AR / `+6.6%` MTP), faster prefill (`2,408 tok/s` @ 64K with Pack A–D), lower VRAM (`-461 MiB/rank`), and instant lossless 1.0 ↔ 1.5 switching** (`~/llm.sh start wide --fitq15` / `--fitq15-unbound` vs `--stock` / `--unbound`) via a compact sidecar.
 
 ```bash
 hf download AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw --local-dir ~/ai/models/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw
@@ -112,7 +112,7 @@ Full copy-paste walkthroughs: [`docs/GETTING-STARTED.md`](docs/GETTING-STARTED.m
      ```
 5. **Run, Monitor & Power Off Safely (`node1`)**:
    ```bash
-   ~/llm.sh start wide --unbound   # Profiles: 524k | 1m | wide; Weights: --stock | --unbound (1.0) | --fitq15 (1.5 Pro)
+   ~/llm.sh start wide --unbound   # Profiles: 524k | 1m | wide; Weights: --stock | --unbound (1.0) | --fitq15 | --fitq15-unbound (1.5 Pro)
    ~/llm.sh test                   # Verify API Key + live streaming response
    ~/llm.sh dashboard start        # Optional real-time 2-node web dashboard (:8899)
    ~/cluster_power.sh off          # Flush sf-disk and power off both boxes safely
