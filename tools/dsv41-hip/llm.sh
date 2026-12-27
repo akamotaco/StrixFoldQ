@@ -1607,7 +1607,10 @@ menu_status_summary() {
       mname=$(awk -F= '/^SERVE_NAME=/{print $2}' "$ac")
       ctx=$(awk -F= '/^CONTEXT=/{print $2}' "$ac")
       pool=$(awk -F= '/^POOL=/{print $2}' "$ac")
-      var_tag=$(echo "$ac" | grep -q "unbound" && echo "비검열 Unbound" || echo "원본 Stock")
+      if echo "$ac" | grep -q "fitq15"; then var_tag="FITQ 1.5 Pro"
+      elif echo "$ac" | grep -q "unbound"; then var_tag="FITQ 1.0 Unbound"
+      else var_tag="FITQ 1.0 Stock"
+      fi
       if [ "${ctx:-0}" -ge 1000000 ]; then prof_tag="1M"
       elif [ "${pool:-0}" -ge 2000000 ]; then prof_tag="wide(4세션)"
       elif [ "${ctx:-0}" -le 32768 ]; then prof_tag="16K"
@@ -1644,16 +1647,15 @@ menu_status_summary() {
   fi
 }
 
-menu_start_profile() {
-  local prof=$1
+menu_start_deepseek() {
   echo ""
-  echo "  모델 가중치 옵션 선택 (${prof}):"
+  echo "  [시작 2/3] DeepSeek-V4.1-Flash 가중치 선택:"
   echo "    1) FITQ 1.0 원본 Stock     (dsv41-fitq)           [기본]"
   echo "    2) FITQ 1.0 비검열 Unbound (dsv41-fitq-unbound)"
   echo "    3) FITQ 1.5 Pro Apex       (dsv41-fitq15 · 1.0+2.0 혼합 · AR/MTP/프리필 가속 + VRAM 절감)"
-  echo "    0) 취소 (메뉴로 돌아가기)"
+  echo "    0) 돌아가기"
   local vchoice variant
-  read -r -p "  옵션 선택 [1-3, 기본 1]: " vchoice || return 0
+  read -r -p "  가중치 선택 [1-3, 기본 1]: " vchoice || return 0
   vchoice="${vchoice:-1}"
   case "$vchoice" in
     1|s|stock)    variant="stock" ;;
@@ -1664,134 +1666,185 @@ menu_start_profile() {
   esac
 
   echo ""
-  echo "  전력/팬 동적 제어 선택 (Beelink GTR9 Pro 전용 — 타 보드 선택 시 오류):"
-  echo "    1) OFF — 기본 정숙 (120W + BIOS 자동 팬)                     [기본]"
-  echo "    2) ON  — 140W 프리필 부스트 (유휴 정숙 ↔ 부하 시 140W + 능동 팬)"
-  echo "    3) ON  — 여름 냉각 120W    (유휴 정숙 ↔ 부하/고온 시 120W + 강력 팬)"
-  echo "    4) ON  — 여름 + 140W 부스트 (유휴 정숙 ↔ 부하 시 140W + 강력 팬)"
-  echo "    0) 취소 (메뉴로 돌아가기)"
-  local tchoice tmode
-  read -r -p "  전력/팬 선택 [1-4, 기본 1(OFF)]: " tchoice || return 0
-  tchoice="${tchoice:-1}"
-  case "$tchoice" in
-    1|off|quiet)         tmode="off" ;;
-    2|on|boost)          tmode="boost-140w" ;;
-    3|summer)            tmode="summer-120w" ;;
-    4|summer-boost|max)  tmode="summer-140w" ;;
-    0|q|c)               return 0 ;;
-    *) warn "잘못된 선택입니다: $tchoice"; return 0 ;;
+  echo "  [시작 3/3] 컨텍스트 · 세션 프로필 선택 (${variant}):"
+  echo "    1) wide (넓게 4세션)  — 524K / 2M 풀 · Vision · 캐시 1.0G         [기본]"
+  echo "    2) 524k (524K 기본)   — 524K / 1M 풀 · Vision · 여유 RAM 최대"
+  echo "    3) 1m   (1M 풀스펙)   — 1M   / 2M 풀 · Vision · 초장문 단일 세션"
+  echo "    4) 16k  (빠른 테스트) — 16K  / 16K   · 텍스트 전용"
+  echo "    0) 돌아가기"
+  local pfchoice prof
+  read -r -p "  프로필 선택 [1-4, 기본 1(wide)]: " pfchoice || return 0
+  pfchoice="${pfchoice:-1}"
+  case "$pfchoice" in
+    1|wide|w)   prof="wide" ;;
+    2|524k|5)   prof="524k" ;;
+    3|1m|1M)    prof="1m" ;;
+    4|16k|fast) prof="16k" ;;
+    0|q|c)      return 0 ;;
+    *) warn "잘못된 선택입니다: $pfchoice"; return 0 ;;
   esac
 
-  if [ "$tmode" != "off" ]; then
-    if [ ! -x "$THERMAL_CTL_SCRIPT" ] || ! "$THERMAL_CTL_SCRIPT" preflight; then
-      err "전력/팬 동적 제어(${tmode})를 활성화할 수 없습니다 (Beelink GTR9 Pro 전용 · 데몬 설치 필요)."
-      return 0
-    fi
-  fi
-
-  echo ""
-  echo "  짧은 요청 새치기 (FILL_CUT_IN — 인터럽트 방식, 단독 시 오버헤드 0%):"
-  echo "    1) ON  — 인터럽트 새치기 (<=${DEFAULT_CUT_IN_TOKENS} 신규토큰 · 교대 ${DEFAULT_CUT_IN_SLICE_MS}ms) [기본]"
-  echo "    2) OFF — 새치기 비활성화"
-  echo "    0) 취소 (메뉴로 돌아가기)"
-  local cchoice cut_in_arg
-  read -r -p "  새치기 선택 [1-2, 기본 1(ON)]: " cchoice || return 0
-  cchoice="${cchoice:-1}"
-  case "$cchoice" in
-    1|on|y|Y)  cut_in_arg="on" ;;
-    2|off|n|N) cut_in_arg="off" ;;
-    0|q|c)     return 0 ;;
-    *) warn "잘못된 선택입니다: $cchoice"; return 0 ;;
-  esac
-
-  echo ""
-  echo "  HTTP 요청 본문 상한 (이미지/대용량 컨텍스트):"
-  echo "    1) 128 MiB — 장문 에이전트 · 고해상도 이미지 다수 권장 [기본]"
-  echo "    2)  32 MiB — 기본 상한 (가벼운 텍스트 위주)"
-  echo "    0) 취소 (메뉴로 돌아가기)"
-  local bchoice body_arg
-  read -r -p "  본문 상한 선택 [1-2, 기본 1(128MiB)]: " bchoice || return 0
-  bchoice="${bchoice:-1}"
-  case "$bchoice" in
-    1|128) body_arg="128" ;;
-    2|32)  body_arg="32" ;;
-    0|q|c) return 0 ;;
-    *) warn "잘못된 선택입니다: $bchoice"; return 0 ;;
-  esac
-
-  echo ""
-  echo "  기본 Thinking (미지정 요청 기본값 — 요청에서 reasoning_effort 지정 시 자동 추론):"
-  echo "    1) OFF — 기본 즉시 응답 (에이전트/일반 채팅 권장)       [기본]"
-  echo "    2) ON  — 모든 요청 기본 추론 활성 (soft 컷 + 자동 안전컷)"
-  echo "    3) ON  — 기본 추론 + 4096t 예산 (soft 컷)"
-  echo "    0) 취소 (메뉴로 돌아가기)"
-  local thchoice th_args=("--no-thinking")
-  read -r -p "  Thinking 선택 [1-3, 기본 1(OFF)]: " thchoice || return 0
-  thchoice="${thchoice:-1}"
-  case "$thchoice" in
-    1|off|n|N) th_args=("--no-thinking") ;;
-    2|on|y|Y)  th_args=("--thinking" "--thinking-budget=0" "--soft-cut") ;;
-    3|4096)    th_args=("--thinking" "--thinking-budget=4096" "--soft-cut") ;;
-    0|q|c)     return 0 ;;
-    *) warn "잘못된 선택입니다: $thchoice"; return 0 ;;
-  esac
-
+  local tmode="off" cut_in_arg="on" body_arg="128"
+  local th_args=("--no-thinking")
   local img_tok_arg="96k" px_arg="256m"
-  if [ "$prof" != "16k" ]; then
-    echo ""
-    echo "  요청당 이미지 토큰 / 픽셀 상한 (IMAGE_MEMO=${DEFAULT_IMAGE_MEMO} · 인코더 예산 ${DEFAULT_IMAGE_ROWS_BUDGET_MIB}MiB 자동 적용):"
-    echo "    1) 96K 토큰 / 256M 픽셀 (~100~150장 FHD)             [기본]"
-    echo "    2) 64K 토큰 / 128M 픽셀 (절약 안전 ~64~84장 FHD)"
-    echo "    3) 96K 토큰 / 512M 픽셀 (초다수 고해상도 이미지용)"
-    echo "    0) 취소 (메뉴로 돌아가기)"
-    local pchoice
-    read -r -p "  이미지 상한 선택 [1-3, 기본 1(96K/256M)]: " pchoice || return 0
-    pchoice="${pchoice:-1}"
-    case "$pchoice" in
-      1|256|256m|96k) img_tok_arg="96k"; px_arg="256m" ;;
-      2|128|128m|64k) img_tok_arg="64k"; px_arg="128m" ;;
-      3|512|512m)     img_tok_arg="96k"; px_arg="512m" ;;
-      0|q|c) return 0 ;;
-      *) warn "잘못된 선택입니다: $pchoice"; return 0 ;;
-    esac
-  fi
+  local idx_arg="3" chunk_arg="8192" fq2_row_arg=""
 
-  local idx_arg="3"
-  if [ "$prof" != "16k" ]; then
-    echo ""
-    echo "  64K+ 롱컨텍스트 근사 인덱서 (2-stage IU4 — 디코드 0-bit 무변경):"
-    echo "    1) Mode 3 — B=2→4K (384K +7% 가속 · HC flip 0 · NIAH 10/10) [기본]"
-    echo "    2) Mode 1 — B=1→4K (최고 정밀 · 150K Top-1 100%)"
-    echo "    3) OFF    — Exact BF16 (0-bit 완전 정확)"
-    echo "    0) 취소 (메뉴로 돌아가기)"
-    local ichoice
-    read -r -p "  인덱서 선택 [1-3, 기본 1(Mode 3)]: " ichoice || return 0
-    ichoice="${ichoice:-1}"
-    case "$ichoice" in
-      1|3|fast|on)     idx_arg="3" ;;
-      2|1|safe|hq)     idx_arg="1" ;;
-      3|0|off|exact)   idx_arg="0" ;;
-      0|q|c)           return 0 ;;
-      *) warn "잘못된 선택입니다: $ichoice"; return 0 ;;
-    esac
-  fi
-
-  local chunk_arg="8192"
   echo ""
-  echo "  프리필 청크 크기 (RDMA 기준 — 콤팩트 슬랩 4352 KiB + Direct zero-copy 자동 맞춤):"
-  echo "    1) 8192 (8K · 2x4096 split-zip · 최고 속도 2,400+ tok/s)         [기본]"
-  echo "    2) 4096 (4K · 2x2048 split-zip · 다중세션 끼어들기 반응 우선 ~1.8s)"
-  echo "    3) 2048 (2K · 최소 메모리/지터)"
-  echo "    0) 취소 (메뉴로 돌아가기)"
-  local cchoice
-  read -r -p "  프리필 청크 선택 [1-3, 기본 1(8192)]: " cchoice || return 0
-  cchoice="${cchoice:-1}"
-  case "$cchoice" in
-    1|8192|8k) chunk_arg="8192" ;;
-    2|4096|4k) chunk_arg="4096" ;;
-    3|2048|2k) chunk_arg="2048" ;;
-    0|q|c)     return 0 ;;
-    *) warn "잘못된 선택입니다: $cchoice"; return 0 ;;
+  echo "  실행 옵션 (${variant} · ${prof}):"
+  echo "    1) 기본 권장값으로 바로 시작 (120W · 청크 8K · 인덱서 Mode 3 · 새치기 ON · Thinking OFF · 128MiB) [기본]"
+  echo "    2) 세부 옵션 직접 조정 (전력/팬 · 청크 · 인덱서 · Thinking · 새치기 · 이미지 · 본문 상한)"
+  echo "    0) 돌아가기"
+  local optchoice
+  read -r -p "  옵션 선택 [1-2, 기본 1(바로 시작)]: " optchoice || return 0
+  optchoice="${optchoice:-1}"
+  case "$optchoice" in
+    1|fast|go|y|Y) ;;
+    2|custom|c)
+      echo ""
+      echo "  전력/팬 동적 제어 선택 (Beelink GTR9 Pro 전용 — 타 보드 선택 시 오류):"
+      echo "    1) OFF — 기본 정숙 (120W + BIOS 자동 팬)                     [기본]"
+      echo "    2) ON  — 140W 프리필 부스트 (유휴 정숙 ↔ 부하 시 140W + 능동 팬)"
+      echo "    3) ON  — 여름 냉각 120W    (유휴 정숙 ↔ 부하/고온 시 120W + 강력 팬)"
+      echo "    4) ON  — 여름 + 140W 부스트 (유휴 정숙 ↔ 부하 시 140W + 강력 팬)"
+      echo "    0) 취소"
+      local tchoice
+      read -r -p "  전력/팬 선택 [1-4, 기본 1(OFF)]: " tchoice || return 0
+      tchoice="${tchoice:-1}"
+      case "$tchoice" in
+        1|off|quiet)         tmode="off" ;;
+        2|on|boost)          tmode="boost-140w" ;;
+        3|summer)            tmode="summer-120w" ;;
+        4|summer-boost|max)  tmode="summer-140w" ;;
+        0|q)                 return 0 ;;
+        *) warn "잘못된 선택입니다: $tchoice"; return 0 ;;
+      esac
+
+      if [ "$tmode" != "off" ]; then
+        if [ ! -x "$THERMAL_CTL_SCRIPT" ] || ! "$THERMAL_CTL_SCRIPT" preflight; then
+          err "전력/팬 동적 제어(${tmode})를 활성화할 수 없습니다 (Beelink GTR9 Pro 전용 · 데몬 설치 필요)."
+          return 0
+        fi
+      fi
+
+      echo ""
+      echo "  프리필 청크 크기 (RDMA 기준 — 콤팩트 슬랩 4352 KiB + Direct zero-copy 자동 맞춤):"
+      echo "    1) 8192 (8K · 2x4096 split-zip · 최고 속도 2,400+ tok/s)         [기본]"
+      echo "    2) 4096 (4K · 2x2048 split-zip · 다중세션 끼어들기 반응 우선 ~1.8s)"
+      echo "    3) 2048 (2K · 최소 메모리/지터)"
+      echo "    0) 취소"
+      local chchoice
+      read -r -p "  프리필 청크 선택 [1-3, 기본 1(8192)]: " chchoice || return 0
+      chchoice="${chchoice:-1}"
+      case "$chchoice" in
+        1|8192|8k) chunk_arg="8192" ;;
+        2|4096|4k) chunk_arg="4096" ;;
+        3|2048|2k) chunk_arg="2048" ;;
+        0|q)       return 0 ;;
+        *) warn "잘못된 선택입니다: $chchoice"; return 0 ;;
+      esac
+
+      if [ "$variant" = "fitq15" ]; then
+        echo ""
+        echo "  FITQ 1.5 대배치 프리필 A8 모드 (디코드·KV 캐시는 항상 Exact Block-128):"
+        echo "    1) Mode 2 — wq_b/wo_b/shared.w1+w3 per-row (1.0 추월 · HC flip 0) [기본]"
+        echo "    2) Mode 0 — 전체 Exact Block-128 (0-bit 기준)"
+        echo "    0) 취소"
+        local rchoice
+        read -r -p "  FITQ 1.5 모드 선택 [1-2, 기본 1(Mode 2)]: " rchoice || return 0
+        rchoice="${rchoice:-1}"
+        case "$rchoice" in
+          1|2) fq2_row_arg="2" ;;
+          2|0) fq2_row_arg="0" ;;
+          0|q) return 0 ;;
+          *) warn "잘못된 선택입니다: $rchoice"; return 0 ;;
+        esac
+      fi
+
+      echo ""
+      echo "  짧은 요청 새치기 (FILL_CUT_IN — 인터럽트 방식, 단독 시 오버헤드 0%):"
+      echo "    1) ON  — 인터럽트 새치기 (<=${DEFAULT_CUT_IN_TOKENS} 신규토큰 · 교대 ${DEFAULT_CUT_IN_SLICE_MS}ms) [기본]"
+      echo "    2) OFF — 새치기 비활성화"
+      echo "    0) 취소"
+      local cchoice
+      read -r -p "  새치기 선택 [1-2, 기본 1(ON)]: " cchoice || return 0
+      cchoice="${cchoice:-1}"
+      case "$cchoice" in
+        1|on|y|Y)  cut_in_arg="on" ;;
+        2|off|n|N) cut_in_arg="off" ;;
+        0|q)       return 0 ;;
+        *) warn "잘못된 선택입니다: $cchoice"; return 0 ;;
+      esac
+
+      echo ""
+      echo "  기본 Thinking (미지정 요청 기본값 — 요청에서 reasoning_effort 지정 시 자동 추론):"
+      echo "    1) OFF — 기본 즉시 응답 (에이전트/일반 채팅 권장)       [기본]"
+      echo "    2) ON  — 모든 요청 기본 추론 활성 (soft 컷 + 자동 안전컷)"
+      echo "    3) ON  — 기본 추론 + 4096t 예산 (soft 컷)"
+      echo "    0) 취소"
+      local thchoice
+      read -r -p "  Thinking 선택 [1-3, 기본 1(OFF)]: " thchoice || return 0
+      thchoice="${thchoice:-1}"
+      case "$thchoice" in
+        1|off|n|N) th_args=("--no-thinking") ;;
+        2|on|y|Y)  th_args=("--thinking" "--thinking-budget=0" "--soft-cut") ;;
+        3|4096)    th_args=("--thinking" "--thinking-budget=4096" "--soft-cut") ;;
+        0|q)       return 0 ;;
+        *) warn "잘못된 선택입니다: $thchoice"; return 0 ;;
+      esac
+
+      echo ""
+      echo "  HTTP 요청 본문 상한 (이미지/대용량 컨텍스트):"
+      echo "    1) 128 MiB — 장문 에이전트 · 고해상도 이미지 다수 권장 [기본]"
+      echo "    2)  32 MiB — 기본 상한 (가벼운 텍스트 위주)"
+      echo "    0) 취소"
+      local bchoice
+      read -r -p "  본문 상한 선택 [1-2, 기본 1(128MiB)]: " bchoice || return 0
+      bchoice="${bchoice:-1}"
+      case "$bchoice" in
+        1|128) body_arg="128" ;;
+        2|32)  body_arg="32" ;;
+        0|q)   return 0 ;;
+        *) warn "잘못된 선택입니다: $bchoice"; return 0 ;;
+      esac
+
+      if [ "$prof" != "16k" ]; then
+        echo ""
+        echo "  요청당 이미지 토큰 / 픽셀 상한 (IMAGE_MEMO=${DEFAULT_IMAGE_MEMO} · 인코더 예산 ${DEFAULT_IMAGE_ROWS_BUDGET_MIB}MiB 자동 적용):"
+        echo "    1) 96K 토큰 / 256M 픽셀 (~100~150장 FHD)             [기본]"
+        echo "    2) 64K 토큰 / 128M 픽셀 (절약 안전 ~64~84장 FHD)"
+        echo "    3) 96K 토큰 / 512M 픽셀 (초다수 고해상도 이미지용)"
+        echo "    0) 취소"
+        local pchoice
+        read -r -p "  이미지 상한 선택 [1-3, 기본 1(96K/256M)]: " pchoice || return 0
+        pchoice="${pchoice:-1}"
+        case "$pchoice" in
+          1|256|256m|96k) img_tok_arg="96k"; px_arg="256m" ;;
+          2|128|128m|64k) img_tok_arg="64k"; px_arg="128m" ;;
+          3|512|512m)     img_tok_arg="96k"; px_arg="512m" ;;
+          0|q)            return 0 ;;
+          *) warn "잘못된 선택입니다: $pchoice"; return 0 ;;
+        esac
+
+        echo ""
+        echo "  64K+ 롱컨텍스트 근사 인덱서 (2-stage IU4 — 디코드 0-bit 무변경):"
+        echo "    1) Mode 3 — B=2→4K (384K +7% 가속 · HC flip 0 · NIAH 10/10) [기본]"
+        echo "    2) Mode 1 — B=1→4K (최고 정밀 · 150K Top-1 100%)"
+        echo "    3) OFF    — Exact BF16 (0-bit 완전 정확)"
+        echo "    0) 취소"
+        local ichoice
+        read -r -p "  인덱서 선택 [1-3, 기본 1(Mode 3)]: " ichoice || return 0
+        ichoice="${ichoice:-1}"
+        case "$ichoice" in
+          1|3|fast|on)   idx_arg="3" ;;
+          2|1|safe|hq)   idx_arg="1" ;;
+          3|0|off|exact) idx_arg="0" ;;
+          0|q)           return 0 ;;
+          *) warn "잘못된 선택입니다: $ichoice"; return 0 ;;
+        esac
+      fi
+      ;;
+    0|q) return 0 ;;
+    *) warn "잘못된 선택입니다: $optchoice"; return 0 ;;
   esac
 
   if check_running; then
@@ -1803,15 +1856,17 @@ menu_start_profile() {
     esac
   fi
 
-  cmd_start "$prof" "--${variant}" "--thermal=${tmode}" "--prefill-chunk=${chunk_arg}" "--index-approx=${idx_arg}" "--cut-in=${cut_in_arg}" "--body-mib=${body_arg}" "--image-tokens=${img_tok_arg}" "--max-pixels=${px_arg}" "${th_args[@]}" || true
+  local extra_args=()
+  [ -n "${fq2_row_arg:-}" ] && extra_args+=("--fq2-prefill-row=${fq2_row_arg}")
+  cmd_start "$prof" "--${variant}" "--thermal=${tmode}" "--prefill-chunk=${chunk_arg}" "--index-approx=${idx_arg}" "--cut-in=${cut_in_arg}" "--body-mib=${body_arg}" "--image-tokens=${img_tok_arg}" "--max-pixels=${px_arg}" "${th_args[@]}" "${extra_args[@]}" || true
 }
 
 menu_start_mistral5() {
   echo ""
-  echo "  Mistral 5 Flash 422B (FITQ 2.0 3.5bpw · TP=2) 가중치 옵션 선택:"
+  echo "  [시작 2/3] Mistral 5 Flash 422B (FITQ 2.0 3.5bpw · TP=2) 가중치 선택:"
   echo "    1) 원본 FITQ 2.0       (mistral5-flash-fitq2)        [기본]"
   echo "    2) 비검열 +ablit       (mistral5-flash-fitq2-ablit, 3.2MB Rank-1 사이드카)"
-  echo "    0) 취소 (메뉴로 돌아가기)"
+  echo "    0) 돌아가기"
   local vchoice variant
   read -r -p "  가중치 선택 [1-2, 기본 1]: " vchoice || return 0
   vchoice="${vchoice:-1}"
@@ -1822,97 +1877,115 @@ menu_start_mistral5() {
     *) warn "잘못된 선택입니다: $vchoice"; return 0 ;;
   esac
 
-  echo ""
-  echo "  내장 MTP 추측 디코딩 선택 (무손실, +3.77 GB VRAM/노드):"
-  echo "    1) MTP K=3 (BF16)       — 파레토 최적 (평균 30.7 · 코딩 37 · JSON 42 tok/s)  [기본]"
-  echo "    2) MTP K=3 + N-gram     — RAG/장문 원문 추출 특화 (15K 니들 +25%)"
-  echo "    3) OFF (순수 AR)        — 최소 VRAM (89.1 GB/노드, ~19~20 tok/s)"
-  echo "    0) 취소"
-  local mchoice mtp_args=()
-  read -r -p "  MTP 선택 [1-3, 기본 1(MTP K=3)]: " mchoice || return 0
-  mchoice="${mchoice:-1}"
-  case "$mchoice" in
-    1|on|mtp|3)         mtp_args=("--draft-k=3") ;;
-    2|ngram|hybrid)     mtp_args=("--draft-k=3" "--spec-ngram") ;;
-    3|off|no|0)         mtp_args=("--no-mtp") ;;
-    q|c)                return 0 ;;
-    *) warn "잘못된 선택입니다: $mchoice"; return 0 ;;
-  esac
+  local mtp_args=("--draft-k=3")
+  local ctx_arg="32k" slots_arg="1" tr_arg="--rdma" tmode="off"
 
   echo ""
-  echo "  컨텍스트 길이 선택:"
-  echo "    1) 32K  (권장 — VRAM 92.9 GB / 여유 25.8 GB [MTP ON])  [기본]"
-  echo "    2) 64K"
-  echo "    3) 131K"
-  echo "    0) 취소"
-  local cchoice ctx_arg
-  read -r -p "  컨텍스트 선택 [1-3, 기본 1(32K)]: " cchoice || return 0
-  cchoice="${cchoice:-1}"
-  case "$cchoice" in
-    1|32k)        ctx_arg="32k" ;;
-    2|64k)        ctx_arg="64k" ;;
-    3|131k|128k)  ctx_arg="131k" ;;
-    0|q|c)        return 0 ;;
-    *) warn "잘못된 선택입니다: $cchoice"; return 0 ;;
-  esac
+  echo "  [시작 3/3] 실행 옵션 (Mistral 5 Flash · ${variant}):"
+  echo "    1) 기본 권장값으로 바로 시작 (MTP K=3 · 32K · 1슬롯 · USB4-RDMA · 120W) [기본]"
+  echo "    2) 세부 옵션 직접 조정 (MTP · 컨텍스트 · 슬롯 · 전송 · 전력/팬)"
+  echo "    0) 돌아가기"
+  local optchoice
+  read -r -p "  옵션 선택 [1-2, 기본 1(바로 시작)]: " optchoice || return 0
+  optchoice="${optchoice:-1}"
+  case "$optchoice" in
+    1|fast|go|y|Y) ;;
+    2|custom|c)
+      echo ""
+      echo "  내장 MTP 추측 디코딩 선택 (무손실, +3.77 GB VRAM/노드):"
+      echo "    1) MTP K=3 (BF16)       — 파레토 최적 (평균 30.7 · 코딩 37 · JSON 42 tok/s)  [기본]"
+      echo "    2) MTP K=3 + N-gram     — RAG/장문 원문 추출 특화 (15K 니들 +25%)"
+      echo "    3) OFF (순수 AR)        — 최소 VRAM (89.1 GB/노드, ~19~20 tok/s)"
+      echo "    0) 취소"
+      local mchoice
+      read -r -p "  MTP 선택 [1-3, 기본 1(MTP K=3)]: " mchoice || return 0
+      mchoice="${mchoice:-1}"
+      case "$mchoice" in
+        1|on|mtp|3)     mtp_args=("--draft-k=3") ;;
+        2|ngram|hybrid) mtp_args=("--draft-k=3" "--spec-ngram") ;;
+        3|off|no|0)     mtp_args=("--no-mtp") ;;
+        q)              return 0 ;;
+        *) warn "잘못된 선택입니다: $mchoice"; return 0 ;;
+      esac
 
-  echo ""
-  echo "  동시 슬롯 수 선택:"
-  echo "    1) 1슬롯 (단독 · 최대 PrefixCache 여유)  [기본]"
-  echo "    2) 2슬롯"
-  echo "    3) 4슬롯"
-  echo "    0) 취소"
-  local schoice slots_arg
-  read -r -p "  슬롯 선택 [1-3, 기본 1]: " schoice || return 0
-  schoice="${schoice:-1}"
-  case "$schoice" in
-    1) slots_arg="1" ;;
-    2) slots_arg="2" ;;
-    3|4) slots_arg="4" ;;
-    0|q|c) return 0 ;;
-    *) warn "잘못된 선택입니다: $schoice"; return 0 ;;
-  esac
+      echo ""
+      echo "  컨텍스트 길이 선택:"
+      echo "    1) 32K  (권장 — VRAM 92.9 GB / 여유 25.8 GB [MTP ON])  [기본]"
+      echo "    2) 64K"
+      echo "    3) 131K"
+      echo "    0) 취소"
+      local cchoice
+      read -r -p "  컨텍스트 선택 [1-3, 기본 1(32K)]: " cchoice || return 0
+      cchoice="${cchoice:-1}"
+      case "$cchoice" in
+        1|32k)       ctx_arg="32k" ;;
+        2|64k)       ctx_arg="64k" ;;
+        3|131k|128k) ctx_arg="131k" ;;
+        0|q)         return 0 ;;
+        *) warn "잘못된 선택입니다: $cchoice"; return 0 ;;
+      esac
 
-  echo ""
-  echo "  전송 백엔드 선택:"
-  echo "    1) Dual-Rail USB4-RDMA 80G (자동 페어링 · 최고 속도)  [기본]"
-  echo "    2) 10GbE TCP (RCCL 폴백)"
-  echo "    0) 취소"
-  local trchoice tr_arg
-  read -r -p "  전송 선택 [1-2, 기본 1(RDMA)]: " trchoice || return 0
-  trchoice="${trchoice:-1}"
-  case "$trchoice" in
-    1|rdma) tr_arg="--rdma" ;;
-    2|tcp)  tr_arg="--tcp" ;;
-    0|q|c)  return 0 ;;
-    *) warn "잘못된 선택입니다: $trchoice"; return 0 ;;
-  esac
+      echo ""
+      echo "  동시 슬롯 수 선택:"
+      echo "    1) 1슬롯 (단독 · 최대 PrefixCache 여유)  [기본]"
+      echo "    2) 2슬롯"
+      echo "    3) 4슬롯"
+      echo "    0) 취소"
+      local schoice
+      read -r -p "  슬롯 선택 [1-3, 기본 1]: " schoice || return 0
+      schoice="${schoice:-1}"
+      case "$schoice" in
+        1)   slots_arg="1" ;;
+        2)   slots_arg="2" ;;
+        3|4) slots_arg="4" ;;
+        0|q) return 0 ;;
+        *) warn "잘못된 선택입니다: $schoice"; return 0 ;;
+      esac
 
-  echo ""
-  echo "  전력/팬 동적 제어 선택 (Beelink GTR9 Pro 전용):"
-  echo "    1) OFF — 기본 정숙 (120W + BIOS 자동 팬)                     [기본]"
-  echo "    2) ON  — 140W 프리필 부스트"
-  echo "    3) ON  — 여름 냉각 120W"
-  echo "    4) ON  — 여름 + 140W 부스트"
-  echo "    0) 취소"
-  local tchoice tmode
-  read -r -p "  전력/팬 선택 [1-4, 기본 1(OFF)]: " tchoice || return 0
-  tchoice="${tchoice:-1}"
-  case "$tchoice" in
-    1|off|quiet)         tmode="off" ;;
-    2|on|boost)          tmode="boost-140w" ;;
-    3|summer)            tmode="summer-120w" ;;
-    4|summer-boost|max)  tmode="summer-140w" ;;
-    0|q|c)               return 0 ;;
-    *) warn "잘못된 선택입니다: $tchoice"; return 0 ;;
-  esac
+      echo ""
+      echo "  전송 백엔드 선택:"
+      echo "    1) Dual-Rail USB4-RDMA 80G (자동 페어링 · 최고 속도)  [기본]"
+      echo "    2) 10GbE TCP (RCCL 폴백)"
+      echo "    0) 취소"
+      local trchoice
+      read -r -p "  전송 선택 [1-2, 기본 1(RDMA)]: " trchoice || return 0
+      trchoice="${trchoice:-1}"
+      case "$trchoice" in
+        1|rdma) tr_arg="--rdma" ;;
+        2|tcp)  tr_arg="--tcp" ;;
+        0|q)    return 0 ;;
+        *) warn "잘못된 선택입니다: $trchoice"; return 0 ;;
+      esac
 
-  if [ "$tmode" != "off" ]; then
-    if [ ! -x "$THERMAL_CTL_SCRIPT" ] || ! "$THERMAL_CTL_SCRIPT" preflight; then
-      err "전력/팬 동적 제어(${tmode})를 활성화할 수 없습니다 (Beelink GTR9 Pro 전용 · 데몬 설치 필요)."
-      return 0
-    fi
-  fi
+      echo ""
+      echo "  전력/팬 동적 제어 선택 (Beelink GTR9 Pro 전용):"
+      echo "    1) OFF — 기본 정숙 (120W + BIOS 자동 팬)                     [기본]"
+      echo "    2) ON  — 140W 프리필 부스트"
+      echo "    3) ON  — 여름 냉각 120W"
+      echo "    4) ON  — 여름 + 140W 부스트"
+      echo "    0) 취소"
+      local tchoice
+      read -r -p "  전력/팬 선택 [1-4, 기본 1(OFF)]: " tchoice || return 0
+      tchoice="${tchoice:-1}"
+      case "$tchoice" in
+        1|off|quiet)         tmode="off" ;;
+        2|on|boost)          tmode="boost-140w" ;;
+        3|summer)            tmode="summer-120w" ;;
+        4|summer-boost|max)  tmode="summer-140w" ;;
+        0|q)                 return 0 ;;
+        *) warn "잘못된 선택입니다: $tchoice"; return 0 ;;
+      esac
+
+      if [ "$tmode" != "off" ]; then
+        if [ ! -x "$THERMAL_CTL_SCRIPT" ] || ! "$THERMAL_CTL_SCRIPT" preflight; then
+          err "전력/팬 동적 제어(${tmode})를 활성화할 수 없습니다 (Beelink GTR9 Pro 전용 · 데몬 설치 필요)."
+          return 0
+        fi
+      fi
+      ;;
+    0|q) return 0 ;;
+    *) warn "잘못된 선택입니다: $optchoice"; return 0 ;;
+  esac
 
   if check_running; then
     local yn
@@ -1926,49 +1999,58 @@ menu_start_mistral5() {
   cmd_start_mistral5 "--${variant}" "${mtp_args[@]}" "--ctx=${ctx_arg}" "--slots=${slots_arg}" "${tr_arg}" "--thermal=${tmode}" || true
 }
 
+menu_start() {
+  echo ""
+  echo "  [시작 1/3] 모델 선택:"
+  echo "    1) DeepSeek-V4.1-Flash 1214 (StrixFold · FITQ 1.0 / 1.5 Pro · Vision · 524K~1M) [기본]"
+  echo "    2) Mistral 5 Flash 422B     (WarpGrid  · FITQ 2.0 3.5bpw · TP=2 RDMA · MTP)"
+  echo "    0) 돌아가기"
+  local mchoice
+  read -r -p "  모델 선택 [1-2, 기본 1(DeepSeek)]: " mchoice || return 0
+  mchoice="${mchoice:-1}"
+  case "$mchoice" in
+    1|ds|deepseek|dsv41) menu_start_deepseek ;;
+    2|m5|mistral5)       menu_start_mistral5 ;;
+    0|q|c)               return 0 ;;
+    *) warn "잘못된 선택입니다: $mchoice"; return 0 ;;
+  esac
+}
+
 interactive_menu() {
   while true; do
     echo ""
     echo "============================================================"
-    echo "  StrixFold 2노드 LLM 제어판 (DeepSeek-V4.1 / Mistral 5 Flash)"
+    echo "  StrixFold 2노드 LLM 제어판"
     menu_status_summary
     echo "============================================================"
-    echo "  1) 시작 - DeepSeek 524K 기본      (FITQ 1.0 · Vision · 524K / 1M 풀)"
-    echo "  2) 시작 - DeepSeek 1M 풀스펙      (FITQ 1.0 · Vision · 1M / 2M 풀)"
-    echo "  3) 시작 - DeepSeek 넓게(4세션)    (FITQ 1.0 · Vision · 524K / 2M 풀)"
-    echo "  4) 시작 - DeepSeek 16K 빠른테스트 (FITQ 1.0 · 텍스트 전용)"
-    echo "  5) 시작 - Mistral 5 Flash 422B    (FITQ 2.0 · TP=2 RDMA · 원본/--ablit)"
-    echo "  6) 서버 상태 상세 확인   (USB4 · 메모리 · GPU · HTTPS) (status)"
-    echo "  7) HTTPS + API Key 테스트                             (test)"
-    echo "  8) 접속 정보 & pi agent 설정 보기                     (info)"
-    echo "  9) 안전 종료 (LLM 서버만 중지)                         (stop)"
-    echo " 10) node0 IP / Standalone 전환 (유선 10.42.0.1 ↔ LAN) (ip)"
-    echo " 11) 전력/팬 동적 제어 (GTR9 Pro 전용: off/140W/여름)   (thermal)"
-    echo " 12) 양쪽 노드 동시 종료 / 재부팅 (장비 전원)            (poweroff/reboot)"
-    echo " 13) 실시간 모니터링 웹 대시보드 (:8899)                 (dashboard)"
-    echo " 14) pi agent용 models.json 출력 (192 IP 복사용)         (models-json)"
+    echo "  1) 시작 (모델 · 가중치 · 프로필 · 옵션 선택)           (start)"
+    echo "  2) 안전 종료 (LLM 서버만 중지)                         (stop)"
+    echo "  3) 서버 상태 상세 확인 (USB4 · 메모리 · GPU · HTTPS)   (status)"
+    echo "  4) HTTPS + API Key 테스트                              (test)"
+    echo "  5) 접속 정보 & pi agent 설정 보기                      (info)"
+    echo "  6) pi agent용 models.json 출력 (192 IP 복사용)         (models-json)"
+    echo "  7) 실시간 모니터링 웹 대시보드 (:8899)                 (dashboard)"
+    echo "  8) 전력/팬 동적 제어 (GTR9 Pro 전용: off/140W/여름)    (thermal)"
+    echo "  9) node0 IP / Standalone 전환 (유선 10.42.0.1 ↔ LAN)   (ip)"
+    echo " 10) 양쪽 노드 동시 종료 / 재부팅 (장비 전원)            (poweroff/reboot)"
     echo "  0) 나가기"
     echo "============================================================"
-    read -r -p "번호를 선택하세요 [0-14]: " choice || exit 0
+    read -r -p "번호를 선택하세요 [0-10]: " choice || exit 0
     case "${choice:-}" in
-      1) menu_start_profile 524k ;;
-      2) menu_start_profile 1m ;;
-      3) menu_start_profile wide ;;
-      4) menu_start_profile 16k ;;
-      5) menu_start_mistral5 ;;
-      6) cmd_status || true ;;
-      7) cmd_test || true ;;
-      8) cmd_info || true ;;
-      9) cmd_stop || true ;;
-      10) "$SET_NODE0_IP_SCRIPT" || true; refresh_node0_urls ;;
-      11) "$THERMAL_CTL_SCRIPT" || true ;;
-      12) "$CLUSTER_POWER_SCRIPT" || true ;;
-      13) "$DASHBOARD_CTL_SCRIPT" status || true
-          read -r -p "  동작 선택 [start/stop/restart/Enter=돌아가기]: " dact || true
-          [ -n "${dact:-}" ] && "$DASHBOARD_CTL_SCRIPT" "$dact" || true ;;
-      14) echo ""; cmd_models_json || true ;;
+      1) menu_start ;;
+      2) cmd_stop || true ;;
+      3) cmd_status || true ;;
+      4) cmd_test || true ;;
+      5) cmd_info || true ;;
+      6) echo ""; cmd_models_json || true ;;
+      7) "$DASHBOARD_CTL_SCRIPT" status || true
+         read -r -p "  동작 선택 [start/stop/restart/Enter=돌아가기]: " dact || true
+         [ -n "${dact:-}" ] && "$DASHBOARD_CTL_SCRIPT" "$dact" || true ;;
+      8) "$THERMAL_CTL_SCRIPT" || true ;;
+      9) "$SET_NODE0_IP_SCRIPT" || true; refresh_node0_urls ;;
+      10) "$CLUSTER_POWER_SCRIPT" || true ;;
       0) exit 0 ;;
-      *) warn "0~14 중에서 선택해 주세요." ;;
+      *) warn "0~10 중에서 선택해 주세요." ;;
     esac
   done
 }
@@ -1987,7 +2069,7 @@ case "${1:-menu}" in
   poweroff|off|shutdown) shift; exec "$CLUSTER_POWER_SCRIPT" off "$@" ;;
   reboot)  shift; exec "$CLUSTER_POWER_SCRIPT" reboot "$@" ;;
   *)
-    echo "사용법: $0 [start [deepseek] [524k|1m|wide|16k] [--unbound|--stock] [...] | start mistral5 [--orig|--ablit] [--mtp|--no-mtp|--draft-k=0..5] [--spec-ngram] [--draft-nvfp4] [--ctx=32k|64k|131k] [--slots=1|2|4] [--chunk=512|1024] [--rdma|--tcp] [--temp=X] [--thinking-budget=N] [--reserve-answer=N] [--thermal=off|boost-140w|summer-120w|summer-140w] | stop | status | test | info | models-json [--deepseek|--mistral5] [--https] [--text-only] [--ip=192.x.x.x] | ip | thermal [off|boost-140w|summer-120w|summer-140w|status] | dashboard [start|stop|restart|status] | poweroff | reboot]"
+    echo "사용법: $0 [start [deepseek] [524k|1m|wide|16k] [--unbound|--stock|--fitq15] [--prefill-chunk=8192|4096|2048] [--fq2-prefill-row=0..3] [...] | start mistral5 [--orig|--ablit] [--mtp|--no-mtp|--draft-k=0..5] [--spec-ngram] [--draft-nvfp4] [--ctx=32k|64k|131k] [--slots=1|2|4] [--chunk=512|1024] [--rdma|--tcp] [--temp=X] [--thinking-budget=N] [--reserve-answer=N] [--thermal=off|boost-140w|summer-120w|summer-140w] | stop | status | test | info | models-json [--deepseek|--mistral5] [--https] [--text-only] [--ip=192.x.x.x] | ip | thermal [off|boost-140w|summer-120w|summer-140w|status] | dashboard [start|stop|restart|status] | poweroff | reboot]"
     exit 2
     ;;
 esac
