@@ -222,26 +222,21 @@ __device__ __forceinline__ void WmmaChunkT3(
         }
         const uint32_t sl0 = static_cast<uint32_t>(sub_lane) ^ (d & 7u);
         const uint32_t sl1 = static_cast<uint32_t>(sub_lane) ^ ((d + 1u) & 7u);
-        int32x4_t b0_cur = s_b[d][0][sl0];
-        int32x4_t b1_cur = s_b[d + 1u][0][sl1];
 #pragma unroll
         for (int j = 0; j < 3; ++j) {
-            int32x4_t b0_nxt, b1_nxt;
-            if (j < 2 || has_t3) {
-                b0_nxt = s_b[d][j + 1][sl0];
-                b1_nxt = s_b[d + 1u][j + 1][sl1];
-            }
+            const int32x4_t b0 = s_b[d][j][sl0];
+            const int32x4_t b1 = s_b[d + 1u][j][sl1];
             __builtin_amdgcn_sched_barrier(0);
-            acc[j] = tf_ds_wmma_i8(a0, b0_cur, acc[j]);
-            acc[j] = tf_ds_wmma_i8(a1, b1_cur, acc[j]);
+            acc[j] = tf_ds_wmma_i8(a0, b0, acc[j]);
+            acc[j] = tf_ds_wmma_i8(a1, b1, acc[j]);
             __builtin_amdgcn_sched_barrier(0);
-            b0_cur = b0_nxt;
-            b1_cur = b1_nxt;
         }
         if (has_t3) {
+            const int32x4_t b0 = s_b[d][3][sl0];
+            const int32x4_t b1 = s_b[d + 1u][3][sl1];
             __builtin_amdgcn_sched_barrier(0);
-            acc[3] = tf_ds_wmma_i8(a0, b0_cur, acc[3]);
-            acc[3] = tf_ds_wmma_i8(a1, b1_cur, acc[3]);
+            acc[3] = tf_ds_wmma_i8(a0, b0, acc[3]);
+            acc[3] = tf_ds_wmma_i8(a1, b1, acc[3]);
             __builtin_amdgcn_sched_barrier(0);
         }
     };
@@ -429,7 +424,6 @@ static __device__ __forceinline__ void FitqPrefillT3Body(tf_ds_fitq_moe_args a) 
         __syncthreads();
         if (wave < n_grp) {
             const int sw_w = wave & 7;
-            const bool use_nt = (a.rows > 256u);
             if constexpr (!IsDown) {
                 tf_ds_cgptr_t<uint32_t> os_e = tf_ds_gconst<uint32_t>(a.gu_out_signs) +
                                                static_cast<uint64_t>(le) * ((full_n + 31u) >> 5);
@@ -438,14 +432,11 @@ static __device__ __forceinline__ void FitqPrefillT3Body(tf_ds_fitq_moe_args a) 
                 UnrotateOut128Reg(sh.epi[0][wave], os_e, blk * 128u, lane, vg, sw_w);
                 UnrotateOut128Reg(sh.epi[1][wave], os_e, half_n + blk * 128u, lane, vu, sw_w);
                 const uint64_t out_base = static_cast<uint64_t>(row0 + base_m + wave) * half_n + blk * 128u;
-                const tf_ds_f32x4_t out_v = tf_ds_f32x4_t{
+                reinterpret_cast<tf_ds_gptr_t<tf_ds_f32x4_t>>(mid + out_base)[lane] = tf_ds_f32x4_t{
                     tf_ds_act_swiglu_clamp(vg[0], vu[0], a.swiglu_limit),
                     tf_ds_act_swiglu_clamp(vg[1], vu[1], a.swiglu_limit),
                     tf_ds_act_swiglu_clamp(vg[2], vu[2], a.swiglu_limit),
                     tf_ds_act_swiglu_clamp(vg[3], vu[3], a.swiglu_limit)};
-                tf_ds_gptr_t<tf_ds_f32x4_t> dst4 = reinterpret_cast<tf_ds_gptr_t<tf_ds_f32x4_t>>(mid + out_base) + lane;
-                if (use_nt) __builtin_nontemporal_store(out_v, dst4);
-                else *dst4 = out_v;
             } else {
                 tf_ds_cgptr_t<uint32_t> os_e = tf_ds_gconst<uint32_t>(a.down_out_signs) +
                                                static_cast<uint64_t>(le) * ((a.d + 31u) >> 5);
@@ -455,30 +446,16 @@ static __device__ __forceinline__ void FitqPrefillT3Body(tf_ds_fitq_moe_args a) 
                 UnrotateOut128Reg(sh.epi[1][wave], os_e, blk * 256u + 128u, lane, v1, sw_w);
                 if constexpr (Bf16Out) {
                     tf_ds_gptr_t<uint16_t> down_out = tf_ds_gmut<uint16_t>(a.down_out);
-                    const tf_ds_u32x2_t p0 = PackBf16x4(v0[0], v0[1], v0[2], v0[3]);
-                    const tf_ds_u32x2_t p1 = PackBf16x4(v1[0], v1[1], v1[2], v1[3]);
-                    tf_ds_gptr_t<tf_ds_u32x2_t> d0 = reinterpret_cast<tf_ds_gptr_t<tf_ds_u32x2_t>>(down_out + out_base) + lane;
-                    tf_ds_gptr_t<tf_ds_u32x2_t> d1 = reinterpret_cast<tf_ds_gptr_t<tf_ds_u32x2_t>>(down_out + out_base + 128u) + lane;
-                    if (use_nt) {
-                        __builtin_nontemporal_store(p0, d0);
-                        __builtin_nontemporal_store(p1, d1);
-                    } else {
-                        *d0 = p0;
-                        *d1 = p1;
-                    }
+                    reinterpret_cast<tf_ds_gptr_t<tf_ds_u32x2_t>>(down_out + out_base)[lane] =
+                        PackBf16x4(v0[0], v0[1], v0[2], v0[3]);
+                    reinterpret_cast<tf_ds_gptr_t<tf_ds_u32x2_t>>(down_out + out_base + 128u)[lane] =
+                        PackBf16x4(v1[0], v1[1], v1[2], v1[3]);
                 } else {
                     tf_ds_gptr_t<float> down_out = tf_ds_gmut<float>(a.down_out);
-                    const tf_ds_f32x4_t f0 = tf_ds_f32x4_t{v0[0], v0[1], v0[2], v0[3]};
-                    const tf_ds_f32x4_t f1 = tf_ds_f32x4_t{v1[0], v1[1], v1[2], v1[3]};
-                    tf_ds_gptr_t<tf_ds_f32x4_t> d0 = reinterpret_cast<tf_ds_gptr_t<tf_ds_f32x4_t>>(down_out + out_base) + lane;
-                    tf_ds_gptr_t<tf_ds_f32x4_t> d1 = reinterpret_cast<tf_ds_gptr_t<tf_ds_f32x4_t>>(down_out + out_base + 128u) + lane;
-                    if (use_nt) {
-                        __builtin_nontemporal_store(f0, d0);
-                        __builtin_nontemporal_store(f1, d1);
-                    } else {
-                        *d0 = f0;
-                        *d1 = f1;
-                    }
+                    reinterpret_cast<tf_ds_gptr_t<tf_ds_f32x4_t>>(down_out + out_base)[lane] =
+                        tf_ds_f32x4_t{v0[0], v0[1], v0[2], v0[3]};
+                    reinterpret_cast<tf_ds_gptr_t<tf_ds_f32x4_t>>(down_out + out_base + 128u)[lane] =
+                        tf_ds_f32x4_t{v1[0], v1[1], v1[2], v1[3]};
                 }
             }
         }
@@ -633,8 +610,77 @@ static __device__ __forceinline__ void FitqRotQuantInBlock(
     tf_ds_cgptr_t<uint32_t> sig = tf_ds_gconst<uint32_t>(a.gu_sign_in);
 
     const uint32_t b1024 = static_cast<uint32_t>(blk5) * 1024u;
-    float sv_reg[2][4];
-    float sh_lmax = 0.0f;
+    if constexpr (SharedMode == 2) {
+        // Per-row WHT128 A8 for FITQ 2.0 shared_experts, reusing s_x[5120] before MoE's rot_in=1024 pass.
+        constexpr float kInvSqrt128 = 0.08838834764831844f;
+        float sh_lmax = 0.0f;
+#pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const uint32_t s = static_cast<uint32_t>(it * 4 + sub_wave);
+            const uint32_t col0 = b1024 + s * 128u + static_cast<uint32_t>(lane) * 4u;
+            const uint32_t ssw = sh_sign_in[col0 >> 5];
+            const uint32_t sb = col0 & 31u;
+            float sv[4];
+            tf_ds_load_bf16x4(x_row + col0, sv);
+            sv[0] = ((ssw >> (sb + 0u)) & 1u) ? -sv[0] : sv[0];
+            sv[1] = ((ssw >> (sb + 1u)) & 1u) ? -sv[1] : sv[1];
+            sv[2] = ((ssw >> (sb + 2u)) & 1u) ? -sv[2] : sv[2];
+            sv[3] = ((ssw >> (sb + 3u)) & 1u) ? -sv[3] : sv[3];
+            tf_ds_wht128(sv);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                sv[i] *= kInvSqrt128;
+                sh_lmax = fmaxf(sh_lmax, fabsf(sv[i]));
+            }
+            reinterpret_cast<float4*>(s_x)[col0 >> 2] = make_float4(sv[0], sv[1], sv[2], sv[3]);
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sh_lmax = fmaxf(sh_lmax, __shfl_xor(sh_lmax, off, 32));
+        if (lane == 0) s_max[wave] = sh_lmax;
+        __syncthreads();
+        if (wave == 0) {
+            float wm = (lane < 20) ? s_max[lane] : 0.0f;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) wm = fmaxf(wm, __shfl_xor(wm, off, 32));
+            if (lane == 0) s_max[0] = fmaxf(wm, 1e-8f);
+        }
+        __syncthreads();
+        const float amax_s = s_max[0];
+        const float inv_ss = 127.0f / amax_s;
+        uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(sh_act_i8 + static_cast<uint64_t>(row) * 5120ULL);
+        int32_t sh_lsum = 0;
+#pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const uint32_t s = static_cast<uint32_t>(it * 4 + sub_wave);
+            const uint32_t b128 = static_cast<uint32_t>(blk5) * 8u + s;
+            const uint32_t col0 = b1024 + s * 128u + static_cast<uint32_t>(lane) * 4u;
+            const float4 fv = reinterpret_cast<const float4*>(s_x)[col0 >> 2];
+            const int q0 = max(-127, min(127, __float2int_rn(fv.x * inv_ss)));
+            const int q1 = max(-127, min(127, __float2int_rn(fv.y * inv_ss)));
+            const int q2 = max(-127, min(127, __float2int_rn(fv.z * inv_ss)));
+            const int q3 = max(-127, min(127, __float2int_rn(fv.w * inv_ss)));
+            sh_lsum += q0 + q1 + q2 + q3;
+            dst_u32[b128 * 32u + static_cast<uint32_t>(lane)] =
+                static_cast<uint32_t>(static_cast<uint8_t>(q0)) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(q1)) << 8) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(q2)) << 16) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(q3)) << 24);
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sh_lsum += __shfl_xor(sh_lsum, off, 32);
+        if (lane == 0) s_sum[wave] = sh_lsum;
+        __syncthreads();
+        if (wave == 0) {
+            int32_t ws = (lane < 20) ? s_sum[lane] : 0;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) ws += __shfl_xor(ws, off, 32);
+            if (lane == 0) {
+                sh_act_scale[row] = amax_s / 127.0f;
+                sh_act_sum[row] = ws;
+            }
+        }
+        __syncthreads();
+    }
 #pragma unroll
     for (int it = 0; it < 2; ++it) {
         const uint32_t s = static_cast<uint32_t>(it * 4 + sub_wave);
@@ -643,21 +689,7 @@ static __device__ __forceinline__ void FitqRotQuantInBlock(
         const uint32_t sb = col0 & 31u;
         float v[4];
         tf_ds_load_bf16x4(x_row + col0, v);
-        if constexpr (SharedMode == 2) {
-            // Single-read register-only per-row WHT128 A8 for FITQ 2.0 shared_experts (0 s_x roundtrip!).
-            constexpr float kInvSqrt128 = 0.08838834764831844f;
-            const uint32_t ssw = sh_sign_in[col0 >> 5];
-            sv_reg[it][0] = ((ssw >> (sb + 0u)) & 1u) ? -v[0] : v[0];
-            sv_reg[it][1] = ((ssw >> (sb + 1u)) & 1u) ? -v[1] : v[1];
-            sv_reg[it][2] = ((ssw >> (sb + 2u)) & 1u) ? -v[2] : v[2];
-            sv_reg[it][3] = ((ssw >> (sb + 3u)) & 1u) ? -v[3] : v[3];
-            tf_ds_wht128(sv_reg[it]);
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                sv_reg[it][i] *= kInvSqrt128;
-                sh_lmax = fmaxf(sh_lmax, fabsf(sv_reg[it][i]));
-            }
-        } else if constexpr (SharedMode == 1) {
+        if constexpr (SharedMode == 1) {
             constexpr float kInvSqrt128 = 0.08838834764831844f;
             const uint32_t b128 = static_cast<uint32_t>(blk5) * 8u + s;
             const uint32_t ssw = sh_sign_in[col0 >> 5];
@@ -701,54 +733,7 @@ static __device__ __forceinline__ void FitqRotQuantInBlock(
         tf_ds_wht128(v);
         reinterpret_cast<float4*>(s_x)[col0 >> 2] = make_float4(v[0], v[1], v[2], v[3]);
     }
-    if constexpr (SharedMode == 2) {
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) sh_lmax = fmaxf(sh_lmax, __shfl_xor(sh_lmax, off, 32));
-        if (lane == 0) s_max[wave] = sh_lmax;
-    }
     __syncthreads();
-    if constexpr (SharedMode == 2) {
-        if (wave == 0) {
-            float wm = (lane < 20) ? s_max[lane] : 0.0f;
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1) wm = fmaxf(wm, __shfl_xor(wm, off, 32));
-            if (lane == 0) s_max[0] = fmaxf(wm, 1e-8f);
-        }
-        __syncthreads();
-        const float amax_s = s_max[0];
-        const float inv_ss = 127.0f / amax_s;
-        uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(sh_act_i8 + static_cast<uint64_t>(row) * 5120ULL);
-        int32_t sh_lsum = 0;
-#pragma unroll
-        for (int it = 0; it < 2; ++it) {
-            const uint32_t s = static_cast<uint32_t>(it * 4 + sub_wave);
-            const uint32_t b128 = static_cast<uint32_t>(blk5) * 8u + s;
-            const int q0 = max(-127, min(127, __float2int_rn(sv_reg[it][0] * inv_ss)));
-            const int q1 = max(-127, min(127, __float2int_rn(sv_reg[it][1] * inv_ss)));
-            const int q2 = max(-127, min(127, __float2int_rn(sv_reg[it][2] * inv_ss)));
-            const int q3 = max(-127, min(127, __float2int_rn(sv_reg[it][3] * inv_ss)));
-            sh_lsum += q0 + q1 + q2 + q3;
-            dst_u32[b128 * 32u + static_cast<uint32_t>(lane)] =
-                static_cast<uint32_t>(static_cast<uint8_t>(q0)) |
-                (static_cast<uint32_t>(static_cast<uint8_t>(q1)) << 8) |
-                (static_cast<uint32_t>(static_cast<uint8_t>(q2)) << 16) |
-                (static_cast<uint32_t>(static_cast<uint8_t>(q3)) << 24);
-        }
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) sh_lsum += __shfl_xor(sh_lsum, off, 32);
-        if (lane == 0) s_sum[wave] = sh_lsum;
-        __syncthreads();
-        if (wave == 0) {
-            int32_t ws = (lane < 20) ? s_sum[lane] : 0;
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1) ws += __shfl_xor(ws, off, 32);
-            if (lane == 0) {
-                sh_act_scale[row] = amax_s / 127.0f;
-                sh_act_sum[row] = ws;
-            }
-        }
-        __syncthreads();
-    }
 
     const uint32_t base = b1024 + static_cast<uint32_t>(ltid);
     float o[8];

@@ -502,23 +502,11 @@ pub const Drafter = struct {
         const MR = dr.max_r;
         if (N == 0 or N > max_streams or R > MR or q0.len != N or slots.len != N) return notPorted(@src());
         if (steps == 0 or steps > n) return error.BadDraftPass;
-        // Use native HIP aux.markov_race for both sampled AND greedy passes (inv_t=0.0f is 0-bit identical to
-        // Triton _score + _finish and removes 2 Triton launches/step in greedy drafting).
-        const race = blk: {
-            if (keys) |k| {
-                if (k.len != N) return error.BadDraftPass;
-                break :blk dr.races(e);
-            }
+        const race = if (keys) |k| blk: {
+            if (k.len != N) return error.BadDraftPass;
             break :blk dr.races(e);
-        };
-        if (race) {
-            if (keys) |k| {
-                try prompt.upload(e, dr.keys, k.ptr, N * @sizeOf(SampleKey));
-            } else {
-                const greedy_keys: [max_streams]SampleKey = @splat(.{ .seed = 0, .position = 0, .inv_t = 0.0 });
-                try prompt.upload(e, dr.keys, &greedy_keys, N * @sizeOf(SampleKey));
-            }
-        }
+        } else false;
+        if (race) try prompt.upload(e, dr.keys, keys.?.ptr, N * @sizeOf(SampleKey));
         // _body's index rows: ids [token, noise ...], positions q0 + j, window positions q0 - 1, ring bases
         const RS = rowStride(MR);
         var hv: [6 * max_rows]i64 = @splat(0);

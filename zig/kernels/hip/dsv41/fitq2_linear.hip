@@ -715,7 +715,7 @@ static __device__ __forceinline__ void tf_ds_fq2_dec_body(
         tf_ds_gconst<tf_ds_u32x4_t>(reinterpret_cast<uintptr_t>(act_i8));
     const uint32_t blk_start = (blk_id * 3u) % n_blk;
 
-    constexpr int kMaxPass = (Code == kFq5 && HasRotOut) ? 8 : 16;
+    constexpr int kMaxPass = 16;
     for (int r0 = 0; r0 < rows; r0 += kMaxPass) {
         const int rr = min(kMaxPass, rows - r0);
         float f_acc[16];
@@ -991,7 +991,7 @@ static __device__ __forceinline__ Fq2WoaGroup Fq2WoaSelectGroup(
 
 /* Instantiate Decode + Prefill entry points for fq3p5, fq4, fq5, fq6 */
 #define DEFINE_FQ2_KERNELS(NAME, CODE)                                                              \
-extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16))) \
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512)))                   \
 tf_ds_fq2_dec_##NAME##_f32(                                                                         \
     const uint32_t* streams, const float* s_row, const uint32_t* out_signs,                         \
     const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,                           \
@@ -1001,7 +1001,7 @@ tf_ds_fq2_dec_##NAME##_f32(                                                     
         streams, s_row, out_signs, act_i8, act_scale, act_sum,                                      \
         y, n, k, rows, ldy, unit, c_shift, accumulate, blockIdx.x, 0u);                             \
 }                                                                                                   \
-extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16))) \
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512)))                   \
 tf_ds_fq2_dec_##NAME##_bf16(                                                                        \
     const uint32_t* streams, const float* s_row, const uint32_t* out_signs,                         \
     const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,                           \
@@ -1039,7 +1039,7 @@ DEFINE_FQ2_KERNELS(fq6,   kFq6)
 
 /* Fused wq_b forward RoPE (fq4 & fq3p5) */
 #define DEFINE_FQ2_ROPE_KERNELS(NAME, CODE)                                                         \
-extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16))) \
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512)))                   \
 tf_ds_fq2_dec_##NAME##_bf16_rope(                                                                   \
     const uint32_t* streams, const float* s_row, const uint32_t* out_signs,                         \
     const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,                           \
@@ -1065,7 +1065,7 @@ DEFINE_FQ2_ROPE_KERNELS(fq4,   kFq4)
 
 /* Fused 4-group wo_a (fq3p5 & fq4) decode & prefill */
 #define DEFINE_FQ2_WOA_KERNELS(NAME, CODE)                                                          \
-extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16))) \
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512)))                   \
 tf_ds_fq2_woa_dec_##NAME##_bf16(                                                                    \
     const uint32_t* st0, const uint32_t* st1, const uint32_t* st2, const uint32_t* st3,             \
     const float* sr0, const float* sr1, const float* sr2, const float* sr3,                         \
@@ -1104,7 +1104,7 @@ DEFINE_FQ2_WOA_KERNELS(fq3p5, kFq3p5)
 DEFINE_FQ2_WOA_KERNELS(fq4,   kFq4)
 
 /* Unrotated-output LM head (rot_out=1, out_signs unused) for fq4, fq5 & fq6 -> FP32 logits */
-extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16)))
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512)))
 tf_ds_fq2_head_fq4_f32(
     const uint32_t* streams, const float* s_row, const uint32_t* out_signs,
     const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,
@@ -1115,7 +1115,7 @@ tf_ds_fq2_head_fq4_f32(
         y, n, k, rows, ldy, unit, c_shift, accumulate, blockIdx.x, 0u);
 }
 
-extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16)))
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512)))
 tf_ds_fq2_head_fq5_f32(
     const uint32_t* streams, const float* s_row, const uint32_t* out_signs,
     const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,
@@ -1126,7 +1126,7 @@ tf_ds_fq2_head_fq5_f32(
         y, n, k, rows, ldy, unit, c_shift, accumulate, blockIdx.x, 0u);
 }
 
-extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16)))
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512)))
 tf_ds_fq2_head_fq6_f32(
     const uint32_t* streams, const float* s_row, const uint32_t* out_signs,
     const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,
