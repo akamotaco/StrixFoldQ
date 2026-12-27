@@ -165,12 +165,28 @@ def compile_and_audit(hsaco_out: Path) -> None:
 
     print(f"[OK] Compiled {VISION_HIP.name} -> {hsaco_out} ({hsaco_out.stat().st_size // 1024} KiB)")
     print("=== Static ISA & Register Audit ===")
-    for name in ("tf_ds_vision_linear_wmma", "tf_ds_vision_linear_add_wmma", "tf_ds_vision_attention_wmma", "tf_ds_vision_linear", "tf_ds_vision_attention"):
+    audit_names = (
+        "tf_ds_vision_linear_wmma",
+        "tf_ds_vision_linear_add_wmma",
+        "tf_ds_vision_attention_wmma",
+        "tf_ds_vision_linear_w8a8",
+        "tf_ds_vision_linear_add_w8a8",
+        "tf_ds_vision_attention_i8qk",
+        "tf_ds_vision_quant_rht128_row",
+        "tf_ds_vision_quant_rht128_1024",
+        "tf_ds_vision_rms_norm_rht128_q8",
+        "tf_ds_vision_silu_mul_rht128_q8",
+        "tf_ds_vision_rope_q8",
+        "tf_ds_vision_linear",
+        "tf_ds_vision_attention",
+    )
+    for name in audit_names:
         m = re.search(rf"<{name}>:(.*?)(?=\n[0-9a-f]+ <|\Z)", dis, re.S)
         assert m, f"Missing symbol in HSACO: {name}"
         body = m.group(1)
         km = meta.get(name, {})
-        wmma = len(re.findall(r"\bv_wmma_f32_16x16x16_bf16\b", body))
+        wmma_bf16 = len(re.findall(r"\bv_wmma_f32_16x16x16_bf16\b", body))
+        wmma_iu8 = len(re.findall(r"\bv_wmma_i32_16x16x16_iu8\b", body))
         vexp = len(re.findall(r"\bv_exp_f32\w*\b", body))
         mix = len(re.findall(r"\bv_(?:fma|mad)_mix(?:lo|hi)?_f16\b", body))
         scr = len(re.findall(r"\bscratch_(?:load|store)", body))
@@ -179,18 +195,26 @@ def compile_and_audit(hsaco_out: Path) -> None:
         bar = len(re.findall(r"\bs_barrier\b", body))
         flat = len(re.findall(r"\bflat_(?:load|store)\w*\b", body))
         print(
-            f"  {name:28s}: vgpr={km.get('.vgpr_count', -1):3d} sgpr={km.get('.sgpr_count', -1):2d} "
+            f"  {name:32s}: vgpr={km.get('.vgpr_count', -1):3d} sgpr={km.get('.sgpr_count', -1):2d} "
             f"lds={km.get('.group_segment_fixed_size', -1):5d}B spill={km.get('.private_segment_fixed_size', -1)} "
-            f"wmma={wmma:2d} v_exp={vexp:2d} xmask={xmask:2d} bperm={bperm:2d} bar={bar} flat={flat} fma_mix={mix}"
+            f"bf16={wmma_bf16:2d} iu8={wmma_iu8:2d} v_exp={vexp:2d} xmask={xmask:2d} bperm={bperm:2d} bar={bar} flat={flat} fma_mix={mix}"
         )
         assert mix == 0, f"{name}: isa-lint failed (v_fma_mix*_f16={mix})"
-        if "wmma" in name:
+        if any(tag in name for tag in ("wmma", "w8a8", "i8qk", "rht128", "rope_q8")):
             assert km.get(".private_segment_fixed_size", 1) == 0 and scr == 0, f"{name}: unexpected scratch spill"
             assert km.get(".wavefront_size", 0) == 32, f"{name}: expected wave32"
-            assert wmma > 0, f"{name}: expected WMMA instructions"
             assert flat == 0, f"{name}: unexpected flat memory ops"
+        if "wmma" in name:
+            assert wmma_bf16 > 0, f"{name}: expected BF16 WMMA instructions"
+        if "w8a8" in name:
+            assert wmma_iu8 > 0, f"{name}: expected INT8 WMMA instructions"
+            assert km.get(".vgpr_count", 999) <= 120, f"{name}: vgpr={km.get('.vgpr_count')} > 120 (breaks 12 waves/SIMD)"
         if name == "tf_ds_vision_attention_wmma":
-            assert vexp == 40 and bperm == 0 and xmask == 64, f"{name}: unexpected softmax ISA"
+            assert vexp == 40 and bperm == 0 and xmask == 96, f"{name}: unexpected softmax/epilogue ISA (xmask={xmask})"
+            assert km.get(".vgpr_count", 999) <= 192, f"{name}: vgpr={km.get('.vgpr_count')} > 192 (breaks 8 waves/SIMD)"
+        if name == "tf_ds_vision_attention_i8qk":
+            assert wmma_iu8 > 0 and wmma_bf16 > 0, f"{name}: expected INT8 QK + BF16 PV WMMA"
+            assert vexp == 40 and bperm == 0 and xmask == 96, f"{name}: unexpected softmax/epilogue ISA (xmask={xmask})"
             assert km.get(".vgpr_count", 999) <= 192, f"{name}: vgpr={km.get('.vgpr_count')} > 192 (breaks 8 waves/SIMD)"
     print("[PASS] Static ISA, bit_cast, spill=0, and fma_mix=0 audit passed!")
 
@@ -328,6 +352,12 @@ def run_gpu_tests(hsaco_path: Path, helper: ctypes.CDLL, small_only: bool, iters
     f_add_ref = hip.get_func(mod, "tf_ds_vision_add")
     f_att_ref = hip.get_func(mod, "tf_ds_vision_attention")
     f_att_wmma = hip.get_func(mod, "tf_ds_vision_attention_wmma")
+    f_q_rht = hip.get_func(mod, "tf_ds_vision_quant_rht128_row")
+    f_lin_w8 = hip.get_func(mod, "tf_ds_vision_linear_w8a8")
+    f_lin_add_w8 = hip.get_func(mod, "tf_ds_vision_linear_add_w8a8")
+    f_rope_ref = hip.get_func(mod, "tf_ds_vision_rope")
+    f_rope_q8 = hip.get_func(mod, "tf_ds_vision_rope_q8")
+    f_att_i8 = hip.get_func(mod, "tf_ds_vision_attention_i8qk")
 
     def make_bf16(n: int, seed: int, scale: float) -> ctypes.Array:
         buf = (ctypes.c_uint16 * n)()
@@ -555,6 +585,98 @@ def run_gpu_tests(hsaco_path: Path, helper: ctypes.CDLL, small_only: bool, iters
         print(f"  Scalar : linear={r_lin:7.1f}ms + attn={r_att:7.1f}ms = {r_tot:7.1f}ms/img  (70 imgs: {r_tot*70/1000:.1f}s)")
         print(f"  WMMA   : linear={w_lin:7.1f}ms + attn={w_att:7.1f}ms = {w_tot:7.1f}ms/img  (70 imgs: {w_tot*70/1000:.1f}s)")
         print(f"  Speedup: linear={r_lin/w_lin:.2f}x | attn={r_att/w_att:.2f}x | total={r_tot/w_tot:.2f}x")
+
+    # 3. W8A8 RHT-128 Linear & Linear+Add vs BF16 WMMA (incl. non-multiple-of-16 tail)
+    print("\n--- [3] tf_ds_vision_linear_w8a8 (+ add) vs BF16 WMMA ---")
+    w8_cases = [
+        ("edge-m1-130", 1,    130,  128,  True,  1),
+        ("edge-m17",    17,   256,  128,  False, 1),
+        ("small-wqkv",  1518, 3072, 1024, True,  3),
+    ]
+    if not small_only:
+        w8_cases += [
+            ("vit-wqkv", 8424, 3072, 1024, True,  iters),
+            ("vit-w1",   8424, 5632, 1024, False, iters),
+            ("vit-w2",   8424, 1024, 2816, False, iters),
+            ("align-w1", 936,  5120, 9216, True,  iters),
+        ]
+    for idx, (label, M, O, K, use_bias, reps) in enumerate(w8_cases):
+        scale = 1.0 / math.sqrt(K)
+        hx = make_bf16(M * K, 700 + idx * 4, scale)
+        hw = make_bf16(O * K, 701 + idx * 4, scale)
+        hb = make_bf16(O, 702 + idx * 4, 0.1) if use_bias else None
+        hy0 = make_bf16(M * O, 703 + idx * 4, 0.25)
+        px, pw = hip.malloc(M * K * 2), hip.malloc(O * K * 2)
+        pb = hip.malloc(O * 2) if hb is not None else 0
+        pxi, pxs, pwi, pws = hip.malloc(M * K), hip.malloc(M * 4), hip.malloc(O * K), hip.malloc(O * 4)
+        py_bf, py_w8, py_w8_2 = hip.malloc(M * O * 2), hip.malloc(M * O * 2), hip.malloc(M * O * 2)
+        py_add_bf, py_add_w8 = hip.malloc(M * O * 2), hip.malloc(M * O * 2)
+        try:
+            hip.upload(px, hx); hip.upload(pw, hw)
+            if hb is not None: hip.upload(pb, hb)
+            hip.upload(py_add_bf, hy0); hip.upload(py_add_w8, hy0)
+            hip.launch(f_q_rht, (M, 1, 1), (256, 1, 1), [ctypes.c_uint64(px), ctypes.c_uint64(pxi), ctypes.c_uint64(pxs), ctypes.c_int32(M), ctypes.c_int32(K)])
+            hip.launch(f_q_rht, (O, 1, 1), (256, 1, 1), [ctypes.c_uint64(pw), ctypes.c_uint64(pwi), ctypes.c_uint64(pws), ctypes.c_int32(O), ctypes.c_int32(K)])
+            hip.sync()
+            g128 = (((M + 127) // 128) * ((O + 127) // 128), 1, 1)
+            bf_args = lambda yp: [ctypes.c_uint64(px), ctypes.c_uint64(pw), ctypes.c_uint64(pb), ctypes.c_uint64(yp), ctypes.c_int32(M), ctypes.c_int32(O), ctypes.c_int32(K)]
+            w8_args = lambda yp: [ctypes.c_uint64(pxi), ctypes.c_uint64(pwi), ctypes.c_uint64(pxs), ctypes.c_uint64(pws), ctypes.c_uint64(pb), ctypes.c_uint64(yp), ctypes.c_int32(M), ctypes.c_int32(O), ctypes.c_int32(K)]
+            t_bf = hip.time_kernel(lambda: hip.launch(f_lin_wmma, g128, (256, 1, 1), bf_args(py_bf)), reps)
+            t_w8 = hip.time_kernel(lambda: hip.launch(f_lin_w8, g128, (256, 1, 1), w8_args(py_w8)), reps)
+            hip.launch(f_lin_w8, g128, (256, 1, 1), w8_args(py_w8_2))
+            hip.launch(f_lin_add_wmma, g128, (256, 1, 1), bf_args(py_add_bf))
+            hip.launch(f_lin_add_w8, g128, (256, 1, 1), w8_args(py_add_w8))
+            hip.sync()
+            bf_b, w8_b, w8_b2 = hip.download(py_bf, M * O * 2), hip.download(py_w8, M * O * 2), hip.download(py_w8_2, M * O * 2)
+            ab_b, aw_b = hip.download(py_add_bf, M * O * 2), hip.download(py_add_w8, M * O * 2)
+            det = bytes(w8_b) == bytes(w8_b2)
+            mx, rmse, cos, bad = cmp_bf16(bf_b, w8_b, M * O)
+            _, _, cos_add, bad_add = cmp_bf16(ab_b, aw_b, M * O)
+            tops = (2.0 * M * O * K) / (t_w8 * 1e9)
+            print(
+                f"  {label:11s} [{M:4d}x{O:4d}x{K:4d}]: bf16={t_bf:5.2f}ms -> w8a8={t_w8:5.2f}ms ({tops:4.1f}TOPS) "
+                f"[{t_bf/t_w8:4.2f}x] cos={cos:.6f} add_cos={cos_add:.6f} rmse={rmse:.4g} det={det} bad={bad+bad_add}"
+            )
+            assert bad == 0 and bad_add == 0 and det and cos >= 0.999 and cos_add >= 0.999, f"W8A8 linear failed on {label}"
+        finally:
+            for p in (px, pw, pb, pxi, pxs, pwi, pws, py_bf, py_w8, py_w8_2, py_add_bf, py_add_w8):
+                hip.free(p)
+
+    # 4. Fused RoPE+Q8 + INT8-QK Attention vs BF16 RoPE + BF16 WMMA Attention
+    print("\n--- [4] tf_ds_vision_rope_q8 + tf_ds_vision_attention_i8qk vs BF16 ---")
+    i8a_cases = [("edge-n1", 1, 1), ("edge-n65", 65, 2), ("mid-1518", 1518, 3)]
+    if not small_only:
+        i8a_cases.append(("vit-8424", 8424, iters))
+    for idx, (label, N, reps) in enumerate(i8a_cases):
+        hqkv = make_bf16(N * 3 * D, 900 + idx, 0.5)
+        hcos = (ctypes.c_float * (N * 32))(*[math.cos((i % 32) * 0.1 + (i // 32) * 0.01) for i in range(N * 32)])
+        hsin = (ctypes.c_float * (N * 32))(*[math.sin((i % 32) * 0.1 + (i // 32) * 0.01) for i in range(N * 32)])
+        pqkv_bf, pqkv_i8 = hip.malloc(N * 3 * D * 2), hip.malloc(N * 3 * D * 2)
+        pcos, psin = hip.malloc(N * 32 * 4), hip.malloc(N * 32 * 4)
+        pqi, pki, psq, psk = hip.malloc(N * D), hip.malloc(N * D), hip.malloc(N * HEADS * 4), hip.malloc(N * HEADS * 4)
+        po_bf, po_i8, po_i8_2 = hip.malloc(N * D * 2), hip.malloc(N * D * 2), hip.malloc(N * D * 2)
+        try:
+            hip.upload(pqkv_bf, hqkv); hip.upload(pqkv_i8, hqkv); hip.upload(pcos, hcos); hip.upload(psin, hsin)
+            g_att = ((N + 127) // 128, HEADS, 1)
+            hip.launch(f_rope_ref, ((N * 2 * HEADS * 32 + 1023) // 1024, 1, 1), (256, 1, 1),
+                       [ctypes.c_uint64(pqkv_bf), ctypes.c_uint64(pcos), ctypes.c_uint64(psin), ctypes.c_int32(N), ctypes.c_int32(D), ctypes.c_int32(HEADS), ctypes.c_int32(64)])
+            hip.launch(f_rope_q8, ((N * 32 + 7) // 8, 1, 1), (256, 1, 1),
+                       [ctypes.c_uint64(pqkv_i8), ctypes.c_uint64(pcos), ctypes.c_uint64(psin), ctypes.c_uint64(pqi), ctypes.c_uint64(pki), ctypes.c_uint64(psq), ctypes.c_uint64(psk), ctypes.c_int32(N), ctypes.c_int32(D)])
+            hip.sync()
+            t_bf = hip.time_kernel(lambda: hip.launch(f_att_wmma, g_att, (256, 1, 1), [ctypes.c_uint64(pqkv_bf), ctypes.c_uint64(po_bf), ctypes.c_int32(N), ctypes.c_int32(D)]), reps)
+            i8_args = lambda op: [ctypes.c_uint64(pqi), ctypes.c_uint64(pki), ctypes.c_uint64(pqkv_i8), ctypes.c_uint64(psq), ctypes.c_uint64(psk), ctypes.c_uint64(op), ctypes.c_int32(N), ctypes.c_int32(D)]
+            t_i8 = hip.time_kernel(lambda: hip.launch(f_att_i8, g_att, (256, 1, 1), i8_args(po_i8)), reps)
+            hip.launch(f_att_i8, g_att, (256, 1, 1), i8_args(po_i8_2))
+            hip.sync()
+            bf_b, i8_b, i8_b2 = hip.download(po_bf, N * D * 2), hip.download(po_i8, N * D * 2), hip.download(po_i8_2, N * D * 2)
+            det = bytes(i8_b) == bytes(i8_b2)
+            mx, rmse, cos, bad = cmp_bf16(bf_b, i8_b, N * D)
+            print(f"  {label:11s} [N={N:4d}]: bf16={t_bf:6.2f}ms -> i8qk={t_i8:6.2f}ms [{t_bf/t_i8:4.2f}x] cos={cos:.6f} max={mx:.4g} rmse={rmse:.4g} det={det} bad={bad}")
+            assert bad == 0 and det and cos >= 0.999, f"I8QK attention failed on {label}"
+        finally:
+            for p in (pqkv_bf, pqkv_i8, pcos, psin, pqi, pki, psq, psk, po_bf, po_i8, po_i8_2):
+                hip.free(p)
+
     print("\nALL VISION WMMA TESTS PASSED!")
 
 

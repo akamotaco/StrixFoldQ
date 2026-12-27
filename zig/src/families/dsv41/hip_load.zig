@@ -318,6 +318,7 @@ pub fn fitqLinear(kit: *const gpu.Kit) !?fitq_linear.Kernels {
 pub fn vision(kit: *const gpu.Kit) !?vit_hip.Kernels {
     const vp = vit_hip.params;
     const scalar_only = if (std.c.getenv("TF_DS_VISION_SCALAR")) |v| (v[0] == '1' and v[1] == 0) else false;
+    const bf16_only = scalar_only or (if (std.c.getenv("TF_DS_VISION_BF16")) |v| (v[0] == '1' and v[1] == 0) else false);
     const k: vit_hip.Kernels = .{
         .linear = try optional(kit, "vision.linear", vp.Linear) orelse return if (kit.find("vision.rms_norm", &.{}) == null) null else error.MissingKernel,
         .linear_wmma = if (scalar_only) null else try optional(kit, "vision.linear_wmma", vp.Linear),
@@ -331,6 +332,14 @@ pub fn vision(kit: *const gpu.Kit) !?vit_hip.Kernels {
         .gelu = try optional(kit, "vision.gelu", vp.Gelu) orelse return error.MissingKernel,
         .unfold = try optional(kit, "vision.unfold", vp.Unfold) orelse return error.MissingKernel,
         .span = try optional(kit, "vision.span", vp.Span) orelse return error.MissingKernel,
+        .quant_rht128_row = if (bf16_only) null else try optional(kit, "vision.quant_rht128_row", vp.QuantRht128Row),
+        .quant_rht128_1024 = if (bf16_only) null else try optional(kit, "vision.quant_rht128_1024", vp.QuantRht128_1024),
+        .rms_norm_rht128_q8 = if (bf16_only) null else try optional(kit, "vision.rms_norm_rht128_q8", vp.RmsNormRht128Q8),
+        .silu_mul_rht128_q8 = if (bf16_only) null else try optional(kit, "vision.silu_mul_rht128_q8", vp.SiluMulRht128Q8),
+        .linear_w8a8 = if (bf16_only) null else try optional(kit, "vision.linear_w8a8", vp.LinearW8a8),
+        .linear_add_w8a8 = if (bf16_only) null else try optional(kit, "vision.linear_add_w8a8", vp.LinearW8a8),
+        .rope_q8 = if (bf16_only) null else try optional(kit, "vision.rope_q8", vp.RopeQ8),
+        .attention_i8qk = if (bf16_only) null else try optional(kit, "vision.attention_i8qk", vp.AttentionI8qk),
     };
     return k;
 }
@@ -823,4 +832,21 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(vit_hip.gelu(&vk, s, 0x1000, 968 * 5120), .{.{ vk.gelu, vp.Gelu }});
     try expectPacked(vit_hip.unfold(&vk, s, 0x1000, 0x2000, .{ .best_h = 1078, .best_w = 1918, .n_vit_h = 77, .n_vit_w = 137, .n_llm_h = 26, .n_llm_w = 46 }), .{.{ vk.unfold, vp.Unfold }});
     try expectPacked(vit_hip.span(&vk, s, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 44, 22), .{.{ vk.span, vp.Span }});
+    vkw.quant_rht128_row = fake(&n);
+    vkw.quant_rht128_1024 = fake(&n);
+    vkw.rms_norm_rht128_q8 = fake(&n);
+    vkw.silu_mul_rht128_q8 = fake(&n);
+    vkw.linear_w8a8 = fake(&n);
+    vkw.linear_add_w8a8 = fake(&n);
+    vkw.rope_q8 = fake(&n);
+    vkw.attention_i8qk = fake(&n);
+    try std.testing.expect(vkw.hasW8a8());
+    try expectPacked(vit_hip.quantRht128Row(&vkw, s, 0x1000, 0x2000, 0x3000, 968, 9216), .{.{ vkw.quant_rht128_row.?, vp.QuantRht128Row }});
+    try expectPacked(vit_hip.quantRht128_1024(&vkw, s, 0x1000, 0x2000, 0x3000, 8418), .{.{ vkw.quant_rht128_1024.?, vp.QuantRht128_1024 }});
+    try expectPacked(vit_hip.rmsNormRht128Q8(&vkw, s, 0x1000, 0x2000, 0x3000, 0x4000, 8418), .{.{ vkw.rms_norm_rht128_q8.?, vp.RmsNormRht128Q8 }});
+    try expectPacked(vit_hip.siluMulRht128Q8(&vkw, s, 0x1000, 0x2000, 0x3000, 8418), .{.{ vkw.silu_mul_rht128_q8.?, vp.SiluMulRht128Q8 }});
+    try expectPacked(vit_hip.linearW8a8(&vkw, s, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 8418, 3072, 1024), .{.{ vkw.linear_w8a8.?, vp.LinearW8a8 }});
+    try expectPacked(vit_hip.linearAddW8a8(&vkw, s, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 8418, 1024, 1024), .{.{ vkw.linear_add_w8a8.?, vp.LinearW8a8 }});
+    try expectPacked(vit_hip.ropeQ8(&vkw, s, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 8418), .{.{ vkw.rope_q8.?, vp.RopeQ8 }});
+    try expectPacked(vit_hip.attentionI8qk(&vkw, s, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 8418), .{.{ vkw.attention_i8qk.?, vp.AttentionI8qk }});
 }

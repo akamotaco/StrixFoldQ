@@ -333,7 +333,15 @@
     {"id": "vision.silu_mul", "symbol": "tf_ds_vision_silu_mul", "block": [256, 1, 1], "numerics": "vision_declared"},
     {"id": "vision.gelu", "symbol": "tf_ds_vision_gelu", "block": [256, 1, 1], "numerics": "vision_declared"},
     {"id": "vision.unfold", "symbol": "tf_ds_vision_unfold", "block": [256, 1, 1], "numerics": "vision_declared"},
-    {"id": "vision.span", "symbol": "tf_ds_vision_span", "block": [256, 1, 1], "numerics": "vision_declared"}
+    {"id": "vision.span", "symbol": "tf_ds_vision_span", "block": [256, 1, 1], "numerics": "vision_declared"},
+    {"id": "vision.quant_rht128_row", "symbol": "tf_ds_vision_quant_rht128_row", "block": [256, 1, 1], "numerics": "vision_w8a8_rht128"},
+    {"id": "vision.quant_rht128_1024", "symbol": "tf_ds_vision_quant_rht128_1024", "block": [256, 1, 1], "numerics": "vision_w8a8_rht128"},
+    {"id": "vision.rms_norm_rht128_q8", "symbol": "tf_ds_vision_rms_norm_rht128_q8", "block": [256, 1, 1], "numerics": "vision_w8a8_rht128"},
+    {"id": "vision.silu_mul_rht128_q8", "symbol": "tf_ds_vision_silu_mul_rht128_q8", "block": [256, 1, 1], "numerics": "vision_w8a8_rht128"},
+    {"id": "vision.linear_w8a8", "symbol": "tf_ds_vision_linear_w8a8", "block": [256, 1, 1], "numerics": "vision_w8a8_rht128"},
+    {"id": "vision.linear_add_w8a8", "symbol": "tf_ds_vision_linear_add_w8a8", "block": [256, 1, 1], "numerics": "vision_w8a8_rht128"},
+    {"id": "vision.rope_q8", "symbol": "tf_ds_vision_rope_q8", "block": [256, 1, 1], "numerics": "vision_attn_i8qk"},
+    {"id": "vision.attention_i8qk", "symbol": "tf_ds_vision_attention_i8qk", "block": [256, 1, 1], "numerics": "vision_attn_i8qk"}
    ]
   }
  ]

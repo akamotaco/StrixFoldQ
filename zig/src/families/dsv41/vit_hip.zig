@@ -31,6 +31,25 @@ pub const Kernels = struct {
     gelu: gpu.Function,
     unfold: gpu.Function,
     span: gpu.Function,
+    quant_rht128_row: ?gpu.Function = null,
+    quant_rht128_1024: ?gpu.Function = null,
+    rms_norm_rht128_q8: ?gpu.Function = null,
+    silu_mul_rht128_q8: ?gpu.Function = null,
+    linear_w8a8: ?gpu.Function = null,
+    linear_add_w8a8: ?gpu.Function = null,
+    rope_q8: ?gpu.Function = null,
+    attention_i8qk: ?gpu.Function = null,
+
+    pub fn hasW8a8(k: *const Kernels) bool {
+        return k.quant_rht128_row != null and
+            k.quant_rht128_1024 != null and
+            k.rms_norm_rht128_q8 != null and
+            k.silu_mul_rht128_q8 != null and
+            k.linear_w8a8 != null and
+            k.linear_add_w8a8 != null and
+            k.rope_q8 != null and
+            k.attention_i8qk != null;
+    }
 };
 
 /// The parameter lists vision.hip's kernels take, field for field in the order the launchers below add them.
@@ -44,9 +63,29 @@ pub const params = struct {
     pub const Gelu = extern struct { v: u64, n: i64 };
     pub const Unfold = extern struct { h: u64, unf: u64, vit_w: i32, vit_h: i32, llm_w: i32, llm_h: i32, d: i32, m: i32 };
     pub const Span = extern struct { rows: u64, start: u64, newline: u64, end: u64, out: u64, llm_w: i32, llm_h: i32, d: i32 };
+    pub const QuantRht128Row = extern struct { src: u64, dst: u64, scale: u64, rows: i32, k: i32 };
+    pub const QuantRht128_1024 = extern struct { src: u64, dst: u64, scale: u64, rows: i32 };
+    pub const RmsNormRht128Q8 = extern struct { x: u64, w: u64, out_i8: u64, out_sc: u64, rows: i32, eps: f32 };
+    pub const SiluMulRht128Q8 = extern struct { gu: u64, mid_i8: u64, mid_sc: u64, n: i32, i: i32 };
+    pub const LinearW8a8 = extern struct { x: u64, w: u64, sx: u64, sw: u64, bias: u64, y: u64, m: i32, o: i32, k: i32 };
+    pub const RopeQ8 = extern struct { qkv: u64, cos: u64, sin: u64, q_i8: u64, k_i8: u64, sq: u64, sk: u64, n: i32, d: i32 };
+    pub const AttentionI8qk = extern struct { q_i8: u64, k_i8: u64, qkv: u64, sq: u64, sk: u64, attn: u64, n: i32, d: i32 };
 };
 
-const Block = struct { norm1: u64, wqkv: u64, bqkv: u64, wo: u64, bo: u64, norm2: u64, w1: u64, w2: u64 };
+const Block = struct {
+    norm1: u64,
+    wqkv: u64,
+    wqkv_sc: u64 = 0,
+    bqkv: u64,
+    wo: u64,
+    wo_sc: u64 = 0,
+    bo: u64,
+    norm2: u64,
+    w1: u64,
+    w1_sc: u64 = 0,
+    w2: u64,
+    w2_sc: u64 = 0,
+};
 
 /// One step's output a gate checks (null: no probe), by vit.zig's names: patch embed, RoPE, blocks, norm, aligner.
 pub const Probe = struct {
@@ -125,6 +164,7 @@ pub const Tower = struct {
     d: *const gpu.Driver,
     stream: gpu.Stream,
     k: *const Kernels,
+    w8a8: bool = false,
     weights: gpu.DeviceBuffer,
     weight_bytes: usize,
     blocks: [layers]Block,
@@ -132,8 +172,10 @@ pub const Tower = struct {
     patch_b: u64,
     norm: u64,
     al_w1: u64,
+    al_w1_sc: u64 = 0,
     al_b1: u64,
     al_w2: u64,
+    al_w2_sc: u64 = 0,
     al_b2: u64,
     image_start: u64,
     image_newline: u64,
@@ -149,7 +191,11 @@ pub const Tower = struct {
     cos_w: usize = 0,
     gpa: std.mem.Allocator,
 
-    /// The tower's weights (bf16, the checkpoint's own: every name, dtype and shape checked) on the device.
+    fn isQuantizedWeight(use_w8a8: bool, s: [2]usize) bool {
+        return use_w8a8 and s[1] >= 128 and (s[1] & 127) == 0;
+    }
+
+    /// The tower's weights on the device (RHT-128 INT8 when W8A8 kernels are bound, else exact BF16).
     pub fn open(gpa: std.mem.Allocator, io: std.Io, d: *const gpu.Driver, stream: gpu.Stream, weights_dir: []const u8, k: *const Kernels) !Tower {
         var sh = try Sources.open(gpa, io, weights_dir);
         defer sh.close(io);
@@ -168,40 +214,101 @@ pub const Tower = struct {
             try keys.append(gpa, try gpa.dupe(u8, key));
             try shapes.append(gpa, s);
         }
+        const use_w8a8 = k.hasW8a8();
         var total: usize = 0;
+        var max_stage: usize = 0;
         for (keys.items, shapes.items) |key, s| {
             const t = sh.get(key) orelse return error.MissingVisionTensor;
             if (t.dtype != .bf16 or t.bytes.len != s[0] * s[1] * 2) return error.BadVisionTensor;
-            total += std.mem.alignForward(usize, t.bytes.len, 256);
+            if (isQuantizedWeight(use_w8a8, s)) {
+                total += std.mem.alignForward(usize, s[0] * s[1], 256);
+                total += std.mem.alignForward(usize, s[0] * 4, 256);
+                max_stage = @max(max_stage, t.bytes.len);
+            } else {
+                total += std.mem.alignForward(usize, t.bytes.len, 256);
+            }
         }
         var buf = try gpu.DeviceBuffer.alloc(d, total);
         errdefer buf.free();
+        var stage: ?gpu.DeviceBuffer = if (max_stage > 0) try gpu.DeviceBuffer.alloc(d, max_stage) else null;
+        defer if (stage) |*sb| sb.free();
         const ptrs = try gpa.alloc(u64, keys.items.len);
         defer gpa.free(ptrs);
+        const sc_ptrs = try gpa.alloc(u64, keys.items.len);
+        defer gpa.free(sc_ptrs);
+        @memset(sc_ptrs, 0);
         // each tensor through anonymous memory, one at a time (a copy straight from the file mapping crawls)
         var tmp: std.ArrayList(u8) = .empty;
         defer tmp.deinit(std.heap.page_allocator);
         var at: usize = 0;
-        for (keys.items, ptrs) |key, *p| {
+        for (keys.items, shapes.items, ptrs, sc_ptrs) |key, s, *p, *sp| {
             const t = sh.get(key).?;
             try tmp.resize(std.heap.page_allocator, t.bytes.len);
             @memcpy(tmp.items, t.bytes);
-            try buf.upload(at, tmp.items);
-            p.* = buf.ptr + at;
-            at += std.mem.alignForward(usize, t.bytes.len, 256);
+            if (isQuantizedWeight(use_w8a8, s)) {
+                try stage.?.upload(0, tmp.items);
+                const w_ptr = buf.ptr + at;
+                at += std.mem.alignForward(usize, s[0] * s[1], 256);
+                const s_ptr = buf.ptr + at;
+                at += std.mem.alignForward(usize, s[0] * 4, 256);
+                try quantRht128Row(k, stream, stage.?.ptr, w_ptr, s_ptr, s[0], s[1]);
+                try stream.synchronize();
+                p.* = w_ptr;
+                sp.* = s_ptr;
+            } else {
+                try buf.upload(at, tmp.items);
+                p.* = buf.ptr + at;
+                at += std.mem.alignForward(usize, t.bytes.len, 256);
+            }
         }
-        var tw: Tower = .{ .d = d, .stream = stream, .k = k, .weights = buf, .weight_bytes = total, .blocks = undefined, .patch_w = 0, .patch_b = 0, .norm = 0, .al_w1 = 0, .al_b1 = 0, .al_w2 = 0, .al_b2 = 0, .image_start = 0, .image_newline = 0, .image_end = 0, .gpa = gpa };
+        var tw: Tower = .{
+            .d = d,
+            .stream = stream,
+            .k = k,
+            .w8a8 = use_w8a8,
+            .weights = buf,
+            .weight_bytes = total,
+            .blocks = undefined,
+            .patch_w = 0,
+            .patch_b = 0,
+            .norm = 0,
+            .al_w1 = 0,
+            .al_b1 = 0,
+            .al_w2 = 0,
+            .al_b2 = 0,
+            .image_start = 0,
+            .image_newline = 0,
+            .image_end = 0,
+            .gpa = gpa,
+        };
         for (0..layers) |i| {
             const b = ptrs[i * names.len ..];
-            tw.blocks[i] = .{ .wqkv = b[0], .bqkv = b[1], .wo = b[2], .bo = b[3], .norm1 = b[4], .norm2 = b[5], .w1 = b[6], .w2 = b[7] };
+            const bs = sc_ptrs[i * names.len ..];
+            tw.blocks[i] = .{
+                .wqkv = b[0],
+                .wqkv_sc = bs[0],
+                .bqkv = b[1],
+                .wo = b[2],
+                .wo_sc = bs[2],
+                .bo = b[3],
+                .norm1 = b[4],
+                .norm2 = b[5],
+                .w1 = b[6],
+                .w1_sc = bs[6],
+                .w2 = b[7],
+                .w2_sc = bs[7],
+            };
         }
         const r = ptrs[layers * names.len ..];
+        const rs = sc_ptrs[layers * names.len ..];
         tw.patch_w = r[0];
         tw.patch_b = r[1];
         tw.norm = r[2];
         tw.al_w1 = r[3];
+        tw.al_w1_sc = rs[3];
         tw.al_b1 = r[4];
         tw.al_w2 = r[5];
+        tw.al_w2_sc = rs[5];
         tw.al_b2 = r[6];
         tw.image_start = r[7];
         tw.image_newline = r[8];
@@ -216,30 +323,96 @@ pub const Tower = struct {
         tw.sin.deinit(tw.gpa);
     }
 
-    /// The workspace's parts for n patches and l cells (engineLab's buffers, each 256-byte aligned).
+    /// The workspace's parts for n patches and l cells (each 256-byte aligned; disjoint phases aliased in W8A8 mode).
     const Work = struct {
         patches: u64, // bf16 [n, 588]
         x: u64, // bf16 [n, 1024]: the residual stream
         h: u64, // bf16 [n, 1024]: a norm's output
         qkv: u64, // bf16 [n, 3072]
         attn: u64, // bf16 [n, 1024]
-        tmp: u64, // bf16 [n, 1024]: wo's and w2's output
+        tmp: u64, // bf16 [n, 1024]: wo's and w2's output (scalar fallback only)
         gu: u64, // bf16 [n, 5632]
-        mid: u64, // bf16 [n, 2816]
+        mid: u64, // bf16 [n, 2816] (bf16/scalar mode only)
         cos: u64,
-        sin: u64, // fp32 [n, 32]
+        sin: u64, // fp32 [n, 32] (persistent across same-size images)
         unf: u64, // bf16 [l, 9216]
         a1: u64, // bf16 [l, 5120]
         rows: u64, // bf16 [l, 5120]: the aligner's output
+        xi8: u64 = 0, // int8 [max(n * 2816, l * 9216)]
+        xsc: u64 = 0, // fp32 [max(n, l)]
+        qi8: u64 = 0, // int8 [n, 1024]
+        ki8: u64 = 0, // int8 [n, 1024]
+        sq: u64 = 0, // fp32 [n, 16]
+        sk: u64 = 0, // fp32 [n, 16]
         bytes: usize,
 
-        fn plan(base: u64, n: usize, l: usize) Work {
+        fn align256(s: usize) usize {
+            return std.mem.alignForward(usize, s, 256);
+        }
+
+        fn plan(base: u64, n: usize, l: usize, is_w8a8: bool) Work {
             var at: usize = 0;
+            if (is_w8a8) {
+                const cos_p = base + at;
+                at += align256(n * 32 * 4);
+                const sin_p = base + at;
+                at += align256(n * 32 * 4);
+                const x_p = base + at;
+                at += align256(n * dim * 2);
+                const attn_p = base + at;
+                at += align256(n * dim * 2);
+                const rows_p = base + at;
+                at += align256(l * model_dim * 2);
+                const xi8_p = base + at;
+                at += align256(@max(n * inter, l * unfold_dim));
+                const xsc_p = base + at;
+                at += align256(@max(n, l) * 4);
+
+                // Disjoint scratch arena shared across patch_embed, attention, MLP, and aligner phases.
+                const scratch = base + at;
+                const patches_sz = align256(n * patch_in * 2);
+                const qkv_sz = align256(n * 3 * dim * 2);
+                const qk_i8_sz = align256(n * dim);
+                const qk_sc_sz = align256(n * heads * 4);
+                const attn_blk_sz = qkv_sz + qk_i8_sz * 2 + qk_sc_sz * 2;
+                const gu_sz = align256(n * 2 * inter * 2);
+                const unf_sz = align256(l * unfold_dim * 2);
+                const a1_sz = align256(l * model_dim * 2);
+                const aligner_blk_sz = unf_sz + a1_sz;
+                at += @max(patches_sz, @max(gu_sz, @max(attn_blk_sz, aligner_blk_sz)));
+
+                const qi8_p = scratch + qkv_sz;
+                const ki8_p = qi8_p + qk_i8_sz;
+                const sq_p = ki8_p + qk_i8_sz;
+                const sk_p = sq_p + qk_sc_sz;
+                return .{
+                    .patches = scratch,
+                    .x = x_p,
+                    .h = attn_p,
+                    .qkv = scratch,
+                    .attn = attn_p,
+                    .tmp = 0,
+                    .gu = scratch,
+                    .mid = 0,
+                    .cos = cos_p,
+                    .sin = sin_p,
+                    .unf = scratch,
+                    .a1 = scratch + unf_sz,
+                    .rows = rows_p,
+                    .xi8 = xi8_p,
+                    .xsc = xsc_p,
+                    .qi8 = qi8_p,
+                    .ki8 = ki8_p,
+                    .sq = sq_p,
+                    .sk = sk_p,
+                    .bytes = at,
+                };
+            }
             const sizes = [_]usize{ n * patch_in * 2, n * dim * 2, n * dim * 2, n * 3 * dim * 2, n * dim * 2, n * dim * 2, n * 2 * inter * 2, n * inter * 2, n * 32 * 4, n * 32 * 4, l * unfold_dim * 2, l * model_dim * 2, l * model_dim * 2 };
             var p: [sizes.len]u64 = undefined;
             for (sizes, 0..) |s, i| {
                 p[i] = base + at;
-                at += std.mem.alignForward(usize, s, 256);
+                at += align256(s);
             }
             return .{ .patches = p[0], .x = p[1], .h = p[2], .qkv = p[3], .attn = p[4], .tmp = p[5], .gu = p[6], .mid = p[7], .cos = p[8], .sin = p[9], .unf = p[10], .a1 = p[11], .rows = p[12], .bytes = at };
         }
@@ -250,7 +423,7 @@ pub const Tower = struct {
         if (tw.work != null and n <= tw.work_n and l <= tw.work_l) return;
         const nn = @max(tw.work_n, n);
         const nl = @max(tw.work_l, l);
-        const need = Work.plan(0, nn, nl).bytes;
+        const need = Work.plan(0, nn, nl, tw.w8a8).bytes;
         if (tw.work) |*w| w.free();
         tw.work = null;
         tw.work = try gpu.DeviceBuffer.alloc(tw.d, need);
@@ -273,7 +446,7 @@ pub const Tower = struct {
         const l = g.n_llm_h * g.n_llm_w;
         if (tw.work == null or n > tw.work_n or l > tw.work_l) return error.PictureTooLarge;
         if (n == 0 or patches.len != n * patch_in or g.n_vit_h > merge * g.n_llm_h or g.n_vit_w > merge * g.n_llm_w) return error.BadImagePayload;
-        const w = Work.plan(tw.work.?.ptr, n, l);
+        const w = Work.plan(tw.work.?.ptr, n, l, tw.w8a8);
         const s = tw.stream;
         // the previous picture's work is done before its inputs are overwritten (blocking copies on the null stream)
         try s.synchronize();
@@ -302,9 +475,17 @@ pub const Tower = struct {
         try Probe.call(probe, "norm", 0, w.h, n * dim * 2);
         // the aligner: 3x3 cells unfolded (zeros past the grid), w1, gelu, w2
         try unfold(tw.k, s, w.h, w.unf, g);
-        try linear(tw.k, s, w.unf, tw.al_w1, tw.al_b1, w.a1, l, model_dim, unfold_dim);
-        try gelu(tw.k, s, w.a1, l * model_dim);
-        try linear(tw.k, s, w.a1, tw.al_w2, tw.al_b2, w.rows, l, model_dim, model_dim);
+        if (tw.w8a8) {
+            try quantRht128Row(tw.k, s, w.unf, w.xi8, w.xsc, l, unfold_dim);
+            try linearW8a8(tw.k, s, w.xi8, tw.al_w1, w.xsc, tw.al_w1_sc, tw.al_b1, w.a1, l, model_dim, unfold_dim);
+            try gelu(tw.k, s, w.a1, l * model_dim);
+            try quantRht128Row(tw.k, s, w.a1, w.xi8, w.xsc, l, model_dim);
+            try linearW8a8(tw.k, s, w.xi8, tw.al_w2, w.xsc, tw.al_w2_sc, tw.al_b2, w.rows, l, model_dim, model_dim);
+        } else {
+            try linear(tw.k, s, w.unf, tw.al_w1, tw.al_b1, w.a1, l, model_dim, unfold_dim);
+            try gelu(tw.k, s, w.a1, l * model_dim);
+            try linear(tw.k, s, w.a1, tw.al_w2, tw.al_b2, w.rows, l, model_dim, model_dim);
+        }
         try Probe.call(probe, "rows", 0, w.rows, l * model_dim * 2);
         return w.rows;
     }
@@ -312,6 +493,19 @@ pub const Tower = struct {
     fn block(tw: *Tower, b: Block, w: Work, n: usize) !void {
         const s = tw.stream;
         const k = tw.k;
+        if (tw.w8a8) {
+            try rmsNormRht128Q8(k, s, w.x, b.norm1, w.xi8, w.xsc, n);
+            try linearW8a8(k, s, w.xi8, b.wqkv, w.xsc, b.wqkv_sc, b.bqkv, w.qkv, n, 3 * dim, dim);
+            try ropeQ8(k, s, w.qkv, w.cos, w.sin, w.qi8, w.ki8, w.sq, w.sk, n);
+            try attentionI8qk(k, s, w.qi8, w.ki8, w.qkv, w.sq, w.sk, w.attn, n);
+            try quantRht128_1024(k, s, w.attn, w.xi8, w.xsc, n);
+            try linearAddW8a8(k, s, w.xi8, b.wo, w.xsc, b.wo_sc, b.bo, w.x, n, dim, dim);
+            try rmsNormRht128Q8(k, s, w.x, b.norm2, w.xi8, w.xsc, n);
+            try linearW8a8(k, s, w.xi8, b.w1, w.xsc, b.w1_sc, 0, w.gu, n, 2 * inter, dim);
+            try siluMulRht128Q8(k, s, w.gu, w.xi8, w.xsc, n);
+            try linearAddW8a8(k, s, w.xi8, b.w2, w.xsc, b.w2_sc, 0, w.x, n, dim, inter);
+            return;
+        }
         try rmsNorm(k, s, w.x, b.norm1, w.h, n);
         try linear(k, s, w.h, b.wqkv, b.bqkv, w.qkv, n, 3 * dim, dim);
         try rope(k, s, w.qkv, w.cos, w.sin, n);
@@ -475,6 +669,119 @@ pub fn span(k: *const Kernels, s: gpu.Stream, rows: u64, start: u64, newline: u6
     a.add(@as(i32, model_dim));
     const vec8 = ((rows | start | newline | end | out) & 15) == 0;
     try gpu.launch.launch(k.span, .{ .grid = .{ .x = blocksFor(t * model_dim, if (vec8) 256 * 8 else 256) }, .block = .{ .x = 256 } }, s, &a);
+}
+
+/// Quantize BF16 [rows, kk] -> RHT-128 INT8 [rows, kk] + F32 scale[rows], kk positive multiple of 128.
+pub fn quantRht128Row(k: *const Kernels, s: gpu.Stream, src: u64, dst: u64, scale: u64, rows: usize, kk: usize) !void {
+    if (rows == 0) return;
+    var a: gpu.Args = .{};
+    a.add(src);
+    a.add(dst);
+    a.add(scale);
+    a.add(@as(i32, @intCast(rows)));
+    a.add(@as(i32, @intCast(kk)));
+    try gpu.launch.launch(k.quant_rht128_row.?, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, s, &a);
+}
+
+/// Fast 1-wave/row RHT-128 INT8 quantizer for K=1024 (8 rows/block).
+pub fn quantRht128_1024(k: *const Kernels, s: gpu.Stream, src: u64, dst: u64, scale: u64, rows: usize) !void {
+    if (rows == 0) return;
+    var a: gpu.Args = .{};
+    a.add(src);
+    a.add(dst);
+    a.add(scale);
+    a.add(@as(i32, @intCast(rows)));
+    try gpu.launch.launch(k.quant_rht128_1024.?, .{ .grid = .{ .x = blocksFor(rows, 8) }, .block = .{ .x = 256 } }, s, &a);
+}
+
+/// Fused RMSNorm (D=1024) + RHT-128 + per-row INT8 quantization.
+pub fn rmsNormRht128Q8(k: *const Kernels, s: gpu.Stream, x: u64, w: u64, out_i8: u64, out_sc: u64, rows: usize) !void {
+    if (rows == 0) return;
+    var a: gpu.Args = .{};
+    a.add(x);
+    a.add(w);
+    a.add(out_i8);
+    a.add(out_sc);
+    a.add(@as(i32, @intCast(rows)));
+    a.add(eps);
+    try gpu.launch.launch(k.rms_norm_rht128_q8.?, .{ .grid = .{ .x = blocksFor(rows, 8) }, .block = .{ .x = 256 } }, s, &a);
+}
+
+/// Fused SiLU(gate)*up + RHT-128 + per-row INT8 quantization of gu [n, 5632] -> mid_i8 [n, 2816].
+pub fn siluMulRht128Q8(k: *const Kernels, s: gpu.Stream, gu: u64, mid_i8: u64, mid_sc: u64, n: usize) !void {
+    if (n == 0) return;
+    var a: gpu.Args = .{};
+    a.add(gu);
+    a.add(mid_i8);
+    a.add(mid_sc);
+    a.add(@as(i32, @intCast(n)));
+    a.add(@as(i32, inter));
+    try gpu.launch.launch(k.silu_mul_rht128_q8.?, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 256 } }, s, &a);
+}
+
+/// y [m, o] bf16 = bf16((x_i8 . w_i8^T) * (sx * sw) (+ bias)), W8A8 INT8 WMMA.
+pub fn linearW8a8(k: *const Kernels, s: gpu.Stream, x: u64, w: u64, sx: u64, sw: u64, bias: u64, y: u64, m: usize, o: usize, kk: usize) !void {
+    if (m == 0 or o == 0) return;
+    var a: gpu.Args = .{};
+    a.add(x);
+    a.add(w);
+    a.add(sx);
+    a.add(sw);
+    a.add(bias);
+    a.add(y);
+    a.add(@as(i32, @intCast(m)));
+    a.add(@as(i32, @intCast(o)));
+    a.add(@as(i32, @intCast(kk)));
+    const tiles: u32 = @intCast(((m + 127) / 128) * ((o + 127) / 128));
+    if (tiles > 0) try gpu.launch.launch(k.linear_w8a8.?, .{ .grid = .{ .x = tiles }, .block = .{ .x = 256 } }, s, &a);
+}
+
+/// y [m, o] bf16 += bf16((x_i8 . w_i8^T) * (sx * sw) (+ bias)), fused W8A8 INT8 WMMA.
+pub fn linearAddW8a8(k: *const Kernels, s: gpu.Stream, x: u64, w: u64, sx: u64, sw: u64, bias: u64, y: u64, m: usize, o: usize, kk: usize) !void {
+    if (m == 0 or o == 0) return;
+    var a: gpu.Args = .{};
+    a.add(x);
+    a.add(w);
+    a.add(sx);
+    a.add(sw);
+    a.add(bias);
+    a.add(y);
+    a.add(@as(i32, @intCast(m)));
+    a.add(@as(i32, @intCast(o)));
+    a.add(@as(i32, @intCast(kk)));
+    const tiles: u32 = @intCast(((m + 127) / 128) * ((o + 127) / 128));
+    if (tiles > 0) try gpu.launch.launch(k.linear_add_w8a8.?, .{ .grid = .{ .x = tiles }, .block = .{ .x = 256 } }, s, &a);
+}
+
+/// Fused 2D RoPE + per-(token, head) INT8 quantization of Q and K (V untouched in qkv).
+pub fn ropeQ8(k: *const Kernels, s: gpu.Stream, qkv: u64, cos_t: u64, sin_t: u64, q_i8: u64, k_i8: u64, sq: u64, sk: u64, n: usize) !void {
+    if (n == 0) return;
+    var a: gpu.Args = .{};
+    a.add(qkv);
+    a.add(cos_t);
+    a.add(sin_t);
+    a.add(q_i8);
+    a.add(k_i8);
+    a.add(sq);
+    a.add(sk);
+    a.add(@as(i32, @intCast(n)));
+    a.add(@as(i32, dim));
+    try gpu.launch.launch(k.rope_q8.?, .{ .grid = .{ .x = blocksFor(n * 2 * heads, 8) }, .block = .{ .x = 256 } }, s, &a);
+}
+
+/// INT8-QK + BF16-PV FlashAttention (16 heads of 64, bidirectional).
+pub fn attentionI8qk(k: *const Kernels, s: gpu.Stream, q_i8: u64, k_i8: u64, qkv: u64, sq: u64, sk: u64, attn: u64, n: usize) !void {
+    if (n == 0) return;
+    var a: gpu.Args = .{};
+    a.add(q_i8);
+    a.add(k_i8);
+    a.add(qkv);
+    a.add(sq);
+    a.add(sk);
+    a.add(attn);
+    a.add(@as(i32, @intCast(n)));
+    a.add(@as(i32, dim));
+    try gpu.launch.launch(k.attention_i8qk.?, .{ .grid = .{ .x = blocksFor(n, 128), .y = heads }, .block = .{ .x = 256 } }, s, &a);
 }
 
 extern "c" fn pow(x: f64, y: f64) f64;

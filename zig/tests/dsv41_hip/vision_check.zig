@@ -245,7 +245,33 @@ fn bf16ToF64(b: u16) f64 {
     return @floatCast(@as(f32, @bitCast(u)));
 }
 
-/// Real-weights end-to-end 32-layer ViT + aligner benchmark: compares scalar vs WMMA on identical images.
+fn compareBf16(ref_out: []const u8, got_out: []const u8, n_elem: usize) struct { cos: f64, rmse: f64, max_abs: f64, bad: usize } {
+    var max_abs: f64 = 0;
+    var sq: f64 = 0;
+    var dot: f64 = 0;
+    var nr: f64 = 0;
+    var ng: f64 = 0;
+    var bad: usize = 0;
+    for (0..n_elem) |e| {
+        const rv = bf16ToF64(std.mem.readInt(u16, ref_out[e * 2 ..][0..2], .little));
+        const gv = bf16ToF64(std.mem.readInt(u16, got_out[e * 2 ..][0..2], .little));
+        if (!std.math.isFinite(gv)) {
+            bad += 1;
+            continue;
+        }
+        const diff = @abs(rv - gv);
+        if (diff > max_abs) max_abs = diff;
+        sq += diff * diff;
+        dot += rv * gv;
+        nr += rv * rv;
+        ng += gv * gv;
+    }
+    const rmse = @sqrt(sq / @as(f64, @floatFromInt(n_elem)));
+    const cos = if (nr > 0 and ng > 0) dot / (@sqrt(nr) * @sqrt(ng)) else 1.0;
+    return .{ .cos = cos, .rmse = rmse, .max_abs = max_abs, .bad = bad };
+}
+
+/// Real-weights end-to-end 32-layer ViT + aligner benchmark: compares scalar vs BF16 WMMA vs W8A8+I8QK on identical images.
 fn runBench(a: std.mem.Allocator, io: std.Io, kit_dir: []const u8, weights: []const u8) !u8 {
     var d = try gpu.Driver.open();
     defer d.close();
@@ -254,21 +280,28 @@ fn runBench(a: std.mem.Allocator, io: std.Io, kit_dir: []const u8, weights: []co
     const caps = try ctx.caps();
     const kit = try gpu.Kit.open(a, io, &d, kit_dir, caps.archName(), .{});
     defer kit.deinit();
-    var k_wmma = (try hip_load.vision(kit)) orelse {
+    var k_w8a8 = (try hip_load.vision(kit)) orelse {
         std.debug.print("the kit at {s} has no vision.* kernels\n", .{kit_dir});
         return 1;
     };
-    var k_scalar = k_wmma;
+    var k_bf16 = k_w8a8;
+    k_bf16.quant_rht128_row = null;
+    k_bf16.quant_rht128_1024 = null;
+    k_bf16.rms_norm_rht128_q8 = null;
+    k_bf16.silu_mul_rht128_q8 = null;
+    k_bf16.linear_w8a8 = null;
+    k_bf16.linear_add_w8a8 = null;
+    k_bf16.rope_q8 = null;
+    k_bf16.attention_i8qk = null;
+
+    var k_scalar = k_bf16;
     k_scalar.linear_wmma = null;
     k_scalar.linear_add_wmma = null;
     k_scalar.attention_wmma = null;
 
     var s = try gpu.Stream.init(&d, true);
     defer s.deinit();
-    var tower = try vit.Tower.open(a, io, &d, s, weights, &k_wmma);
-    defer tower.close();
     const cells = vit.maxCells(1024);
-    try tower.reserve(cells * 9, cells);
     var span = try gpu.DeviceBuffer.alloc(&d, 1024 * vit.model_dim * 2);
     defer span.free();
 
@@ -280,11 +313,12 @@ fn runBench(a: std.mem.Allocator, io: std.Io, kit_dir: []const u8, weights: []co
         .{ .name = "square-1302x1302",.w = 1302, .h = 1302 },
     };
 
-    std.debug.print("=== Real-Weights 32-Layer ViT + Aligner End-to-End Benchmark ({s}) ===\n", .{weights});
-    std.debug.print("kit manifest: {s} | tower: {d} MiB (weights {d} MiB) | wmma={}\n", .{ &kit.manifest_sha256, tower.bytes() >> 20, tower.weight_bytes >> 20, k_wmma.linear_wmma != null and k_wmma.attention_wmma != null });
-    var failed: usize = 0;
-
-    for (bcases) |bc| {
+    var pics: [bcases.len]picture.Picture = undefined;
+    var prep_ms: [bcases.len]f64 = undefined;
+    var ref_outs: [bcases.len][]u8 = undefined;
+    var sc_avgs: [bcases.len]f64 = undefined;
+    var bf16_avgs: [bcases.len]f64 = undefined;
+    for (bcases, 0..) |bc, ci| {
         const px = try a.alloc(u8, bc.w * bc.h * 3);
         defer a.free(px);
         // Deterministic rich pattern (gradients + high-frequency edges, simulating real screenshots/text)
@@ -298,80 +332,132 @@ fn runBench(a: std.mem.Allocator, io: std.Io, kit_dir: []const u8, weights: []co
             }
         }
         const t_prep0 = nowNs();
-        var pic = try picture.fromRgb(a, .{ .w = bc.w, .h = bc.h, .px = px }, .{});
-        defer pic.deinit(a);
-        const prep_ms = @as(f64, @floatFromInt(nowNs() - t_prep0)) / 1e6;
-
-        const tok = pic.grid.spanTokens();
-        const span_bytes = tok * vit.model_dim * 2;
-        const ref_out = try a.alloc(u8, span_bytes);
-        defer a.free(ref_out);
-        const wmma_out = try a.alloc(u8, span_bytes);
-        defer a.free(wmma_out);
-        const wmma_out2 = try a.alloc(u8, span_bytes);
-        defer a.free(wmma_out2);
-
-        // 1) Scalar reference (warmup + 2 timed runs)
-        tower.k = &k_scalar;
-        _ = try tower.encode(pic.grid, pic.patches, null);
-        try s.synchronize();
-        var sc_ms: [2]f64 = undefined;
-        for (&sc_ms) |*m| {
-            const t0 = nowNs();
-            const at = try tower.encode(pic.grid, pic.patches, null);
-            try tower.spanRows(pic.grid, at, span.ptr, 0);
-            try s.synchronize();
-            m.* = @as(f64, @floatFromInt(nowNs() - t0)) / 1e6;
-        }
-        try gpu.copyD2H(&d, ref_out, span.ptr);
-
-        // 2) WMMA accelerated (warmup + 2 timed runs + determinism check)
-        tower.k = &k_wmma;
-        _ = try tower.encode(pic.grid, pic.patches, null);
-        try s.synchronize();
-        var wm_ms: [2]f64 = undefined;
-        for (&wm_ms, 0..) |*m, r| {
-            const t0 = nowNs();
-            const at = try tower.encode(pic.grid, pic.patches, null);
-            try tower.spanRows(pic.grid, at, span.ptr, 0);
-            try s.synchronize();
-            m.* = @as(f64, @floatFromInt(nowNs() - t0)) / 1e6;
-            try gpu.copyD2H(&d, if (r == 0) wmma_out else wmma_out2, span.ptr);
-        }
-
-        const det = std.mem.eql(u8, wmma_out, wmma_out2);
-        const n_elem = tok * vit.model_dim;
-        var max_abs: f64 = 0;
-        var sq: f64 = 0;
-        var dot: f64 = 0;
-        var nr: f64 = 0;
-        var ng: f64 = 0;
-        var bad: usize = 0;
-        for (0..n_elem) |e| {
-            const rv = bf16ToF64(std.mem.readInt(u16, ref_out[e * 2 ..][0..2], .little));
-            const gv = bf16ToF64(std.mem.readInt(u16, wmma_out[e * 2 ..][0..2], .little));
-            if (!std.math.isFinite(gv)) {
-                bad += 1;
-                continue;
-            }
-            const diff = @abs(rv - gv);
-            if (diff > max_abs) max_abs = diff;
-            sq += diff * diff;
-            dot += rv * gv;
-            nr += rv * rv;
-            ng += gv * gv;
-        }
-        const rmse = @sqrt(sq / @as(f64, @floatFromInt(n_elem)));
-        const cos = if (nr > 0 and ng > 0) dot / (@sqrt(nr) * @sqrt(ng)) else 1.0;
-        const sc_avg = (sc_ms[0] + sc_ms[1]) * 0.5;
-        const wm_avg = (wm_ms[0] + wm_ms[1]) * 0.5;
-        const ok = det and bad == 0 and cos >= 0.999;
-        if (!ok) failed += 1;
-        std.debug.print(
-            "  {s:<16} ({d:4} patches, {d:4} tok, prep={d:5.1}ms): scalar={d:7.1}ms -> wmma={d:6.1}ms [{d:4.2}x] cos={d:.6} rmse={d:.4} max={d:.4} det={} bad={d}\n",
-            .{ bc.name, pic.grid.patches(), tok, prep_ms, sc_avg, wm_avg, sc_avg / wm_avg, cos, rmse, max_abs, det, bad },
-        );
+        pics[ci] = try picture.fromRgb(a, .{ .w = bc.w, .h = bc.h, .px = px }, .{});
+        prep_ms[ci] = @as(f64, @floatFromInt(nowNs() - t_prep0)) / 1e6;
+        ref_outs[ci] = try a.alloc(u8, pics[ci].grid.spanTokens() * vit.model_dim * 2);
     }
+    defer for (&pics) |*p| p.deinit(a);
+
+    std.debug.print("=== Real-Weights 32-Layer ViT + Aligner End-to-End Benchmark ({s}) ===\n", .{weights});
+    std.debug.print("kit manifest: {s} | bf16_wmma={} | w8a8_i8qk={}\n", .{ &kit.manifest_sha256, k_bf16.linear_wmma != null and k_bf16.attention_wmma != null, k_w8a8.hasW8a8() });
+    var failed: usize = 0;
+
+    // Phase 1: Scalar + BF16 WMMA tower
+    var bf16_total_mib: usize = 0;
+    var bf16_weight_mib: usize = 0;
+    {
+        const t_open = nowNs();
+        var tower = try vit.Tower.open(a, io, &d, s, weights, &k_bf16);
+        defer tower.close();
+        try tower.reserve(cells * 9, cells);
+        bf16_total_mib = tower.bytes() >> 20;
+        bf16_weight_mib = tower.weight_bytes >> 20;
+        std.debug.print("[BF16 Tower] {d} MiB on device (weights {d} MiB, work {d} MiB), opened in {d} ms\n", .{
+            bf16_total_mib,
+            bf16_weight_mib,
+            (tower.bytes() - tower.weight_bytes) >> 20,
+            (nowNs() - t_open) / std.time.ns_per_ms,
+        });
+
+        for (bcases, 0..) |bc, ci| {
+            const pic = pics[ci];
+            const tok = pic.grid.spanTokens();
+            const span_bytes = tok * vit.model_dim * 2;
+            const wmma_out = try a.alloc(u8, span_bytes);
+            defer a.free(wmma_out);
+            const wmma_out2 = try a.alloc(u8, span_bytes);
+            defer a.free(wmma_out2);
+
+            // 1) Scalar reference (warmup + 2 timed runs)
+            tower.k = &k_scalar;
+            _ = try tower.encode(pic.grid, pic.patches, null);
+            try s.synchronize();
+            var sc_ms: [2]f64 = undefined;
+            for (&sc_ms) |*m| {
+                const t0 = nowNs();
+                const at = try tower.encode(pic.grid, pic.patches, null);
+                try tower.spanRows(pic.grid, at, span.ptr, 0);
+                try s.synchronize();
+                m.* = @as(f64, @floatFromInt(nowNs() - t0)) / 1e6;
+            }
+            try gpu.copyD2H(&d, ref_outs[ci], span.ptr);
+
+            // 2) BF16 WMMA (warmup + 2 timed runs + determinism check)
+            tower.k = &k_bf16;
+            _ = try tower.encode(pic.grid, pic.patches, null);
+            try s.synchronize();
+            var wm_ms: [2]f64 = undefined;
+            for (&wm_ms, 0..) |*m, r| {
+                const t0 = nowNs();
+                const at = try tower.encode(pic.grid, pic.patches, null);
+                try tower.spanRows(pic.grid, at, span.ptr, 0);
+                try s.synchronize();
+                m.* = @as(f64, @floatFromInt(nowNs() - t0)) / 1e6;
+                try gpu.copyD2H(&d, if (r == 0) wmma_out else wmma_out2, span.ptr);
+            }
+
+            const det = std.mem.eql(u8, wmma_out, wmma_out2);
+            const st = compareBf16(ref_outs[ci], wmma_out, tok * vit.model_dim);
+            sc_avgs[ci] = (sc_ms[0] + sc_ms[1]) * 0.5;
+            bf16_avgs[ci] = (wm_ms[0] + wm_ms[1]) * 0.5;
+            const ok = det and st.bad == 0 and st.cos >= 0.999;
+            if (!ok) failed += 1;
+            std.debug.print(
+                "  [BF16] {s:<16} ({d:4} patches, {d:4} tok, prep={d:5.1}ms): scalar={d:7.1}ms -> bf16={d:6.1}ms [{d:4.2}x] cos={d:.6} rmse={d:.4} max={d:.4} det={} bad={d}\n",
+                .{ bc.name, pic.grid.patches(), tok, prep_ms[ci], sc_avgs[ci], bf16_avgs[ci], sc_avgs[ci] / bf16_avgs[ci], st.cos, st.rmse, st.max_abs, det, st.bad },
+            );
+        }
+    }
+
+    // Phase 2: W8A8 INT8 WMMA (RHT-128) + INT8-QK FlashAttention tower
+    if (k_w8a8.hasW8a8()) {
+        const t_open = nowNs();
+        var tower = try vit.Tower.open(a, io, &d, s, weights, &k_w8a8);
+        defer tower.close();
+        try tower.reserve(cells * 9, cells);
+        const w8_total_mib = tower.bytes() >> 20;
+        const w8_weight_mib = tower.weight_bytes >> 20;
+        std.debug.print("[W8A8 Tower] {d} MiB on device (weights {d} MiB, work {d} MiB; saved {d} MiB vs BF16), opened in {d} ms\n", .{
+            w8_total_mib,
+            w8_weight_mib,
+            (tower.bytes() - tower.weight_bytes) >> 20,
+            if (bf16_total_mib > w8_total_mib) bf16_total_mib - w8_total_mib else 0,
+            (nowNs() - t_open) / std.time.ns_per_ms,
+        });
+
+        for (bcases, 0..) |bc, ci| {
+            const pic = pics[ci];
+            const tok = pic.grid.spanTokens();
+            const span_bytes = tok * vit.model_dim * 2;
+            const w8_out = try a.alloc(u8, span_bytes);
+            defer a.free(w8_out);
+            const w8_out2 = try a.alloc(u8, span_bytes);
+            defer a.free(w8_out2);
+
+            _ = try tower.encode(pic.grid, pic.patches, null);
+            try s.synchronize();
+            var w8_ms: [2]f64 = undefined;
+            for (&w8_ms, 0..) |*m, r| {
+                const t0 = nowNs();
+                const at = try tower.encode(pic.grid, pic.patches, null);
+                try tower.spanRows(pic.grid, at, span.ptr, 0);
+                try s.synchronize();
+                m.* = @as(f64, @floatFromInt(nowNs() - t0)) / 1e6;
+                try gpu.copyD2H(&d, if (r == 0) w8_out else w8_out2, span.ptr);
+            }
+
+            const det = std.mem.eql(u8, w8_out, w8_out2);
+            const st = compareBf16(ref_outs[ci], w8_out, tok * vit.model_dim);
+            const w8_avg = (w8_ms[0] + w8_ms[1]) * 0.5;
+            const ok = det and st.bad == 0 and st.cos >= 0.997 and st.rmse <= 0.004;
+            if (!ok) failed += 1;
+            std.debug.print(
+                "  [W8A8] {s:<16} ({d:4} patches, {d:4} tok): bf16={d:6.1}ms -> w8a8={d:6.1}ms [{d:4.2}x vs bf16, {d:4.2}x vs scalar] cos={d:.6} rmse={d:.4} max={d:.4} det={} bad={d}\n",
+                .{ bc.name, pic.grid.patches(), tok, bf16_avgs[ci], w8_avg, bf16_avgs[ci] / w8_avg, sc_avgs[ci] / w8_avg, st.cos, st.rmse, st.max_abs, det, st.bad },
+            );
+        }
+    }
+
     std.debug.print("{s}: real-weights 32-layer ViT benchmark ({d} failed)\n", .{ if (failed == 0) "PASS" else "FAIL", failed });
     return if (failed == 0) 0 else 1;
 }
