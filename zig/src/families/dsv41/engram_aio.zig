@@ -8,6 +8,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const engram_io = @import("engram_io.zig");
+const engram_cache = @import("engram_cache.zig");
 
 pub const block = 4096;
 /// A read's slot: a row's span is at most two blocks (rows are far smaller than a block).
@@ -84,6 +85,7 @@ pub const Aio = struct {
     // Fixed ring-indexed active batch table (O(1) lookup, zero hash/ArrayList/orderedRemove overhead).
     batches: [max_batches]Batch = @splat(.{}),
     active_mask: [mask_words]u64 = @splat(0),
+    locked: bool = false,
     mutex: std.Io.Mutex = .init,
 
     /// The AIO context and a ring of `slots` bounce slots (8 KiB each); error.AioUnavailable when the kernel refuses.
@@ -119,12 +121,22 @@ pub const Aio = struct {
         return a;
     }
 
+    pub fn lockMemory(a: *Aio) usize {
+        if (a.locked) return a.ring.len;
+        if (engram_cache.lockSlice(a.ring.ptr, a.ring.len)) {
+            a.locked = true;
+            return a.ring.len;
+        }
+        return 0;
+    }
+
     pub fn deinit(a: *Aio) void {
         // every read in flight lands before the ring goes
         a.mutex.lockUncancelable(a.io);
         while (a.inFlight()) _ = a.reap();
         a.mutex.unlock(a.io);
         _ = ioDestroy(a.ctx);
+        if (a.locked) engram_cache.unlockSlice(a.ring.ptr, a.ring.len);
         a.gpa.free(a.ptrs);
         a.gpa.free(a.cbs);
         a.gpa.free(a.slot_bytes);

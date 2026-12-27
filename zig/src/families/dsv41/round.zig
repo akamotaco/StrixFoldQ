@@ -1015,10 +1015,8 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
     rd.has_cand = false;
     rd.has_cblk = false;
     rd.kk = 0;
-    try setGlue(e, rd, rows);
-    var cy: Carry = .{ .h = rd.h, .spare = rd.h_alt, .pre = rd.pre, .pre_f = rd.pre_f };
-    // the round's Engram reads, every layer's at once (AIO): hashed and submitted once the first stretch is issued
-    // (its GPU time covers the reads), landed on the host before each Engram layer's stretch
+    // Submit Layer 1 Engram AIO right before setGlue + Stretch 0 so L1 NVMe reads overlap host glue uploads,
+    // graph launch, and Layer 0 GPU compute (~0.7 ms runway). Layer 14 is submitted once L1 lands (13-layer runway).
     var ah: Ahead = .{};
     errdefer if (ah.aio) if (eh) |h| if (h.aio) |aio| {
         for (0..2) |j| if (ah.submitted[j] and !ah.waited[j] and ah.ids[j] != 0) {
@@ -1026,6 +1024,12 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
         };
     };
     var ahead = e.c.engram_layers.slice().len == 0;
+    if (!ahead) if (eh) |h| {
+        try engramAhead(e, h, seq, rows, &ah);
+        ahead = true;
+    };
+    try setGlue(e, rd, rows);
+    var cy: Carry = .{ .h = rd.h, .spare = rd.h_alt, .pre = rd.pre, .pre_f = rd.pre_f };
     // the stretches: cut before each Engram layer (TF_DS_ENGRAM_SPLIT on), its rows read on the host before it
     var li: usize = 0;
     var sn: u32 = 0;

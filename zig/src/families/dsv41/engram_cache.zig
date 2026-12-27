@@ -8,11 +8,31 @@
 //!    or 2,048-token prefill chunk before submitting NVMe I/O.
 //! All bytes served are bit-for-bit identical to uncached reads from the immutable Engram table files.
 const std = @import("std");
+const builtin = @import("builtin");
 const dio = @import("core").direct_io;
 const engram = @import("engram.zig");
 const engram_io = @import("engram_io.zig");
 
 const empty_tag: u64 = std.math.maxInt(u64);
+
+/// Best-effort Linux `mlock` for hot Engram RAM buffers so `kswapd` never swaps an in-RAM cache/pin to disk.
+/// Locking also faults anonymous pages into physical RAM immediately so `MemAvailable` reflects true RSS.
+pub fn lockSlice(ptr: [*]const u8, len: usize) bool {
+    if (builtin.os.tag != .linux or len == 0) return false;
+    const linux = std.os.linux;
+    const rc = linux.syscall2(.mlock, @intFromPtr(ptr), len);
+    return linux.errno(rc) == .SUCCESS;
+}
+
+/// Unlocks strictly interior whole pages of `[ptr, ptr + len)` so adjacent allocations sharing boundary pages
+/// are never unlocked accidentally.
+pub fn unlockSlice(ptr: [*]const u8, len: usize) void {
+    if (builtin.os.tag != .linux or len < 4096) return;
+    const linux = std.os.linux;
+    const lo = std.mem.alignForward(usize, @intFromPtr(ptr), 4096);
+    const hi = std.mem.alignBackward(usize, @intFromPtr(ptr) + len, 4096);
+    if (hi > lo) _ = linux.syscall2(.munlock, lo, hi - lo);
+}
 
 fn mix64(x: u64) u64 {
     var z = x +% 0x9e3779b97f4a7c15;
@@ -72,6 +92,7 @@ pub const ScalePin = struct {
     n_spans: u8 = 0,
     row_s: usize = 0,
     data: []u8 = &.{},
+    locked: bool = false,
 
     pub fn load(gpa: std.mem.Allocator, t: engram_io.Table, row_lo: u64, row_hi: u64) !ScalePin {
         return loadSpans(gpa, t, &.{.{ .lo = row_lo, .hi = row_hi }});
@@ -114,8 +135,20 @@ pub const ScalePin = struct {
         return .{ .spans = out_spans, .n_spans = n_out, .row_s = t.row_s, .data = data };
     }
 
+    pub fn lockMemory(p: *ScalePin) usize {
+        if (p.data.len == 0 or p.locked) return if (p.locked) p.data.len else 0;
+        if (lockSlice(p.data.ptr, p.data.len)) {
+            p.locked = true;
+            return p.data.len;
+        }
+        return 0;
+    }
+
     pub fn deinit(p: *ScalePin, gpa: std.mem.Allocator) void {
-        if (p.data.len > 0) gpa.free(p.data);
+        if (p.data.len > 0) {
+            if (p.locked) unlockSlice(p.data.ptr, p.data.len);
+            gpa.free(p.data);
+        }
         p.* = .{};
     }
 
@@ -144,6 +177,7 @@ pub const LayerCache = struct {
     w_buf: []u8 = &.{},
     s_buf: []u8 = &.{},
     victim: []u8 = &.{},
+    locked: bool = false,
     mutex: std.Io.Mutex = .init,
 
     pub fn init(gpa: std.mem.Allocator, budget_bytes: usize, row_w: usize, row_s: usize, store_s: bool) !LayerCache {
@@ -176,8 +210,39 @@ pub const LayerCache = struct {
         };
     }
 
+    pub fn lockMemory(c: *LayerCache) usize {
+        if (c.sets == 0) return 0;
+        if (c.locked) return c.bytesUsed();
+        var got: usize = 0;
+        const tb = std.mem.sliceAsBytes(c.tags);
+        if (lockSlice(tb.ptr, tb.len)) got += tb.len;
+        if (lockSlice(c.w_buf.ptr, c.w_buf.len)) {
+            got += c.w_buf.len;
+        } else {
+            // Even without mlock permission, pre-fault w_buf so NonCmaAvail reflects actual physical RAM.
+            @memset(c.w_buf, 0);
+        }
+        if (c.store_s and c.s_buf.len > 0) {
+            if (lockSlice(c.s_buf.ptr, c.s_buf.len)) {
+                got += c.s_buf.len;
+            } else {
+                @memset(c.s_buf, 0);
+            }
+        }
+        if (lockSlice(c.victim.ptr, c.victim.len)) got += c.victim.len;
+        c.locked = got > 0;
+        return got;
+    }
+
     pub fn deinit(c: *LayerCache, gpa: std.mem.Allocator) void {
         if (c.sets > 0) {
+            if (c.locked) {
+                const tb = std.mem.sliceAsBytes(c.tags);
+                unlockSlice(tb.ptr, tb.len);
+                unlockSlice(c.w_buf.ptr, c.w_buf.len);
+                if (c.store_s) unlockSlice(c.s_buf.ptr, c.s_buf.len);
+                unlockSlice(c.victim.ptr, c.victim.len);
+            }
             gpa.free(c.tags);
             gpa.free(c.w_buf);
             if (c.store_s) gpa.free(c.s_buf);
@@ -262,6 +327,7 @@ pub const BatchPlan = struct {
     dups: []Dup = &.{},
     n_dups: usize = 0,
     need_scales: bool = true,
+    locked: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, cap: usize, row_w: usize, row_s: usize) !BatchPlan {
         if (cap == 0) return .{};
@@ -300,8 +366,41 @@ pub const BatchPlan = struct {
         };
     }
 
+    pub fn lockMemory(p: *BatchPlan) usize {
+        if (p.cap == 0 or p.locked) return 0;
+        var got: usize = 0;
+        const slices = [_][]const u8{
+            std.mem.sliceAsBytes(p.ht_stamps),
+            std.mem.sliceAsBytes(p.ht_keys),
+            std.mem.sliceAsBytes(p.ht_vals),
+            std.mem.sliceAsBytes(p.miss_ids),
+            std.mem.sliceAsBytes(p.miss_dst),
+            p.miss_w,
+            p.miss_s,
+            std.mem.sliceAsBytes(p.dups),
+        };
+        for (slices) |sl| {
+            if (sl.len > 0 and lockSlice(sl.ptr, sl.len)) got += sl.len;
+        }
+        p.locked = got > 0;
+        return got;
+    }
+
     pub fn deinit(p: *BatchPlan, gpa: std.mem.Allocator) void {
         if (p.cap > 0) {
+            if (p.locked) {
+                const slices = [_][]const u8{
+                    std.mem.sliceAsBytes(p.ht_stamps),
+                    std.mem.sliceAsBytes(p.ht_keys),
+                    std.mem.sliceAsBytes(p.ht_vals),
+                    std.mem.sliceAsBytes(p.miss_ids),
+                    std.mem.sliceAsBytes(p.miss_dst),
+                    p.miss_w,
+                    p.miss_s,
+                    std.mem.sliceAsBytes(p.dups),
+                };
+                for (slices) |sl| unlockSlice(sl.ptr, sl.len);
+            }
             gpa.free(p.ht_stamps);
             gpa.free(p.ht_keys);
             gpa.free(p.ht_vals);
@@ -360,6 +459,10 @@ pub const BatchPlan = struct {
 pub const Options = struct {
     row_cache_bytes: usize = 0,
     pin_scales: bool = false,
+    mlock: bool = false,
+    /// Percentage [0..100] of `row_cache_bytes` allocated to Engram layer 0 (L1, ~0.7 ms L0 runway) when
+    /// `n_layers == 2`. Layer 1 (L14) overlaps 13 layers (~12 ms Stretch 1 runway) and gets the remainder.
+    l1_cache_pct: u8 = 50,
 };
 
 pub const Stats = struct {
@@ -379,6 +482,7 @@ pub const EngramCache = struct {
     caches: [engram.max_layers]LayerCache = .{ .{}, .{} },
     decode_plans: [engram.max_layers]BatchPlan = .{ .{}, .{} },
     prefill_plan: BatchPlan = .{},
+    locked_bytes: usize = 0,
     // Atomic counters (prefill ahead thread and decode thread may update concurrently).
     lookups: std.atomic.Value(u64) = .init(0),
     cache_hits: std.atomic.Value(u64) = .init(0),
@@ -403,7 +507,8 @@ pub const EngramCache = struct {
 
         var max_rw: usize = 0;
         var max_rs: usize = 0;
-        const per_layer_cache = if (ec.n_layers > 0) opt.row_cache_bytes / ec.n_layers else 0;
+        const pct: usize = @min(opt.l1_cache_pct, 100);
+        const l0_budget = if (ec.n_layers == 2) (opt.row_cache_bytes * pct) / 100 else if (ec.n_layers > 0) opt.row_cache_bytes / ec.n_layers else 0;
 
         for (0..ec.n_layers) |j| {
             const li = engram_layers[j];
@@ -415,17 +520,25 @@ pub const EngramCache = struct {
                 var sp_buf: [4]engram.RowSpan = undefined;
                 const spans = hasher.rankRowSpans(j, cols_map, t.rows, &sp_buf);
                 ec.pins[j] = try ScalePin.loadSpans(gpa, t, spans);
+                if (opt.mlock) ec.locked_bytes += ec.pins[j].lockMemory();
             }
             const store_s = !ec.pins[j].active();
-            if (per_layer_cache > 0) {
-                ec.caches[j] = try LayerCache.init(gpa, per_layer_cache, t.row_w, t.row_s, store_s);
+            const layer_budget = if (ec.n_layers == 2)
+                (if (j == 0) l0_budget else opt.row_cache_bytes - l0_budget)
+            else
+                l0_budget;
+            if (layer_budget > 0) {
+                ec.caches[j] = try LayerCache.init(gpa, layer_budget, t.row_w, t.row_s, store_s);
+                if (opt.mlock) ec.locked_bytes += ec.caches[j].lockMemory();
             }
         }
         if (max_rw > 0 and max_rs > 0) {
             for (0..ec.n_layers) |j| {
                 ec.decode_plans[j] = try BatchPlan.init(gpa, decode_cap, max_rw, max_rs);
+                if (opt.mlock) ec.locked_bytes += ec.decode_plans[j].lockMemory();
             }
             ec.prefill_plan = try BatchPlan.init(gpa, prefill_cap, max_rw, max_rs);
+            if (opt.mlock) ec.locked_bytes += ec.prefill_plan.lockMemory();
         }
         return ec;
     }
@@ -468,6 +581,14 @@ pub const EngramCache = struct {
         var b: usize = 0;
         for (0..ec.n_layers) |j| b += ec.caches[j].bytesUsed();
         return b;
+    }
+
+    pub fn layerCacheBytes(ec: *const EngramCache, j: usize) usize {
+        return if (j < ec.n_layers) ec.caches[j].bytesUsed() else 0;
+    }
+
+    pub fn totalLockedBytes(ec: *const EngramCache) usize {
+        return ec.locked_bytes;
     }
 
     pub fn totalCacheSlots(ec: *const EngramCache) usize {
@@ -876,4 +997,83 @@ test "OPT-6 multi-span 4K-aligned interleaved engram table matches full table ac
         }
         try std.testing.expectError(error.RowOutOfRange, aio.start(tab, &.{850}, got_w[0..row_w], got_s[0..row_s]));
     } else |_| {}
+}
+
+test "EngramCache asymmetric l1_cache_pct split and mlock stay bit-identical" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const n_rows: usize = 600;
+    const row_w: usize = 256;
+    const row_s: usize = 2;
+    const w0 = try a.alloc(u8, n_rows * row_w);
+    defer a.free(w0);
+    const s0 = try a.alloc(u8, n_rows * row_s);
+    defer a.free(s0);
+    const w1 = try a.alloc(u8, n_rows * row_w);
+    defer a.free(w1);
+    const s1 = try a.alloc(u8, n_rows * row_s);
+    defer a.free(s1);
+    for (w0, 0..) |*b, i| b.* = @intCast((i * 17 + 3) & 0xff);
+    for (s0, 0..) |*b, i| b.* = @intCast((i * 11 + 5) & 0xff);
+    for (w1, 0..) |*b, i| b.* = @intCast((i * 23 + 7) & 0xff);
+    for (s1, 0..) |*b, i| b.* = @intCast((i * 13 + 9) & 0xff);
+    try tmp.dir.writeFile(io, .{ .sub_path = "l1_w.bin", .data = w0 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "l1_s.bin", .data = s0 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "l14_w.bin", .data = w1 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "l14_s.bin", .data = s1 });
+
+    const dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer a.free(dir);
+    var json_buf: [1024]u8 = undefined;
+    const json = try std.fmt.bufPrint(&json_buf,
+        \\{{"format":"int8row","layers":{{"1":{{"path_w":"l1_w.bin","base_w":0,"row_w":{d},"path_s":"l1_s.bin","base_s":0,"row_s":{d},"rows":{d}}},"14":{{"path_w":"l14_w.bin","base_w":0,"row_w":{d},"path_s":"l14_s.bin","base_s":0,"row_s":{d},"rows":{d}}}}}}}
+    , .{ row_w, row_s, n_rows, row_w, row_s, n_rows });
+    try tmp.dir.writeFile(io, .{ .sub_path = "engram_fitq.json", .data = json });
+
+    var tables = try engram_io.Tables.open(a, io, dir);
+    defer tables.close();
+    var h: engram.Hasher = .{ .layers = 2, .ngram = 2, .heads = 2, .mult = @splat(@splat(1)), .map = &.{0}, .pad = 0 };
+    for (0..2) |el| {
+        h.primes[el][0] = 300;
+        h.offsets[el][0] = 0;
+        h.primes[el][1] = 300;
+        h.offsets[el][1] = 300;
+    }
+    const ec = try EngramCache.init(a, io, &.{ 1, 14 }, &tables, &h, 0, 2, 32, 32, .{
+        .row_cache_bytes = 200 * 1024,
+        .pin_scales = true,
+        .mlock = true,
+        .l1_cache_pct = 80,
+    });
+    defer ec.deinit();
+    const b0 = ec.layerCacheBytes(0);
+    const b1 = ec.layerCacheBytes(1);
+    try std.testing.expect(b0 > b1 * 3); // ~80% vs ~20%
+    try std.testing.expect(b1 > 0);
+    const pool = try engram_io.Pool.init(a, io, 2);
+    defer pool.deinit(a);
+    const ids = [_]i64{ 0, 15, 299, 300, 599, 15 };
+    var gw: [ids.len * row_w]u8 = @splat(0);
+    var gs: [ids.len * row_s]u8 = @splat(0);
+    for ([_]u32{ 1, 14 }, 0..) |li, j| {
+        const tab = tables.layers.get(li).?;
+        const exp_w = if (j == 0) w0 else w1;
+        const exp_s = if (j == 0) s0 else s1;
+        for (0..2) |_| {
+            @memset(&gw, 0);
+            @memset(&gs, 0);
+            const plan = &ec.decode_plans[j];
+            try ec.prepare(j, tab, &ids, &gw, &gs, plan);
+            if (plan.n_miss > 0) try pool.gatherOpt(tab, plan.missIds(), plan.missW(), plan.missS());
+            ec.finish(j, tab, &gw, &gs, plan);
+            for (ids, 0..) |id, k| {
+                const u: usize = @intCast(id);
+                try std.testing.expectEqualSlices(u8, exp_w[u * row_w ..][0..row_w], gw[k * row_w ..][0..row_w]);
+                try std.testing.expectEqualSlices(u8, exp_s[u * row_s ..][0..row_s], gs[k * row_s ..][0..row_s]);
+            }
+        }
+    }
 }

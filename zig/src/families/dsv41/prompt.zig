@@ -1705,9 +1705,56 @@ pub const EngramHost = struct {
     p_x: u64 = 0,
     p_gate: u64 = 0,
     p_calls: u64 = 0,
+    locked: bool = false,
 
     pub fn colsMap(eh: *const EngramHost) []const u8 {
         return eh.cols_map[0..eh.n_cols];
+    }
+
+    /// Best-effort `mlock` of prefill/decode host scratch buffers so `kswapd` never swaps them to disk
+    /// and startup `NonCmaAvail` accounts for their actual physical RAM before cache headroom clamping.
+    pub fn lockMemory(eh: *EngramHost) usize {
+        if (eh.locked) return 0;
+        var got: usize = 0;
+        const bufs = [_][]const u8{
+            eh.ahead_w[0],
+            eh.ahead_w[1],
+            eh.ahead_s[0],
+            eh.ahead_s[1],
+            std.mem.sliceAsBytes(eh.ahead_rows[0]),
+            std.mem.sliceAsBytes(eh.ahead_rows[1]),
+            std.mem.sliceAsBytes(eh.ahead_flat[0]),
+            std.mem.sliceAsBytes(eh.ahead_flat[1]),
+            eh.w,
+            eh.s,
+            std.mem.sliceAsBytes(eh.rows),
+            std.mem.sliceAsBytes(eh.flat),
+        };
+        for (bufs) |b| {
+            if (b.len > 0 and engram_cache.lockSlice(b.ptr, b.len)) got += b.len;
+        }
+        eh.locked = got > 0;
+        return got;
+    }
+
+    pub fn unlockMemory(eh: *EngramHost) void {
+        if (!eh.locked) return;
+        const bufs = [_][]const u8{
+            eh.ahead_w[0],
+            eh.ahead_w[1],
+            eh.ahead_s[0],
+            eh.ahead_s[1],
+            std.mem.sliceAsBytes(eh.ahead_rows[0]),
+            std.mem.sliceAsBytes(eh.ahead_rows[1]),
+            std.mem.sliceAsBytes(eh.ahead_flat[0]),
+            std.mem.sliceAsBytes(eh.ahead_flat[1]),
+            eh.w,
+            eh.s,
+            std.mem.sliceAsBytes(eh.rows),
+            std.mem.sliceAsBytes(eh.flat),
+        };
+        for (bufs) |b| engram_cache.unlockSlice(b.ptr, b.len);
+        eh.locked = false;
     }
 
     pub fn init(gpa: std.mem.Allocator, c: *const Config, hasher: engram.Hasher, tables: *const engram_io.Tables, pool: *engram_io.Pool, rank: usize, world: usize, cap: usize) !EngramHost {

@@ -76,7 +76,7 @@ serve_load() {
   SPAWN_UNIT=${SPAWN_UNIT:-0}
   case $SPAWN_UNIT in 0|1) ;; *) die "SPAWN_UNIT must be 0 or 1, not $SPAWN_UNIT";; esac
   REPLAY_FLOOR=${REPLAY_FLOOR:-0} HC_SIDE=${HC_SIDE:-0} HC_INLINE=${HC_INLINE:-0} ENGRAM_AIO=${ENGRAM_AIO:-0} TOP_K_MAX=${TOP_K_MAX:-0} SEED_RANDOM=${SEED_RANDOM:-0}
-  ENGRAM_ROW_CACHE_MIB=${ENGRAM_ROW_CACHE_MIB:-0} ENGRAM_ROW_CACHE_MIB_R0=${ENGRAM_ROW_CACHE_MIB_R0:-} ENGRAM_ROW_CACHE_MIB_R1=${ENGRAM_ROW_CACHE_MIB_R1:-} ENGRAM_PIN_SCALES=${ENGRAM_PIN_SCALES:-0} ENGRAM_APST_KEEP=${ENGRAM_APST_KEEP:-1}
+  ENGRAM_ROW_CACHE_MIB=${ENGRAM_ROW_CACHE_MIB:-0} ENGRAM_ROW_CACHE_MIB_R0=${ENGRAM_ROW_CACHE_MIB_R0:-} ENGRAM_ROW_CACHE_MIB_R1=${ENGRAM_ROW_CACHE_MIB_R1:-} ENGRAM_L1_CACHE_PCT=${ENGRAM_L1_CACHE_PCT:-} ENGRAM_MLOCK=${ENGRAM_MLOCK:-1} ENGRAM_PIN_SCALES=${ENGRAM_PIN_SCALES:-0} ENGRAM_APST_KEEP=${ENGRAM_APST_KEEP:-1}
   L2_PREFETCH=${L2_PREFETCH:-0} LOOP_GUARD=${LOOP_GUARD:-1} DRAFT_TEMPERATURE=${DRAFT_TEMPERATURE:-0}
   FREQUENCY_PENALTY=${FREQUENCY_PENALTY:-0} PRESENCE_PENALTY=${PRESENCE_PENALTY:-0} REPETITION_PENALTY=${REPETITION_PENALTY:-1.0} PENALTY_WINDOW=${PENALTY_WINDOW:-128}
   [[ $FREQUENCY_PENALTY =~ ^-?[0-9]+(\.[0-9]+)?$ ]] && awk -v p="$FREQUENCY_PENALTY" 'BEGIN { exit !(p >= -2 && p <= 2) }' \
@@ -118,7 +118,7 @@ serve_load() {
   [ "$FILL_IMAGES" = 0 ] || [ "$FILL_SLICE_MS" != 0 ] || die "FILL_IMAGES=1 needs FILL_SLICE_MS above 0: an image prompt reads in those slices"
   # the switch acts only on drafted TP2 shared rounds that can hold that many streams; elsewhere it is off
   if [ "$DRAFTS" != 1 ] || [ "$WORLD" != 2 ] || [ "$DRAFT_BYPASS_AT" -gt "$STREAMS" ]; then DRAFT_BYPASS_AT=0; fi
-  for v in REPLAY_FLOOR HC_SIDE HC_INLINE ENGRAM_AIO ENGRAM_PIN_SCALES ENGRAM_APST_KEEP SEED_RANDOM L2_PREFETCH LOOP_GUARD; do case ${!v} in 0|1) ;; *) die "$v must be 0 or 1, not ${!v}";; esac; done
+  for v in REPLAY_FLOOR HC_SIDE HC_INLINE ENGRAM_AIO ENGRAM_PIN_SCALES ENGRAM_APST_KEEP ENGRAM_MLOCK SEED_RANDOM L2_PREFETCH LOOP_GUARD; do case ${!v} in 0|1) ;; *) die "$v must be 0 or 1, not ${!v}";; esac; done
   ENGRAM_SHARD=${ENGRAM_SHARD:-contiguous}
   case $ENGRAM_SHARD in contiguous|interleaved) ;; *) die "ENGRAM_SHARD must be contiguous or interleaved, not $ENGRAM_SHARD";; esac
   [ -z "${HTTP_BODY_LIMIT_MIB:-}" ] ||
@@ -127,6 +127,7 @@ serve_load() {
   [[ $ENGRAM_ROW_CACHE_MIB =~ ^[0-9]{1,5}$ ]] || die "ENGRAM_ROW_CACHE_MIB must be a whole number of MiB (0: off), not $ENGRAM_ROW_CACHE_MIB"
   [ -z "$ENGRAM_ROW_CACHE_MIB_R0" ] || [[ $ENGRAM_ROW_CACHE_MIB_R0 =~ ^[0-9]{1,5}$ ]] || die "ENGRAM_ROW_CACHE_MIB_R0 must be a whole number of MiB, not $ENGRAM_ROW_CACHE_MIB_R0"
   [ -z "$ENGRAM_ROW_CACHE_MIB_R1" ] || [[ $ENGRAM_ROW_CACHE_MIB_R1 =~ ^[0-9]{1,5}$ ]] || die "ENGRAM_ROW_CACHE_MIB_R1 must be a whole number of MiB, not $ENGRAM_ROW_CACHE_MIB_R1"
+  [ -z "$ENGRAM_L1_CACHE_PCT" ] || { [[ $ENGRAM_L1_CACHE_PCT =~ ^[0-9]{1,3}$ ]] && [ "$((10#$ENGRAM_L1_CACHE_PCT))" -le 100 ]; } || die "ENGRAM_L1_CACHE_PCT must be 0..100 (empty: engine default 80), not $ENGRAM_L1_CACHE_PCT"
   # the inline mixes leave no side work for HC_SIDE's stream (the engine refuses the pair too: Round.useSide)
   [ "$HC_INLINE" = 0 ] || [ "$HC_SIDE" = 0 ] || die "HC_INLINE=1 leaves the mixes no side work: HC_SIDE must be 0"
   [[ $TOP_K_MAX =~ ^[0-9]+$ ]] || die "TOP_K_MAX must be a whole number (0: off), not $TOP_K_MAX"
@@ -302,6 +303,8 @@ serve_env() {
   [ "${ENGRAM_ROW_CACHE_MIB:-0}" != 0 ] && SERVE_ENV+=(TF_DS_ENGRAM_ROW_CACHE_MIB="$ENGRAM_ROW_CACHE_MIB")
   [ "$RANK" = 0 ] && [ -n "${ENGRAM_ROW_CACHE_MIB_R0:-}" ] && SERVE_ENV+=(TF_DS_ENGRAM_ROW_CACHE_MIB_R0="$ENGRAM_ROW_CACHE_MIB_R0")
   [ "$RANK" = 1 ] && [ -n "${ENGRAM_ROW_CACHE_MIB_R1:-}" ] && SERVE_ENV+=(TF_DS_ENGRAM_ROW_CACHE_MIB_R1="$ENGRAM_ROW_CACHE_MIB_R1")
+  [ -n "${ENGRAM_L1_CACHE_PCT:-}" ] && SERVE_ENV+=(TF_DS_ENGRAM_L1_CACHE_PCT="$ENGRAM_L1_CACHE_PCT")
+  [ "${ENGRAM_MLOCK:-1}" != 1 ] && SERVE_ENV+=(TF_DS_ENGRAM_MLOCK="$ENGRAM_MLOCK")
   [ "${ENGRAM_PIN_SCALES:-0}" != 0 ] && SERVE_ENV+=(TF_DS_ENGRAM_PIN_SCALES="$ENGRAM_PIN_SCALES")
   [ "${ENGRAM_APST_KEEP:-1}" != 1 ] && SERVE_ENV+=(TF_DS_ENGRAM_APST_KEEP="$ENGRAM_APST_KEEP")
   [ "${ENGRAM_SHARD:-contiguous}" != contiguous ] && SERVE_ENV+=(TF_DS_ENGRAM_SHARD="$ENGRAM_SHARD")

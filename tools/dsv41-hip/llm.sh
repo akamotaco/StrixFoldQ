@@ -50,9 +50,9 @@ DEFAULT_IMAGE_ROWS_CACHE_MIB="512"
 DEFAULT_FILL_IMAGES="1"
 DEFAULT_MAX_IMAGE_TOKENS="98304"
 DEFAULT_MAX_IMAGE_PIXELS="268435456"
-# OPT-1 + Long-Context Arena saving (-192 MiB/node): rank 0(2-gram+3-gram, ViT 상주) 512 MiB / rank 1(3-gram+4-gram) 1536 MiB 비대칭 Engram 행 캐시
+# OPT-1 + mlock 스왑 방지 + L1 우선(80%) 캐시: rank 0(2g+3g, ViT 상주) 512 MiB / rank 1(3g+4g) 768 MiB (L1 614 MiB RAM 고정 > 기존 클램핑 L1 566 MiB, RAM -365 MiB 절감으로 VmSwap=0 유지)
 DEFAULT_ENGRAM_CACHE_R0="512"
-DEFAULT_ENGRAM_CACHE_R1="1536"
+DEFAULT_ENGRAM_CACHE_R1="768"
 # 64K+ 롱컨텍스트 2-stage IU4 근사 인덱서 기본값: Mode 3 (B=2->4K, 150K/384K HC flip 0건 · NIAH 10/10 · 384K +7% 가속, 0=Exact BF16)
 DEFAULT_INDEX_APPROX="3"
 # RDMA 프리필 청크 기본값: 8192 (2x4096 split-zip + 콤팩트 슬랩 4352 KiB + direct 163840 KiB → 2,400+ tok/s; --prefill-chunk=4096|2048 선택 가능)

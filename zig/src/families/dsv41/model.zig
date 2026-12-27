@@ -803,6 +803,26 @@ pub const Model = struct {
         if (m.eh) |*eh| {
             const apst_keep = if (std.c.getenv("TF_DS_ENGRAM_APST_KEEP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
             eh.apst_keep = apst_keep;
+            const engram_mlock = if (std.c.getenv("TF_DS_ENGRAM_MLOCK")) |v|
+                !std.mem.eql(u8, std.mem.span(v), "0")
+            else
+                gpu.backend == .hip;
+            var l1_cache_pct: u8 = 80;
+            if (std.c.getenv("TF_DS_ENGRAM_L1_CACHE_PCT")) |v| {
+                const s = std.mem.trim(u8, std.mem.span(v), " \t\r\n");
+                if (s.len > 0) {
+                    const p = std.fmt.parseInt(u8, s, 10) catch return error.BadSetting;
+                    if (p > 100) return error.BadSetting;
+                    l1_cache_pct = p;
+                }
+            }
+            var host_locked_bytes: usize = 0;
+            if (engram_mlock) {
+                // Fault and mlock EngramHost + AIO rings BEFORE hostMemInfo so headroom reflects true physical RAM.
+                host_locked_bytes += eh.lockMemory();
+                if (m.aio) |x| host_locked_bytes += x.lockMemory();
+                if (m.paio) |x| host_locked_bytes += x.lockMemory();
+            }
             var req_cache_mib: usize = 0;
             var rank_env_buf: [48]u8 = undefined;
             const rank_env_val: ?[]const u8 = if (std.fmt.bufPrint(&rank_env_buf, "TF_DS_ENGRAM_ROW_CACHE_MIB_R{d}\x00", .{o.rank})) |rn|
@@ -874,17 +894,22 @@ pub const Model = struct {
                 cmap,
                 round.max_rows * k,
                 m.prefill_chunk * k,
-                .{ .row_cache_bytes = cache_bytes, .pin_scales = pin_scales },
+                .{ .row_cache_bytes = cache_bytes, .pin_scales = pin_scales, .mlock = engram_mlock, .l1_cache_pct = l1_cache_pct },
             );
             eh.cache = m.engram_cache;
             const ec = m.engram_cache.?;
+            const total_locked_bytes = host_locked_bytes + ec.totalLockedBytes();
             const load_ms = @as(f64, @floatFromInt(t_ec.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e6;
             const post_nc = if (hostMemInfo(io)) |hm| @as(f64, @floatFromInt(hm.nonCma())) / @as(f64, 1 << 30) else 0.0;
-            std.log.info("dsv41: rank {d} engram accel ready (pin_scales {d:.1} MiB, row_cache {d:.1} MiB / {d} slots, dedup=on, apst_keep={}, init {d:.1} ms, NonCmaAvail {d:.2} GiB)", .{
+            std.log.info("dsv41: rank {d} engram accel ready (pin_scales {d:.1} MiB, row_cache {d:.1} MiB [L0={d:.1}/L1={d:.1} MiB, {d}%] / {d} slots, mlock {d:.1} MiB, dedup=on, apst_keep={}, init {d:.1} ms, NonCmaAvail {d:.2} GiB)", .{
                 o.rank,
                 @as(f64, @floatFromInt(ec.totalPinBytes())) / (1 << 20),
                 @as(f64, @floatFromInt(ec.totalCacheBytes())) / (1 << 20),
+                @as(f64, @floatFromInt(ec.layerCacheBytes(0))) / (1 << 20),
+                @as(f64, @floatFromInt(ec.layerCacheBytes(1))) / (1 << 20),
+                l1_cache_pct,
                 ec.totalCacheSlots(),
+                @as(f64, @floatFromInt(total_locked_bytes)) / (1 << 20),
                 apst_keep,
                 load_ms,
                 post_nc,
@@ -943,6 +968,7 @@ pub const Model = struct {
             }
             x.deinit();
         }
+        if (m.eh) |*eh| eh.unlockMemory();
         if (m.epool) |p| p.deinit(m.gpa);
         if (m.tables) |*t| t.close();
         m.blas.close();
