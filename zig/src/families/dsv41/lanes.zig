@@ -1204,10 +1204,16 @@ pub const Lanes = struct {
             const chunk_t0 = m.now();
             const cf = try self.chunkBegin();
             const n = cf.n;
+            const prev_start = f.start;
             f.head = try m.fillChunk(seq.items[0 .. f.start + n], f.start, n, f.replay, cf.pre_read);
             f.start += n;
             f.compute_ns +|= m.now() -| chunk_t0;
             publishPrefillProgress(f.*);
+            if (prev_start < f.last_end and f.last_end < f.start and f.last_end == m.snap_mid_at) {
+                // Final split-zip chunk crossed last_end at half A's exact boundary (mid-split snapshot captured).
+                if (self.disk) |d| if (d.streaming and !f.cut) try self.diskStream(d, f.slot, f.base, f.last_end, f.last_end);
+                if (f.keyed) if (s.reuse.hook) |k| k.at(k.ptr, s, @intCast(f.last_end));
+            }
             const blocks = !f.cut and f.start <= f.last_end and f.start % model.chunk_rows == 0;
             if (self.disk) |d| if (d.streaming and blocks) try self.diskStream(d, f.slot, f.base, f.start, f.last_end);
             if (f.keyed) if (s.reuse.hook) |k| if (f.start < len and f.start <= f.replay and (f.start == f.last_end or markEnds(s.reuse.marks, f.start))) k.at(k.ptr, s, @intCast(f.start));
@@ -1249,9 +1255,35 @@ pub const Lanes = struct {
 
     /// Next chunk length for `chunkBegin`, preserving 2048-token `last_end`/`reuse.marks` boundaries and valid split cuts.
     pub fn nextChunkLen(start: usize, len: usize, last_end: usize, replay: usize, marks: []const u32, prefill_chunk: usize) usize {
+        return nextChunkLenWithMidSnap(start, len, last_end, replay, marks, prefill_chunk, 0, null);
+    }
+
+    /// `nextChunkLen` with optional mid-split snapshot support: when `mid_caps` is set (split-zip active) and the final
+    /// chunk `[start..len)` naturally splits at `start + s == last_end`, keep the full chunk instead of chopping into
+    /// two smaller chunks (saving ~225 ms per prompt while still capturing the exact `last_end` prompt-cache snapshot).
+    pub fn nextChunkLenWithMidSnap(
+        start: usize,
+        len: usize,
+        last_end: usize,
+        replay: usize,
+        marks: []const u32,
+        prefill_chunk: usize,
+        split_min: usize,
+        mid_caps: ?[2]usize,
+    ) usize {
         var n = @min(prefill_chunk, len - start);
         if (prefill_chunk > model.chunk_rows) {
-            if (start < last_end and start + n > last_end) n = last_end - start;
+            if (start < last_end and start + n > last_end) {
+                var mid_covers = false;
+                if (mid_caps) |caps| {
+                    if (start + n == len and start + n > replay) {
+                        if (model.Model.splitAt(n, replay -| start, caps[0], caps[1])) |s| {
+                            if ((s >= split_min or n > caps[0]) and start + s == last_end) mid_covers = true;
+                        }
+                    }
+                }
+                if (!mid_covers) n = last_end - start;
+            }
             for (marks) |w| {
                 const at = @as(usize, w) / model.chunk_rows * model.chunk_rows;
                 if (at > start and at < start + n and at <= replay) n = at - start;
@@ -1270,7 +1302,21 @@ pub const Lanes = struct {
     fn chunkBegin(self: *Lanes) !ChunkFrame {
         const f = &self.fill.?;
         if (f.away) try self.fillResume();
-        const n = nextChunkLen(f.start, f.len, f.last_end, f.replay, f.s.reuse.marks, self.m.prefill_chunk);
+        const need_cache = (f.keyed and f.s.reuse.hook != null) or (self.disk != null and self.disk.?.streaming);
+        const mid_caps: ?[2]usize = if (self.m.split_min > 0 and self.m.split_zip and self.m.ptimer == null and self.m.ch2 != null and self.m.snap_mid_buf != 0)
+            .{ self.m.ch.cap, self.m.ch2.?.cap }
+        else
+            null;
+        const n = nextChunkLenWithMidSnap(
+            f.start,
+            f.len,
+            if (need_cache) f.last_end else 0,
+            f.replay,
+            if (f.keyed and f.s.reuse.hook != null) f.s.reuse.marks else &.{},
+            self.m.prefill_chunk,
+            self.m.split_min,
+            mid_caps,
+        );
         const cf: ChunkFrame = .{ .start = f.start, .n = n, .replay = f.replay, .pre_read = self.m.preRead(f.start, n) };
         if (try self.begin(.fill_chunk)) {
             try cf.write(&self.wire, self.gpa);
@@ -4094,4 +4140,17 @@ test "nextChunkLen preserves 2048-token cache marks, last_end, and splitAt feasi
     try std.testing.expectEqual(@as(usize, 2100), Lanes.nextChunkLen(3 * c, 3 * c + 2100, 3 * c, 3 * c + 1972, &.{}, 2 * c));
     // tail > 2048 where splitAt would return null (lo=2 -> up=4 > enc=3) falls back to 2048
     try std.testing.expectEqual(c, Lanes.nextChunkLen(3 * c, 3 * c + 2050, 3 * c, 3 * c + 3, &.{}, 2 * c));
+    // no cache consumer (last_end=0): 8192t does not chop [4096..8192) at 6144
+    try std.testing.expectEqual(2 * c, Lanes.nextChunkLen(2 * c, 4 * c, 0, 4 * c - 128, &.{}, 2 * c));
+    // with mid-split snapshot support: final [4096..8192) splits at s=2048 -> 6144==last_end, stays full 4096
+    try std.testing.expectEqual(2 * c, Lanes.nextChunkLenWithMidSnap(2 * c, 4 * c, 3 * c, 4 * c - 128, &.{}, 2 * c, 256, .{ c, c }));
+    // with mid-split snapshot support: final [4096..7000) splits at s=1408 != 2048, still stops cleanly at last_end=6144
+    try std.testing.expectEqual(c, Lanes.nextChunkLenWithMidSnap(2 * c, 7000, 3 * c, 7000 - 128, &.{}, 2 * c, 256, .{ c, c }));
+    // Pack C: prefill_chunk=8192 (4*c, 2x4096 split-zip)
+    try std.testing.expectEqual(4 * c, Lanes.nextChunkLen(0, 8 * c, 0, 8 * c - 128, &.{}, 4 * c));
+    try std.testing.expectEqual(4 * c, Lanes.nextChunkLen(0, 4 * c, 0, 4 * c - 128, &.{}, 4 * c));
+    // cached server (last_end=6144 on 8192t): stops cleanly at 6144 (3072+3072) then tail 2048
+    try std.testing.expectEqual(3 * c, Lanes.nextChunkLenWithMidSnap(0, 4 * c, 3 * c, 4 * c - 128, &.{}, 4 * c, 256, .{ 2 * c, 2 * c }));
+    // cached server on 12288t starting at 8192 (last_end=10240): mid-split lands on 10240 -> stays full 4096
+    try std.testing.expectEqual(2 * c, Lanes.nextChunkLenWithMidSnap(4 * c, 6 * c, 5 * c, 6 * c - 128, &.{}, 4 * c, 256, .{ 2 * c, 2 * c }));
 }

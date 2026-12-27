@@ -300,6 +300,7 @@ pub const ProxySlab = struct {
     direct_off: u64 = 0,
     direct_count: u32 = 0,
     direct_bytes: u64 = 0,
+    direct_extra_bytes: u64 = 0,
     nslot: u32,
     slot_bytes: u64,
     max_payload: u64,
@@ -313,10 +314,10 @@ pub const ProxySlab = struct {
     pub const PoisonFn = *const fn (*anyopaque, u32) void;
 
     pub fn init(d: *const gpu.Driver, ctx: *const gpu.Context, kit: *const gpu.Kit, nslot: u32, slot_bytes: u64, max_payload: u64, gpu_wait_ns: u64) !ProxySlab {
-        return initWithDirect(d, ctx, kit, nslot, slot_bytes, max_payload, gpu_wait_ns, 0, 0);
+        return initWithDirect(d, ctx, kit, nslot, slot_bytes, max_payload, gpu_wait_ns, 0, 0, 0);
     }
 
-    pub fn initWithDirect(d: *const gpu.Driver, ctx: *const gpu.Context, kit: *const gpu.Kit, nslot: u32, slot_bytes: u64, max_payload: u64, gpu_wait_ns: u64, direct_count: u32, direct_bytes: u64) !ProxySlab {
+    pub fn initWithDirect(d: *const gpu.Driver, ctx: *const gpu.Context, kit: *const gpu.Kit, nslot: u32, slot_bytes: u64, max_payload: u64, gpu_wait_ns: u64, direct_count: u32, direct_bytes: u64, direct_extra_bytes: u64) !ProxySlab {
         const stage = try StageK.bind(kit, &.{});
         const collect = try CollectK.bind(kit, &.{});
         const allgather: ?AllGatherK = if (kit.find("coll.allgather", &.{}) != null) try AllGatherK.bind(kit, &.{}) else null;
@@ -324,7 +325,7 @@ pub const ProxySlab = struct {
         const tx_off: u64 = 4096;
         const rx_off: u64 = tx_off + nslot * slot_bytes;
         const direct_off: u64 = rx_off + nslot * slot_bytes;
-        const total_bytes: u64 = direct_off + @as(u64, direct_count) * direct_bytes;
+        const total_bytes: u64 = direct_off + @as(u64, direct_count) * direct_bytes + direct_extra_bytes;
         var slab = try gpu.HostBuffer.allocFlags(d, total_bytes, .{ .mapped = true, .coherent = true });
         errdefer slab.free();
         @memset(slab.bytes[0..@sizeOf(Shared)], 0);
@@ -337,6 +338,7 @@ pub const ProxySlab = struct {
             .direct_off = direct_off,
             .direct_count = direct_count,
             .direct_bytes = direct_bytes,
+            .direct_extra_bytes = direct_extra_bytes,
             .nslot = nslot,
             .slot_bytes = slot_bytes,
             .max_payload = max_payload,
@@ -352,7 +354,7 @@ pub const ProxySlab = struct {
     }
 
     pub fn rxSlice(ps: *const ProxySlab) []u8 {
-        return ps.slab.bytes[ps.rx_off..][0 .. ps.nslot * ps.slot_bytes + @as(u64, ps.direct_count) * ps.direct_bytes];
+        return ps.slab.bytes[ps.rx_off..][0 .. ps.nslot * ps.slot_bytes + @as(u64, ps.direct_count) * ps.direct_bytes + ps.direct_extra_bytes];
     }
 
     pub fn directDev(ps: *const ProxySlab, idx: usize) u64 {
@@ -360,15 +362,27 @@ pub const ProxySlab = struct {
         return ps.dev + ps.direct_off + @as(u64, idx) * ps.direct_bytes;
     }
 
+    pub fn directExtraDev(ps: *const ProxySlab) u64 {
+        if (ps.direct_extra_bytes == 0) return 0;
+        return ps.dev + ps.direct_off + @as(u64, ps.direct_count) * ps.direct_bytes;
+    }
+
     pub fn isDirect(ps: *const ProxySlab, rank: u32, send: u64, recv: u64, bytes: usize) bool {
-        if (ps.direct_count == 0 or ps.direct_bytes == 0 or bytes == 0) return false;
+        if ((ps.direct_count == 0 or ps.direct_bytes == 0) and ps.direct_extra_bytes == 0) return false;
+        if (bytes == 0) return false;
         if (send != recv + @as(u64, rank) * bytes) return false;
-        if (2 * @as(u64, bytes) > ps.direct_bytes) return false;
         const base = ps.dev + ps.direct_off;
         if (recv < base) return false;
         const rel = recv - base;
-        if (rel % ps.direct_bytes != 0) return false;
-        return rel / ps.direct_bytes < ps.direct_count;
+        const std_total = @as(u64, ps.direct_count) * ps.direct_bytes;
+        if (rel < std_total) {
+            if (2 * @as(u64, bytes) > ps.direct_bytes) return false;
+            if (rel % ps.direct_bytes != 0) return false;
+            return true;
+        }
+        if (ps.direct_extra_bytes == 0) return false;
+        const extra_rel = rel - std_total;
+        return extra_rel + 2 * @as(u64, bytes) <= ps.direct_extra_bytes;
     }
 
     pub fn status(ps: *const ProxySlab, failed: *const std.atomic.Value(u32)) ?coll.Error {

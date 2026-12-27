@@ -91,7 +91,8 @@
    "owner": "w-tri",
    "kit": "dsv41",
    "kernels": [
-    {"id": "aux.sparse_attn", "symbol": "tf_ds_aux_sparse_attn_h32_d512", "spec": {"heads": 32, "hd": 512}, "block": [256, 1, 1], "numerics": "sparse_attn_sink_bf16p"}
+    {"id": "aux.sparse_attn", "symbol": "tf_ds_aux_sparse_attn_h32_d512", "spec": {"heads": 32, "hd": 512}, "block": [256, 1, 1], "numerics": "sparse_attn_sink_bf16p"},
+    {"id": "aux.sparse_attn_rot1024", "symbol": "tf_ds_aux_sparse_attn_h32_d512_rot1024", "spec": {"heads": 32, "hd": 512}, "block": [256, 1, 1], "numerics": "sparse_attn_sink_bf16p"}
    ]
   },
   {
@@ -117,8 +118,10 @@
    "kit": "dsv41",
    "kernels": [
     {"id": "aux.hc_mix_pf", "symbol": "tf_ds_aux_hc_mix_pf_d5120", "spec": {"d": 5120, "nb": 40}, "block": [256, 1, 1], "numerics": "hc_mix_fp32_bound"},
+    {"id": "aux.hc_mix_pf_c", "symbol": "tf_ds_aux_hc_mix_pf_c_d5120", "spec": {"d": 5120, "nb": 40}, "block": [256, 1, 1], "numerics": "hc_mix_fp32_bound"},
     {"id": "aux.hc_mix_dec", "symbol": "tf_ds_aux_hc_mix_dec_d5120", "spec": {"d": 5120, "nb": 40}, "block": [384, 1, 1], "numerics": "hc_mix_fp32_bound"},
     {"id": "aux.hc_finish", "symbol": "tf_ds_aux_hc_finish_d5120", "spec": {"d": 5120, "nb": 40}, "block": [320, 1, 1], "numerics": "hc_finish_fp32_bound"},
+    {"id": "aux.hc_finish_c", "symbol": "tf_ds_aux_hc_finish_c_d5120", "spec": {"d": 5120, "nb": 40}, "block": [320, 1, 1], "numerics": "hc_finish_fp32_bound"},
     {"id": "aux.engram_gate", "symbol": "tf_ds_aux_engram_gate_d5120", "spec": {"d": 5120}, "block": [320, 1, 1], "numerics": "engram_gate_fp32_bound"}
    ]
   },
@@ -202,6 +205,7 @@
    "kernels": [
     {"id": "fitq.moe.rot_in", "symbol": "tf_ds_fitq_rot_quant_in_bf16", "block": [640, 1, 1], "numerics": "fitq_a8_rot1024"},
     {"id": "fitq.moe.rot_in_dual", "symbol": "tf_ds_fitq_rot_quant_in_dual_bf16", "block": [640, 1, 1], "numerics": "fitq_a8_rot1024"},
+    {"id": "fitq.moe.rot_in_dual_row", "symbol": "tf_ds_fitq_rot_quant_in_dual_row_bf16", "block": [640, 1, 1], "numerics": "fitq_a8_rot1024"},
     {"id": "fitq.moe.rot_in_route", "symbol": "tf_ds_fitq_rot_quant_in_route_bf16", "block": [640, 1, 1], "numerics": "fitq_a8_rot1024"},
     {"id": "fitq.moe.rot_mid", "symbol": "tf_ds_fitq_rot_quant_mid_f32", "block": [288, 1, 1], "numerics": "fitq_a8_rot128"},
     {"id": "fitq.moe.dec_route", "symbol": "tf_ds_fitq_decode_route", "block": [512, 1, 1], "numerics": "exact"},
@@ -314,7 +318,21 @@
     {"id": "fitq2.lin.woa_pre128_fq3p5_rot_q_b128", "symbol": "tf_ds_fq2_woa_pre128_fq3p5_rot_q_b128", "block": [512, 1, 1], "numerics": "fitq2_wmma_i8"},
     {"id": "fitq2.lin.woa_pre128_fq4_rot_q_b128", "symbol": "tf_ds_fq2_woa_pre128_fq4_rot_q_b128", "block": [512, 1, 1], "numerics": "fitq2_wmma_i8"},
     {"id": "fitq2.lin.woa_pre256_fq4_rot_q_b128", "symbol": "tf_ds_fq2_woa_pre256_fq4_rot_q_b128", "block": [512, 1, 1], "numerics": "fitq2_wmma_i8"},
-    {"id": "fitq2.lin.shared_swiglu_rot_q_pre128_fq4", "symbol": "tf_ds_fq2_shared_swiglu_rot_q_pre128_fq4", "block": [512, 1, 1], "numerics": "fitq2_wmma_i8"}
+    {"id": "fitq2.lin.shared_swiglu_rot_q_pre128_fq4", "symbol": "tf_ds_fq2_shared_swiglu_rot_q_pre128_fq4", "block": [512, 1, 1], "numerics": "fitq2_wmma_i8"},
+    {"id": "fitq2.lin.rot_q_row", "symbol": "tf_ds_fq2_rot_q_row", "block": [256, 1, 1], "numerics": "fitq2_a8_row"},
+    {"id": "fitq2.lin.rmsnorm_rot_q_row", "symbol": "tf_ds_fq2_rmsnorm_rot_q_row", "block": [256, 1, 1], "numerics": "fitq2_a8_row"},
+    {"id": "fitq2.lin.pre128_row_fq3p5_f32", "symbol": "tf_ds_fq2_pre128_row_fq3p5_f32", "block": [512, 1, 1], "numerics": "fitq2_wmma_i8_row"},
+    {"id": "fitq2.lin.pre256_row_fq3p5_f32", "symbol": "tf_ds_fq2_pre256_row_fq3p5_f32", "block": [512, 1, 1], "numerics": "fitq2_wmma_i8_row"},
+    {"id": "fitq2.lin.pre128_row_fq4_f32", "symbol": "tf_ds_fq2_pre128_row_fq4_f32", "block": [512, 1, 1], "numerics": "fitq2_wmma_i8_row"},
+    {"id": "fitq2.lin.pre256_row_fq4_f32", "symbol": "tf_ds_fq2_pre256_row_fq4_f32", "block": [512, 1, 1], "numerics": "fitq2_wmma_i8_row"},
+    {"id": "fitq2.lin.pre128_row_fq4_bf16", "symbol": "tf_ds_fq2_pre128_row_fq4_bf16", "block": [512, 1, 1], "numerics": "fitq2_wmma_i8_row"},
+    {"id": "fitq2.lin.pre256_row_fq4_bf16", "symbol": "tf_ds_fq2_pre256_row_fq4_bf16", "block": [512, 1, 1], "numerics": "fitq2_wmma_i8_row"},
+    {"id": "fitq2.lin.pre128_row_fq4_bf16_rope", "symbol": "tf_ds_fq2_pre128_row_fq4_bf16_rope", "block": [512, 1, 1], "numerics": "fitq2_wmma_i8_row"},
+    {"id": "fitq2.lin.pre256_row_fq4_bf16_rope", "symbol": "tf_ds_fq2_pre256_row_fq4_bf16_rope", "block": [512, 1, 1], "numerics": "fitq2_wmma_i8_row"},
+    {"id": "fitq2.lin.pre128_row_fq5_f32", "symbol": "tf_ds_fq2_pre128_row_fq5_f32", "block": [512, 1, 1], "numerics": "fitq2_wmma_i8_row"},
+    {"id": "fitq2.lin.pre256_row_fq5_f32", "symbol": "tf_ds_fq2_pre256_row_fq5_f32", "block": [512, 1, 1], "numerics": "fitq2_wmma_i8_row"},
+    {"id": "fitq2.lin.shared_swiglu_rot_q_pre128_row_fq4", "symbol": "tf_ds_fq2_shared_swiglu_rot_q_pre128_row_fq4", "block": [512, 1, 1], "numerics": "fitq2_wmma_i8_row"},
+    {"id": "fitq2.lin.shared_swiglu_bf16_pre128_row_fq4", "symbol": "tf_ds_fq2_shared_swiglu_bf16_pre128_row_fq4", "block": [512, 1, 1], "numerics": "fitq2_wmma_i8_row"}
    ]
   },
   {

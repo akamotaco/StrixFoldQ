@@ -41,12 +41,14 @@ pub const params = struct {
     pub const HcMean4 = extern struct { h: u64, out: u64, os: i64, rows: i32, d: i32 };
     // w-tri's kernels for Triton launches (tri_aux.zig): one by-value struct each
     pub const AuxAttn = extern struct { a: tri_aux.AttnArgs };
+    pub const AuxAttnRot1024 = extern struct { a: tri_aux.AttnRot1024Args };
     pub const AuxIndex = extern struct { a: tri_aux.IndexArgs };
     pub const AuxIndexDec = extern struct { a: tri_aux.IndexDecArgs };
     pub const AuxIndexApprox = extern struct { a: tri_aux.IndexApproxArgs };
     pub const AuxGatherTiles = extern struct { a: tri_aux.GatherTilesArgs };
     pub const AuxTopkPruned = extern struct { a: tri_aux.TopkPrunedArgs };
     pub const AuxHcMix = extern struct { a: tri_aux.HcMixArgs };
+    pub const AuxHcMixC = extern struct { a: tri_aux.HcMixCArgs };
     pub const AuxHcFinish = extern struct { a: tri_aux.HcFinishArgs };
     pub const AuxEngramGate = extern struct { a: tri_aux.EngramGateArgs };
     pub const AuxGate = extern struct { a: tri_aux.GateArgs };
@@ -131,6 +133,7 @@ comptime {
     const C = gpu.kernel_abi;
     sameLayout(ops_mod.Prefetch, C.tf_ds_prefetch);
     sameLayout(tri_aux.AttnArgs, C.tf_ds_aux_attn_args);
+    sameLayout(tri_aux.AttnRot1024Args, C.tf_ds_aux_attn_rot1024_args);
     sameLayout(tri_aux.IndexArgs, C.tf_ds_aux_index_args);
     sameLayout(tri_aux.IndexDecArgs, C.tf_ds_aux_index_dec_args);
     sameLayout(tri_aux.IndexApproxArgs, C.tf_ds_aux_index_approx_args);
@@ -138,6 +141,7 @@ comptime {
     sameLayout(tri_aux.TopkPrunedArgs, C.tf_ds_aux_topk_pruned_args);
     sameLayout(fitq_linear.AttnRot1024Args, C.tf_ds_fitq_attn_rot1024_args);
     sameLayout(tri_aux.HcMixArgs, C.tf_ds_aux_hc_mix_args);
+    sameLayout(tri_aux.HcMixCArgs, C.tf_ds_aux_hc_mix_c_args);
     sameLayout(tri_aux.HcFinishArgs, C.tf_ds_aux_hc_finish_args);
     sameLayout(tri_aux.EngramGateArgs, C.tf_ds_aux_engram_gate_args);
     sameLayout(tri_aux.RouteArgs, C.tf_ds_aux_route_args);
@@ -203,6 +207,7 @@ pub fn fitqExperts(kit: *const gpu.Kit) !?fitq_experts.Kernels {
     return .{
         .rot_quant_in = rot_in,
         .rot_quant_in_dual = try optional(kit, "fitq.moe.rot_in_dual", params.FitqMoeRotDual),
+        .rot_quant_in_dual_row = try optional(kit, "fitq.moe.rot_in_dual_row", params.FitqMoeRotDual),
         .rot_quant_in_route = try optional(kit, "fitq.moe.rot_in_route", p),
         .rot_quant_mid = try bind(kit, "fitq.moe.rot_mid", p),
         .decode_route = try bind(kit, "fitq.moe.dec_route", p),
@@ -311,6 +316,20 @@ pub fn fitqLinear(kit: *const gpu.Kit) !?fitq_linear.Kernels {
         .fq2_woa_pre128_fq4_rot_q_b128 = try optional(kit, "fitq2.lin.woa_pre128_fq4_rot_q_b128", p.Fitq2WoaRotQ),
         .fq2_woa_pre256_fq4_rot_q_b128 = try optional(kit, "fitq2.lin.woa_pre256_fq4_rot_q_b128", p.Fitq2WoaRotQ),
         .fq2_shared_swiglu_rot_q_pre128_fq4 = try optional(kit, "fitq2.lin.shared_swiglu_rot_q_pre128_fq4", p.Fitq2SharedSwigluPre128),
+        .fq2_rot_q_row = try optional(kit, "fitq2.lin.rot_q_row", p.FitqRotQ),
+        .fq2_rmsnorm_rot_q_row = try optional(kit, "fitq2.lin.rmsnorm_rot_q_row", p.FitqRmsnormRotQ256),
+        .fq2_pre128_row_fq3p5_f32 = try optional(kit, "fitq2.lin.pre128_row_fq3p5_f32", p.FitqLinPreT4F32),
+        .fq2_pre256_row_fq3p5_f32 = try optional(kit, "fitq2.lin.pre256_row_fq3p5_f32", p.FitqLinPreT4F32),
+        .fq2_pre128_row_fq4_f32 = try optional(kit, "fitq2.lin.pre128_row_fq4_f32", p.FitqLinPreT4F32),
+        .fq2_pre256_row_fq4_f32 = try optional(kit, "fitq2.lin.pre256_row_fq4_f32", p.FitqLinPreT4F32),
+        .fq2_pre128_row_fq4_bf16 = try optional(kit, "fitq2.lin.pre128_row_fq4_bf16", p.FitqLinPreT4Bf16),
+        .fq2_pre256_row_fq4_bf16 = try optional(kit, "fitq2.lin.pre256_row_fq4_bf16", p.FitqLinPreT4Bf16),
+        .fq2_pre128_row_fq4_bf16_rope = try optional(kit, "fitq2.lin.pre128_row_fq4_bf16_rope", p.FitqLinPreT4Bf16Rope),
+        .fq2_pre256_row_fq4_bf16_rope = try optional(kit, "fitq2.lin.pre256_row_fq4_bf16_rope", p.FitqLinPreT4Bf16Rope),
+        .fq2_pre128_row_fq5_f32 = try optional(kit, "fitq2.lin.pre128_row_fq5_f32", p.FitqLinPreT4F32),
+        .fq2_pre256_row_fq5_f32 = try optional(kit, "fitq2.lin.pre256_row_fq5_f32", p.FitqLinPreT4F32),
+        .fq2_shared_swiglu_rot_q_pre128_row_fq4 = try optional(kit, "fitq2.lin.shared_swiglu_rot_q_pre128_row_fq4", p.Fitq2SharedSwigluPre128),
+        .fq2_shared_swiglu_bf16_pre128_row_fq4 = try optional(kit, "fitq2.lin.shared_swiglu_bf16_pre128_row_fq4", p.Fitq2SharedSwigluPre128),
     };
 }
 
@@ -399,6 +418,7 @@ pub fn aux(kit: *const gpu.Kit, which: tri_aux.Which) !tri_aux.Aux {
     const p = params;
     return .{
         .attn = if (which.attn) (try gpu.Kernel("aux.sparse_attn", p.AuxAttn).bind(kit, &aux_specs.attn)).f else null,
+        .attn_rot1024 = if (which.attn) try optionalSpec(kit, "aux.sparse_attn_rot1024", p.AuxAttnRot1024, &aux_specs.attn) else null,
         .index = if (which.index) (try gpu.Kernel("aux.index_rows", p.AuxIndex).bind(kit, &aux_specs.index)).f else null,
         .index_kt = if (which.index) try optionalSpec(kit, "aux.index_rows_kt", p.AuxIndex, &aux_specs.index) else null,
         .index_st = if (which.index) try optionalSpec(kit, "aux.index_rows_st", p.AuxIndex, &aux_specs.index) else null,
@@ -412,8 +432,10 @@ pub fn aux(kit: *const gpu.Kit, which: tri_aux.Which) !tri_aux.Aux {
         .topk_pruned = if (which.index) try optionalSpec(kit, "aux.topk_pruned", p.AuxTopkPruned, &aux_specs.gather_tiles) else null,
         .topk_pruned_f32 = if (which.index) try optionalSpec(kit, "aux.topk_pruned_f32", p.AuxTopkPruned, &aux_specs.gather_tiles) else null,
         .hc_mix = if (which.hc) (try gpu.Kernel("aux.hc_mix_pf", p.AuxHcMix).bind(kit, &aux_specs.hc)).f else null,
+        .hc_mix_c = if (which.hc) try optionalSpec(kit, "aux.hc_mix_pf_c", p.AuxHcMixC, &aux_specs.hc) else null,
         .hc_mix_dec = if (which.hc) try optionalSpec(kit, "aux.hc_mix_dec", p.AuxHcMix, &aux_specs.hc) else null,
         .hc_finish = if (which.hc) try optionalSpec(kit, "aux.hc_finish", p.AuxHcFinish, &aux_specs.hc) else null,
+        .hc_finish_c = if (which.hc) try optionalSpec(kit, "aux.hc_finish_c", p.AuxHcFinish, &aux_specs.hc) else null,
         .engram_gate = if (which.hc) try optionalSpec(kit, "aux.engram_gate", p.AuxEngramGate, &aux_specs.engram_gate) else null,
         .gate = if (which.gate) (try gpu.Kernel("aux.gate_logits", p.AuxGate).bind(kit, &aux_specs.gate)).f else null,
         .gate32 = if (which.idxw) (try gpu.Kernel("aux.gate_logits", p.AuxGate).bind(kit, &aux_specs.gate32)).f else null,
@@ -450,14 +472,14 @@ test "the aux kernels' specs are registry.json's" {
     defer arena.deinit();
     const v = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), reg, .{});
     const want = [_]struct { []const u8, []const gpu.kit.SpecItem, i64 }{
-        .{ "aux.sparse_attn", &aux_specs.attn, 256 },  .{ "aux.index_rows", &aux_specs.index, 256 },
+        .{ "aux.sparse_attn", &aux_specs.attn, 256 }, .{ "aux.sparse_attn_rot1024", &aux_specs.attn, 256 }, .{ "aux.index_rows", &aux_specs.index, 256 },
         .{ "aux.index_rows_kt", &aux_specs.index, 256 }, .{ "aux.index_rows_st", &aux_specs.index, 256 }, .{ "aux.index_rows_pooled", &aux_specs.index, 256 }, .{ "aux.index_dec", &aux_specs.index, 256 },
         .{ "aux.index_pack_k_i4", &aux_specs.index, 256 }, .{ "aux.index_pack_q_i4", &aux_specs.index, 256 }, .{ "aux.index_s1_iu4", &aux_specs.index, 512 }, .{ "aux.index_s2_finish", &aux_specs.gather_tiles, 512 },
         .{ "aux.gather_tiles", &aux_specs.gather_tiles, tri_aux.gather_tiles_block },
         .{ "aux.topk_pruned", &aux_specs.gather_tiles, tri_aux.topk_pruned_block },
         .{ "aux.topk_pruned_f32", &aux_specs.gather_tiles, tri_aux.topk_pruned_block },
-        .{ "aux.hc_mix_pf", &aux_specs.hc, 256 },
-        .{ "aux.hc_mix_dec", &aux_specs.hc, tri_aux.hc_dec_block }, .{ "aux.hc_finish", &aux_specs.hc, tri_aux.hc_finish_block },
+        .{ "aux.hc_mix_pf", &aux_specs.hc, 256 }, .{ "aux.hc_mix_pf_c", &aux_specs.hc, 256 },
+        .{ "aux.hc_mix_dec", &aux_specs.hc, tri_aux.hc_dec_block }, .{ "aux.hc_finish", &aux_specs.hc, tri_aux.hc_finish_block }, .{ "aux.hc_finish_c", &aux_specs.hc, tri_aux.hc_finish_block },
         .{ "aux.engram_gate", &aux_specs.engram_gate, tri_aux.engram_gate_block },
         .{ "aux.gate_logits", &aux_specs.gate, 256 }, .{ "aux.gate_logits", &aux_specs.gate32, tri_aux.gate32_block },
         .{ "aux.route", &aux_specs.rope, tri_aux.route_block },
@@ -615,6 +637,15 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(dropValue(@import("tri_hc.zig").hcMixPf(t, 16, 32, 48, .{ .gathered = 64, .world = 2, .h_out = 80 }, 96, 112, 2048, 5120)), .{.{ ax.hc_mix.?, p.AuxHcMix }});
     try expectPacked(dropValue(@import("tri_hc.zig").hcPrePf(t, 16, 32, 48, 64, 80, 96, 1e-20, 1e-6, 20, 112, 128, 144, 160, 176, .{ .gathered = 192, .world = 2, .h_out = 208 }, 1024, 5120)), .{ .{ ax.hc_mix.?, p.AuxHcMix }, .{ ax.hc_finish.?, p.AuxHcFinish } });
     try expectPacked(@import("tri_basic.zig").hcPre(t, 16, 32, 48, 64, 80, 96, 1e-20, 1e-6, 20, 112, 128, 144, 160, 176, 1024, 5120), .{ .{ ax.hc_mix.?, p.AuxHcMix }, .{ ax.hc_finish.?, p.AuxHcFinish } });
+    // Pack D1 & D2 fused launchers: sparse_attn_rot1024, hc_mix_pf_c + hc_finish_c
+    var ax_d = ax;
+    ax_d.attn_rot1024 = fake(&n);
+    ax_d.hc_mix_c = fake(&n);
+    ax_d.hc_finish_c = fake(&n);
+    const t_d: @import("tri.zig").Tri = .{ .stream = s, .aux = &ax_d };
+    try expectPacked(attn.sparseAttn(t_d, .{ .q = 16, .out = 32, .rows = 2048, .h = 32, .hd = 512, .sink = 48, .wsrc = 64, .wsrc_rows = 2048, .wlo = 80, .ring = false, .comp = .{ .fp4 = .{ .codes = 96, .scales = 112 } }, .idx = 128, .n_idx = 512, .pos = 144, .scale = 0.044194173, .window = 128, .rot1024 = .{ .cos_t = 160, .sin_t = 176, .sign_in = 192, .act_i8 = 208, .act_scale = 224, .act_sum = 240, .rd = 64 } }), .{.{ ax_d.attn_rot1024.?, p.AuxAttnRot1024 }});
+    try expectPacked(dropValue(@import("tri_hc.zig").hcPrePf(t_d, 16, 32, 48, 64, 80, 96, 1e-20, 1e-6, 20, 112, 128, 144, 160, 176, .{ .gathered = 192, .world = 2, .h_out = 208 }, 1024, 5120)), .{ .{ ax_d.hc_mix_c.?, p.AuxHcMixC }, .{ ax_d.hc_finish_c.?, p.AuxHcFinish } });
+    try expectPacked(@import("tri_basic.zig").hcPre(t_d, 16, 32, 48, 64, 80, 96, 1e-20, 1e-6, 20, 112, 128, 144, 160, 176, 1024, 5120), .{ .{ ax_d.hc_mix_c.?, p.AuxHcMixC }, .{ ax_d.hc_finish_c.?, p.AuxHcFinish } });
     try expectPacked(@import("tri_basic.zig").engramGate(t, 16, 32, 48, 64, 1e-6, 1024, 5120), .{.{ ax.engram_gate.?, p.AuxEngramGate }});
     const norm = @import("tri_norm.zig");
     try expectPacked(dropValue(norm.gateLogits(t, 16, 32, 48, 2048, 5120, 384)), .{ .{ ax.gate.?, p.AuxGate }, .{ ax.gate.?, p.AuxGate } });
@@ -745,6 +776,14 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
         .fq2_woa_pre128_fq3p5_rot_q_b128 = fake(&n), .fq2_woa_pre128_fq4_rot_q_b128 = fake(&n),
         .fq2_woa_pre256_fq4_rot_q_b128 = fake(&n),
         .fq2_shared_swiglu_rot_q_pre128_fq4 = fake(&n),
+        .fq2_rot_q_row = fake(&n), .fq2_rmsnorm_rot_q_row = fake(&n),
+        .fq2_pre128_row_fq3p5_f32 = fake(&n), .fq2_pre256_row_fq3p5_f32 = fake(&n),
+        .fq2_pre128_row_fq4_f32 = fake(&n), .fq2_pre256_row_fq4_f32 = fake(&n),
+        .fq2_pre128_row_fq4_bf16 = fake(&n), .fq2_pre256_row_fq4_bf16 = fake(&n),
+        .fq2_pre128_row_fq4_bf16_rope = fake(&n), .fq2_pre256_row_fq4_bf16_rope = fake(&n),
+        .fq2_pre128_row_fq5_f32 = fake(&n), .fq2_pre256_row_fq5_f32 = fake(&n),
+        .fq2_shared_swiglu_rot_q_pre128_row_fq4 = fake(&n),
+        .fq2_shared_swiglu_bf16_pre128_row_fq4 = fake(&n),
     };
     const flsc: fitq_linear.Scratch = .{ .cap = 128, .x_rot_cap = 64, .act_i8 = 0x300000, .act_scale = 0x310000, .act_sum = 0x320000, .x_rot = 0x330000 };
     const fl_wob: weights.Linear = .{ .k = 4096, .n = 5120, .fitq = .{ .kind = .t4, .streams = 0x1000, .s_row = 0x2000, .out_signs = 0x3000, .sign_in = 0x4000, .rot_in = 128, .rot_out = 128, .unit = 0.12, .c_shift = 28.5, .stream_bytes = 10485760 } };
@@ -796,13 +835,27 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(fitq_linear.woaFromAttnParts(&flk, s, &fq2_woa, flsc, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 8, 64, 0x8000, 4096, 4), .{ .{ flk.fq2_attn_merge_rope_rot_b128.?, p.FitqAttnRot1024 }, .{ flk.fq2_woa_dec_fq4_bf16.?, p.FitqWoaDecT4Bf16 } });
     try expectPacked(fitq_linear.linear(&flk, s, fq2_head, flsc, 0x1000, 5120, 0x2000, 64640, 4, false, false), .{ .{ flk.fq2_rot_q_b128.?, p.FitqRotQ }, .{ flk.fq2_head_fq6_f32.?, p.FitqLinDecT4F32 } });
     // Wide long-prefill (BM=128 & BM=256) + fused sharedSwigluPreFused packing checks
+    // 1. Exact Block-128 mode (fq2_prefill_row_mode = 0)
+    const saved_row_mode = fitq_linear.fq2_prefill_row_mode;
+    defer fitq_linear.fq2_prefill_row_mode = saved_row_mode;
+    fitq_linear.fq2_prefill_row_mode = 0;
     try expectPacked(fitq_linear.linear(&flk, s, fq2_wob, flsc, 0x1000, 4096, 0x2000, 5120, 128, false, false), .{ .{ flk.fq2_rot_q_b128.?, p.FitqRotQ }, .{ flk.fq2_pre128_fq3p5_f32.?, p.FitqLinPreT4F32 } });
     try expectPacked(fitq_linear.linear(&flk, s, fq2_wob, flsc_512, 0x1000, 4096, 0x2000, 5120, 512, false, true), .{ .{ flk.fq2_rot_q_b128.?, p.FitqRotQ }, .{ flk.fq2_pre128_fq3p5_f32.?, p.FitqLinPreT4F32 } });
     try expectPacked(fitq_linear.linearPreRotatedRope(&flk, s, fq2_wqb, flsc, 0x2000, 16384, 0x3000, 0x4000, 0x5000, 64, 128), .{.{ flk.fq2_pre128_fq4_bf16_rope.?, p.FitqLinPreT4Bf16Rope }});
     try expectPacked(fitq_linear.linearPreRotatedRope(&flk, s, fq2_wqb, flsc_512, 0x2000, 16384, 0x3000, 0x4000, 0x5000, 64, 512), .{.{ flk.fq2_pre128_fq4_bf16_rope.?, p.FitqLinPreT4Bf16Rope }});
     const fq2_sh_w1: weights.Linear = .{ .k = 5120, .n = 1152, .fitq = .{ .kind = .fq4_b128, .streams = 0x1000, .s_row = 0x2000, .out_signs = 0x3000, .sign_in = 0x4000, .sign_in_hash = 0x66, .rot_in = 128, .rot_out = 128, .unit = 0.120, .c_shift = 28.5, .stream_bytes = 2949120 } };
     const fq2_sh_w2: weights.Linear = .{ .k = 1152, .n = 5120, .fitq = .{ .kind = .fq5_b128, .streams = 0x5000, .s_row = 0x6000, .out_signs = 0x7000, .sign_in = 0x8000, .sign_in_hash = 0x77, .rot_in = 128, .rot_out = 128, .unit = 0.033, .c_shift = -13.5, .stream_bytes = 3686400 } };
-    try expectPacked(fitq_linear.sharedSwigluPreFused(&flk, s, fq2_sh_w1, fq2_sh_w1, fq2_sh_w2, flsc_512, 0x9000, 0xa000, 0x1000, 5120, 0x2000, 5120, 512, 10.0), .{ .{ flk.fq2_rot_q_b128.?, p.FitqRotQ }, .{ flk.fq2_shared_swiglu_rot_q_pre128_fq4.?, p.Fitq2SharedSwigluPre128 }, .{ flk.fq2_pre128_fq5_f32.?, p.FitqLinPreT4F32 } });
+    try expectPacked(fitq_linear.sharedSwigluPreFused(&flk, s, fq2_sh_w1, fq2_sh_w1, fq2_sh_w2, flsc_512, 0x9000, 0xa000, 0xb000, 0x1000, 5120, 0x2000, 5120, 512, 10.0), .{ .{ flk.fq2_rot_q_b128.?, p.FitqRotQ }, .{ flk.fq2_shared_swiglu_rot_q_pre128_fq4.?, p.Fitq2SharedSwigluPre128 }, .{ flk.fq2_pre128_fq5_f32.?, p.FitqLinPreT4F32 } });
+    // 2. Pack B V8 Pure-INT32 Per-Row mode 1 (wq_b/wo_b), mode 2 (+shared.w1+w3), mode 3 (all)
+    fitq_linear.fq2_prefill_row_mode = 1;
+    try expectPacked(fitq_linear.linear(&flk, s, fq2_wob, flsc_512, 0x1000, 4096, 0x2000, 5120, 512, false, false), .{ .{ flk.fq2_rot_q_row.?, p.FitqRotQ }, .{ flk.fq2_pre256_row_fq3p5_f32.?, p.FitqLinPreT4F32 } });
+    try expectPacked(fitq_linear.rmsnormRot256(&flk, s, fq2_wqb, flsc_512, 0x1000, 1280, 0x2000, 0x3000, 1280, 1e-6, 512), .{.{ flk.fq2_rmsnorm_rot_q_row.?, p.FitqRmsnormRotQ256 }});
+    try expectPacked(fitq_linear.linearPreRotatedRope(&flk, s, fq2_wqb, flsc_512, 0x2000, 16384, 0x3000, 0x4000, 0x5000, 64, 512), .{.{ flk.fq2_pre256_row_fq4_bf16_rope.?, p.FitqLinPreT4Bf16Rope }});
+    fitq_linear.fq2_prefill_row_mode = 2;
+    try expectPacked(fitq_linear.sharedSwigluPreFused(&flk, s, fq2_sh_w1, fq2_sh_w1, fq2_sh_w2, flsc_512, 0x9000, 0xa000, 0xb000, 0x1000, 5120, 0x2000, 5120, 512, 10.0), .{ .{ flk.fq2_rot_q_row.?, p.FitqRotQ }, .{ flk.fq2_shared_swiglu_rot_q_pre128_row_fq4.?, p.Fitq2SharedSwigluPre128 }, .{ flk.fq2_pre128_fq5_f32.?, p.FitqLinPreT4F32 } });
+    fitq_linear.fq2_prefill_row_mode = 3;
+    try expectPacked(fitq_linear.sharedSwigluPreFused(&flk, s, fq2_sh_w1, fq2_sh_w1, fq2_sh_w2, flsc_512, 0x9000, 0xa000, 0xb000, 0x1000, 5120, 0x2000, 5120, 512, 10.0), .{ .{ flk.fq2_rot_q_row.?, p.FitqRotQ }, .{ flk.fq2_shared_swiglu_bf16_pre128_row_fq4.?, p.Fitq2SharedSwigluPre128 }, .{ flk.fq2_rot_q_row.?, p.FitqRotQ }, .{ flk.fq2_pre256_row_fq5_f32.?, p.FitqLinPreT4F32 } });
+    fitq_linear.fq2_prefill_row_mode = 0;
     // Wide wo_a (BM=128 & BM=256) + fused wo_a -> wo_b rot_q_b128 packing checks
     try expectPacked(fitq_linear.woaInvRope(&flk, s, &fq2_woa, flsc, 0x1000, 16384, 0x3000, 0x4000, 0x5000, 64, 0x2000, 4096, 128), .{ .{ flk.fq2_woa_rot_q_b128_rope.?, p.FitqRotQRope }, .{ flk.fq2_woa_pre128_fq4_bf16.?, p.FitqWoaDecT4Bf16 } });
     try expectPacked(fitq_linear.woaInvRope(&flk, s, &fq2_woa, flsc_512, 0x1000, 16384, 0x3000, 0x4000, 0x5000, 64, 0x2000, 4096, 512), .{ .{ flk.fq2_woa_rot_q_b128_rope.?, p.FitqRotQRope }, .{ flk.fq2_woa_pre256_fq4_bf16.?, p.FitqWoaDecT4Bf16 } });

@@ -58,6 +58,8 @@ pub const RdmaProxy = struct {
             .slot_cap = @intCast(nic.capacity(t.ps.slot_bytes)),
             .direct_bufs = .{ t.ps.directDev(0), t.ps.directDev(1), t.ps.directDev(2), t.ps.directDev(3) },
             .direct_buf_bytes = @intCast(t.ps.direct_bytes),
+            .direct_engram_base = t.ps.directExtraDev(),
+            .direct_engram_bytes = @intCast(t.ps.direct_extra_bytes),
         };
     }
 
@@ -153,6 +155,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     const direct_kib = try tcp_proxy.envU("TF_COLL_DIRECT_KIB", if (slot_kib >= 20480) 81920 else 0);
     const direct_bytes: u64 = if (direct_kib > 0) std.mem.alignForward(u64, direct_kib << 10, 4096) else 0;
     const direct_count: u32 = if (direct_bytes > 0) 4 else 0;
+    const direct_extra_bytes: u64 = if (direct_bytes > 0) std.mem.alignForward(u64, direct_bytes * 16 / 5, 4096) else 0;
     const proxy_cpu: i32 = try tcp_proxy.envI("TF_COLL_PROXY_CPU", 6);
     const stripe_kib = try tcp_proxy.envU("TF_COLL_PROXY_STRIPE_KIB", 0);
     if (stripe_kib != 0) {
@@ -176,7 +179,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     const se = try tcp_coll.handshake(fan, id, extra);
     const host = try tcp_coll.openHost(gpa, d, id.rank, se, 0);
     errdefer host.coll_().vtable.close(host);
-    var ps = try ProxySlab.initWithDirect(d, ctx, kit, nslot, slot_bytes, nic.capacity(slot_bytes), se.settings.gpu_wait_ns, direct_count, direct_bytes);
+    var ps = try ProxySlab.initWithDirect(d, ctx, kit, nslot, slot_bytes, nic.capacity(slot_bytes), se.settings.gpu_wait_ns, direct_count, direct_bytes, direct_extra_bytes);
     errdefer ps.slab.free();
     const t = try gpa.create(RdmaProxy);
     errdefer gpa.destroy(t);
@@ -199,8 +202,8 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     try t.nic.connect(t.peer);
     try nic.startBarrier(fan);
     t.thread = try std.Thread.spawn(.{}, RdmaProxy.proxyLoop, .{t});
-    std.log.info("collectives: rdma_proxy on {s} gid={d} (mtu {d}, qp {d} -> peer qp {d}, rkey {x}) with {d} slots of {d} KiB + {d} direct bufs of {d} KiB (coherent slab {d} MiB, {d}-byte trailer), proxy thread on CPU {d}, progress deadline {d} ms; larger gathers through tcp_host", .{
-        dev_name, gid_index, t.nic.active_mtu, t.nic.qp.qp_num, t.peer.qpn, t.peer.rkey, nslot, slot_bytes >> 10, direct_count, direct_bytes >> 10, t.ps.slab.bytes.len >> 20, nic.trailer_bytes, proxy_cpu, t.progress_ns / std.time.ns_per_ms,
+    std.log.info("collectives: rdma_proxy on {s} gid={d} (mtu {d}, qp {d} -> peer qp {d}, rkey {x}) with {d} slots of {d} KiB + {d} direct bufs of {d} KiB + {d} MiB engram direct (coherent slab {d} MiB, {d}-byte trailer), proxy thread on CPU {d}, progress deadline {d} ms; larger gathers through tcp_host", .{
+        dev_name, gid_index, t.nic.active_mtu, t.nic.qp.qp_num, t.peer.qpn, t.peer.rkey, nslot, slot_bytes >> 10, direct_count, direct_bytes >> 10, direct_extra_bytes >> 20, t.ps.slab.bytes.len >> 20, nic.trailer_bytes, proxy_cpu, t.progress_ns / std.time.ns_per_ms,
     });
     return t.coll_();
 }

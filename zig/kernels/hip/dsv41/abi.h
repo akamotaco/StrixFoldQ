@@ -96,6 +96,46 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_attn_args, pad0) == 140, "pad0");
 TF_DS_ASSERT(offsetof(tf_ds_aux_attn_args, scale) == 144, "scale");
 TF_DS_ASSERT(offsetof(tf_ds_aux_attn_args, pad1) == 148, "pad1");
 
+/* Pack D1: Fused one-pass prefill sparse attention + inverse RoPE + FITQ t4 rot_in=1024 A8 quant
+ * (aux_attn.hip, tf_ds_aux_sparse_attn_h32_d512_rot1024). Eliminates ch.o BF16 DRAM write+read and
+ * fitq_rot_q_1024_rope_bf16 launch (0-bit exact to aux.sparse_attn + fitq_rot_q_1024_rope_bf16).
+ * Grid (rows, 1, 1), block 256. */
+typedef struct {
+    uint64_t q, wsrc, wlo, comp, csc, idx, pos, sink, rbase, cbase;
+    uint64_t cos_t, sin_t, sign_in, act_i8, act_scale, act_sum;
+    int32_t ring_size, n_idx, rows, heads;
+    int32_t win, rd, flags, pad0;
+    float scale;
+    int32_t pad1;
+} tf_ds_aux_attn_rot1024_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_attn_rot1024_args) == 168, "tf_ds_aux_attn_rot1024_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_rot1024_args, q) == 0, "q");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_rot1024_args, wsrc) == 8, "wsrc");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_rot1024_args, wlo) == 16, "wlo");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_rot1024_args, comp) == 24, "comp");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_rot1024_args, csc) == 32, "csc");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_rot1024_args, idx) == 40, "idx");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_rot1024_args, pos) == 48, "pos");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_rot1024_args, sink) == 56, "sink");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_rot1024_args, rbase) == 64, "rbase");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_rot1024_args, cbase) == 72, "cbase");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_rot1024_args, cos_t) == 80, "cos_t");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_rot1024_args, sin_t) == 88, "sin_t");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_rot1024_args, sign_in) == 96, "sign_in");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_rot1024_args, act_i8) == 104, "act_i8");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_rot1024_args, act_scale) == 112, "act_scale");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_rot1024_args, act_sum) == 120, "act_sum");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_rot1024_args, ring_size) == 128, "ring_size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_rot1024_args, n_idx) == 132, "n_idx");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_rot1024_args, rows) == 136, "rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_rot1024_args, heads) == 140, "heads");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_rot1024_args, win) == 144, "win");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_rot1024_args, rd) == 148, "rd");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_rot1024_args, flags) == 152, "flags");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_rot1024_args, pad0) == 156, "pad0");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_rot1024_args, scale) == 160, "scale");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_rot1024_args, pad1) == 164, "pad1");
+
 /* w-tri: the indexer's scores of a prompt chunk (aux_index.hip, tf_ds_aux_index_rows_h32_d128). Device addresses: q
  * bf16 [rows, 32, 128]; k FP4 codes u8 [>= n, 64] with ks E8M0 scales u8 [>= n, 4]; w bf16 [rows, 32]; vis int64
  * [rows]; out fp32 [rows, n] scores or (flags bit 0) int64 keys; tmax int64 [rows, nt] (flags bit 1, with keys), nt =
@@ -230,6 +270,30 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_args, rows) == 64, "rows");
 TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_args, world) == 68, "world");
 TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_args, flags) == 72, "flags");
 TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_args, pad0) == 76, "pad0");
+
+/* Pack D2: mHC prefill posted streams + mixes + pre-collapsed c_out (bf16 [rows, 5120] = sum_s pre_in[s]*xo[s]),
+ * paired with tf_ds_aux_hc_finish_c_d5120 so finish reads 1 stream (c_out) instead of 4 streams (xo). 0-bit exact.
+ * Grid (10 ceil(rows / 32), 1, 1), block 256. */
+typedef struct {
+    uint64_t x, xo, g, post, comb, fn, part, pre_in, c_out;
+    int64_t rs;
+    int32_t rows, world, flags, pad0;
+} tf_ds_aux_hc_mix_c_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_hc_mix_c_args) == 96, "tf_ds_aux_hc_mix_c_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_c_args, x) == 0, "x");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_c_args, xo) == 8, "xo");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_c_args, g) == 16, "g");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_c_args, post) == 24, "post");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_c_args, comb) == 32, "comb");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_c_args, fn) == 40, "fn");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_c_args, part) == 48, "part");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_c_args, pre_in) == 56, "pre_in");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_c_args, c_out) == 64, "c_out");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_c_args, rs) == 72, "rs");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_c_args, rows) == 80, "rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_c_args, world) == 84, "world");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_c_args, flags) == 88, "flags");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_c_args, pad0) == 92, "pad0");
 
 /* Phase 7B: single-pass non-temporal mHC finish (aux_hc.hip, tf_ds_aux_hc_finish_d5120), replacing _hc_finish on
  * prefill chunks (reads X once instead of twice). Grid (rows, 1, 1), block 320. flags: 0. */

@@ -115,7 +115,26 @@ pub const Kernels = struct {
     fq2_woa_pre128_fq4_rot_q_b128: ?gpu.Function = null,
     fq2_woa_pre256_fq4_rot_q_b128: ?gpu.Function = null,
     fq2_shared_swiglu_rot_q_pre128_fq4: ?gpu.Function = null,
+    // Pack B (Prefill V8): Pure-INT32 Per-Row A8 Prefill kernels (M > 64)
+    fq2_rot_q_row: ?gpu.Function = null,
+    fq2_rmsnorm_rot_q_row: ?gpu.Function = null,
+    fq2_pre128_row_fq3p5_f32: ?gpu.Function = null,
+    fq2_pre256_row_fq3p5_f32: ?gpu.Function = null,
+    fq2_pre128_row_fq4_f32: ?gpu.Function = null,
+    fq2_pre256_row_fq4_f32: ?gpu.Function = null,
+    fq2_pre128_row_fq4_bf16: ?gpu.Function = null,
+    fq2_pre256_row_fq4_bf16: ?gpu.Function = null,
+    fq2_pre128_row_fq4_bf16_rope: ?gpu.Function = null,
+    fq2_pre256_row_fq4_bf16_rope: ?gpu.Function = null,
+    fq2_pre128_row_fq5_f32: ?gpu.Function = null,
+    fq2_pre256_row_fq5_f32: ?gpu.Function = null,
+    fq2_shared_swiglu_rot_q_pre128_row_fq4: ?gpu.Function = null,
+    fq2_shared_swiglu_bf16_pre128_row_fq4: ?gpu.Function = null,
 };
+
+/// TF_DS_FQ2_PREFILL_ROW (0=exact Block-128, 1=wq_b/wo_b per-row, 2=+shared.w1+w3 keeping wq_a/wkv/w2 exact, 3=all).
+/// Decode (M <= 16) and short prefill (M <= 64) ALWAYS stay exact Block-128.
+pub var fq2_prefill_row_mode: u8 = 2;
 
 /// Scratch buffers for up to `cap` rows of activation rotation/quantization (up to 4 groups of K=4096
 /// or 1 group of K=5120 with Block-128 per-block scales/sums) and up to `x_rot_cap` rows for plain8 head.
@@ -155,6 +174,121 @@ fn fq2DecKernel(k: *const Kernels, kind: weights.FitqLinearKind, rot_out: u32, o
         .fq6_b128 => if (out_bf16) k.fq2_dec_fq6_bf16 else k.fq2_dec_fq6_f32,
         else => null,
     };
+}
+
+fn fq2PreRowKernel(k: *const Kernels, kind: weights.FitqLinearKind, out_bf16: bool, bm: usize) ?gpu.Function {
+    return switch (kind) {
+        .fq3p5_b128 => if (out_bf16) null else if (bm == 256) k.fq2_pre256_row_fq3p5_f32 else k.fq2_pre128_row_fq3p5_f32,
+        .fq4_b128 => if (out_bf16)
+            (if (bm == 256) k.fq2_pre256_row_fq4_bf16 else k.fq2_pre128_row_fq4_bf16)
+        else
+            (if (bm == 256) k.fq2_pre256_row_fq4_f32 else k.fq2_pre128_row_fq4_f32),
+        .fq5_b128 => if (out_bf16) null else if (bm == 256) k.fq2_pre256_row_fq5_f32 else k.fq2_pre128_row_fq5_f32,
+        else => null,
+    };
+}
+
+fn fq2RopeRowKernel(k: *const Kernels, kind: weights.FitqLinearKind, bm: usize) ?gpu.Function {
+    return switch (kind) {
+        .fq4_b128 => if (bm == 256) k.fq2_pre256_row_fq4_bf16_rope else k.fq2_pre128_row_fq4_bf16_rope,
+        else => null,
+    };
+}
+
+/// Whether FITQ 2.0 linear `fl` should use Pure-INT32 Per-Row A8 for `rows` tokens in prefill.
+/// Modes (`TF_DS_FQ2_PREFILL_ROW`):
+///   0 = off (100% Exact Block-128 everywhere)
+///   1 = post-norm/attn only (`wq_b` K=1280 + `wo_b` K=2048; keeps raw 5120-dim `wq_a`/`wkv`/`shared` Exact Block-128)
+///   2 = mode 1 + `shared.w1+w3` (keeps `wq_a`/`wkv` KV-cache & `shared.w2` Exact Block-128)
+///   3 = all (`wq_a`/`wkv`/`wq_b`/`wo_b`/`shared.w1+w3`/`shared.w2`)
+pub fn useRowPrefill(k: ?*const Kernels, fl: weights.FitqLinear, rows: usize, out_bf16: bool, with_rope: bool) bool {
+    const fql = k orelse return false;
+    if (fq2_prefill_row_mode == 0 or rows <= 64 or fl.rot_in != 128 or fl.rot_out != 128) return false;
+    if (out_bf16 and !with_rope and fq2_prefill_row_mode < 3) return false;
+    const kind_ok = switch (fl.kind) {
+        .fq3p5_b128, .fq4_b128 => true,
+        .fq5_b128 => fq2_prefill_row_mode >= 3,
+        else => false,
+    };
+    if (!kind_ok) return false;
+    if (with_rope) return fql.fq2_rmsnorm_rot_q_row != null and fq2RopeRowKernel(fql, fl.kind, 128) != null;
+    return fql.fq2_rot_q_row != null and fq2PreRowKernel(fql, fl.kind, out_bf16, 128) != null;
+}
+
+/// Whether shared_experts prefill (`w1+w3` fq4) should use Pure-INT32 Per-Row A8 input.
+pub fn useSharedRowPrefill(k: ?*const Kernels, w1: weights.Linear, w3: weights.Linear, rows: usize) bool {
+    const fql = k orelse return false;
+    if (fq2_prefill_row_mode < 2 or rows <= 64) return false;
+    if (fql.fq2_shared_swiglu_rot_q_pre128_row_fq4 == null) return false;
+    const fl1 = w1.fitq orelse return false;
+    const fl3 = w3.fitq orelse return false;
+    return fl1.kind == .fq4_b128 and fl3.kind == .fq4_b128 and fl1.rot_in == 128 and fl3.rot_in == 128;
+}
+
+fn launchFq2Row(
+    k: *const Kernels,
+    s: gpu.Stream,
+    l: weights.Linear,
+    fl: weights.FitqLinear,
+    sc: Scratch,
+    y: u64,
+    ldy: usize,
+    rows: usize,
+    out_bf16: bool,
+    accumulate: bool,
+) !void {
+    const blocks_256: u32 = ((@as(u32, @intCast(rows)) + 255) / 256) * (l.n / 128);
+    const fn256 = if (rows >= 256 and blocks_256 >= 80) fq2PreRowKernel(k, fl.kind, out_bf16, 256) else null;
+    var a: gpu.Args = .{};
+    a.add(fl.streams);
+    a.add(fl.s_row);
+    a.add(fl.out_signs);
+    a.add(sc.act_i8);
+    a.add(sc.act_scale);
+    a.add(sc.act_sum);
+    a.add(y);
+    a.add(@as(i32, @intCast(rows)));
+    a.add(@as(i32, @intCast(l.n)));
+    a.add(@as(i32, @intCast(l.k)));
+    a.add(@as(i64, @intCast(ldy)));
+    a.add(fl.unit);
+    a.add(fl.c_shift);
+    if (!out_bf16) a.add(@as(i32, @intFromBool(accumulate)));
+    if (fn256) |f| {
+        try gpu.launch.launch(f, .{ .grid = .{ .x = blocks_256 }, .block = .{ .x = 512 } }, s, &a);
+    } else {
+        const f = fq2PreRowKernel(k, fl.kind, out_bf16, 128) orelse return error.MissingKernel;
+        const blocks: u32 = ((@as(u32, @intCast(rows)) + 127) / 128) * (l.n / 128);
+        try gpu.launch.launch(f, .{ .grid = .{ .x = blocks }, .block = .{ .x = 512 } }, s, &a);
+    }
+}
+
+/// Per-row WHT128 activation rotation + A8 quantization (`act_scale[row]`, `act_sum[row]`).
+pub fn rotQuantRow(
+    k: *const Kernels,
+    s: gpu.Stream,
+    sign_in: u64,
+    sc: Scratch,
+    x: u64,
+    ldx: usize,
+    rows: usize,
+    k_dim: usize,
+) !void {
+    if (rows == 0) return;
+    const f = k.fq2_rot_q_row orelse return error.MissingKernel;
+    if (rows > sc.cap or k_dim == 0 or k_dim > 5120 or k_dim % 128 != 0 or ldx < k_dim) {
+        return error.UnsupportedShape;
+    }
+    var a: gpu.Args = .{};
+    a.add(x);
+    a.add(sign_in);
+    a.add(sc.act_i8);
+    a.add(sc.act_scale);
+    a.add(sc.act_sum);
+    a.add(@as(i32, @intCast(rows)));
+    a.add(@as(i32, @intCast(k_dim)));
+    a.add(@as(i64, @intCast(ldx)));
+    try gpu.launch.launch(f, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, s, &a);
 }
 
 fn fq2PreKernel(k: *const Kernels, kind: weights.FitqLinearKind, out_bf16: bool) ?gpu.Function {
@@ -522,9 +656,16 @@ pub fn linearPreRotatedRope(
             a.add(fl.c_shift);
             try gpu.launch.launch(f, .{ .grid = .{ .x = l.n / 128 }, .block = .{ .x = 512 } }, s, &a);
         } else {
+            const use_row = useRowPrefill(k, fl, rows, true, true);
             const blocks_256: u32 = ((@as(u32, @intCast(rows)) + 255) / 256) * (l.n / 128);
-            const fn256 = if (rows >= 256 and blocks_256 >= 80) fq2RopeWideKernel(k, fl.kind, 256) else null;
-            const fn128 = if (fn256 == null and rows > 64) fq2RopeWideKernel(k, fl.kind, 128) else null;
+            const fn256 = if (use_row)
+                (if (rows >= 256 and blocks_256 >= 80) fq2RopeRowKernel(k, fl.kind, 256) else null)
+            else
+                (if (rows >= 256 and blocks_256 >= 80) fq2RopeWideKernel(k, fl.kind, 256) else null);
+            const fn128 = if (fn256 == null)
+                (if (use_row) fq2RopeRowKernel(k, fl.kind, 128) else if (rows > 64) fq2RopeWideKernel(k, fl.kind, 128) else null)
+            else
+                null;
             a.add(@as(i32, @intCast(rows)));
             a.add(@as(i32, @intCast(l.n)));
             a.add(@as(i32, @intCast(l.k)));
@@ -610,6 +751,9 @@ pub fn rmsnormRot256(
     const fl = l.fitq orelse return error.NotFitqLinear;
     const f = if (fl.kind.isB128()) blk: {
         if (fl.rot_in != 128 or rows > sc.cap or l.k == 0 or l.k > 5120 or l.k % 128 != 0) return error.UnsupportedShape;
+        if (useRowPrefill(k, fl, rows, true, true) or useRowPrefill(k, fl, rows, true, false)) {
+            if (k.fq2_rmsnorm_rot_q_row) |fr| break :blk fr;
+        }
         break :blk k.fq2_rmsnorm_rot_q_b128 orelse return error.MissingKernel;
     } else blk: {
         if (fl.kind != .t4 or fl.rot_in != 256 or rows > sc.cap or l.k == 0 or l.k > 4096 or l.k % 256 != 0) return error.UnsupportedShape;
@@ -648,6 +792,9 @@ pub fn linearPreRotated(
     if (fl.kind.isB128()) {
         if (rows > sc.cap or l.k == 0 or l.k > 5120 or l.k % 128 != 0 or l.n == 0 or l.n % 128 != 0 or ldy < l.n or (out_bf16 and ldy % 4 != 0) or (fl.rot_out != 128 and fl.rot_out != 1) or (out_bf16 and accumulate)) {
             return error.UnsupportedShape;
+        }
+        if (useRowPrefill(k, fl, rows, out_bf16, false)) {
+            return launchFq2Row(k, s, l, fl, sc, y, ldy, rows, out_bf16, accumulate);
         }
         return launchFq2(k, s, l, fl, sc, y, ldy, rows, out_bf16, accumulate);
     }
@@ -753,8 +900,13 @@ pub fn linear(
             if (rows > sc.cap or l.k == 0 or l.k > 5120 or l.k % 128 != 0 or fl.rot_in != 128 or l.n == 0 or l.n % 128 != 0 or ldx < l.k or ldy < l.n or (out_bf16 and ldy % 4 != 0) or (fl.rot_out != 128 and fl.rot_out != 1) or (out_bf16 and accumulate)) {
                 return error.UnsupportedShape;
             }
-            try rotQuantB128(k, s, fl.sign_in, sc, x, ldx, rows, l.k);
-            try launchFq2(k, s, l, fl, sc, y, ldy, rows, out_bf16, accumulate);
+            if (useRowPrefill(k, fl, rows, out_bf16, false)) {
+                try rotQuantRow(k, s, fl.sign_in, sc, x, ldx, rows, l.k);
+                try launchFq2Row(k, s, l, fl, sc, y, ldy, rows, out_bf16, accumulate);
+            } else {
+                try rotQuantB128(k, s, fl.sign_in, sc, x, ldx, rows, l.k);
+                try launchFq2(k, s, l, fl, sc, y, ldy, rows, out_bf16, accumulate);
+            }
         },
     }
 }
@@ -919,6 +1071,21 @@ pub fn woaInvRope(
         a.add(@as(i64, @intCast(ldx)));
         try gpu.launch.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(ws.len) }, .block = .{ .x = blk_x } }, s, &a);
     }
+    try launchWoa(k, s, ws, fl0, sc, y, ldy, rows);
+}
+
+/// Runs FITQ wo_a assuming `sc.act_i8/scale/sum` was already populated (e.g. by Pack D1 `aux.sparse_attn_rot1024`).
+pub fn woaPreRotated(
+    k: *const Kernels,
+    s: gpu.Stream,
+    ws: []const weights.Linear,
+    sc: Scratch,
+    y: u64,
+    ldy: usize,
+    rows: usize,
+) !void {
+    if (rows == 0 or ws.len == 0) return;
+    const fl0 = try validateWoa(ws, sc, rows, ldy);
     try launchWoa(k, s, ws, fl0, sc, y, ldy, rows);
 }
 
@@ -1164,6 +1331,7 @@ pub fn sharedSwigluPreFused(
     sc: Scratch,
     buf_g: u64,
     buf_u: u64,
+    buf_h: u64,
     x: u64,
     ldx: usize,
     out: u64,
@@ -1171,10 +1339,10 @@ pub fn sharedSwigluPreFused(
     rows: usize,
     limit: f32,
 ) !void {
-    return sharedSwigluPreFusedOpt(k, s, w1, w3, w2, sc, buf_g, buf_u, x, ldx, out, ldo, rows, limit, false);
+    return sharedSwigluPreFusedOpt(k, s, w1, w3, w2, sc, buf_g, buf_u, buf_h, x, ldx, out, ldo, rows, limit, false);
 }
 
-/// Same as `sharedSwigluPreFused`, skipping `rotQuantB128` when `pre_rotated` is true (already produced by `fitq_experts.promptWithSharedB128`).
+/// Same as `sharedSwigluPreFused`, skipping `rotQuant*` when `pre_rotated` is true (already produced by `fitq_experts.promptWithSharedB128`).
 pub fn sharedSwigluPreFusedOpt(
     k: *const Kernels,
     s: gpu.Stream,
@@ -1184,6 +1352,7 @@ pub fn sharedSwigluPreFusedOpt(
     sc: Scratch,
     buf_g: u64,
     buf_u: u64,
+    buf_h: u64,
     x: u64,
     ldx: usize,
     out: u64,
@@ -1196,9 +1365,47 @@ pub fn sharedSwigluPreFusedOpt(
     const fl1 = w1.fitq orelse return error.NotFitqLinear;
     const fl3 = w3.fitq orelse return error.NotFitqLinear;
     const fl2 = w2.fitq orelse return error.NotFitqLinear;
-    const f_pre = k.fq2_shared_swiglu_rot_q_pre128_fq4 orelse return error.MissingKernel;
-    if (!pre_rotated) try rotQuantB128(k, s, fl1.sign_in, sc, x, ldx, rows, w1.k);
+    const use_row_w13 = useSharedRowPrefill(k, w1, w3, rows);
+    const use_row_w2 = use_row_w13 and buf_h != 0 and k.fq2_shared_swiglu_bf16_pre128_row_fq4 != null and useRowPrefill(k, fl2, rows, false, false);
+    if (!pre_rotated) {
+        if (use_row_w13) {
+            try rotQuantRow(k, s, fl1.sign_in, sc, x, ldx, rows, w1.k);
+        } else {
+            try rotQuantB128(k, s, fl1.sign_in, sc, x, ldx, rows, w1.k);
+        }
+    }
 
+    const blocks: u32 = ((@as(u32, @intCast(rows)) + 127) / 128) * (w1.n / 128);
+    if (use_row_w2) {
+        const f_pre = k.fq2_shared_swiglu_bf16_pre128_row_fq4.?;
+        var a: gpu.Args = .{};
+        a.add(fl1.streams);
+        a.add(fl1.s_row);
+        a.add(fl1.out_signs);
+        a.add(fl3.streams);
+        a.add(fl3.s_row);
+        a.add(fl3.out_signs);
+        a.add(fl2.sign_in);
+        a.add(sc.act_i8);
+        a.add(sc.act_scale);
+        a.add(sc.act_sum);
+        a.add(buf_h);
+        a.add(buf_u);
+        a.add(buf_u);
+        a.add(@as(i32, @intCast(rows)));
+        a.add(@as(i32, @intCast(w1.n)));
+        a.add(@as(i32, @intCast(w1.k)));
+        a.add(fl1.unit);
+        a.add(fl3.unit);
+        a.add(fl1.c_shift);
+        a.add(limit);
+        try gpu.launch.launch(f_pre, .{ .grid = .{ .x = blocks }, .block = .{ .x = 512 } }, s, &a);
+        try rotQuantRow(k, s, fl2.sign_in, sc, buf_h, w1.n, rows, w2.k);
+        try launchFq2Row(k, s, w2, fl2, sc, out, ldo, rows, false, true);
+        return;
+    }
+
+    const f_pre = (if (use_row_w13) k.fq2_shared_swiglu_rot_q_pre128_row_fq4 else k.fq2_shared_swiglu_rot_q_pre128_fq4) orelse return error.MissingKernel;
     const n_out_blk: usize = w1.n / 128;
     const scale_bytes: usize = std.mem.alignForward(usize, rows * n_out_blk * 4, 256);
     const out_act_i8: u64 = buf_g;
@@ -1226,7 +1433,6 @@ pub fn sharedSwigluPreFusedOpt(
         a.add(fl3.unit);
         a.add(fl1.c_shift);
         a.add(limit);
-        const blocks: u32 = ((@as(u32, @intCast(rows)) + 127) / 128) * (w1.n / 128);
         try gpu.launch.launch(f_pre, .{ .grid = .{ .x = blocks }, .block = .{ .x = 512 } }, s, &a);
     }
     const sc_w2: Scratch = .{
@@ -1254,6 +1460,8 @@ pub fn canFuseWoaWobPre(
     if (rows <= 64 or rows > sc.cap or ws.len == 0 or ws.len > 4) return false;
     const fl0 = ws[0].fitq orelse return false;
     const flb = wob.fitq orelse return false;
+    // When wo_b runs Pure-INT32 Per-Row A8 across all 4 groups, let wo_a emit BF16 ch.u -> rot_q_row -> pre256_row.
+    if (useRowPrefill(k, flb, rows, false, false)) return false;
     if ((!fl0.kind.isB128() and fl0.kind != .t4) or !flb.kind.isB128()) return false;
     if (fq2WoaRotQKernel(fql, fl0.kind, 128) == null) return false;
     if (fq2PreKernel(fql, flb.kind, false) == null) return false;
@@ -1291,6 +1499,29 @@ pub fn woaWobPreFused(
     ldo: usize,
     rows: usize,
 ) !void {
+    return woaWobPreFusedOpt(k, s, ws, wob, sc, x, ldx, cos_t, sin_t, pos, rd, fuse_inv_rope, false, buf_u, out, ldo, rows);
+}
+
+/// Same as `woaWobPreFused`, skipping Step 1 (`rot_q_1024_rope`) when `pre_rotated` is true (Pack D1 `aux.sparse_attn_rot1024`).
+pub fn woaWobPreFusedOpt(
+    k: *const Kernels,
+    s: gpu.Stream,
+    ws: []const weights.Linear,
+    wob: weights.Linear,
+    sc: Scratch,
+    x: u64,
+    ldx: usize,
+    cos_t: u64,
+    sin_t: u64,
+    pos: u64,
+    rd: usize,
+    fuse_inv_rope: bool,
+    pre_rotated: bool,
+    buf_u: u64,
+    out: u64,
+    ldo: usize,
+    rows: usize,
+) !void {
     if (rows == 0 or ws.len == 0) return;
     const n_group: u32 = @intCast(ws[0].n);
     const uw: usize = ws.len * ws[0].n;
@@ -1298,43 +1529,45 @@ pub fn woaWobPreFused(
     const flb = wob.fitq orelse return error.NotFitqLinear;
     if ((!fl0.kind.isB128() and fl0.kind != .t4) or !flb.kind.isB128() or wob.k != uw) return error.UnsupportedShape;
 
-    // 1. Rotate + A8 quantize `ch.o` into `sc` (optionally fusing inverse RoPE).
-    const blk_x: u32 = if (fl0.kind.isB128()) 256 else 512;
-    if (fuse_inv_rope) {
-        if (rd == 0 or rd > 512 or (rd & 7) != 0) return error.UnsupportedShape;
-        const f = if (fl0.kind.isB128())
-            (k.fq2_woa_rot_q_b128_rope orelse return error.MissingKernel)
-        else
-            (k.rot_q_1024_rope orelse return error.MissingKernel);
-        var a: gpu.Args = .{};
-        a.add(x);
-        a.add(fl0.sign_in);
-        a.add(cos_t);
-        a.add(sin_t);
-        a.add(pos);
-        a.add(sc.act_i8);
-        a.add(sc.act_scale);
-        a.add(sc.act_sum);
-        a.add(@as(i32, @intCast(rows)));
-        a.add(@as(i32, @intCast(ws.len)));
-        a.add(@as(i32, @intCast(rd)));
-        a.add(@as(i64, @intCast(ldx)));
-        try gpu.launch.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(ws.len) }, .block = .{ .x = blk_x } }, s, &a);
-    } else {
-        const f = if (fl0.kind.isB128())
-            (k.fq2_woa_rot_q_b128 orelse return error.MissingKernel)
-        else
-            k.rot_q_1024;
-        var a: gpu.Args = .{};
-        a.add(x);
-        a.add(fl0.sign_in);
-        a.add(sc.act_i8);
-        a.add(sc.act_scale);
-        a.add(sc.act_sum);
-        a.add(@as(i32, @intCast(rows)));
-        a.add(@as(i32, @intCast(ws.len)));
-        a.add(@as(i64, @intCast(ldx)));
-        try gpu.launch.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(ws.len) }, .block = .{ .x = blk_x } }, s, &a);
+    // 1. Rotate + A8 quantize `ch.o` into `sc` (optionally fusing inverse RoPE), unless Pack D1 already populated `sc`.
+    if (!pre_rotated) {
+        const blk_x: u32 = if (fl0.kind.isB128()) 256 else 512;
+        if (fuse_inv_rope) {
+            if (rd == 0 or rd > 512 or (rd & 7) != 0) return error.UnsupportedShape;
+            const f = if (fl0.kind.isB128())
+                (k.fq2_woa_rot_q_b128_rope orelse return error.MissingKernel)
+            else
+                (k.rot_q_1024_rope orelse return error.MissingKernel);
+            var a: gpu.Args = .{};
+            a.add(x);
+            a.add(fl0.sign_in);
+            a.add(cos_t);
+            a.add(sin_t);
+            a.add(pos);
+            a.add(sc.act_i8);
+            a.add(sc.act_scale);
+            a.add(sc.act_sum);
+            a.add(@as(i32, @intCast(rows)));
+            a.add(@as(i32, @intCast(ws.len)));
+            a.add(@as(i32, @intCast(rd)));
+            a.add(@as(i64, @intCast(ldx)));
+            try gpu.launch.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(ws.len) }, .block = .{ .x = blk_x } }, s, &a);
+        } else {
+            const f = if (fl0.kind.isB128())
+                (k.fq2_woa_rot_q_b128 orelse return error.MissingKernel)
+            else
+                k.rot_q_1024;
+            var a: gpu.Args = .{};
+            a.add(x);
+            a.add(fl0.sign_in);
+            a.add(sc.act_i8);
+            a.add(sc.act_scale);
+            a.add(sc.act_sum);
+            a.add(@as(i32, @intCast(rows)));
+            a.add(@as(i32, @intCast(ws.len)));
+            a.add(@as(i64, @intCast(ldx)));
+            try gpu.launch.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(ws.len) }, .block = .{ .x = blk_x } }, s, &a);
+        }
     }
 
     // 2. Wide wo_a (BM=256/128) writing wo_b's rotated Block-128 A8 inputs directly into `buf_u`.

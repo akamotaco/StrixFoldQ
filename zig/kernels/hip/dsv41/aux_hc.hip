@@ -55,9 +55,12 @@ struct Item {
 };
 }  // namespace
 
-extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_hc_mix_pf_d5120(tf_ds_aux_hc_mix_args a) {
+namespace {
+template <bool EmitC, class ArgsT>
+__device__ __forceinline__ void hc_mix_pf_d5120_body(ArgsT a, uint64_t pre_in, uint64_t c_out) {
+    constexpr int PC_W = EmitC ? 24 : 20;
     __shared__ __attribute__((aligned(16))) uint16_t xs[HC][RS][PITCH];   // a step's streams, bf16 (33 KB)
-    __shared__ float pc[RB][20];                                         // comb [j][s] then post [s] of each row
+    __shared__ float pc[RB][PC_W];                                       // comb [j][s], post [s] (+ pre_in [s] if EmitC)
     __shared__ float wl[HC][64][WP];                                     // a 64-column half's weights [s][col][m] (25 KB)
 
     const int tid = threadIdx.x;
@@ -65,7 +68,18 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_hc_mix_pf_d5120(tf_d
     const bool posted = a.flags & 1;
     const int nsteps = min(NSTEP, (rows - r0 + RS - 1) / RS);   // (uniform: the steps with rows)
 
-    if (posted) {
+    if constexpr (EmitC) {
+        for (int i = tid; i < RB * 24; i += 256) {
+            const int rl = i / 24, e = i % 24, row = r0 + rl;
+            float v = 0.f;
+            if (row < rows) {
+                if (e < 16) v = posted ? gp<const float>(a.comb)[(int64_t)row * 16 + e] : 0.f;
+                else if (e < 20) v = posted ? gp<const float>(a.post)[(int64_t)row * 4 + e - 16] : 0.f;
+                else v = gp<const float>(pre_in)[(int64_t)row * 4 + e - 20];
+            }
+            pc[rl][e] = v;
+        }
+    } else if (posted) {
         for (int i = tid; i < RB * 20; i += 256) {
             const int rl = i / 20, e = i % 20, row = r0 + rl;
             float v = 0.f;
@@ -210,7 +224,51 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_hc_mix_pf_d5120(tf_d
             pr[3 * mg + 2] = acc[2];
             if (mg == 0) pr[24] = ss;
         }
+        // Emit pre-collapsed c_out from LDS xs[0..3] after mix_half finishes: zero extra VGPRs in compute()
+        // and clean coalesced 16-byte NT stores (8 cols/thread x 2 passes = 8 rows x 512 cols) off the DRAM hot path.
+        if constexpr (EmitC) {
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const int item8 = k * 256 + tid;        // 0..511 = 8 rows x 64 octets
+                const int rl8 = item8 >> 6;             // 0..7
+                const int o8 = item8 & 63;              // 0..63 (col offset o8*8)
+                const int rw8 = step * RS + rl8;
+                const int row8 = r0 + rw8;
+                if (row8 < rows) {
+                    const float p0 = pc[rw8][20], p1 = pc[rw8][21], p2 = pc[rw8][22], p3 = pc[rw8][23];
+                    const tf_u32x4 v0 = *reinterpret_cast<const tf_u32x4*>(&xs[0][rl8][o8 * 8]);
+                    const tf_u32x4 v1 = *reinterpret_cast<const tf_u32x4*>(&xs[1][rl8][o8 * 8]);
+                    const tf_u32x4 v2 = *reinterpret_cast<const tf_u32x4*>(&xs[2][rl8][o8 * 8]);
+                    const tf_u32x4 v3 = *reinterpret_cast<const tf_u32x4*>(&xs[3][rl8][o8 * 8]);
+                    const uint32_t a0[4] = {v0.x, v0.y, v0.z, v0.w};
+                    const uint32_t a1[4] = {v1.x, v1.y, v1.z, v1.w};
+                    const uint32_t a2[4] = {v2.x, v2.y, v2.z, v2.w};
+                    const uint32_t a3[4] = {v3.x, v3.y, v3.z, v3.w};
+                    uint32_t ow[4];
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        const uint32_t ol = bf16_rne(((p0 * lo_f(a0[u]) + p1 * lo_f(a1[u])) + p2 * lo_f(a2[u])) + p3 * lo_f(a3[u]));
+                        const uint32_t oh = bf16_rne(((p0 * hi_f(a0[u]) + p1 * hi_f(a1[u])) + p2 * hi_f(a2[u])) + p3 * hi_f(a3[u]));
+                        ow[u] = ol | (oh << 16);
+                    }
+                    __builtin_nontemporal_store(
+                        tf_u32x4{ow[0], ow[1], ow[2], ow[3]},
+                        reinterpret_cast<TF_GLOBAL tf_u32x4*>(gp<uint16_t>(c_out) + (int64_t)row8 * D + c * KB + o8 * 8));
+                }
+            }
+            if (more) lds_sync();
+        }
     }
+}
+}  // namespace
+
+extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_hc_mix_pf_d5120(tf_ds_aux_hc_mix_args a) {
+    hc_mix_pf_d5120_body<false>(a, 0, 0);
+}
+
+/* Pack D2: mHC prefill mix + fused pre-collapsed c_out (bf16 [rows, 5120]), 0-bit exact. */
+extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_hc_mix_pf_c_d5120(tf_ds_aux_hc_mix_c_args a) {
+    hc_mix_pf_d5120_body<true>(a, a.pre_in, a.c_out);
 }
 
 namespace {
@@ -324,45 +382,61 @@ extern "C" __global__ __launch_bounds__(384) void tf_ds_aux_hc_mix_dec_d5120(tf_
     }
 }
 
-/* Phase 7B: single-pass non-temporal mHC finish for prefill (d == 5120, nb == 40), replacing Triton _hc_finish.
- * Reads X[r, 4, 5120] ONCE (16 cols/thread in registers, 320 threads = 10 waves exact), cutting memory traffic nearly
- * in half (37 VGPR, 148 B LDS, 0 scratch). Grid (rows, 1, 1), block 320. */
-extern "C" __global__ __launch_bounds__(320) void tf_ds_aux_hc_finish_d5120(tf_ds_aux_hc_finish_args a) {
+namespace {
+template <bool PreCollapsed>
+__device__ __forceinline__ void hc_finish_d5120_body(tf_ds_aux_hc_finish_args a) {
     const int r = blockIdx.x;
     if (r >= a.rows) return;
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
 
-    const TF_GLOBAL uint16_t* x = gp<const uint16_t>(a.x) + (int64_t)r * WIDE;
-    const TF_GLOBAL float* pre_in = gp<const float>(a.pre_in) + (int64_t)r * 4;
     const TF_GLOBAL uint16_t* nw = gp<const uint16_t>(a.nw);
     TF_GLOBAL uint16_t* out = gp<uint16_t>(a.out) + (int64_t)r * D;
 
     __shared__ float s_wsum[10];
     __shared__ float s_mix[25];
 
-    const float p0 = pre_in[0], p1 = pre_in[1], p2 = pre_in[2], p3 = pre_in[3];
     float c[16];
     float ss_c = 0.0f;
+    if constexpr (PreCollapsed) {
 #pragma unroll
-    for (int k = 0; k < 2; ++k) {
-        const int col = k * 2560 + tid * 8;
-        const tf_u32x4 x0p = __builtin_nontemporal_load(reinterpret_cast<const TF_GLOBAL tf_u32x4*>(x + 0 * D + col));
-        const tf_u32x4 x1p = __builtin_nontemporal_load(reinterpret_cast<const TF_GLOBAL tf_u32x4*>(x + 1 * D + col));
-        const tf_u32x4 x2p = __builtin_nontemporal_load(reinterpret_cast<const TF_GLOBAL tf_u32x4*>(x + 2 * D + col));
-        const tf_u32x4 x3p = __builtin_nontemporal_load(reinterpret_cast<const TF_GLOBAL tf_u32x4*>(x + 3 * D + col));
-        const uint32_t a0[4] = {x0p.x, x0p.y, x0p.z, x0p.w};
-        const uint32_t a1[4] = {x1p.x, x1p.y, x1p.z, x1p.w};
-        const uint32_t a2[4] = {x2p.x, x2p.y, x2p.z, x2p.w};
-        const uint32_t a3[4] = {x3p.x, x3p.y, x3p.z, x3p.w};
+        for (int k = 0; k < 2; ++k) {
+            const int col = k * 2560 + tid * 8;
+            const tf_u32x4 cp = __builtin_nontemporal_load(reinterpret_cast<const TF_GLOBAL tf_u32x4*>(out + col));
+            const uint32_t ac[4] = {cp.x, cp.y, cp.z, cp.w};
 #pragma unroll
-        for (int u = 0; u < 4; ++u) {
-            const float vl = bf16_round_f32(((p0 * lo_f(a0[u]) + p1 * lo_f(a1[u])) + p2 * lo_f(a2[u])) + p3 * lo_f(a3[u]));
-            const float vh = bf16_round_f32(((p0 * hi_f(a0[u]) + p1 * hi_f(a1[u])) + p2 * hi_f(a2[u])) + p3 * hi_f(a3[u]));
-            c[k * 8 + u * 2 + 0] = vl;
-            c[k * 8 + u * 2 + 1] = vh;
-            ss_c = fmaf(vl, vl, fmaf(vh, vh, ss_c));
+            for (int u = 0; u < 4; ++u) {
+                const float vl = lo_f(ac[u]);
+                const float vh = hi_f(ac[u]);
+                c[k * 8 + u * 2 + 0] = vl;
+                c[k * 8 + u * 2 + 1] = vh;
+                ss_c = fmaf(vl, vl, fmaf(vh, vh, ss_c));
+            }
+        }
+    } else {
+        const TF_GLOBAL uint16_t* x = gp<const uint16_t>(a.x) + (int64_t)r * WIDE;
+        const TF_GLOBAL float* pre_in = gp<const float>(a.pre_in) + (int64_t)r * 4;
+        const float p0 = pre_in[0], p1 = pre_in[1], p2 = pre_in[2], p3 = pre_in[3];
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int col = k * 2560 + tid * 8;
+            const tf_u32x4 x0p = __builtin_nontemporal_load(reinterpret_cast<const TF_GLOBAL tf_u32x4*>(x + 0 * D + col));
+            const tf_u32x4 x1p = __builtin_nontemporal_load(reinterpret_cast<const TF_GLOBAL tf_u32x4*>(x + 1 * D + col));
+            const tf_u32x4 x2p = __builtin_nontemporal_load(reinterpret_cast<const TF_GLOBAL tf_u32x4*>(x + 2 * D + col));
+            const tf_u32x4 x3p = __builtin_nontemporal_load(reinterpret_cast<const TF_GLOBAL tf_u32x4*>(x + 3 * D + col));
+            const uint32_t a0[4] = {x0p.x, x0p.y, x0p.z, x0p.w};
+            const uint32_t a1[4] = {x1p.x, x1p.y, x1p.z, x1p.w};
+            const uint32_t a2[4] = {x2p.x, x2p.y, x2p.z, x2p.w};
+            const uint32_t a3[4] = {x3p.x, x3p.y, x3p.z, x3p.w};
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const float vl = bf16_round_f32(((p0 * lo_f(a0[u]) + p1 * lo_f(a1[u])) + p2 * lo_f(a2[u])) + p3 * lo_f(a3[u]));
+                const float vh = bf16_round_f32(((p0 * hi_f(a0[u]) + p1 * hi_f(a1[u])) + p2 * hi_f(a2[u])) + p3 * hi_f(a3[u]));
+                c[k * 8 + u * 2 + 0] = vl;
+                c[k * 8 + u * 2 + 1] = vh;
+                ss_c = fmaf(vl, vl, fmaf(vh, vh, ss_c));
+            }
         }
     }
     const float w_ss = wave_sum32(ss_c);
@@ -427,6 +501,19 @@ extern "C" __global__ __launch_bounds__(320) void tf_ds_aux_hc_finish_d5120(tf_d
         }
         if (lane < 16) gp<float>(a.comb)[(int64_t)r * 16 + lane] = comb;
     }
+}
+}  // namespace
+
+/* Phase 7B: single-pass non-temporal mHC finish for prefill (d == 5120, nb == 40), replacing Triton _hc_finish.
+ * Reads X[r, 4, 5120] ONCE (16 cols/thread in registers, 320 threads = 10 waves exact), cutting memory traffic nearly
+ * in half (37 VGPR, 148 B LDS, 0 scratch). Grid (rows, 1, 1), block 320. */
+extern "C" __global__ __launch_bounds__(320) void tf_ds_aux_hc_finish_d5120(tf_ds_aux_hc_finish_args a) {
+    hc_finish_d5120_body<false>(a);
+}
+
+/* Pack D2: slim mHC finish reading pre-collapsed c[r, 5120] from a.out (4x less reads, 0-bit exact). */
+extern "C" __global__ __launch_bounds__(320) void tf_ds_aux_hc_finish_c_d5120(tf_ds_aux_hc_finish_args a) {
+    hc_finish_d5120_body<true>(a);
 }
 
 namespace {

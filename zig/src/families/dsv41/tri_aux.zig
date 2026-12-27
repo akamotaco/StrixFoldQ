@@ -44,6 +44,36 @@ pub const AttnArgs = extern struct {
     pad1: i32 = 0,
 };
 
+/// tf_ds_aux_attn_rot1024_args: Pack D1 fused one-pass prefill sparse attention + inv-RoPE + FITQ rot_in=1024 A8 quant.
+pub const AttnRot1024Args = extern struct {
+    q: u64,
+    wsrc: u64,
+    wlo: u64,
+    comp: u64,
+    csc: u64,
+    idx: u64,
+    pos: u64,
+    sink: u64,
+    rbase: u64,
+    cbase: u64,
+    cos_t: u64,
+    sin_t: u64,
+    sign_in: u64,
+    act_i8: u64,
+    act_scale: u64,
+    act_sum: u64,
+    ring_size: i32,
+    n_idx: i32,
+    rows: i32,
+    heads: i32,
+    win: i32,
+    rd: i32,
+    flags: i32,
+    pad0: i32 = 0,
+    scale: f32,
+    pad1: i32 = 0,
+};
+
 /// tf_ds_aux_index_args. flags: 1 int64 keys, 2 (with keys) tile maxima into tmax, 4 fused candidate pool mask skip.
 pub const IndexArgs = extern struct {
     q: u64,
@@ -128,6 +158,9 @@ pub const IndexApproxArgs = extern struct {
 
 /// tf_ds_aux_hc_mix_args. flags: 1 posted (xo written from x, the gathered g, post and comb).
 pub const HcMixArgs = extern struct { x: u64, xo: u64, g: u64, post: u64, comb: u64, @"fn": u64, part: u64, rs: i64, rows: i32, world: i32, flags: i32, pad0: i32 = 0 };
+
+/// tf_ds_aux_hc_mix_c_args: Pack D2 mHC mix + fused pre-collapsed c_out (bf16 [rows, 5120] = sum_s pre_in[s]*xo[s]).
+pub const HcMixCArgs = extern struct { x: u64, xo: u64, g: u64, post: u64, comb: u64, @"fn": u64, part: u64, pre_in: u64, c_out: u64, rs: i64, rows: i32, world: i32, flags: i32, pad0: i32 = 0 };
 
 /// tf_ds_aux_hc_finish_args: single-pass non-temporal mHC collapse + RMSNorm + Sinkhorn for prefill chunks.
 pub const HcFinishArgs = extern struct {
@@ -375,6 +408,7 @@ pub const Which = struct {
 /// The bound kernels (null: that launch stays Triton, or the GEMM hipBLAS).
 pub const Aux = struct {
     attn: ?gpu.Function = null,
+    attn_rot1024: ?gpu.Function = null,
     index: ?gpu.Function = null,
     index_kt: ?gpu.Function = null,
     index_st: ?gpu.Function = null,
@@ -388,8 +422,10 @@ pub const Aux = struct {
     topk_pruned: ?gpu.Function = null,
     topk_pruned_f32: ?gpu.Function = null,
     hc_mix: ?gpu.Function = null,
+    hc_mix_c: ?gpu.Function = null,
     hc_mix_dec: ?gpu.Function = null,
     hc_finish: ?gpu.Function = null,
+    hc_finish_c: ?gpu.Function = null,
     engram_gate: ?gpu.Function = null,
     gate: ?gpu.Function = null, // aux.gate_logits, ne a multiple of 64 (the router)
     gate32: ?gpu.Function = null, // aux.gate_logits, ne = 32 (the indexer's head weights)

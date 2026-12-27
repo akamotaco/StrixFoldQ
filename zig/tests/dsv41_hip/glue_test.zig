@@ -1277,6 +1277,10 @@ fn relL2(got: []const f32, ref: []const f64) f64 {
 }
 
 fn fitq2LinearGate0(r: *Receipt, e: *const Env) !void {
+    const saved_row_mode = dsv41.fitq_linear.fq2_prefill_row_mode;
+    defer dsv41.fitq_linear.fq2_prefill_row_mode = saved_row_mode;
+    dsv41.fitq_linear.fq2_prefill_row_mode = 0;
+
     const fql_opt = try hip_load.fitqLinear(e.kit);
     try r.expect(fql_opt != null, "fitq_linear kernels present", .{});
     const fql = fql_opt.?;
@@ -2012,7 +2016,7 @@ fn fitq2LinearGate0(r: *Receipt, e: *const Env) !void {
             try d_yw_wide.upload(0, std.mem.sliceAsBytes(init_p));
             try d_yw_ref.upload(0, std.mem.sliceAsBytes(init_p));
 
-            try dsv41.fitq_linear.sharedSwigluPreFused(&fql, e.s, pw1.l, pw3.l, pw2.l, sc_w, d_bg.ptr, d_bu.ptr, d_xw.ptr, Kw, d_yw_wide.ptr, N2_p, m, 7.0);
+            try dsv41.fitq_linear.sharedSwigluPreFused(&fql, e.s, pw1.l, pw3.l, pw2.l, sc_w, d_bg.ptr, d_bu.ptr, d_bh.ptr, d_xw.ptr, Kw, d_yw_wide.ptr, N2_p, m, 7.0);
 
             // Unfused reference (BM=64 w1, w3 -> CPU exact SwiGLU -> BM=64 w2)
             try dsv41.fitq_linear.linear(&fql_bm64, e.s, pw1.l, sc_w, d_xw.ptr, Kw, d_bg.ptr, IW_p, m, false, false);
@@ -2033,6 +2037,15 @@ fn fitq2LinearGate0(r: *Receipt, e: *const Env) !void {
             for (0..m * N2_p) |j| h_ref64[j] = h_ref_f[j];
             const err_sp = relL2(h_wide[0 .. m * N2_p], h_ref64[0 .. m * N2_p]);
             try r.expect(err_sp < 5e-4, "sharedSwigluPreFused M={d} rel_err={e:.3}", .{ m, err_sp });
+
+            // Pack B (mode=2): verify pure-INT32 per-row A8 sharedSwigluPreFused against exact Block-128 reference.
+            dsv41.fitq_linear.fq2_prefill_row_mode = 2;
+            try d_yw_wide.upload(0, std.mem.sliceAsBytes(init_p));
+            try dsv41.fitq_linear.sharedSwigluPreFused(&fql, e.s, pw1.l, pw3.l, pw2.l, sc_w, d_bg.ptr, d_bu.ptr, d_bh.ptr, d_xw.ptr, Kw, d_yw_wide.ptr, N2_p, m, 7.0);
+            dsv41.fitq_linear.fq2_prefill_row_mode = 0;
+            try download(e, d_yw_wide, 0, h_wide[0 .. m * N2_p]);
+            const err_sp_row = relL2(h_wide[0 .. m * N2_p], h_ref64[0 .. m * N2_p]);
+            try r.expect(err_sp_row < 2e-2, "sharedSwigluPreFused(PackB row) M={d} rel_err={e:.3}", .{ m, err_sp_row });
         }
 
         // Test wide 4-group wo_a (BM=128 @ M=130, BM=256 @ M=260) + fused wo_a -> wo_b rot_q_b128 vs unfused BM=64!
@@ -2124,6 +2137,14 @@ fn fitq2LinearGate0(r: *Receipt, e: *const Env) !void {
             for (0..m * Nob_p) |j| h_ob_ref64[j] = h_ob_ref[j];
             const err_wb = relL2(h_ob_wide[0 .. m * Nob_p], h_ob_ref64[0 .. m * Nob_p]);
             try r.expect(err_wb < 5e-4, "woaWobPreFused M={d} rel_err={e:.3}", .{ m, err_wb });
+
+            // Pack B (mode=2): verify pure-INT32 per-row A8 woaWobPreFused vs exact Block-128 reference.
+            dsv41.fitq_linear.fq2_prefill_row_mode = 2;
+            try dsv41.fitq_linear.woaWobPreFused(&fql, e.s, &woa_ls, wob_mat.l, sc_w, d_xo.ptr, Gw_p * Kw_p, 0, 0, 0, 0, false, d_ch_u.ptr, d_ob_f.ptr, Nob_p, m);
+            dsv41.fitq_linear.fq2_prefill_row_mode = 0;
+            try download(e, d_ob_f, 0, h_ob_wide[0 .. m * Nob_p]);
+            const err_wb_row = relL2(h_ob_wide[0 .. m * Nob_p], h_ob_ref64[0 .. m * Nob_p]);
+            try r.expect(err_wb_row < 2e-2, "woaWobPreFused(PackB row) M={d} rel_err={e:.3}", .{ m, err_wb_row });
         }
 
         // Test hybrid FITQ 1.5 Pro Apex: t4(rot_in=1024, fp16 s_row) wo_a -> fq3p5_b128 wo_b fused prefill (M=130 BM=128 & M=260 BM=256)!
@@ -2156,6 +2177,14 @@ fn fitq2LinearGate0(r: *Receipt, e: *const Env) !void {
             for (0..m * Nob_p) |j| h_ob_ref64[j] = h_ob_ref[j];
             const err_t4_wb = relL2(h_ob_wide[0 .. m * Nob_p], h_ob_ref64[0 .. m * Nob_p]);
             try r.expect(err_t4_wb < 5e-4, "woaWobPreFused(t4) M={d} rel_err={e:.3}", .{ m, err_t4_wb });
+
+            // Pack B (mode=2): verify pure-INT32 per-row A8 t4 woa -> wo_b vs exact Block-128 reference.
+            dsv41.fitq_linear.fq2_prefill_row_mode = 2;
+            try dsv41.fitq_linear.woaWobPreFused(&fql, e.s, &woa_t4_ls, wob_mat.l, sc_w, d_xo.ptr, Gw_p * Kw_p, 0, 0, 0, 0, false, d_ch_u.ptr, d_ob_f.ptr, Nob_p, m);
+            dsv41.fitq_linear.fq2_prefill_row_mode = 0;
+            try download(e, d_ob_f, 0, h_ob_wide[0 .. m * Nob_p]);
+            const err_t4_wb_row = relL2(h_ob_wide[0 .. m * Nob_p], h_ob_ref64[0 .. m * Nob_p]);
+            try r.expect(err_t4_wb_row < 2e-2, "woaWobPreFused(t4 PackB row) M={d} rel_err={e:.3}", .{ m, err_t4_wb_row });
         }
     }
 

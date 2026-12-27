@@ -307,7 +307,10 @@ pub const Chunk = struct {
     // Engram (zero when no layer has it)
     eb: u64 = 0, // bf16 [cap, cols * engram_head_dim]: the rows read
     ek: u64 = 0, // fp32 [cap, hc * D + D]: their projection, this rank's columns
-    ekg: u64 = 0, // fp32 [world, cap, hc * D + D]: its gather
+    ekg: u64 = 0, // fp32 [world, cap, hc * D + D]: its gather (or aliases ekg_p1 when direct Engram RDMA is active)
+    ekg_p0: u64 = 0, // optional direct RDMA buffer for engramHalves rows-exchange Phase-0 [world, cap, K] bf16
+    ekg_p1: u64 = 0, // optional direct RDMA buffer for engramHalves Phase-1 [world, cap, en/2] bf16
+    ekg_other: u64 = 0, // shared ephemeral fp32 [cap, en/2] peer projection output when direct Engram RDMA is active
     kv: u64 = 0, // bf16 [cap, hc * D + D]: the ranks' sum
     blas_ws: u64, // hipBLAS / cuBLAS workspace
     ktop: u64 = 0, // int64 [cap, index_topk]: torch's top-k values for _topk_finish
@@ -340,6 +343,14 @@ pub const Chunk = struct {
         return e.sendOf(ch.head_l, ch.head_g, e.w.head.n * 4);
     }
 
+    pub const Direct = struct {
+        ga: u64 = 0,
+        gm: u64 = 0,
+        ekg_p0: u64 = 0,
+        ekg_p1: u64 = 0,
+        ekg_other: u64 = 0,
+    };
+
     pub fn init(e: *const Engine, a: *Arena, cap: usize, tokens: usize) !Chunk {
         return initWithDirect(e, a, cap, tokens, null, null);
     }
@@ -348,7 +359,7 @@ pub const Chunk = struct {
         return initWithDirect(e, a, cap, tokens, shared, null);
     }
 
-    pub fn initWithDirect(e: *const Engine, a: *Arena, cap: usize, tokens: usize, shared: ?SharedScratch, direct_ga_gm: ?[2]u64) !Chunk {
+    pub fn initWithDirect(e: *const Engine, a: *Arena, cap: usize, tokens: usize, shared: ?SharedScratch, direct: ?Direct) !Chunk {
         const c = e.c;
         const d = c.hidden;
         const hc = c.hc;
@@ -382,9 +393,14 @@ pub const Chunk = struct {
         ch.o = sh.o;
         ch.u = sh.u;
         ch.pa = if (gpu.backend == .hip) 0 else try a.take(cap * d * 4);
-        if (direct_ga_gm) |dg| {
-            ch.ga = dg[0];
-            ch.gm = dg[1];
+        if (direct) |dg| {
+            if (dg.ga != 0 and dg.gm != 0) {
+                ch.ga = dg.ga;
+                ch.gm = dg.gm;
+            } else {
+                ch.ga = try a.take(e.world * cap * d * 4);
+                ch.gm = ch.ga;
+            }
         } else {
             ch.ga = try a.take(e.world * cap * d * 4);
             // ga and gm never overlap in lifetime (ffnMixes consumes ga before moe writes gm; next layer consumes gm before attention writes ga).
@@ -447,12 +463,24 @@ pub const Chunk = struct {
             ch.every = sh.every;
             ch.pbufs = sh.pbufs;
         }
+        ch.ekg_p0 = 0;
+        ch.ekg_p1 = 0;
+        ch.ekg_other = 0;
         for (e.w.layers) |lay| {
             const ew = lay.engram_wkv orelse continue;
             const en = ew.n;
             ch.eb = sh.eb;
             // On TP2 HIP, engramHalves uses ch.ek strictly for this rank's ew.n/2 column half; non-halves HIP uses ch.ekg in place.
             ch.ek = if (engramHalves(e)) try a.take(cap * (ew.n / 2) * 4) else if (gpu.backend == .hip) 0 else try a.take(cap * ew.n * 4);
+            if (direct) |dg| if (engramHalves(e) and dg.ekg_p0 != 0 and dg.ekg_p1 != 0 and dg.ekg_other != 0) {
+                ch.ekg_p0 = dg.ekg_p0;
+                ch.ekg_p1 = dg.ekg_p1;
+                ch.ekg_other = dg.ekg_other;
+                // Alias ch.ekg to direct ekg_p1 so small fillWhole gathers also run zero-copy RDMA without extra arena RAM.
+                ch.ekg = dg.ekg_p1;
+                ch.kv = sh.kv;
+                break;
+            };
             // engramHalves uses phase-0 [0..cap*en*4) + phase-1 [cap*en*4..cap*en*6); short non-halves fillWhole (n<=327) fits inside too.
             const ekg_bytes: usize = if (engramHalves(e)) @max(cap * en * 6, e.world * @min(cap, 350) * en * 4) else e.world * cap * en * 4;
             ch.ekg = try a.take(ekg_bytes);
@@ -736,12 +764,14 @@ pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights
     var last_ldx: usize = 0;
     var last_k: u32 = 0;
     var last_hash: u64 = 0;
+    var last_row: bool = false;
     for (ls, 0..) |l, i| {
         if (l.fitq) |fl| {
             const fql = e.fql orelse return error.NoFitqLinearKernels;
             const fsc = ch.fql orelse return error.NoFitqLinearScratch;
+            const cur_row = fitq_linear.useRowPrefill(fql, fl, m, types[i] == .bf16, false);
             if (fl.kind.isB128() and fl.rot_in == 128 and fl.sign_in_hash != 0 and
-                xs[i] == last_x and ldxs[i] == last_ldx and l.k == last_k and fl.sign_in_hash == last_hash)
+                xs[i] == last_x and ldxs[i] == last_ldx and l.k == last_k and fl.sign_in_hash == last_hash and cur_row == last_row)
             {
                 try fitq_linear.linearPreRotated(fql, e.s, l, fsc, outs[i], ldos[i], m, types[i] == .bf16, false);
             } else {
@@ -751,6 +781,7 @@ pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights
                     last_ldx = ldxs[i];
                     last_k = l.k;
                     last_hash = fl.sign_in_hash;
+                    last_row = cur_row;
                 } else {
                     last_hash = 0;
                 }
@@ -962,10 +993,18 @@ fn mmPair(
     if (fitq_linear.canShareRotB128(e.fql, l1, l2)) {
         const fql = e.fql.?;
         const fsc = ch.fql orelse return error.NoFitqLinearScratch;
-        try fitq_linear.rotQuantB128(fql, e.s, l1.fitq.?.sign_in, fsc, x, ldx, ch.n, l1.k);
-        try fitq_linear.linearPreRotated(fql, e.s, l1, fsc, out1, os1, ch.n, dt1 == .bf16, false);
-        try fitq_linear.linearPreRotated(fql, e.s, l2, fsc, out2, os2, ch.n, dt2 == .bf16, false);
-        return;
+        const r1 = fitq_linear.useRowPrefill(fql, l1.fitq.?, ch.n, dt1 == .bf16, false);
+        const r2 = fitq_linear.useRowPrefill(fql, l2.fitq.?, ch.n, dt2 == .bf16, false);
+        if (r1 == r2) {
+            if (r1) {
+                try fitq_linear.rotQuantRow(fql, e.s, l1.fitq.?.sign_in, fsc, x, ldx, ch.n, l1.k);
+            } else {
+                try fitq_linear.rotQuantB128(fql, e.s, l1.fitq.?.sign_in, fsc, x, ldx, ch.n, l1.k);
+            }
+            try fitq_linear.linearPreRotated(fql, e.s, l1, fsc, out1, os1, ch.n, dt1 == .bf16, false);
+            try fitq_linear.linearPreRotated(fql, e.s, l2, fsc, out2, os2, ch.n, dt2 == .bf16, false);
+            return;
+        }
     }
     try mm(e, ch, l1, x, ldx, out1, dt1, os1);
     try mm(e, ch, l2, x, ldx, out2, dt2, os2);
@@ -1090,6 +1129,11 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
             padded = true;
         }
     }
+    const groups = lay.groups;
+    const fused_woa_rope = e.hin_tap == null and lay.wo_a[0].fitq != null and groups <= 4 and fitq_linear.canFuseWoaInvRope(e.fql, lay.wo_a[0..groups], hd, rd);
+    const fuse_attn_rot1024 = fused_woa_rope and groups == 4 and ch.fql != null and
+        lay.wo_a[0].fitq.?.kind == .t4 and lay.wo_a[0].fitq.?.rot_in == 1024 and
+        tri_attn.canFuseAttnRot1024(e.t, n, hl, hd, c.window, n_idx, one_split, rd);
     try tri_attn.sparseAttn(e.t, .{
         .q = ch.q,
         .out = ch.o,
@@ -1109,9 +1153,16 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
         .scale = scale(hd),
         .window = c.window,
         .one_split = one_split,
+        .rot1024 = if (fuse_attn_rot1024) .{
+            .cos_t = rope.cos,
+            .sin_t = rope.sin,
+            .sign_in = lay.wo_a[0].fitq.?.sign_in,
+            .act_i8 = ch.fql.?.act_i8,
+            .act_scale = ch.fql.?.act_scale,
+            .act_sum = ch.fql.?.act_sum,
+            .rd = rd,
+        } else null,
     });
-    const groups = lay.groups;
-    const fused_woa_rope = e.hin_tap == null and lay.wo_a[0].fitq != null and groups <= 4 and fitq_linear.canFuseWoaInvRope(e.fql, lay.wo_a[0..groups], hd, rd);
     if (!fused_woa_rope) {
         try tri_norm.ropeHeads(e.t, ch.o, rope.cos, rope.sin, ch.pos, rd, true, n, hl, hd);
     }
@@ -1139,10 +1190,14 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     if (fql_woa_wob_fused) {
         const fql = e.fql orelse return error.NoFitqLinearKernels;
         const fsc = ch.fql orelse return error.NoFitqLinearScratch;
-        try fitq_linear.woaWobPreFused(fql, e.s, lay.wo_a[0..groups], lay.wo_b, fsc, ch.o, hl * hd, rope.cos, rope.sin, ch.pos, rd, fused_woa_rope, ch.u, ch.attnOut(e), c.hidden, n);
+        try fitq_linear.woaWobPreFusedOpt(fql, e.s, lay.wo_a[0..groups], lay.wo_b, fsc, ch.o, hl * hd, rope.cos, rope.sin, ch.pos, rd, fused_woa_rope, fuse_attn_rot1024, ch.u, ch.attnOut(e), c.hidden, n);
     } else {
         var col: usize = 0;
-        if (fused_woa_rope) {
+        if (fuse_attn_rot1024) {
+            const fql = e.fql orelse return error.NoFitqLinearKernels;
+            const fsc = ch.fql orelse return error.NoFitqLinearScratch;
+            try fitq_linear.woaPreRotated(fql, e.s, lay.wo_a[0..groups], fsc, ch.u, uw, n);
+        } else if (fused_woa_rope) {
             const fql = e.fql orelse return error.NoFitqLinearKernels;
             const fsc = ch.fql orelse return error.NoFitqLinearScratch;
             try fitq_linear.woaInvRope(fql, e.s, lay.wo_a[0..groups], fsc, ch.o, hl * hd, rope.cos, rope.sin, ch.pos, rd, ch.u, uw, n);
@@ -1504,16 +1559,21 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     } else {
         var sh_b128: ?fitq_experts.SharedB128Out = null;
         if (lay.shared) |sh| {
-            if (e.hin_tap == null and fk.rot_quant_in_dual != null and ch.sh_g != 0 and ch.sh_u != 0 and n > 20) {
+            if (e.hin_tap == null and ch.sh_g != 0 and ch.sh_u != 0 and n > 20) {
                 if (ch.fql) |fql_sc| {
                     if (fitq_linear.canFuseSharedSwigluPre(e.fql, sh.w1, sh.w3, sh.w2, fql_sc, n)) {
-                        sh_b128 = .{
-                            .sign_in = sh.w1.fitq.?.sign_in,
-                            .act_i8 = fql_sc.act_i8,
-                            .act_scale = fql_sc.act_scale,
-                            .act_sum = fql_sc.act_sum,
-                        };
-                        shared_pre_rotated = true;
+                        const sh_row = fitq_linear.useSharedRowPrefill(e.fql, sh.w1, sh.w3, n);
+                        const has_dual = if (sh_row) fk.rot_quant_in_dual_row != null else fk.rot_quant_in_dual != null;
+                        if (has_dual) {
+                            sh_b128 = .{
+                                .sign_in = sh.w1.fitq.?.sign_in,
+                                .act_i8 = fql_sc.act_i8,
+                                .act_scale = fql_sc.act_scale,
+                                .act_sum = fql_sc.act_sum,
+                                .per_row = sh_row,
+                            };
+                            shared_pre_rotated = true;
+                        }
                     }
                 }
             }
@@ -1522,7 +1582,7 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     }
     if (lay.shared) |sh| {
         if (shared_pre_rotated) {
-            try fitq_linear.sharedSwigluPreFusedOpt(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, ch.fql.?, ch.sh_g, ch.sh_u, ch.x, d, ch.moeOut(e), d, n, c.swiglu_limit, true);
+            try fitq_linear.sharedSwigluPreFusedOpt(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, ch.fql.?, ch.sh_g, ch.sh_u, ch.sh_h, ch.x, d, ch.moeOut(e), d, n, c.swiglu_limit, true);
         } else {
             try sharedExpert(e, ch, sh, ch.x, n, .{ .g = ch.sh_g, .u = ch.sh_u, .h = ch.sh_h }, ch.moeOut(e), n <= 20);
         }
@@ -1555,7 +1615,7 @@ pub fn sharedExpert(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x
     } else if (!window and n > 16 and b.g != 0 and b.u != 0) {
         if (ch.fql) |fsc| {
             if (fitq_linear.canFuseSharedSwigluPre(e.fql, sh.w1, sh.w3, sh.w2, fsc, n)) {
-                return fitq_linear.sharedSwigluPreFused(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, fsc, b.g, b.u, x, d, out, d, n, e.c.swiglu_limit);
+                return fitq_linear.sharedSwigluPreFused(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, fsc, b.g, b.u, b.h, x, d, out, d, n, e.c.swiglu_limit);
             }
         }
     }
@@ -1754,18 +1814,18 @@ pub fn engramApply(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq
     const ew = e.w.layers[li].engram_wkv orelse return;
     const n = ch.n;
     const prof = eh.io != null;
-    if (engramHalves(e) and n * ew.n * 4 > 32 * 1024 * 1024) {
+    const whole_limit: usize = if (ch.ekg_p1 != 0) @min(@as(usize, 32 * 1024 * 1024), ch.cap * (ew.n / 2) * 2) else 32 * 1024 * 1024;
+    if (engramHalves(e) and n * ew.n * 4 > whole_limit) {
         // Phase 9C (P1): Use 0-bit-exact engramHalves + rows exchange in fillWhole when the whole fp32
-        // gather would exceed the 40 MiB RDMA slot. Phase 0 is 12 MiB (rows exchange) at n=2048; Phase 1
-        // is n * (ew.n / 2) * 2 B (50 MiB at n=2048), so when Phase 1 exceeds 36 MiB we split it into two
-        // <=25 MiB row-halves inside ch.ekg (free after engramSum) to avoid any tcp_host fallback.
+        // gather would exceed the 40 MiB RDMA slot (or direct p1 buffer). When direct Engram RDMA is active,
+        // both Phase-0 and Phase-1 move in single zero-copy writes without chunking.
         var tq = try engramRows(e, ch, eh, li, seq, true, true);
         const x0 = engramXchg(e, ch, li, 0);
         try e.comm.allGather(.at(.prompt_engram, li), x0.send, x0.recv, x0.count, x0.dtype, e.s);
         try engramSum(e, ch, li);
         const x1 = engramXchg(e, ch, li, 1);
         const p1_limit: usize = if (e.comm.slot_cap > 0) e.comm.slot_cap else 36 * 1024 * 1024;
-        if (x1.count * 2 > p1_limit) {
+        if (ch.ekg_p1 == 0 and x1.count * 2 > p1_limit) {
             try engramPhase1Chunked(e, ch, li);
             if (prof) eh.p_x += lap(e, eh, &tq);
             try engramGate(e, ch, eh, li, .summed, &tq);
@@ -1955,7 +2015,7 @@ pub fn engramXchg(e: *const Engine, ch: *const Chunk, li: usize, phase: u1) Engr
     const per = ch.n * (en / 2);
     const r: u64 = e.comm.rank;
     if (phase == 0 and engramPeer(e, li) != null)
-        return .{ .send = engramRowsAt(e, ch, ew.k, r), .recv = ch.ekg, .count = ch.n * ew.k, .dtype = .bf16 };
+        return .{ .send = engramRowsAt(e, ch, ew.k, r), .recv = if (ch.ekg_p0 != 0) ch.ekg_p0 else ch.ekg, .count = ch.n * ew.k, .dtype = .bf16 };
     return switch (phase) {
         0 => .{ .send = ch.ekg + r * per * 4, .recv = ch.ekg, .count = per, .dtype = .f32 },
         1 => .{ .send = halvesSums(ch, en) + r * per * 2, .recv = halvesSums(ch, en), .count = per, .dtype = .bf16 },
@@ -1979,15 +2039,19 @@ pub fn engramSum(e: *const Engine, ch: *const Chunk, li: usize) !void {
     if (r == 0) try e.ops.add2Bf16(e.s, ch.ek, other, out, per) else try e.ops.add2Bf16(e.s, other, ch.ek, out, per);
 }
 
-/// Where engramHalves' phase-1 gather lands: in ekg past phase 0's (world * n * en / 2 fp32).
+/// Where engramHalves' phase-1 gather lands: dedicated direct RDMA buffer when active, else in ekg past phase 0's.
 fn halvesSums(ch: *const Chunk, en: usize) u64 {
-    return ch.ekg + ch.n * en * 4;
+    return if (ch.ekg_p1 != 0) ch.ekg_p1 else ch.ekg + ch.n * en * 4;
 }
 
-/// Rows exchange: rank q's rows (n x K bf16) in phase 0's space of ekg, rank after rank as the gather lays them; q =
-/// world: where the peer's projection of this rank's columns goes, after them (n x en / 2 fp32; engramPeerLoad checks
-/// both fit in phase 0's world * n * en / 2 fp32).
+/// Rows exchange: rank q's rows (n x K bf16) in phase 0's space of ekg (or direct ekg_p0), rank after rank as the
+/// gather lays them; q = world: where the peer's projection of this rank's columns goes (shared ekg_other when direct,
+/// else after the rows in ekg).
 fn engramRowsAt(e: *const Engine, ch: *const Chunk, k: usize, q: usize) u64 {
+    if (ch.ekg_p0 != 0) {
+        if (q < e.world) return ch.ekg_p0 + q * ch.n * k * 2;
+        return ch.ekg_other;
+    }
     const rows = ch.n * k * 2;
     return ch.ekg + if (q < e.world) q * rows else std.mem.alignForward(usize, e.world * rows, 256);
 }

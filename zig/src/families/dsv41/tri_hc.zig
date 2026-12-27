@@ -194,6 +194,23 @@ pub fn hcMixPf(t: Tri, h: u64, fn_w: u64, part: u64, posted: ?Posted, post: u64,
 
 /// hc_pre_pf: hc_pre's outputs for a prompt chunk (the same bits): hcMixPf, then hc_pre's finish of what it returns.
 pub fn hcPrePf(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, norm_w: u64, eps: f32, hc_eps: f32, iters: usize, out: u64, pre_out: u64, post: u64, comb: u64, part: u64, posted: ?Posted, rows: usize, d: usize) !u64 {
+    if (t.aux) |ax| if (ax.hc_mix_c != null and ax.hc_finish_c != null and d == tri_aux.hc_d and hc_blocks == tri_aux.hc_nb and iters >= 1 and (h | norm_w | out) % 16 == 0 and out != h and (if (posted) |ps| ps.world <= 2 and ps.h_out % 16 == 0 and out != ps.h_out else true)) {
+        // Pack D2: compute exact pre-collapsed c = bf16(sum_s pre_in[s]*xo[s]) into `out` while xo[0..3] are in registers,
+        // then run slim hc_finish_c reading 1 stream (out) instead of 4 streams (xo) (0-bit exact).
+        var a: tri_aux.HcMixCArgs = .{ .x = h, .xo = h, .g = h, .post = part, .comb = part, .@"fn" = fn_w, .part = part, .pre_in = pre_in, .c_out = out, .rs = 0, .rows = @intCast(rows), .world = 1, .flags = 0 };
+        const src = if (posted) |ps| blk: {
+            std.debug.assert(ps.h_out != h);
+            a = .{ .x = h, .xo = ps.h_out, .g = ps.gathered, .post = post, .comb = comb, .@"fn" = fn_w, .part = part, .pre_in = pre_in, .c_out = out, .rs = @intCast(rows * d), .rows = @intCast(rows), .world = @intCast(ps.world), .flags = 1 };
+            break :blk ps.h_out;
+        } else h;
+        try t.runHip("aux.hc_mix_pf_c", ax.hc_mix_c.?, tri_aux.hcGrid(rows), a);
+        try t.runHipBlock("aux.hc_finish_c", ax.hc_finish_c.?, .{ u(rows), 1, 1 }, tri_aux.hc_finish_block, tri_aux.HcFinishArgs{
+            .x = src, .part = part, .base = base, .scale = scale, .pre_in = pre_in, .nw = norm_w,
+            .out = out, .pre_out = pre_out, .post = post, .comb = comb,
+            .eps = eps, .hc_eps = hc_eps, .rows = @intCast(rows), .iters = @intCast(iters), .flags = 0,
+        });
+        return src;
+    };
     const src = try hcMixPf(t, h, fn_w, part, posted, post, comb, rows, d);
     if (t.aux) |ax| if (ax.hc_finish) |f| if (d == tri_aux.hc_d and hc_blocks == tri_aux.hc_nb and iters >= 1 and (src | norm_w | out) % 16 == 0) {
         try t.runHipBlock("aux.hc_finish", f, .{ u(rows), 1, 1 }, tri_aux.hc_finish_block, tri_aux.HcFinishArgs{

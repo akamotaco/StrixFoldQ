@@ -26,6 +26,28 @@ pub const Comp = union(enum) { none, bf16: u64, fp4: struct { codes: u64, scales
 /// A split call's partials (rows <= decode_rows; Python allocates them): pm, pl fp32 [R * H * 8], po fp32 [R * H * 8 * HD].
 pub const Parts = struct { pm: u64, pl: u64, po: u64 };
 
+/// Pack D1: fused prefill sparse attention -> inv-RoPE + FITQ t4 rot_in=1024 A8 quant output descriptor.
+pub const Rot1024Out = struct {
+    cos_t: u64,
+    sin_t: u64,
+    sign_in: u64,
+    act_i8: u64,
+    act_scale: u64,
+    act_sum: u64,
+    rd: usize,
+};
+
+/// Whether `sparseAttn` will dispatch `aux.sparse_attn_rot1024` for the given prefill attention shape.
+pub fn canFuseAttnRot1024(t: Tri, rows: usize, h: usize, hd: usize, window: usize, n_idx: usize, one_split: bool, rd: usize) bool {
+    const ax = t.aux orelse return false;
+    if (ax.attn_rot1024 == null) return false;
+    const final = rows > tri.decode_rows or one_split;
+    if (!final) return false;
+    const padded_idx = if (n_idx > 0) (n_idx + 15) / 16 * 16 else 0;
+    return h == tri_aux.attn_heads and hd == tri_aux.attn_hd and window == tri_aux.attn_window and
+        padded_idx <= tri_aux.attn_max_idx and rd > 0 and rd <= 512 and (rd & 7) == 0;
+}
+
 /// sparse_attn's arguments, Python's keyword defaults as field defaults.
 pub const Attn = struct {
     /// q [rows, h, hd] bf16; out the same shape (Python: empty_like(q) when not given)
@@ -61,6 +83,8 @@ pub const Attn = struct {
     one_split: bool = false,
     /// skip the post-split merge launch (used when FITQ fuses merge + inverse RoPE + rot_q_1024)
     skip_merge: bool = false,
+    /// Pack D1: fuse inv-RoPE + FITQ t4 rot_in=1024 A8 quant into one-pass prefill sparse attention epilogue.
+    rot1024: ?Rot1024Out = null,
 };
 
 /// sparse_attn: q -> out (o [R, H, HD]); window keys from wsrc, compressed keys comp[idx[r, j]].
@@ -97,6 +121,18 @@ pub fn sparseAttn(t: Tri, a: Attn) !void {
     // switch "attn_pf" (on in the served build): a split's window keys into L2 before its PDL wait
     const wpf = a.ring and !final;
     const hip = if (t.aux) |x| x.attn else null;
+    if (final) if (a.rot1024) |rot| if (t.aux) |x| if (x.attn_rot1024) |f| if (a.h == tri_aux.attn_heads and a.hd == tri_aux.attn_hd and a.window == tri_aux.attn_window and n_idx <= tri_aux.attn_max_idx and rot.rd > 0 and rot.rd <= 512 and (rot.rd & 7) == 0) {
+        const flags = @as(i32, @intFromBool(a.ring)) | @as(i32, @intFromBool(has)) << 1 | @as(i32, @intFromBool(pack)) << 2 |
+            @as(i32, 1) << 3 | @as(i32, @intFromBool(based)) << 4;
+        return t.runHip("aux.sparse_attn_rot1024", f, .{ u(a.rows), 1, 1 }, tri_aux.AttnRot1024Args{
+            .q = a.q, .wsrc = a.wsrc, .wlo = a.wlo, .comp = codes, .csc = csc, .idx = if (has) a.idx else a.pos, .pos = a.pos,
+            .sink = a.sink, .rbase = rbase, .cbase = cbase,
+            .cos_t = rot.cos_t, .sin_t = rot.sin_t, .sign_in = rot.sign_in,
+            .act_i8 = rot.act_i8, .act_scale = rot.act_scale, .act_sum = rot.act_sum,
+            .ring_size = @intCast(ring_size), .n_idx = @intCast(n_idx), .rows = @intCast(a.rows), .heads = @intCast(a.h),
+            .win = @intCast(a.window), .rd = @intCast(rot.rd), .flags = flags, .scale = a.scale,
+        });
+    };
     if (hip != null and a.h == tri_aux.attn_heads and a.hd == tri_aux.attn_hd and a.window == tri_aux.attn_window and n_idx <= tri_aux.attn_max_idx) {
         // aux.sparse_attn: the same keys (and picks list) in one pass, or the same split partials for the merge below
         const flags = @as(i32, @intFromBool(a.ring)) | @as(i32, @intFromBool(has)) << 1 | @as(i32, @intFromBool(pack)) << 2 |

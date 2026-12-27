@@ -99,6 +99,9 @@ pub const Coll = struct {
     /// Optional direct zero-copy gather buffers exposed by a device-proxy transport (ga0, gm0, ga1, gm1).
     direct_bufs: [4]u64 = .{ 0, 0, 0, 0 },
     direct_buf_bytes: usize = 0,
+    /// Optional contiguous direct zero-copy region for Engram Phase-0/Phase-1 gathers.
+    direct_engram_base: u64 = 0,
+    direct_engram_bytes: usize = 0,
     /// TF_DS_COLL_TIME's per-kind wall time (Timer; null, the default: the calls go straight to the transport).
     timer: ?*Timer = null,
 
