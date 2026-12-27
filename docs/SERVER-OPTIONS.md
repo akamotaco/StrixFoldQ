@@ -39,13 +39,14 @@
 | **`1m`** | **`1,046,528`** / **`2M`** | `0.5 GiB` | `113G` / `6G` | 단일 요청 최대 **~1M 토큰** 컨텍스트 지원 (`1M` RoPE 필요) | 호스트 여유 RAM 가장 적음(`~6.3~6.8 GiB`), 1M 풀 채울 시 프리필 시간 증가 | 초대형 레포/문서 통째 분석 |
 | **`16k`** | `16K` / `16K` | — | 기본 | 텍스트 전용, 아레나 최소·빠른 스모크/개발 테스트 | 비전 비활성, 짧은 컨텍스트만 지원 | 개발·벤치·기능 확인용 |
 
-### 1.2 모델 가중치 (`--stock | --unbound | --fitq15`)
+### 1.2 모델 가중치 (`--stock | --unbound | --fitq15 | --fitq15-unbound`)
 
 | 옵션 | 모델 ID | 장점 | 단점 / 주의 |
 | --- | --- | --- | --- |
 | **`--stock`** *(기본)* | `dsv41-fitq` | 원본 DeepSeek-V4.1-Flash-1214 FITQ 1.0 (3.0 bpw) 그대로 실행 | 원본 안전 거절 정책 유지 |
 | **`--unbound`** | `dsv41-fitq-unbound` | `4.25 GiB`/노드 FITQ 1.0 Q-bit 오버라이드 적용 — **속도 손실 0.0%, 추가 VRAM 0 MiB** | Unbound v2 사이드카 파일 필요 ([`UNCENSORED.md`](UNCENSORED.md)) |
-| **`--fitq15`** (`--fitq15-pro`) | `dsv41-fitq15` | **FITQ 1.5 Pro Apex (`1.0+2.0` 혼합)**: `1.7 GiB`/노드 사이드카로 AR `+5.5%` / MTP `+6.6%` / 64K 프리필 `2,408 tok/s`(1.0 추월) + 가중치 VRAM `-461 MiB`/노드 절감. Base FITQ 1.0 무수정으로 1.0↔1.5 즉시 전환 가능 | 양 노드 `~/fitq15_sidecars/rank{0,1}of2-fitq15-pro-apex.bin` 필요 ([HF Overlay](https://huggingface.co/akamotaco/DeepSeek-V4.1-Flash-1214-FITQ15-Pro)). `--fq2-prefill-row=0..3`(기본 `2`)로 프리필 A8 모드 선택 가능 |
+| **`--fitq15`** (`--fitq15-stock`) | `dsv41-fitq15` | **FITQ 1.5 Pro Apex Stock (`1.0+2.0` 혼합)**: `1.64 GiB`/노드 사이드카로 AR `+5.5%` / MTP `+6.6%` / 64K 프리필 `2,408 tok/s`(1.0 추월) + 가중치 VRAM `-461 MiB`/노드 절감. Base FITQ 1.0 무수정으로 1.0↔1.5 즉시 전환 가능 | 양 노드 `~/fitq15_sidecars/rank{0,1}of2-fitq15-pro-apex.bin` 필요 ([HF Overlay](https://huggingface.co/akamotaco/DeepSeek-V4.1-Flash-1214-FITQ15-Pro)). `--fq2-prefill-row=0..3`(기본 `2`)로 프리필 A8 모드 선택 가능 |
+| **`--fitq15-unbound`** *(또는 `--fitq15 --unbound`)* | `dsv41-fitq15-unbound` | **FITQ 1.5 Pro Apex Unbound v2 (`1.0+2.0` 혼합 · 비검열)**: 56개 Unbound 겹침 텐서(`wo_b` 27L `fq3p5` + `shared.w2` 29L `fq5`)를 Two-Sided Kronecker LDLQ로 재양자화 + 29L `gate.bias`·라우팅 전문가 패치 통합 — **1.5 Stock 대비 속도 손실 0.0%, 추가 VRAM 0 MiB** | 양 노드 `~/fitq15_sidecars/rank{0,1}of2-fitq15-pro-apex-unbound.bin` (`~5.46 GiB`/노드) 필요 |
 
 ---
 
