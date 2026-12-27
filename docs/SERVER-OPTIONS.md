@@ -39,12 +39,13 @@
 | **`1m`** | **`1,046,528`** / **`2M`** | `0.5 GiB` | `113G` / `6G` | 단일 요청 최대 **~1M 토큰** 컨텍스트 지원 (`1M` RoPE 필요) | 호스트 여유 RAM 가장 적음(`~6.3~6.8 GiB`), 1M 풀 채울 시 프리필 시간 증가 | 초대형 레포/문서 통째 분석 |
 | **`16k`** | `16K` / `16K` | — | 기본 | 텍스트 전용, 아레나 최소·빠른 스모크/개발 테스트 | 비전 비활성, 짧은 컨텍스트만 지원 | 개발·벤치·기능 확인용 |
 
-### 1.2 모델 가중치 (`--stock | --unbound`)
+### 1.2 모델 가중치 (`--stock | --unbound | --fitq15`)
 
 | 옵션 | 모델 ID | 장점 | 단점 / 주의 |
 | --- | --- | --- | --- |
-| **`--stock`** *(기본)* | `dsv41-fitq` | 원본 DeepSeek-V4.1-Flash-1214 FITQ 3.0 bpw 그대로 실행 | 원본 안전 거절 정책 유지 |
-| **`--unbound`** | `dsv41-fitq-unbound` | `4.25 GiB`/노드 FITQ Q-bit 오버라이드 적용 — **속도 손실 0.0%, 추가 VRAM 0 MiB** | Unbound v2 사이드카 파일 필요 ([`UNCENSORED.md`](UNCENSORED.md)) |
+| **`--stock`** *(기본)* | `dsv41-fitq` | 원본 DeepSeek-V4.1-Flash-1214 FITQ 1.0 (3.0 bpw) 그대로 실행 | 원본 안전 거절 정책 유지 |
+| **`--unbound`** | `dsv41-fitq-unbound` | `4.25 GiB`/노드 FITQ 1.0 Q-bit 오버라이드 적용 — **속도 손실 0.0%, 추가 VRAM 0 MiB** | Unbound v2 사이드카 파일 필요 ([`UNCENSORED.md`](UNCENSORED.md)) |
+| **`--fitq15`** (`--fitq15-pro`) | `dsv41-fitq15` | **FITQ 1.5 Pro Apex (`1.0+2.0` 혼합)**: `1.7 GiB`/노드 사이드카로 AR `+5.5%` / MTP `+6.6%` / 64K 프리필 `2,408 tok/s`(1.0 추월) + 가중치 VRAM `-461 MiB`/노드 절감. Base FITQ 1.0 무수정으로 1.0↔1.5 즉시 전환 가능 | 양 노드 `~/fitq15_sidecars/rank{0,1}of2-fitq15-pro-apex.bin` 필요 ([HF Overlay](https://huggingface.co/akamotaco/DeepSeek-V4.1-Flash-1214-FITQ15-Pro)). `--fq2-prefill-row=0..3`(기본 `2`)로 프리필 A8 모드 선택 가능 |
 
 ---
 
@@ -84,7 +85,9 @@
 | --- | :---: | --- | --- | --- |
 | `DECODE_DIRECT` (`TF_DS_DECODE_DIRECT`) | `1` | 디코드·드래프터 RDMA Gather에 `direct_bufs` 제로카피 재사용 | 디코드 지연 감소, **0-bit 완전 동일** | 비활성(`0`) 시 디코드 소폭 느려짐 (진단용) |
 | `MOE_PREFILL_BF16` (`TF_DS_MOE_PREFILL_BF16`) | `1` | FITQ MoE 프리필 `down_out`을 BF16 저장 후 FP32 누산 | **스크래치 VRAM -125.8 MiB/노드**, 150K 프리필 ~3% 단축, 디코드 FP32 0-bit 유지 | 프리필 단계에서 FP32 대비 극미세 BF16 반올림(KL `~1e-5` 수준) |
-| `PREFILL_CHUNK` (`TF_DS_PREFILL_CHUNK`) | RDMA `4096` / TCP `2048` | 프리필 청크 크기 (`4096` = `2×2048` split-zip) | `4096` + RDMA에서 프리필 **+17%** (`COLL_SLOT_KIB=51264`와 페어) | `PREFILL_SPLIT > 0` 필요, TCP에서는 `2048` 권장 |
+| `PREFILL_CHUNK` (`--prefill-chunk=8192\|4096\|2048`) | RDMA `8192` / TCP `2048` | 프리필 청크 크기 (`8192` = `2×4096` split-zip, `COLL_SLOT_KIB=4352` + `COLL_DIRECT_KIB=163840` 자동 페어) | `8192` + Pack A–D에서 장문 프리필 `2,212~2,352 tok/s` (**120W로 기존 140W 상회**) | `8192` 시 새치기 최대 대기 `~1.8s → ~3.5~4.6s` 및 아레나 `+1.35 GiB`/노드 (다중세션 즉각 새치기 우선 시 `--chunk-4k`) |
+| `COLL_DIRECT_KIB` (`TF_COLL_DIRECT_KIB`) | RDMA `163840` (`8K`) / `81920` (`4K`/`2K`) | Zero-copy 직접 RDMA gather 버퍼 크기 (4개 버퍼 + `16/5` Engram direct) | `COLL_SLOT_KIB=4352` 콤팩트 슬랩으로 슬랩 RAM `-730 MiB` 절감하면서 8K 제로카피 RDMA 유지 | `llm.sh`가 `--prefill-chunk`에 맞춰 자동 설정 (수동 수정 불필요) |
+| `FQ2_PREFILL_ROW` (`--fq2-prefill-row=0..3`) | `2` (엔진 기본) | FITQ 1.5 대배치 프리필(`M>64`) pure-INT32 per-row A8 범위 (`0`=Exact Block-128, `1`=`wq_b`/`wo_b`, `2`=`+shared.w1+w3`, `3`=all) | `Mode 2`에서 FITQ 1.5 프리필이 FITQ 1.0 추월(`HC_flips 0/211`, KV·디코드 `M<=16` 항상 Exact Block-128) | 완전 0-bit Block-128 비교 시 `--fq2-prefill-row=0` 지정 |
 | `PREFILL_SPLIT` / `PREFILL_SPLIT_LARGE` | `256` / `1` | 청크를 두 반쪽으로 나눠 연산과 RDMA 통신을 레이어 단위로 중첩 | 프리필 **+34%**, 0-bit 동일 | 랭크당 아레나 `+0.62~0.68 GiB` 사용 |
 | `DRAFTS` (`--no-drafts`) | `1` | DSpark 투기적 디코딩(MTP) | 코드/산문 디코드 **1.5× ~ 2.4× 가속**, **AR과 0-bit 동일** | `0`으로 끄면 순수 AR(~35 tok/s)로 하락 (벤치/디버그 외 끌 이유 없음) |
 | `DRAFT_BYPASS_AT` | `6` | 동시 활성 스트림 N개 이상에서 자동으로 드래프팅 우회 | 6~8동시성에서 총 처리량 증가 | 4스트림 프로필(`STREAMS=4`)에서는 자동 비활성 |

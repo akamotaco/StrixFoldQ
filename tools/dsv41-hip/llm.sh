@@ -3,7 +3,7 @@
 #
 # 사용법:
 #   ~/llm.sh                                                                                    (대화형 제어판 — DeepSeek / Mistral 5 Flash 양자 택일)
-#   ~/llm.sh start [deepseek] [524k|1m|wide|16k] [--unbound|--stock] [--thermal=MODE] [...]     (DeepSeek-V4.1-Flash FITQ 1.0, StrixFold)
+#   ~/llm.sh start [deepseek] [524k|1m|wide|16k] [--unbound|--stock|--fitq15] [--prefill-chunk=8192|4096|2048] [--thermal=MODE] [...] (DeepSeek-V4.1-Flash FITQ 1.0 / 1.5 Pro, StrixFold)
 #   ~/llm.sh start mistral5 [--orig|--ablit] [--mtp|--no-mtp|--draft-k=N] [--spec-ngram] [--draft-nvfp4] [--ctx=32k|64k|131k] [--slots=1|2|4] [--chunk=512|1024] [--rdma|--tcp] [--temp=X] [--thinking-budget=N] [--reserve-answer=N] [--thermal=MODE]  (Mistral 5 Flash 422B FITQ 2.0 TP=2, WarpGrid)
 #   ~/llm.sh start [stock|unbound] [524k|1m|wide|16k]                                           (기존 순서도 호환)
 #   ~/llm.sh stop                                                   (안전 종료 — 실행 중인 DeepSeek/Mistral5 자동 감지)
@@ -92,6 +92,8 @@ CONF_UNBOUND="${CONF_DIR}/fitq1214-dspark-524k-1mcache-vision-unbound.conf"
 CONF_STOCK="${CONF_DIR}/fitq1214-dspark-524k-1mcache-vision.conf"
 CONF_UNBOUND_16K="${CONF_DIR}/fitq1214-dspark-unbound.conf"
 CONF_STOCK_16K="${CONF_DIR}/fitq1214-dspark.conf"
+FITQ15_SIDECAR_DIR="${HOME}/fitq15_sidecars"
+FITQ15_SIDECAR_TAG="fitq15-pro-apex"
 
 mkdir -p "$STATE_DIR"
 
@@ -552,7 +554,7 @@ cmd_info() {
   echo "  (로컬 설치 경로)     : ${HOME}/.pi/agent/models.json"
   echo ""
   echo "  [모델 ID 안내]"
-  echo "   - DeepSeek (StrixFold)     : dsv41-fitq (Stock) / dsv41-fitq-unbound (Unbound v2)"
+  echo "   - DeepSeek (StrixFold)     : dsv41-fitq (FITQ 1.0 Stock) / dsv41-fitq-unbound (FITQ 1.0 Unbound v2) / dsv41-fitq15 (FITQ 1.5 Pro Apex)"
   echo "   - Mistral 5 Flash (TP=2)   : mistral5-flash-fitq2 (원본) / mistral5-flash-fitq2-ablit (비검열 Rank-1)"
   echo ""
   echo "  [pi agent 실행 (집 LAN — 인증서 설정 불필요)]"
@@ -661,17 +663,20 @@ PY
     return 0
   fi
 
-  local ctx=524288
+  local ctx=524288 active_model="dsv41-fitq"
   if [ -f "$ACTIVE_FILE" ] && [ -f "$(cat "$ACTIVE_FILE")" ]; then
-    local cval
-    cval=$(awk -F= '/^CONTEXT=/{print $2; exit}' "$(cat "$ACTIVE_FILE")")
+    local aconf cval mval
+    aconf=$(cat "$ACTIVE_FILE")
+    cval=$(awk -F= '/^CONTEXT=/{print $2; exit}' "$aconf")
     [[ "${cval:-}" =~ ^[0-9]+$ ]] && ctx="$cval"
+    mval=$(awk -F= '/^SERVE_NAME=/{print $2; exit}' "$aconf" | tr -d "'\"")
+    [ -n "${mval:-}" ] && active_model="$mval"
   fi
   local usable=$((ctx > 18 ? ctx - 18 : ctx))
 
-  python3 - "$base" "$api_key" "$usable" "$text_only" "${SCRIPT_REAL_DIR}/pi_models.template.json" <<'PY'
+  python3 - "$base" "$api_key" "$usable" "$text_only" "${SCRIPT_REAL_DIR}/pi_models.template.json" "$active_model" <<'PY'
 import json, os, sys
-base, api_key, usable, text_only, tpl_path = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4] == "1", sys.argv[5]
+base, api_key, usable, text_only, tpl_path, active_model = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4] == "1", sys.argv[5], sys.argv[6]
 inputs = ["text"] if text_only else ["text", "image"]
 if os.path.isfile(tpl_path):
     data = json.load(open(tpl_path, encoding="utf-8"))
@@ -683,6 +688,11 @@ for pname, prov in data.get("providers", {}).items():
     prov["apiKey"] = api_key
     prov["baseUrl"] = f"{base}/v1"
     for m in prov.get("models", []):
+        m["id"] = active_model
+        if active_model == "dsv41-fitq15":
+            m["name"] = f"DeepSeek-V4.1-Flash 1214 FITQ 1.5 Pro ({usable // 1024}K, {'Text' if text_only else 'Vision'})"
+        elif active_model == "dsv41-fitq-unbound":
+            m["name"] = f"DeepSeek-V4.1-Flash 1214 Unbound ({usable // 1024}K, {'Text' if text_only else 'Vision'})"
         m["contextWindow"] = usable
         m["input"] = inputs
         if text_only and "Vision" in m.get("name", ""):
@@ -872,6 +882,15 @@ cmd_start_mistral5() {
   info "전력/팬 제어: $([ "$thermal_mode" = "off" ] && echo "OFF (기본 정숙 120W)" || echo "ON (${thermal_mode} — GTR9 Pro 전용)")"
 
   wait_node0 || return 1
+
+  # FITQ 1.5 Pro Apex 선택 시 양 노드 사이드카 존재 여부 사전 확인 (Base FITQ 1.0 무수정 유지)
+  if [ "$variant" = "fitq15" ]; then
+    local sc1="${FITQ15_SIDECAR_DIR}/rank1of2-${FITQ15_SIDECAR_TAG}.bin"
+    local sc0_rel="fitq15_sidecars/rank0of2-${FITQ15_SIDECAR_TAG}.bin"
+    [ -f "$sc1" ] || { err "node1 FITQ 1.5 사이드카가 없습니다: $sc1 (build_fitq15_sidecar.py로 생성 필요)"; return 1; }
+    ssh -n "$NODE0_SSH" "[ -f \"\$HOME/${sc0_rel}\" ]" || { err "node0 FITQ 1.5 사이드카가 없습니다: ~/${sc0_rel}"; return 1; }
+    ok "FITQ 1.5 Pro Apex 사이드카 확인 완료 (node0/node1 각 ~1.7 GiB, Base FITQ 1.0 무수정)"
+  fi
 
   if [ "$thermal_mode" != "off" ]; then
     if [ ! -x "$THERMAL_CTL_SCRIPT" ]; then
@@ -1068,6 +1087,7 @@ cmd_start() {
   local index_approx_val="$DEFAULT_INDEX_APPROX"
   local prefill_chunk_opt="${PREFILL_CHUNK:-}"
   local prefill_chunk_val=""
+  local fq2_prefill_row_opt="${FQ2_PREFILL_ROW:-}"
   local cut_in_opt="on"
   local cut_in_tokens="$DEFAULT_CUT_IN_TOKENS"
   local body_limit_mib="$DEFAULT_BODY_LIMIT_MIB"
@@ -1091,17 +1111,20 @@ cmd_start() {
   local pi_ctx=524288
   local arg
 
-  # 유연한 인자 파싱: 프로필(524k|1m|wide|16k), 가중치(--unbound|--stock), 열제어(--thermal=...), 새치기(--cut-in|--no-cut-in) 순서 무관
+  # 유연한 인자 파싱: 프로필(524k|1m|wide|16k), 가중치(--unbound|--stock|--fitq15), 열제어(--thermal=...), 새치기(--cut-in|--no-cut-in) 순서 무관
   for arg in "$@"; do
     case "$arg" in
       --unbound|unbound|u)          variant="unbound" ;;
       --stock|stock|s|orig)         variant="stock" ;;
+      --fitq15|--fitq15-pro|fitq15|1.5) variant="fitq15" ;;
       524k|default|std|current)     profile="524k" ;;
       1m|1M|full|max)               profile="1m" ;;
       wide|4s|4session|multi)       profile="wide" ;;
       16k|fast)                     profile="16k" ;;
       unbound-16k)                  variant="unbound"; profile="16k" ;;
       stock-16k)                    variant="stock"; profile="16k" ;;
+      fitq15-16k)                   variant="fitq15"; profile="16k" ;;
+      --fq2-prefill-row=*)          fq2_prefill_row_opt="${arg#*=}" ;;
       --thermal=*)                  thermal_mode="${arg#--thermal=}" ;;
       --thermal|--thermal-on|--boost-140w) thermal_mode="boost-140w" ;;
       --thermal-off|--quiet)        thermal_mode="off" ;;
@@ -1141,11 +1164,16 @@ cmd_start() {
       --no-penalty|--no-penalties)                   freq_penalty="0"; pres_penalty="0"; rep_penalty="1.0" ;;
       "") ;;
       *)
-        err "알 수 없는 옵션/프로필: $arg (사용 가능: [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] [--prefill-chunk=8192|4096|2048|--chunk-8k|--chunk-4k|--chunk-2k] [--index-approx=0..5|off|safe|fast|--no-index-approx] [--thinking|--no-thinking] [--thinking-budget=N] [--thinking-budget-mode=hard|soft|--soft-cut|--hard-cut] [--thinking-budget-auto|--no-thinking-budget-auto] [--freq-penalty=X] [--pres-penalty=X] [--rep-penalty=X] [--penalty-window=N] [--no-penalty] [--cut-in=on|off|토큰수 | --no-cut-in] [--body-mib=32|128] [--image-tokens=64k|96k] [--max-pixels=128m|256m|512m])"
+        err "알 수 없는 옵션/프로필: $arg (사용 가능: [524k|1m|wide|16k] [--unbound|--stock|--fitq15] [--fq2-prefill-row=0..3] [--thermal=off|boost-140w|summer-120w|summer-140w] [--prefill-chunk=8192|4096|2048|--chunk-8k|--chunk-4k|--chunk-2k] [--index-approx=0..5|off|safe|fast|--no-index-approx] [--thinking|--no-thinking] [--thinking-budget=N] [--thinking-budget-mode=hard|soft|--soft-cut|--hard-cut] [--thinking-budget-auto|--no-thinking-budget-auto] [--freq-penalty=X] [--pres-penalty=X] [--rep-penalty=X] [--penalty-window=N] [--no-penalty] [--cut-in=on|off|토큰수 | --no-cut-in] [--body-mib=32|128] [--image-tokens=64k|96k] [--max-pixels=128m|256m|512m])"
         return 2
         ;;
     esac
   done
+
+  if [ -n "${fq2_prefill_row_opt:-}" ] && ! [[ "$fq2_prefill_row_opt" =~ ^[0-3]$ ]]; then
+    err "알 수 없는 --fq2-prefill-row 값: '${fq2_prefill_row_opt}' (사용 가능: 0=Exact Block-128, 1=wq_b/wo_b, 2=+shared.w1+w3 기본, 3=all)"
+    return 2
+  fi
 
   case "${prefill_chunk_opt,,}" in
     ""|default|auto) prefill_chunk_val="" ;;
@@ -1253,12 +1281,17 @@ cmd_start() {
   if [ "$variant" = "unbound" ]; then
     base_conf="$CONF_UNBOUND"
     model_id="dsv41-fitq-unbound"
-    v_label="비검열 Unbound v2"
+    v_label="FITQ 1.0 비검열 Unbound v2"
     suffix="-unbound"
+  elif [ "$variant" = "fitq15" ]; then
+    base_conf="$CONF_STOCK"
+    model_id="dsv41-fitq15"
+    v_label="FITQ 1.5 Pro Apex (1.0+2.0 혼합)"
+    suffix="-fitq15"
   else
     base_conf="$CONF_STOCK"
     model_id="dsv41-fitq"
-    v_label="원본 Stock"
+    v_label="FITQ 1.0 원본 Stock"
     suffix=""
   fi
 
@@ -1293,6 +1326,14 @@ cmd_start() {
         pi_ctx=524288
         ;;
     esac
+  fi
+
+  if [ "$variant" = "fitq15" ]; then
+    upsert_conf_key "$conf" "SERVE_NAME" "dsv41-fitq15"
+    upsert_conf_key "$conf" "WEIGHT_OVERRIDE" "'\$HOME/fitq15_sidecars/rank\${RANK}of2-${FITQ15_SIDECAR_TAG}.bin'"
+    [ -n "${fq2_prefill_row_opt:-}" ] && upsert_conf_key "$conf" "FQ2_PREFILL_ROW" "$fq2_prefill_row_opt"
+  else
+    [ -n "${fq2_prefill_row_opt:-}" ] && upsert_conf_key "$conf" "FQ2_PREFILL_ROW" "$fq2_prefill_row_opt"
   fi
 
   [ -f "$conf" ] || { err "설정 파일이 없습니다: $conf"; return 1; }
@@ -1331,6 +1372,15 @@ cmd_start() {
     info "이미지 상한: ${max_image_tokens} 토큰 ($((max_image_tokens / 1024))K) · $((max_image_pixels / 1048576)) Mi 픽셀 | IMAGE_MEMO=${DEFAULT_IMAGE_MEMO} | ViT 행 캐시=${DEFAULT_IMAGE_ROWS_CACHE_MIB} MiB | 인코더 RAM 예산=${DEFAULT_IMAGE_ROWS_BUDGET_MIB} MiB (--image-tokens=64k|96k --max-pixels=128m|256m|512m)"
   fi
   wait_node0 || return 1
+
+  # FITQ 1.5 Pro Apex 선택 시 양 노드 사이드카 존재 여부 사전 확인 (Base FITQ 1.0 무수정 유지)
+  if [ "$variant" = "fitq15" ]; then
+    local sc1="${FITQ15_SIDECAR_DIR}/rank1of2-${FITQ15_SIDECAR_TAG}.bin"
+    local sc0_rel="fitq15_sidecars/rank0of2-${FITQ15_SIDECAR_TAG}.bin"
+    [ -f "$sc1" ] || { err "node1 FITQ 1.5 사이드카가 없습니다: $sc1 (build_fitq15_sidecar.py로 생성 필요)"; return 1; }
+    ssh -n "$NODE0_SSH" "[ -f \"\$HOME/${sc0_rel}\" ]" || { err "node0 FITQ 1.5 사이드카가 없습니다: ~/${sc0_rel}"; return 1; }
+    ok "FITQ 1.5 Pro Apex 사이드카 확인 완료 (node0/node1 각 ~1.7 GiB, Base FITQ 1.0 무수정)"
+  fi
 
   # 0. 동적 전력/팬 제어 ON 요청 시 Beelink GTR9 Pro 하드웨어 필터링 + 데몬 준비 사전 검증
   if [ "$thermal_mode" != "off" ]; then
@@ -1598,16 +1648,18 @@ menu_start_profile() {
   local prof=$1
   echo ""
   echo "  모델 가중치 옵션 선택 (${prof}):"
-  echo "    1) 원본 Stock      (dsv41-fitq)          [기본]"
-  echo "    2) 비검열 Unbound  (dsv41-fitq-unbound)"
+  echo "    1) FITQ 1.0 원본 Stock     (dsv41-fitq)           [기본]"
+  echo "    2) FITQ 1.0 비검열 Unbound (dsv41-fitq-unbound)"
+  echo "    3) FITQ 1.5 Pro Apex       (dsv41-fitq15 · 1.0+2.0 혼합 · AR/MTP/프리필 가속 + VRAM 절감)"
   echo "    0) 취소 (메뉴로 돌아가기)"
   local vchoice variant
-  read -r -p "  옵션 선택 [1-2, 기본 1]: " vchoice || return 0
+  read -r -p "  옵션 선택 [1-3, 기본 1]: " vchoice || return 0
   vchoice="${vchoice:-1}"
   case "$vchoice" in
-    1|s|stock)   variant="stock" ;;
-    2|u|unbound) variant="unbound" ;;
-    0|q|c)       return 0 ;;
+    1|s|stock)    variant="stock" ;;
+    2|u|unbound)  variant="unbound" ;;
+    3|1.5|fitq15) variant="fitq15" ;;
+    0|q|c)        return 0 ;;
     *) warn "잘못된 선택입니다: $vchoice"; return 0 ;;
   esac
 
