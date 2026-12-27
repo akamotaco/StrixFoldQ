@@ -586,8 +586,13 @@ static __device__ __forceinline__ void FitqPrefillT3Body(tf_ds_fitq_moe_args a) 
     }
 }
 
+template <bool WithSharedB128 = false>
 static __device__ __forceinline__ void FitqRotQuantInBlock(
-    tf_ds_fitq_moe_args a, uint32_t row, float s_x[5120], float s_max[20], int32_t s_sum[20]) {
+    tf_ds_fitq_moe_args a, uint32_t row, float s_x[5120], float s_max[20], int32_t s_sum[20],
+    const uint32_t* __restrict__ sh_sign_in = nullptr,
+    int8_t* __restrict__ sh_act_i8 = nullptr,
+    float* __restrict__ sh_act_scale = nullptr,
+    int32_t* __restrict__ sh_act_sum = nullptr) {
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
@@ -607,6 +612,43 @@ static __device__ __forceinline__ void FitqRotQuantInBlock(
         const uint32_t sb = col0 & 31u;
         float v[4];
         tf_ds_load_bf16x4(x_row + col0, v);
+        if constexpr (WithSharedB128) {
+            constexpr float kInvSqrt128 = 0.08838834764831844f;
+            const uint32_t b128 = static_cast<uint32_t>(blk5) * 8u + s;
+            const uint32_t ssw = sh_sign_in[col0 >> 5];
+            float sv[4] = {
+                ((ssw >> (sb + 0u)) & 1u) ? -v[0] : v[0],
+                ((ssw >> (sb + 1u)) & 1u) ? -v[1] : v[1],
+                ((ssw >> (sb + 2u)) & 1u) ? -v[2] : v[2],
+                ((ssw >> (sb + 3u)) & 1u) ? -v[3] : v[3]};
+            tf_ds_wht128(sv);
+            float lmax = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                sv[i] *= kInvSqrt128;
+                lmax = fmaxf(lmax, fabsf(sv[i]));
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) lmax = fmaxf(lmax, __shfl_xor(lmax, off, 32));
+            const float amax_s = fmaxf(lmax, 1e-8f);
+            const float inv_ss = 127.0f / amax_s;
+            uint32_t packed = 0u;
+            int32_t lsum = 0;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int q = max(-127, min(127, __float2int_rn(sv[i] * inv_ss)));
+                lsum += q;
+                packed |= static_cast<uint32_t>(static_cast<uint8_t>(q)) << (8 * i);
+            }
+            uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(sh_act_i8 + static_cast<uint64_t>(row) * 5120ULL);
+            dst_u32[b128 * 32u + static_cast<uint32_t>(lane)] = packed;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) lsum += __shfl_xor(lsum, off, 32);
+            if (lane == 0) {
+                sh_act_scale[static_cast<uint64_t>(row) * 40ULL + b128] = amax_s / 127.0f;
+                sh_act_sum[static_cast<uint64_t>(row) * 40ULL + b128] = lsum;
+            }
+        }
         v[0] = ((sw >> (sb + 0u)) & 1u) ? -v[0] : v[0];
         v[1] = ((sw >> (sb + 1u)) & 1u) ? -v[1] : v[1];
         v[2] = ((sw >> (sb + 2u)) & 1u) ? -v[2] : v[2];
@@ -794,7 +836,21 @@ extern "C" __global__ void __launch_bounds__(640) tf_ds_fitq_rot_quant_in_bf16(t
     __shared__ float s_x[5120];
     __shared__ float s_max[20];
     __shared__ int32_t s_sum[20];
-    FitqRotQuantInBlock(a, row, s_x, s_max, s_sum);
+    FitqRotQuantInBlock<false>(a, row, s_x, s_max, s_sum);
+}
+
+/* 1c. Dual-output prefill input rotation: reads BF16 x [rows, 5120] ONCE and emits BOTH
+ * MoE rot_in=1024 A8 AND FITQ 2.0 shared_experts Block-128 A8 (eliminates separate fq2_rot_q_b128 pass!).
+ * Grid: (rows, 1, 1), Block: 640. */
+extern "C" __global__ void __launch_bounds__(640) tf_ds_fitq_rot_quant_in_dual_bf16(
+    tf_ds_fitq_moe_args a, const uint32_t* sh_sign_in,
+    int8_t* sh_act_i8, float* sh_act_scale, int32_t* sh_act_sum) {
+    const uint32_t row = blockIdx.x;
+    if (row >= a.rows) return;
+    __shared__ float s_x[5120];
+    __shared__ float s_max[20];
+    __shared__ int32_t s_sum[20];
+    FitqRotQuantInBlock<true>(a, row, s_x, s_max, s_sum, sh_sign_in, sh_act_i8, sh_act_scale, sh_act_sum);
 }
 
 /* 1b. Fused Input Hadamard rot_in=1024 A8 quant + Decode Routing & Compaction in a single launch.

@@ -81,6 +81,19 @@ static __device__ __forceinline__ Fq2RawTile<Code> Fq2FetchRaw(
     }
 }
 
+static __device__ __forceinline__ uint32_t Fq2AlignBit(uint32_t hi, uint32_t lo, uint32_t sh) {
+    uint32_t res;
+    asm("v_alignbit_b32 %0, %1, %2, %3" : "=v"(res) : "v"(hi), "v"(lo), "v"(sh));
+    return res;
+}
+
+template <int Sh>
+static __device__ __forceinline__ uint32_t Fq2AlignBitC(uint32_t hi, uint32_t lo) {
+    uint32_t res;
+    asm("v_alignbit_b32 %0, %1, %2, %3" : "=v"(res) : "v"(hi), "v"(lo), "i"(Sh));
+    return res;
+}
+
 /* Branchless 16x16 V4 tile unpack across a 16-lane half-wave (r = 0..15, half_base = lane & 16).
  * Produces 4 packed signed int8 words q_out[0..3] (16 weights for row r of the 16x16 tile). */
 template <int Code>
@@ -96,8 +109,14 @@ static __device__ __forceinline__ void Fq2UnpackTile(
         const uint32_t u0 = __shfl(raw.cw, half_base | static_cast<int>(wi), 32);
         const uint32_t u1 = __shfl(raw.cw, half_base | static_cast<int>(wi1), 32);
         const uint32_t u2 = __shfl(raw.cw, half_base | static_cast<int>(wi2), 32);
-        const uint64_t hi = (static_cast<uint64_t>(u0) << 32) | static_cast<uint64_t>(u1);
-        const uint64_t bits = (hi << bo) | (static_cast<uint64_t>(u2) >> (32u - bo));
+        const uint32_t rsh = 32u - bo;
+        const uint32_t hi32 = Fq2AlignBit(u0, u1, rsh);
+        const uint32_t lo32 = Fq2AlignBit(u1, u2, rsh);
+        const uint32_t st[4] = {
+            hi32 >> 8,
+            (hi32 >> 2) & 0xFFFFFFu,
+            Fq2AlignBitC<28>(hi32, lo32) & 0xFFFFFFu,
+            Fq2AlignBitC<22>(hi32, lo32) & 0xFFFFFFu};
         const uint32_t fv4[4] = {
             (raw.w1 << 2) & 0x0C0C0C0Cu,
             raw.w1 & 0x0C0C0C0Cu,
@@ -105,15 +124,14 @@ static __device__ __forceinline__ void Fq2UnpackTile(
             (raw.w1 >> 4) & 0x0C0C0C0Cu};
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
-            const uint32_t st = static_cast<uint32_t>((bits >> (40 - 6 * s)) & 0xFFFFFFu);
-            q_out[s] = Fq2CoarseQ2(st, s) + fv4[s];
+            q_out[s] = Fq2CoarseQ2(st[s], s) + fv4[s];
         }
     } else if constexpr (Code == kFq4) {
         const uint32_t wm1 = __shfl(raw.w0, half_base | ((r + 15) & 15), 32);
         const uint32_t xs[4] = {
-            (wm1 << 8) | (raw.w0 >> 24),
-            (wm1 << 16) | (raw.w0 >> 16),
-            (wm1 << 24) | (raw.w0 >> 8),
+            Fq2AlignBitC<24>(wm1, raw.w0),
+            Fq2AlignBitC<16>(wm1, raw.w0),
+            Fq2AlignBitC<8>(wm1, raw.w0),
             raw.w0};
         const uint32_t fv4[4] = {
             (raw.w1 << 2) & 0x0C0C0C0Cu,
@@ -127,9 +145,9 @@ static __device__ __forceinline__ void Fq2UnpackTile(
     } else if constexpr (Code == kFq5) {
         const uint32_t wm1 = __shfl(raw.w0, half_base | ((r + 15) & 15), 32);
         const uint32_t xs[4] = {
-            (wm1 << 8) | (raw.w0 >> 24),
-            (wm1 << 16) | (raw.w0 >> 16),
-            (wm1 << 24) | (raw.w0 >> 8),
+            Fq2AlignBitC<24>(wm1, raw.w0),
+            Fq2AlignBitC<16>(wm1, raw.w0),
+            Fq2AlignBitC<8>(wm1, raw.w0),
             raw.w0};
         const uint32_t g3 = static_cast<uint32_t>(r >> 1) * 3u;
         auto grab = [&](uint32_t idx) -> uint32_t {
@@ -769,7 +787,7 @@ static __device__ __forceinline__ void tf_ds_fq2_pre_body(
         struct {
             tf_ds_i32x4_t b[8][4][16];  // 8,192 B (8 tiles = 1 exact 128-block!)
             float sc[64];
-            float ct[64];
+            float sm[64];
         } k;
         float epi[32][128];             // 16,384 B
     } sh;
@@ -782,6 +800,7 @@ static __device__ __forceinline__ void tf_ds_fq2_pre_body(
         tf_ds_gconst<tf_ds_i32x4_t>(reinterpret_cast<uintptr_t>(act_i8));
 
     float f_acc[4][8];
+    float s_row_sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
     for (int j = 0; j < 4; ++j)
 #pragma unroll
@@ -809,10 +828,10 @@ static __device__ __forceinline__ void tf_ds_fq2_pre_body(
             if (tid < m_rows) {
                 const uint64_t sidx = static_cast<uint64_t>(row0 + tid) * n_blk + bi;
                 sh.k.sc[tid] = act_scale[sidx];
-                sh.k.ct[tid] = c_shift * static_cast<float>(act_sum[sidx]);
+                sh.k.sm[tid] = static_cast<float>(act_sum[sidx]);
             } else {
                 sh.k.sc[tid] = 0.0f;
-                sh.k.ct[tid] = 0.0f;
+                sh.k.sm[tid] = 0.0f;
             }
         }
         tf_ds_lds_sync();
@@ -853,15 +872,15 @@ static __device__ __forceinline__ void tf_ds_fq2_pre_body(
             i_acc[3] = tf_ds_wmma_i8(a1, sh.k.b[dt + 1u][3][sl1], i_acc[3]);
         }
 
-        // Exact Block-128 FP32 fold right before barrier!
+        // Exact Block-128 FP32 fold (FORMAT.md §2.2 factored-centre: zero in-loop subtraction!)
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int ml = j * 16 + sub_lane;
             const float sc = sh.k.sc[ml];
-            const float ct = sh.k.ct[ml];
+            s_row_sum[j] = fmaf(sh.k.sm[ml], sc, s_row_sum[j]);
 #pragma unroll
             for (int l = 0; l < 8; ++l) {
-                f_acc[j][l] = fmaf(static_cast<float>(i_acc[j][l]) - ct, sc, f_acc[j][l]);
+                f_acc[j][l] = fmaf(static_cast<float>(i_acc[j][l]), sc, f_acc[j][l]);
             }
         }
         tf_ds_lds_sync();
@@ -881,9 +900,11 @@ static __device__ __forceinline__ void tf_ds_fq2_pre_body(
             const int j = st * 2 + jj;
             const int ml = base_m + jj * 16 + sub_lane;
             if (ml < m_rows) {
+                const float sub_v = c_shift * s_row_sum[j];
 #pragma unroll
                 for (int l = 0; l < 8; ++l) {
-                    sh.epi[jj * 16 + sub_lane][wave * 16 + 2 * l + half_id] = f_acc[j][l] * sr_reg[l];
+                    sh.epi[jj * 16 + sub_lane][wave * 16 + 2 * l + half_id] =
+                        (f_acc[j][l] - sub_v) * sr_reg[l];
                 }
             }
         }
@@ -1295,4 +1316,788 @@ extern "C" __global__ void __launch_bounds__(32) tf_ds_fq2_unrot_swiglu_rot_q_b1
     float* sc_row = act_scale + static_cast<uint64_t>(row) * n_blocks;
     int32_t* sm_row = act_sum + static_cast<uint64_t>(row) * n_blocks;
     Fq2WaveRotQuantBlock128(v, sign_in_w2, col0, dst_u32 + b * 32u, sc_row + b, sm_row + b, lane);
+}
+
+/* ============================================================================
+ * 7. Long-Prefill Wide Block-128 INT8-WMMA GEMM: unified template for
+ *    - BM=128 (BK=128, 2M x 2N/wave, 32 KiB LDS, 2x weight reuse, 1 block/iter)
+ *    - BM=256 (BK=64,  4M x 2N/wave, 32 KiB LDS, 4x weight reuse, 2 half-iters/block)
+ *    BN=128, Block=512 (16 waves = 4wm x 4wn), 2x SW prefetch, LDS weight sharing,
+ *    and FORMAT.md §2.2 Factored-centre epilogue (zero in-loop act_sum subtraction!).
+ * Grid: (((m + BM - 1) / BM) * (n / 128), 1, 1), Block: 512.
+ * ============================================================================ */
+/* Prefill-optimized raw tile fetch/unpack for pre_wide_body:
+ * - kFq3p5: prefetches {cw, w1} (2 VGPRs, 100% overlapped with WMMA) and unpacks via Fq2UnpackTile.
+ * - kFq5:   prefetches {w0, u0, u1, u2} directly (100% overlapped with WMMA + eliminates 12 ds_bpermute/iter!).
+ * - kFq4/kFq6: identical to Fq2FetchRaw/Fq2UnpackTile. */
+template <int Code> struct Fq2WideRaw;
+template <> struct Fq2WideRaw<kFq3p5> { uint32_t cw, w1; };
+template <> struct Fq2WideRaw<kFq4>   { uint32_t w0, w1; };
+template <> struct Fq2WideRaw<kFq5>   { uint32_t w0, u0, u1, u2; };
+template <> struct Fq2WideRaw<kFq6>   { uint32_t w0, wf0, wf1; };
+
+template <int Code>
+static __device__ __forceinline__ Fq2WideRaw<Code> Fq2FetchWide(
+    tf_ds_cgptr_t<uint32_t> tile, int r) {
+    if constexpr (Code == kFq3p5) {
+        return {(r < 12) ? tile[r] : 0u, tile[12 + r]};
+    } else if constexpr (Code == kFq4) {
+        return {tile[r], tile[16 + r]};
+    } else if constexpr (Code == kFq5) {
+        const uint32_t g3 = 16u + static_cast<uint32_t>(r >> 1) * 3u;
+        return {tile[r], tile[g3 + 0u], tile[g3 + 1u], tile[g3 + 2u]};
+    } else {
+        const uint2 wf = reinterpret_cast<tf_ds_cgptr_t<uint2>>(tile + 16)[r];
+        return {tile[r], wf.x, wf.y};
+    }
+}
+
+template <int Code>
+static __device__ __forceinline__ void Fq2UnpackWide(
+    const Fq2WideRaw<Code>& raw, int r, int half_base, uint32_t q_out[4]) {
+    if constexpr (Code == kFq3p5) {
+        const Fq2RawTile<kFq3p5> r35{raw.cw, raw.w1};
+        Fq2UnpackTile<kFq3p5>(r35, r, half_base, q_out);
+    } else if constexpr (Code == kFq4) {
+        const Fq2RawTile<kFq4> r4{raw.w0, raw.w1};
+        Fq2UnpackTile<kFq4>(r4, r, half_base, q_out);
+    } else if constexpr (Code == kFq5) {
+        const uint32_t wm1 = __shfl(raw.w0, half_base | ((r + 15) & 15), 32);
+        const uint32_t xs[4] = {
+            Fq2AlignBitC<24>(wm1, raw.w0),
+            Fq2AlignBitC<16>(wm1, raw.w0),
+            Fq2AlignBitC<8>(wm1, raw.w0),
+            raw.w0};
+        const uint32_t u0 = raw.u0, u1 = raw.u1, u2 = raw.u2;
+        uint32_t fv[4];
+        if ((r & 1) == 0) {
+            fv[0] = u0 & 0x07070707u;
+            fv[1] = (u0 >> 3) & 0x07070707u;
+            fv[2] = u1 & 0x07070707u;
+            fv[3] = (u1 >> 3) & 0x07070707u;
+        } else {
+            fv[0] = u2 & 0x07070707u;
+            fv[1] = (u2 >> 3) & 0x07070707u;
+            fv[2] = ((u0 >> 6) & 0x03030303u) | ((u1 >> 4) & 0x04040404u);
+            fv[3] = ((u1 >> 7) & 0x01010101u) | ((u2 >> 5) & 0x06060606u);
+        }
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const uint32_t cw = Fq2CoarseQ3(xs[s], s);
+            const uint32_t f7 = (fv[s] << 3) - fv[s];
+            q_out[s] = ((cw << 2) + f7) ^ 0x80808080u;
+        }
+    } else {
+        const Fq2RawTile<kFq6> r6{raw.w0, raw.wf0, raw.wf1};
+        Fq2UnpackTile<kFq6>(r6, r, half_base, q_out);
+    }
+}
+
+template <int Code, bool OutBf16, int BM, bool WithRope = false, bool RotOutA8 = false>
+static __device__ __forceinline__ void tf_ds_fq2_pre_wide_body(
+    const uint32_t* __restrict__ streams, const float* __restrict__ s_row,
+    const uint32_t* __restrict__ out_signs, const int8_t* __restrict__ act_i8,
+    const float* __restrict__ act_scale, const int32_t* __restrict__ act_sum,
+    void* __restrict__ y, int32_t m, int32_t n, int32_t k, int64_t ldy,
+    float unit, float c_shift, int32_t accumulate, uint32_t out_col_base,
+    const float* __restrict__ cos_t = nullptr, const float* __restrict__ sin_t = nullptr,
+    const int64_t* __restrict__ pos = nullptr, int32_t rd = 0,
+    const uint32_t* __restrict__ sign_in_next = nullptr,
+    float* __restrict__ out_act_scale = nullptr, int32_t* __restrict__ out_act_sum = nullptr) {
+    static_assert(BM == 128 || BM == 256, "BM must be 128 or 256");
+    constexpr uint32_t kW = Fq2TileWords<Code>();
+    constexpr int WaveM = BM / 4;          // 32 or 64
+    constexpr int IM_TILES = WaveM / 16;   // 2 or 4
+    constexpr int M_TILES = BM / 16;       // 8 or 16
+    constexpr int BK_TILES = 1024 / BM;    // 8 or 4
+    constexpr int BK_SHIFT = (BM == 128) ? 3 : 2;
+    constexpr int B_XOR_SHIFT = (BM == 256) ? 1 : 0;
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int wm = wave >> 2;
+    const int wn = wave & 3;
+    const int lane = tid & 31;
+    const int sub_lane = lane & 15;
+    const int half_id = lane >> 4;
+    const int half_base = lane & 16;
+
+    const int num_m = (m + BM - 1) / BM;
+    const int num_n = n >> 7;
+    const int bid = blockIdx.x;
+    int tile_m, tile_n;
+    if (!tf_ds_tile_swizzle(bid, num_m, num_n, 4, tile_m, tile_n)) return;
+
+    const int row0_blk = tile_m * BM;
+    const int m_rows_blk = min(BM, m - row0_blk);
+    const uint32_t nt_k = static_cast<uint32_t>(k) >> 4;
+    const uint32_t n_blk = static_cast<uint32_t>(k) >> 7;
+    const int jb = wm * IM_TILES;
+    const int nb = wn * 2;
+
+    __shared__ union {
+        struct {
+            tf_ds_i32x4_t b[4][8][16];
+            tf_ds_i32x4_t a[4][8][16];
+        } p128[2]; // 32,768 B double-buffered ping-pong (BM=128, BK=64)
+        struct {
+            tf_ds_i32x4_t b[4][16][16];
+            tf_ds_i32x4_t a[4][8][16];
+        } k256;    // 24,576 B (BM=256, BK=64)
+        float epi[64][128];
+    } sh;
+
+    const uint32_t hw = static_cast<uint32_t>(tid >> 4); // 0..31
+    const uint32_t dec_ti_loc = hw & 7u;                 // 0..7
+    const uint32_t dec_dt0 = hw >> 3;                    // 0..3
+    tf_ds_cgptr_t<uint32_t> row_tiles =
+        tf_ds_gconst<uint32_t>(reinterpret_cast<uintptr_t>(streams)) +
+        static_cast<uint64_t>(static_cast<uint32_t>(tile_n) * 8u + dec_ti_loc) * nt_k * kW;
+    tf_ds_cgptr_t<tf_ds_i32x4_t> act_v4 =
+        tf_ds_gconst<tf_ds_i32x4_t>(reinterpret_cast<uintptr_t>(act_i8));
+
+    float f_acc[IM_TILES][2][8];
+    float s_row_sum[IM_TILES];
+#pragma unroll
+    for (int im = 0; im < IM_TILES; ++im) {
+        s_row_sum[im] = 0.0f;
+#pragma unroll
+        for (int in = 0; in < 2; ++in)
+#pragma unroll
+            for (int l = 0; l < 8; ++l) f_acc[im][in][l] = 0.0f;
+    }
+
+    const uint32_t blk_start = (static_cast<uint32_t>(bid) * 5u) % n_blk;
+
+    if constexpr (BM == 128) {
+        const uint32_t rm = static_cast<uint32_t>(tid) >> 2; // 0..127 (1 vec/thread!)
+        const uint32_t dt_b = static_cast<uint32_t>(tid) & 3u;
+        const bool v_rm = (static_cast<int>(rm) < m_rows_blk);
+
+        Fq2WideRaw<Code> r0{};
+        tf_ds_i32x4_t rx;
+        auto prefetch_half = [&](uint32_t tj_base) {
+            r0 = Fq2FetchWide<Code>(row_tiles + static_cast<uint64_t>(tj_base + dec_dt0) * kW, sub_lane);
+            rx = v_rm ? act_v4[static_cast<uint64_t>(row0_blk + static_cast<int>(rm)) * nt_k + tj_base + dt_b]
+                      : tf_ds_i32x4_t{0, 0, 0, 0};
+        };
+        auto stage_half = [&](int buf) {
+            sh.p128[buf].b[dt_b][rm >> 4][(rm & 15u) ^ (dt_b << 1)] = rx;
+            uint32_t qa[4];
+            Fq2UnpackWide<Code>(r0, sub_lane, half_base, qa);
+            sh.p128[buf].a[dec_dt0][dec_ti_loc][sub_lane] = {
+                static_cast<int>(qa[0]), static_cast<int>(qa[1]), static_cast<int>(qa[2]), static_cast<int>(qa[3])};
+        };
+
+        uint32_t bi = blk_start;
+        prefetch_half(bi << 3);
+        stage_half(0);
+        tf_ds_lds_sync();
+
+        for (uint32_t bs = 0; bs < n_blk; ++bs) {
+            const uint32_t tj1 = (bi << 3) + 4u;
+            prefetch_half(tj1);
+
+            tf_ds_i32x8_t i_acc[2][2];
+#pragma unroll
+            for (int im = 0; im < 2; ++im)
+#pragma unroll
+                for (int in = 0; in < 2; ++in) i_acc[im][in] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+#pragma unroll
+            for (uint32_t d = 0; d < 4u; ++d) {
+                const uint32_t sl = static_cast<uint32_t>(sub_lane) ^ (d << 1);
+                const tf_ds_i32x4_t b0 = sh.p128[0].b[d][jb + 0][sl];
+                const tf_ds_i32x4_t b1 = sh.p128[0].b[d][jb + 1][sl];
+                const tf_ds_i32x4_t a0 = sh.p128[0].a[d][nb + 0][sub_lane];
+                __builtin_amdgcn_sched_barrier(0);
+                i_acc[0][0] = tf_ds_wmma_i8(a0, b0, i_acc[0][0]);
+                i_acc[1][0] = tf_ds_wmma_i8(a0, b1, i_acc[1][0]);
+                __builtin_amdgcn_sched_barrier(0);
+                const tf_ds_i32x4_t a1 = sh.p128[0].a[d][nb + 1][sub_lane];
+                __builtin_amdgcn_sched_barrier(0);
+                i_acc[0][1] = tf_ds_wmma_i8(a1, b0, i_acc[0][1]);
+                i_acc[1][1] = tf_ds_wmma_i8(a1, b1, i_acc[1][1]);
+                __builtin_amdgcn_sched_barrier(0);
+            }
+            stage_half(1);
+            tf_ds_lds_sync();
+
+            // Issue act_scale + act_sum BEFORE next-block prefetch & Half-1 WMMAs to hide latency!
+            float sc_cur[2] = {0.0f, 0.0f};
+            int32_t sm_cur[2] = {0, 0};
+#pragma unroll
+            for (int im = 0; im < 2; ++im) {
+                const int ml = wm * 32 + im * 16 + sub_lane;
+                if (ml < m_rows_blk) {
+                    const uint64_t sidx = static_cast<uint64_t>(row0_blk + ml) * n_blk + bi;
+                    sc_cur[im] = act_scale[sidx];
+                    sm_cur[im] = act_sum[sidx];
+                }
+            }
+
+            uint32_t bi_nxt = bi + 1u;
+            if (bi_nxt >= n_blk) bi_nxt -= n_blk;
+            if (bs + 1u < n_blk) prefetch_half(bi_nxt << 3);
+
+#pragma unroll
+            for (uint32_t d = 0; d < 4u; ++d) {
+                const uint32_t sl = static_cast<uint32_t>(sub_lane) ^ (d << 1);
+                const tf_ds_i32x4_t b0 = sh.p128[1].b[d][jb + 0][sl];
+                const tf_ds_i32x4_t b1 = sh.p128[1].b[d][jb + 1][sl];
+                const tf_ds_i32x4_t a0 = sh.p128[1].a[d][nb + 0][sub_lane];
+                __builtin_amdgcn_sched_barrier(0);
+                i_acc[0][0] = tf_ds_wmma_i8(a0, b0, i_acc[0][0]);
+                i_acc[1][0] = tf_ds_wmma_i8(a0, b1, i_acc[1][0]);
+                __builtin_amdgcn_sched_barrier(0);
+                const tf_ds_i32x4_t a1 = sh.p128[1].a[d][nb + 1][sub_lane];
+                __builtin_amdgcn_sched_barrier(0);
+                i_acc[0][1] = tf_ds_wmma_i8(a1, b0, i_acc[0][1]);
+                i_acc[1][1] = tf_ds_wmma_i8(a1, b1, i_acc[1][1]);
+                __builtin_amdgcn_sched_barrier(0);
+            }
+
+#pragma unroll
+            for (int im = 0; im < 2; ++im) {
+                const float sc = sc_cur[im];
+                s_row_sum[im] = fmaf(static_cast<float>(sm_cur[im]), sc, s_row_sum[im]);
+#pragma unroll
+                for (int in = 0; in < 2; ++in) {
+#pragma unroll
+                    for (int l = 0; l < 8; ++l) {
+                        f_acc[im][in][l] = fmaf(static_cast<float>(i_acc[im][in][l]), sc, f_acc[im][in][l]);
+                    }
+                }
+            }
+
+            if (bs + 1u < n_blk) {
+                stage_half(0);
+                bi = bi_nxt;
+                tf_ds_lds_sync();
+            }
+        }
+        tf_ds_lds_sync();
+    } else {
+        const uint32_t rm0 = static_cast<uint32_t>(tid) >> 2;
+        const uint32_t dt_b = static_cast<uint32_t>(tid) & 3u;
+        const uint32_t rm1 = rm0 + 128u;
+        const bool v_rm0 = (static_cast<int>(rm0) < m_rows_blk);
+        const bool v_rm1 = (static_cast<int>(rm1) < m_rows_blk);
+
+        const uint32_t n_chunks = n_blk << 1;
+        uint32_t ci = blk_start << 1;
+
+        Fq2WideRaw<Code> r0{};
+        tf_ds_i32x4_t rx0, rx1;
+        auto prefetch = [&](uint32_t cidx) {
+            const uint32_t tj0 = cidx << 2;
+            r0 = Fq2FetchWide<Code>(row_tiles + static_cast<uint64_t>(tj0 + dec_dt0) * kW, sub_lane);
+            rx0 = v_rm0 ? act_v4[static_cast<uint64_t>(row0_blk + static_cast<int>(rm0)) * nt_k + tj0 + dt_b]
+                        : tf_ds_i32x4_t{0, 0, 0, 0};
+            rx1 = v_rm1 ? act_v4[static_cast<uint64_t>(row0_blk + static_cast<int>(rm1)) * nt_k + tj0 + dt_b]
+                        : tf_ds_i32x4_t{0, 0, 0, 0};
+        };
+
+        prefetch(ci);
+        tf_ds_i32x8_t i_acc[IM_TILES][2];
+
+        for (uint32_t cs = 0; cs < n_chunks; ++cs) {
+            const uint32_t bxor = dt_b << 1;
+            sh.k256.b[dt_b][rm0 >> 4][(rm0 & 15u) ^ bxor] = rx0;
+            sh.k256.b[dt_b][rm1 >> 4][(rm1 & 15u) ^ bxor] = rx1;
+
+            uint32_t qa[4];
+            Fq2UnpackWide<Code>(r0, sub_lane, half_base, qa);
+            sh.k256.a[dec_dt0][dec_ti_loc][sub_lane] = {
+                static_cast<int>(qa[0]), static_cast<int>(qa[1]), static_cast<int>(qa[2]), static_cast<int>(qa[3])};
+            tf_ds_lds_sync();
+
+            const uint32_t bi_cur = ci >> 1;
+            if (cs + 1u < n_chunks) {
+                ci += 1u;
+                if (ci >= n_chunks) ci -= n_chunks;
+                prefetch(ci);
+            }
+
+            if ((cs & 1u) == 0u) {
+#pragma unroll
+                for (int im = 0; im < IM_TILES; ++im)
+#pragma unroll
+                    for (int in = 0; in < 2; ++in) i_acc[im][in] = {0, 0, 0, 0, 0, 0, 0, 0};
+            }
+
+#pragma unroll
+            for (uint32_t d = 0; d < 4u; ++d) {
+                const uint32_t sl = static_cast<uint32_t>(sub_lane) ^ (d << 1);
+                const tf_ds_i32x4_t a0 = sh.k256.a[d][nb + 0][sub_lane];
+                const tf_ds_i32x4_t a1 = sh.k256.a[d][nb + 1][sub_lane];
+                tf_ds_i32x4_t b_cur = sh.k256.b[d][jb + 0][sl];
+#pragma unroll
+                for (int im = 0; im < IM_TILES; ++im) {
+                    tf_ds_i32x4_t b_nxt;
+                    if (im + 1 < IM_TILES) b_nxt = sh.k256.b[d][jb + im + 1][sl];
+                    __builtin_amdgcn_sched_barrier(0);
+                    i_acc[im][0] = tf_ds_wmma_i8(a0, b_cur, i_acc[im][0]);
+                    i_acc[im][1] = tf_ds_wmma_i8(a1, b_cur, i_acc[im][1]);
+                    __builtin_amdgcn_sched_barrier(0);
+                    if (im + 1 < IM_TILES) b_cur = b_nxt;
+                }
+            }
+
+            if ((cs & 1u) == 1u) {
+#pragma unroll
+                for (int im = 0; im < IM_TILES; ++im) {
+                    const int ml = wm * WaveM + im * 16 + sub_lane;
+                    if (ml < m_rows_blk) {
+                        const uint64_t sidx = static_cast<uint64_t>(row0_blk + ml) * n_blk + bi_cur;
+                        const float sc = act_scale[sidx];
+                        s_row_sum[im] = fmaf(static_cast<float>(act_sum[sidx]), sc, s_row_sum[im]);
+#pragma unroll
+                        for (int in = 0; in < 2; ++in) {
+#pragma unroll
+                            for (int l = 0; l < 8; ++l) {
+                                f_acc[im][in][l] = fmaf(static_cast<float>(i_acc[im][in][l]), sc, f_acc[im][in][l]);
+                            }
+                        }
+                    }
+                }
+            }
+            tf_ds_lds_sync();
+        }
+    }
+
+    const float* s_row_blk = s_row + static_cast<uint32_t>(tile_n) * 128u;
+    float sr_reg[2][8];
+#pragma unroll
+    for (int in = 0; in < 2; ++in) {
+#pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            sr_reg[in][l] = s_row_blk[(nb + in) * 16 + 2 * l + half_id] * unit;
+        }
+    }
+
+#pragma unroll
+    for (int im = 0; im < IM_TILES; ++im) {
+        const int ml = wm * WaveM + im * 16 + sub_lane;
+        if (ml < m_rows_blk) {
+            const float sub_v = c_shift * s_row_sum[im];
+            const int epi_r = wm * 16 + sub_lane;
+#pragma unroll
+            for (int in = 0; in < 2; ++in) {
+#pragma unroll
+                for (int l = 0; l < 8; ++l) {
+                    sh.epi[epi_r][(nb + in) * 16 + 2 * l + half_id] =
+                        (f_acc[im][in][l] - sub_v) * sr_reg[in][l];
+                }
+            }
+        }
+        tf_ds_lds_sync();
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int epi_r = wave * 4 + u;
+            const int out_ml = (epi_r >> 4) * WaveM + im * 16 + (epi_r & 15);
+            if (out_ml < m_rows_blk) {
+                const uint64_t row_idx = static_cast<uint64_t>(row0_blk + out_ml);
+                if constexpr (RotOutA8) {
+                    constexpr float kInvSqrt128 = 0.08838834764831844f;
+                    const float4 fv = reinterpret_cast<const float4*>(sh.epi[epi_r])[lane];
+                    float v[4] = {fv.x, fv.y, fv.z, fv.w};
+                    tf_ds_wht128(v);
+                    const uint32_t idx0 = static_cast<uint32_t>(tile_n) * 128u + static_cast<uint32_t>(lane) * 4u;
+                    const uint32_t sw = out_signs[idx0 >> 5];
+                    const uint32_t sb = idx0 & 31u;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const float s = ((sw >> (sb + static_cast<uint32_t>(i))) & 1u) ? -kInvSqrt128 : kInvSqrt128;
+                        v[i] = tf_ds_bf16_round_f32(v[i] * s);
+                    }
+                    const uint32_t b_out = (out_col_base >> 7) + static_cast<uint32_t>(tile_n);
+                    const uint32_t col_out = b_out * 128u + static_cast<uint32_t>(lane) * 4u;
+                    const uint32_t n_out_blk = static_cast<uint32_t>(ldy) >> 7;
+                    uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(
+                        reinterpret_cast<int8_t*>(y) + row_idx * static_cast<uint64_t>(ldy));
+                    float* dst_sc = out_act_scale + row_idx * n_out_blk;
+                    int32_t* dst_sm = out_act_sum + row_idx * n_out_blk;
+                    Fq2WaveRotQuantBlock128(
+                        v, sign_in_next, col_out, dst_u32 + b_out * 32u, dst_sc + b_out, dst_sm + b_out, lane);
+                } else {
+                    void* dst_row = OutBf16
+                        ? static_cast<void*>(reinterpret_cast<__hip_bfloat16*>(y) + row_idx * ldy)
+                        : static_cast<void*>(reinterpret_cast<float*>(y) + row_idx * ldy);
+                    Fq2UnrotateStore<OutBf16, WithRope, true>(
+                        sh.epi[epi_r], out_signs, dst_row, static_cast<uint32_t>(tile_n) * 128u,
+                        out_col_base, accumulate, lane, cos_t, sin_t, pos, row_idx, rd);
+                }
+            }
+        }
+        if (im + 1 < IM_TILES) tf_ds_lds_sync();
+    }
+}
+
+#define DEFINE_FQ2_PRE_WIDE(NAME, CODE, BM_VAL, MIN_WV)                                             \
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(MIN_WV, 16))) \
+tf_ds_fq2_pre##BM_VAL##_##NAME##_f32(                                                               \
+    const uint32_t* streams, const float* s_row, const uint32_t* out_signs,                         \
+    const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,                           \
+    float* y, int32_t m, int32_t n, int32_t k, int64_t ldy,                                         \
+    float unit, float c_shift, int32_t accumulate) {                                                \
+    tf_ds_fq2_pre_wide_body<CODE, false, BM_VAL, false>(                                            \
+        streams, s_row, out_signs, act_i8, act_scale, act_sum,                                      \
+        y, m, n, k, ldy, unit, c_shift, accumulate, 0u);                                            \
+}                                                                                                   \
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(MIN_WV, 16))) \
+tf_ds_fq2_pre##BM_VAL##_##NAME##_bf16(                                                              \
+    const uint32_t* streams, const float* s_row, const uint32_t* out_signs,                         \
+    const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,                           \
+    __hip_bfloat16* y, int32_t m, int32_t n, int32_t k, int64_t ldy,                                \
+    float unit, float c_shift) {                                                                    \
+    tf_ds_fq2_pre_wide_body<CODE, true, BM_VAL, false>(                                             \
+        streams, s_row, out_signs, act_i8, act_scale, act_sum,                                      \
+        y, m, n, k, ldy, unit, c_shift, 0, 0u);                                                     \
+}
+
+DEFINE_FQ2_PRE_WIDE(fq3p5, kFq3p5, 128, 12)
+DEFINE_FQ2_PRE_WIDE(fq4,   kFq4,   128, 12)
+DEFINE_FQ2_PRE_WIDE(fq5,   kFq5,   128, 12)
+DEFINE_FQ2_PRE_WIDE(fq6,   kFq6,   128, 12)
+DEFINE_FQ2_PRE_WIDE(fq3p5, kFq3p5, 256, 4)
+DEFINE_FQ2_PRE_WIDE(fq4,   kFq4,   256, 8)
+DEFINE_FQ2_PRE_WIDE(fq5,   kFq5,   256, 4)
+
+#define DEFINE_FQ2_PRE_WIDE_ROPE(NAME, CODE, BM_VAL, MIN_WV)                                        \
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(MIN_WV, 16))) \
+tf_ds_fq2_pre##BM_VAL##_##NAME##_bf16_rope(                                                         \
+    const uint32_t* streams, const float* s_row, const uint32_t* out_signs,                         \
+    const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,                           \
+    __hip_bfloat16* y, const float* cos_t, const float* sin_t, const int64_t* pos,                  \
+    int32_t m, int32_t n, int32_t k, int32_t rd, int64_t ldy, float unit, float c_shift) {          \
+    tf_ds_fq2_pre_wide_body<CODE, true, BM_VAL, true>(                                              \
+        streams, s_row, out_signs, act_i8, act_scale, act_sum,                                      \
+        y, m, n, k, ldy, unit, c_shift, 0, 0u, cos_t, sin_t, pos, rd);                              \
+}
+
+DEFINE_FQ2_PRE_WIDE_ROPE(fq3p5, kFq3p5, 128, 12)
+DEFINE_FQ2_PRE_WIDE_ROPE(fq4,   kFq4,   128, 12)
+DEFINE_FQ2_PRE_WIDE_ROPE(fq3p5, kFq3p5, 256, 4)
+DEFINE_FQ2_PRE_WIDE_ROPE(fq4,   kFq4,   256, 8)
+
+/* Wide 4-group wo_a prefill (BM=128 / BM=256): standalone BF16 and fused wo_a -> wo_b Block-128 rot+A8 quant! */
+#define DEFINE_FQ2_WOA_WIDE(NAME, CODE, BM_VAL, MIN_WV)                                             \
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(MIN_WV, 16))) \
+tf_ds_fq2_woa_pre##BM_VAL##_##NAME##_bf16(                                                          \
+    const uint32_t* st0, const uint32_t* st1, const uint32_t* st2, const uint32_t* st3,             \
+    const float* sr0, const float* sr1, const float* sr2, const float* sr3,                         \
+    const uint32_t* os0, const uint32_t* os1, const uint32_t* os2, const uint32_t* os3,             \
+    const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,                           \
+    __hip_bfloat16* y, int32_t n_group, int32_t k, int32_t groups, int32_t rows,                    \
+    int64_t ldy, float unit, float c_shift) {                                                       \
+    const uint32_t g = blockIdx.y;                                                                  \
+    if (g >= static_cast<uint32_t>(groups)) return;                                                 \
+    const Fq2WoaGroup wg = Fq2WoaSelectGroup(                                                       \
+        g, st0, st1, st2, st3, sr0, sr1, sr2, sr3, os0, os1, os2, os3,                              \
+        act_i8, act_scale, act_sum, n_group, k, rows);                                              \
+    tf_ds_fq2_pre_wide_body<CODE, true, BM_VAL, false, false>(                                      \
+        wg.st, wg.sr, wg.os, wg.act_i8, wg.act_scale, wg.act_sum,                                   \
+        y, rows, n_group, k, ldy, unit, c_shift, 0, wg.out_col_base);                               \
+}
+
+DEFINE_FQ2_WOA_WIDE(fq3p5, kFq3p5, 128, 12)
+DEFINE_FQ2_WOA_WIDE(fq3p5, kFq3p5, 256, 4)
+DEFINE_FQ2_WOA_WIDE(fq4,   kFq4,   128, 12)
+DEFINE_FQ2_WOA_WIDE(fq4,   kFq4,   256, 8)
+
+#define DEFINE_FQ2_WOA_WIDE_ROT_Q(NAME, CODE, BM_VAL, MIN_WV)                                       \
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(MIN_WV, 16))) \
+tf_ds_fq2_woa_pre##BM_VAL##_##NAME##_rot_q_b128(                                                    \
+    const uint32_t* st0, const uint32_t* st1, const uint32_t* st2, const uint32_t* st3,             \
+    const float* sr0, const float* sr1, const float* sr2, const float* sr3,                         \
+    const uint32_t* os0, const uint32_t* os1, const uint32_t* os2, const uint32_t* os3,             \
+    const uint32_t* sign_in_wob,                                                                    \
+    const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,                           \
+    int8_t* out_act_i8, float* out_act_scale, int32_t* out_act_sum,                                 \
+    int32_t n_group, int32_t k, int32_t groups, int32_t rows,                                       \
+    int64_t ldy, float unit, float c_shift) {                                                       \
+    const uint32_t g = blockIdx.y;                                                                  \
+    if (g >= static_cast<uint32_t>(groups)) return;                                                 \
+    const Fq2WoaGroup wg = Fq2WoaSelectGroup(                                                       \
+        g, st0, st1, st2, st3, sr0, sr1, sr2, sr3, os0, os1, os2, os3,                              \
+        act_i8, act_scale, act_sum, n_group, k, rows);                                              \
+    tf_ds_fq2_pre_wide_body<CODE, false, BM_VAL, false, true>(                                      \
+        wg.st, wg.sr, wg.os, wg.act_i8, wg.act_scale, wg.act_sum,                                   \
+        out_act_i8, rows, n_group, k, ldy, unit, c_shift, 0, wg.out_col_base,                       \
+        nullptr, nullptr, nullptr, 0, sign_in_wob, out_act_scale, out_act_sum);                     \
+}
+
+DEFINE_FQ2_WOA_WIDE_ROT_Q(fq3p5, kFq3p5, 128, 12)
+DEFINE_FQ2_WOA_WIDE_ROT_Q(fq4,   kFq4,   128, 12)
+DEFINE_FQ2_WOA_WIDE_ROT_Q(fq4,   kFq4,   256, 8)
+
+/* ============================================================================
+ * 8. Fused 3-in-1 Prefill Shared Experts: w1(fq4) + w3(fq4) + WHT128 + BF16 SwiGLU
+ *    + Block-128 rot+A8 quant for shared.w2 directly in registers!
+ *    BM=128, BN=128, BK=64, Block=512 (16 waves = 4wm x 4wn), 32 KiB LDS, 2x SW prefetch.
+ *    Reuses shared x in LDS and shared i_acc[2][2] across w1/w3 (zero spills!),
+ *    eliminates b.g/b.u/b.h global roundtrips + dense.swiglu + rot_q_b128(w2) launches,
+ *    and executes native INT8 WMMA (2x theoretical throughput vs FP8->BF16 WMMA!).
+ * Grid: (((m + 127) / 128) * (n / 128), 1, 1), Block: 512.
+ * ============================================================================ */
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(8, 16)))
+tf_ds_fq2_shared_swiglu_rot_q_pre128_fq4(
+    const uint32_t* __restrict__ streams1, const float* __restrict__ s_row1, const uint32_t* __restrict__ out_signs1,
+    const uint32_t* __restrict__ streams3, const float* __restrict__ s_row3, const uint32_t* __restrict__ out_signs3,
+    const uint32_t* __restrict__ sign_in_w2,
+    const int8_t* __restrict__ act_i8, const float* __restrict__ act_scale, const int32_t* __restrict__ act_sum,
+    int8_t* __restrict__ out_act_i8, float* __restrict__ out_act_scale, int32_t* __restrict__ out_act_sum,
+    int32_t m, int32_t n, int32_t k,
+    float unit1, float unit3, float c_shift, float limit) {
+    constexpr uint32_t kW = Fq2TileWords<kFq4>();
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int wm = wave >> 2;
+    const int wn = wave & 3;
+    const int lane = tid & 31;
+    const int sub_lane = lane & 15;
+    const int half_id = lane >> 4;
+    const int half_base = lane & 16;
+
+    const int num_m = (m + 127) >> 7;
+    const int num_n = n >> 7;
+    const int bid = blockIdx.x;
+    int tile_m, tile_n;
+    if (!tf_ds_tile_swizzle(bid, num_m, num_n, 4, tile_m, tile_n)) return;
+
+    const int row0_blk = tile_m * 128;
+    const int m_rows_blk = min(128, m - row0_blk);
+    const uint32_t nt_k = static_cast<uint32_t>(k) >> 4;
+    const uint32_t n_blk = static_cast<uint32_t>(k) >> 7;
+    const int jb = wm * 2;
+    const int nb = wn * 2;
+
+    __shared__ union {
+        struct {
+            tf_ds_i32x4_t b[8][8][16];   // 16,384 B (BM=128 x BK=128 = 1 exact Block-128!)
+            tf_ds_i32x4_t a[8][8][16];   // 16,384 B (reused for w1 first, then w3!)
+        } k;
+        struct {
+            float g[32][128];            // 16,384 B
+            float u[32][128];            // 16,384 B
+        } epi;
+    } sh;
+
+    const uint32_t hw = static_cast<uint32_t>(tid >> 4); // 0..31
+    const uint32_t dec_ti_loc = hw & 7u;                 // 0..7
+    const uint32_t dec_dt0 = hw >> 3;                    // 0..3
+    const uint32_t dec_dt1 = dec_dt0 + 4u;               // 4..7
+    const uint64_t w_off = static_cast<uint64_t>(static_cast<uint32_t>(tile_n) * 8u + dec_ti_loc) * nt_k * kW;
+    tf_ds_cgptr_t<uint32_t> row_tiles1 = tf_ds_gconst<uint32_t>(reinterpret_cast<uintptr_t>(streams1)) + w_off;
+    tf_ds_cgptr_t<uint32_t> row_tiles3 = tf_ds_gconst<uint32_t>(reinterpret_cast<uintptr_t>(streams3)) + w_off;
+    tf_ds_cgptr_t<tf_ds_i32x4_t> act_v4 = tf_ds_gconst<tf_ds_i32x4_t>(reinterpret_cast<uintptr_t>(act_i8));
+
+    const uint32_t rm0 = static_cast<uint32_t>(tid) >> 3; // 0..63
+    const uint32_t dt_b = static_cast<uint32_t>(tid) & 7u;
+    const uint32_t rm1 = rm0 + 64u;                       // 64..127
+    const bool v_rm0 = (static_cast<int>(rm0) < m_rows_blk);
+    const bool v_rm1 = (static_cast<int>(rm1) < m_rows_blk);
+
+    float f_acc1[2][2][8];
+    float f_acc3[2][2][8];
+    float s_row_sum[2] = {0.0f, 0.0f};
+#pragma unroll
+    for (int im = 0; im < 2; ++im)
+#pragma unroll
+        for (int in = 0; in < 2; ++in)
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                f_acc1[im][in][l] = 0.0f;
+                f_acc3[im][in][l] = 0.0f;
+            }
+
+    uint32_t bi = (static_cast<uint32_t>(bid) * 5u) % n_blk;
+
+    const uint32_t tj_init = bi << 3;
+    Fq2RawTile<kFq4> r_a = Fq2FetchRaw<kFq4>(row_tiles1 + static_cast<uint64_t>(tj_init + dec_dt0) * kW, sub_lane);
+    Fq2RawTile<kFq4> r_b = Fq2FetchRaw<kFq4>(row_tiles1 + static_cast<uint64_t>(tj_init + dec_dt1) * kW, sub_lane);
+    tf_ds_i32x4_t rx0 = v_rm0 ? act_v4[static_cast<uint64_t>(row0_blk + static_cast<int>(rm0)) * nt_k + tj_init + dt_b]
+                              : tf_ds_i32x4_t{0, 0, 0, 0};
+    tf_ds_i32x4_t rx1 = v_rm1 ? act_v4[static_cast<uint64_t>(row0_blk + static_cast<int>(rm1)) * nt_k + tj_init + dt_b]
+                              : tf_ds_i32x4_t{0, 0, 0, 0};
+
+    for (uint32_t bs = 0; bs < n_blk; ++bs) {
+        const uint32_t tj0 = bi << 3;
+        sh.k.b[dt_b][rm0 >> 4][(rm0 & 15u) ^ dt_b] = rx0;
+        sh.k.b[dt_b][rm1 >> 4][(rm1 & 15u) ^ dt_b] = rx1;
+        uint32_t q0[4], q1[4];
+        Fq2UnpackTile<kFq4>(r_a, sub_lane, half_base, q0);
+        sh.k.a[dec_dt0][dec_ti_loc][sub_lane] = {
+            static_cast<int>(q0[0]), static_cast<int>(q0[1]), static_cast<int>(q0[2]), static_cast<int>(q0[3])};
+        Fq2UnpackTile<kFq4>(r_b, sub_lane, half_base, q1);
+        sh.k.a[dec_dt1][dec_ti_loc][sub_lane] = {
+            static_cast<int>(q1[0]), static_cast<int>(q1[1]), static_cast<int>(q1[2]), static_cast<int>(q1[3])};
+        tf_ds_lds_sync();
+
+        float sc_im[2] = {0.0f, 0.0f};
+        int32_t sm_im[2] = {0, 0};
+#pragma unroll
+        for (int im = 0; im < 2; ++im) {
+            const int ml = wm * 32 + im * 16 + sub_lane;
+            if (ml < m_rows_blk) {
+                const uint64_t sidx = static_cast<uint64_t>(row0_blk + ml) * n_blk + bi;
+                sc_im[im] = act_scale[sidx];
+                sm_im[im] = act_sum[sidx];
+            }
+        }
+        r_a = Fq2FetchRaw<kFq4>(row_tiles3 + static_cast<uint64_t>(tj0 + dec_dt0) * kW, sub_lane);
+        r_b = Fq2FetchRaw<kFq4>(row_tiles3 + static_cast<uint64_t>(tj0 + dec_dt1) * kW, sub_lane);
+
+        {
+            tf_ds_i32x8_t i_acc[2][2];
+#pragma unroll
+            for (int im = 0; im < 2; ++im)
+#pragma unroll
+                for (int in = 0; in < 2; ++in) i_acc[im][in] = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+            for (uint32_t d = 0; d < 8u; ++d) {
+                const uint32_t sl = static_cast<uint32_t>(sub_lane) ^ d;
+                const tf_ds_i32x4_t a0 = sh.k.a[d][nb + 0][sub_lane];
+                const tf_ds_i32x4_t a1 = sh.k.a[d][nb + 1][sub_lane];
+                const tf_ds_i32x4_t b0 = sh.k.b[d][jb + 0][sl];
+                const tf_ds_i32x4_t b1 = sh.k.b[d][jb + 1][sl];
+                __builtin_amdgcn_sched_barrier(0);
+                i_acc[0][0] = tf_ds_wmma_i8(a0, b0, i_acc[0][0]);
+                i_acc[0][1] = tf_ds_wmma_i8(a1, b0, i_acc[0][1]);
+                __builtin_amdgcn_sched_barrier(0);
+                i_acc[1][0] = tf_ds_wmma_i8(a0, b1, i_acc[1][0]);
+                i_acc[1][1] = tf_ds_wmma_i8(a1, b1, i_acc[1][1]);
+                __builtin_amdgcn_sched_barrier(0);
+            }
+#pragma unroll
+            for (int im = 0; im < 2; ++im) {
+                const float sc = sc_im[im];
+                s_row_sum[im] = fmaf(static_cast<float>(sm_im[im]), sc, s_row_sum[im]);
+#pragma unroll
+                for (int in = 0; in < 2; ++in)
+#pragma unroll
+                    for (int l = 0; l < 8; ++l) {
+                        f_acc1[im][in][l] = fmaf(static_cast<float>(i_acc[im][in][l]), sc, f_acc1[im][in][l]);
+                    }
+            }
+        }
+        tf_ds_lds_sync();
+
+        Fq2UnpackTile<kFq4>(r_a, sub_lane, half_base, q0);
+        sh.k.a[dec_dt0][dec_ti_loc][sub_lane] = {
+            static_cast<int>(q0[0]), static_cast<int>(q0[1]), static_cast<int>(q0[2]), static_cast<int>(q0[3])};
+        Fq2UnpackTile<kFq4>(r_b, sub_lane, half_base, q1);
+        sh.k.a[dec_dt1][dec_ti_loc][sub_lane] = {
+            static_cast<int>(q1[0]), static_cast<int>(q1[1]), static_cast<int>(q1[2]), static_cast<int>(q1[3])};
+        tf_ds_lds_sync();
+
+        if (bs + 1u < n_blk) {
+            bi += 1u;
+            if (bi >= n_blk) bi -= n_blk;
+            const uint32_t tj_n = bi << 3;
+            r_a = Fq2FetchRaw<kFq4>(row_tiles1 + static_cast<uint64_t>(tj_n + dec_dt0) * kW, sub_lane);
+            r_b = Fq2FetchRaw<kFq4>(row_tiles1 + static_cast<uint64_t>(tj_n + dec_dt1) * kW, sub_lane);
+            rx0 = v_rm0 ? act_v4[static_cast<uint64_t>(row0_blk + static_cast<int>(rm0)) * nt_k + tj_n + dt_b]
+                        : tf_ds_i32x4_t{0, 0, 0, 0};
+            rx1 = v_rm1 ? act_v4[static_cast<uint64_t>(row0_blk + static_cast<int>(rm1)) * nt_k + tj_n + dt_b]
+                        : tf_ds_i32x4_t{0, 0, 0, 0};
+        }
+
+        {
+            tf_ds_i32x8_t i_acc[2][2];
+#pragma unroll
+            for (int im = 0; im < 2; ++im)
+#pragma unroll
+                for (int in = 0; in < 2; ++in) i_acc[im][in] = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+            for (uint32_t d = 0; d < 8u; ++d) {
+                const uint32_t sl = static_cast<uint32_t>(sub_lane) ^ d;
+                const tf_ds_i32x4_t a0 = sh.k.a[d][nb + 0][sub_lane];
+                const tf_ds_i32x4_t a1 = sh.k.a[d][nb + 1][sub_lane];
+                const tf_ds_i32x4_t b0 = sh.k.b[d][jb + 0][sl];
+                const tf_ds_i32x4_t b1 = sh.k.b[d][jb + 1][sl];
+                __builtin_amdgcn_sched_barrier(0);
+                i_acc[0][0] = tf_ds_wmma_i8(a0, b0, i_acc[0][0]);
+                i_acc[0][1] = tf_ds_wmma_i8(a1, b0, i_acc[0][1]);
+                __builtin_amdgcn_sched_barrier(0);
+                i_acc[1][0] = tf_ds_wmma_i8(a0, b1, i_acc[1][0]);
+                i_acc[1][1] = tf_ds_wmma_i8(a1, b1, i_acc[1][1]);
+                __builtin_amdgcn_sched_barrier(0);
+            }
+#pragma unroll
+            for (int im = 0; im < 2; ++im)
+#pragma unroll
+                for (int in = 0; in < 2; ++in)
+#pragma unroll
+                    for (int l = 0; l < 8; ++l) {
+                        f_acc3[im][in][l] = fmaf(static_cast<float>(i_acc[im][in][l]), sc_im[im], f_acc3[im][in][l]);
+                    }
+        }
+        tf_ds_lds_sync();
+    }
+
+    const uint32_t col_base = static_cast<uint32_t>(tile_n) * 128u;
+    const uint32_t col0 = col_base + static_cast<uint32_t>(lane) * 4u;
+    const uint32_t sw1 = out_signs1[col0 >> 5];
+    const uint32_t sw3 = out_signs3[col0 >> 5];
+    const uint32_t sb = col0 & 31u;
+    const uint32_t n_out_blk = static_cast<uint32_t>(n) >> 7;
+    constexpr float kInvSqrt128 = 0.08838834764831844f;
+
+#pragma unroll
+    for (int im = 0; im < 2; ++im) {
+#pragma unroll
+        for (int wm_hi = 0; wm_hi < 2; ++wm_hi) {
+            if ((wm >> 1) == wm_hi) {
+                const int ml = wm * 32 + im * 16 + sub_lane;
+                if (ml < m_rows_blk) {
+                    const int epi_r = (wm & 1) * 16 + sub_lane;
+                    const float sub_v = c_shift * s_row_sum[im];
+#pragma unroll
+                    for (int in = 0; in < 2; ++in) {
+#pragma unroll
+                        for (int l = 0; l < 8; ++l) {
+                            const uint32_t c = static_cast<uint32_t>((nb + in) * 16 + 2 * l + half_id);
+                            sh.epi.g[epi_r][c] = (f_acc1[im][in][l] - sub_v) * (s_row1[col_base + c] * unit1);
+                            sh.epi.u[epi_r][c] = (f_acc3[im][in][l] - sub_v) * (s_row3[col_base + c] * unit3);
+                        }
+                    }
+                }
+            }
+            tf_ds_lds_sync();
+
+#pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                const int epi_r = wave * 2 + u;
+                const int out_wm = wm_hi * 2 + (epi_r >> 4);
+                const int out_ml = out_wm * 32 + im * 16 + (epi_r & 15);
+                if (out_ml < m_rows_blk) {
+                    float g[4], uv[4];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        g[i] = sh.epi.g[epi_r][lane * 4 + i];
+                        uv[i] = sh.epi.u[epi_r][lane * 4 + i];
+                    }
+                    tf_ds_wht128(g);
+                    tf_ds_wht128(uv);
+                    float v[4];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const float gi = g[i] * (((sw1 >> (sb + static_cast<uint32_t>(i))) & 1u) ? -kInvSqrt128 : kInvSqrt128);
+                        const float ui = uv[i] * (((sw3 >> (sb + static_cast<uint32_t>(i))) & 1u) ? -kInvSqrt128 : kInvSqrt128);
+                        v[i] = tf_ds_bf16_round_f32(tf_ds_act_swiglu_clamp(gi, ui, limit));
+                    }
+                    const uint64_t row_idx = static_cast<uint64_t>(row0_blk + out_ml);
+                    uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(out_act_i8 + row_idx * static_cast<uint64_t>(n));
+                    float* dst_sc = out_act_scale + row_idx * n_out_blk;
+                    int32_t* dst_sm = out_act_sum + row_idx * n_out_blk;
+                    Fq2WaveRotQuantBlock128(
+                        v, sign_in_w2, col0, dst_u32 + static_cast<uint32_t>(tile_n) * 32u,
+                        dst_sc + static_cast<uint32_t>(tile_n), dst_sm + static_cast<uint32_t>(tile_n), lane);
+                }
+            }
+            if (!(im == 1 && wm_hi == 1)) tf_ds_lds_sync();
+        }
+    }
 }

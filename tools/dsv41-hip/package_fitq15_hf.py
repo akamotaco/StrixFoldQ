@@ -176,11 +176,15 @@ However, profiling Base FITQ 1.0 on 2× AMD Strix Halo reveals a dramatic Pareto
 
 ### B. Dedicated AMD Strix Halo (`gfx1151`, RDNA 3.5 Wave32) StrixFold Optimizations
 - **Zero-Duplication Sidecar Override (`TF_DS_WEIGHT_OVERRIDE`)**: Loads the `~{sidecar_gb_per_rank:.2f} GiB/rank` sidecar in-place on top of untouched Base FITQ 1.0 rank caches, **reducing active VRAM** instead of duplicating 200+ GB on SSD.
-- **36 Zero-Spill Wave32 Kernels (`fitq2_linear.hip`)**: All 36 FITQ 2.0 kernels compile with **0 bytes private scratch (0 register spills)** and **0 ISA-lint violations** on `gfx1151`.
+- **62 Zero-Spill Wave32 FITQ 2.0 Kernels + 3 Fused Bridge Kernels (`fitq2_linear.hip`, `fitq_linear.hip`, `fitq_moe.hip`)**: All kernels compile with **0 bytes private scratch (0 register spills)** and **0 ISA-lint violations** on `gfx1151`.
 - **Wave32 Zero-LDS Block-128 WHT + A8 Quantization**: Because `32 lanes × 4 floats = 128 elements`, each Wave32 performs sign-flip → `WHT128` → `amax` → `int8` quant → `sum_a` **100% in VGPRs with 0 B LDS and 0 barriers**.
 - **Tile-Strided `KSplit=4` + 2× Software-Pipelined Decode**: Splitting the 8 tiles inside every Block-128 across `ks=0..3` eliminates all `K`-block load imbalance (e.g. `wq_b` `n_blk=10`, `shared.w2` `n_blk=9`), enables 2× overlapped LPDDR5X prefetching, and uses cooperative coalesced half-wave loads + `__shfl` for `fq5` and 64-bit `uint2` loads for `fq6` (`wq_b`: `-325 us`, `wo_b`: `-200 us`, `head`: `-242 to -496 us`).
 - **High-CU Wave-Uniform `BN=32 KSplit=8` Fused `shared_experts` + Zero-LDS SwiGLU Epilogue**: Launches 72 workgroups across all 40 CUs with wave-uniform scalar `s_load_b128` for `shared.w1 + w3`, followed by a **Zero-LDS Wave32 `unrot_swiglu_rot_q_b128`** kernel that fuses WHT128 unrotate + exact BF16 SwiGLU + `shared.w2` Block-128 rot+quant in registers — cutting **MoE latency by `-1.15 ms/token`**!
-- **Full Kernel Fusion & 0-Bit Row Invariance**: Fused `q_norm + rot_q_b128`, fused `wq_b + forward RoPE`, `wo_a (rot_in=1024)` mapped cleanly onto StrixFold's `2,005 us` decode + `BM=128, BN=256` prefill path, and 100% 0-bit row-0 invariance across `M=1..16` (HIP-graph capturable, verified in Gate 0 to `max f32 rel_err = 2.07e-7`).
+- **V7 Prefill Optimization Suite (`<=120 VGPR` Ping-Pong + 3-Way Fusion, Cutting 8K Prefill Gap from `-6.1%` to `-1.57%`)**:
+  - `BM=128 BK=64` 2-buffer ping-pong (`fq4=114`, `fq5=118`, `fq3p5=118`, `fq6=119` VGPR → **12 waves/SIMD = 3 WGs/WGP** on RDNA 3.5) + `FORMAT.md §2.2` factored-`centre` epilogue + `v_alignbit_b32` immediate shift + direct L1 fine-word prefetch for `fq5` + `sched_barrier(0)` LDS/WMMA interleaving, making `shared.w2` (`fq5`) **`-4.1%` faster than Base FP8** (`1.597 ms` vs `1.666 ms` at `M=4096`).
+  - **Fused `wo_a (.t4, rot_in=1024) → rot_q_b128(wo_b)`** across all 40 layers (`92/113 VGPR`, 0 spills): eliminates `5.12 GiB` BF16 `ch.u` roundtrip + 40 `rot_q_b128` launches at 8K (`wo_a` handoff `3.392 ms` vs Base `3.438 ms`).
+  - **Dual MoE+Shared Input Rotation (`rot_in_dual`) + 3-in-1 `shared_swiglu_rot_q_pre128_fq4`**: reads `ch.x` once to emit both MoE `rot_in=1024` A8 and Shared Block-128 A8 (`-3.2 GiB` at 8K, `0 B` extra VRAM).
+- **Full Kernel Fusion & 0-Bit Row Invariance**: Fused `q_norm + rot_q_b128`, fused `wq_b + forward RoPE`, `wo_a (rot_in=1024)` mapped cleanly onto StrixFold's `2,005 us` decode + fused `BM=128/256` prefill path, and 100% 0-bit row-0 invariance across `M=1..16` (HIP-graph capturable, verified in Gate 0 to `max f32 rel_err = 2.09e-7`).
 
 ---
 

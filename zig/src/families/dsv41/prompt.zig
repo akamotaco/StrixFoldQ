@@ -1133,36 +1133,45 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     const gk = hl * hd / groups;
     const uw = groups * lay.wo_a[0].n;
     if (e.hin_tap) |ht| try ht.recordWoaIn(e, li, ch.o, hl * hd, groups, gk, n);
-    var col: usize = 0;
-    if (fused_woa_rope) {
+    const fql_woa_wob_fused = e.hin_tap == null and lay.wo_a[0].fitq != null and lay.wo_b.fitq != null and
+        groups <= 4 and ch.fql != null and
+        fitq_linear.canFuseWoaWobPre(e.fql, lay.wo_a[0..groups], lay.wo_b, ch.fql.?, n);
+    if (fql_woa_wob_fused) {
         const fql = e.fql orelse return error.NoFitqLinearKernels;
         const fsc = ch.fql orelse return error.NoFitqLinearScratch;
-        try fitq_linear.woaInvRope(fql, e.s, lay.wo_a[0..groups], fsc, ch.o, hl * hd, rope.cos, rope.sin, ch.pos, rd, ch.u, uw, n);
-    } else if (lay.wo_a[0].fitq != null and groups <= 4) {
-        const fql = e.fql orelse return error.NoFitqLinearKernels;
-        const fsc = ch.fql orelse return error.NoFitqLinearScratch;
-        try fitq_linear.woa(fql, e.s, lay.wo_a[0..groups], fsc, ch.o, hl * hd, ch.u, uw, n);
-    } else if (n > 128) {
-        for (lay.wo_a[0..groups], 0..) |wo, g| {
-            try mm(e, ch, wo, ch.o + g * gk * 2, hl * hd, ch.u + col * 2, .bf16, uw);
-            col += wo.n;
-        }
+        try fitq_linear.woaWobPreFused(fql, e.s, lay.wo_a[0..groups], lay.wo_b, fsc, ch.o, hl * hd, rope.cos, rope.sin, ch.pos, rd, fused_woa_rope, ch.u, ch.attnOut(e), c.hidden, n);
     } else {
-        // one group: the column blocks of o read in place, written into u's column blocks
-        var xs: [4]u64 = undefined;
-        var outs: [4]u64 = undefined;
-        for (lay.wo_a[0..groups], 0..) |wo, g| {
-            xs[g] = ch.o + g * gk * 2;
-            outs[g] = ch.u + col * 2;
-            col += wo.n;
+        var col: usize = 0;
+        if (fused_woa_rope) {
+            const fql = e.fql orelse return error.NoFitqLinearKernels;
+            const fsc = ch.fql orelse return error.NoFitqLinearScratch;
+            try fitq_linear.woaInvRope(fql, e.s, lay.wo_a[0..groups], fsc, ch.o, hl * hd, rope.cos, rope.sin, ch.pos, rd, ch.u, uw, n);
+        } else if (lay.wo_a[0].fitq != null and groups <= 4) {
+            const fql = e.fql orelse return error.NoFitqLinearKernels;
+            const fsc = ch.fql orelse return error.NoFitqLinearScratch;
+            try fitq_linear.woa(fql, e.s, lay.wo_a[0..groups], fsc, ch.o, hl * hd, ch.u, uw, n);
+        } else if (n > 128) {
+            for (lay.wo_a[0..groups], 0..) |wo, g| {
+                try mm(e, ch, wo, ch.o + g * gk * 2, hl * hd, ch.u + col * 2, .bf16, uw);
+                col += wo.n;
+            }
+        } else {
+            // one group: the column blocks of o read in place, written into u's column blocks
+            var xs: [4]u64 = undefined;
+            var outs: [4]u64 = undefined;
+            for (lay.wo_a[0..groups], 0..) |wo, g| {
+                xs[g] = ch.o + g * gk * 2;
+                outs[g] = ch.u + col * 2;
+                col += wo.n;
+            }
+            const lds = [_]usize{ hl * hd, hl * hd, hl * hd, hl * hd };
+            const oss = [_]usize{ uw, uw, uw, uw };
+            const dts = [_]DType{ .bf16, .bf16, .bf16, .bf16 };
+            try grouped(e, ch, n, lay.wo_a[0..groups], xs[0..groups], lds[0..groups], outs[0..groups], oss[0..groups], dts[0..groups]);
         }
-        const lds = [_]usize{ hl * hd, hl * hd, hl * hd, hl * hd };
-        const oss = [_]usize{ uw, uw, uw, uw };
-        const dts = [_]DType{ .bf16, .bf16, .bf16, .bf16 };
-        try grouped(e, ch, n, lay.wo_a[0..groups], xs[0..groups], lds[0..groups], outs[0..groups], oss[0..groups], dts[0..groups]);
+        if (e.hin_tap) |ht| try ht.recordWobIn(e, li, ch.u, n, uw);
+        try mm(e, ch, lay.wo_b, ch.u, uw, ch.attnOut(e), .fp32, c.hidden);
     }
-    if (e.hin_tap) |ht| try ht.recordWobIn(e, li, ch.u, n, uw);
-    try mm(e, ch, lay.wo_b, ch.u, uw, ch.attnOut(e), .fp32, c.hidden);
 }
 
 /// kv_source_update of a kv-source layer on the chunk (no earlier pending row: a chunk starting on a group boundary):
@@ -1489,13 +1498,34 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     const fex = lay.fitq_experts orelse return error.MissingExperts;
     const fk = e.fk orelse return error.NoFitqKernels;
     const fsc = ch.fitq orelse return error.NoFitqScratch;
+    var shared_pre_rotated = false;
     if (n < fitq_experts.prefill_min_rows) {
         try fitq_experts.decode(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
     } else {
-        try fitq_experts.prompt(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
+        var sh_b128: ?fitq_experts.SharedB128Out = null;
+        if (lay.shared) |sh| {
+            if (e.hin_tap == null and fk.rot_quant_in_dual != null and ch.sh_g != 0 and ch.sh_u != 0 and n > 20) {
+                if (ch.fql) |fql_sc| {
+                    if (fitq_linear.canFuseSharedSwigluPre(e.fql, sh.w1, sh.w3, sh.w2, fql_sc, n)) {
+                        sh_b128 = .{
+                            .sign_in = sh.w1.fitq.?.sign_in,
+                            .act_i8 = fql_sc.act_i8,
+                            .act_scale = fql_sc.act_scale,
+                            .act_sum = fql_sc.act_sum,
+                        };
+                        shared_pre_rotated = true;
+                    }
+                }
+            }
+        }
+        try fitq_experts.promptWithSharedB128(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit, sh_b128);
     }
     if (lay.shared) |sh| {
-        try sharedExpert(e, ch, sh, ch.x, n, .{ .g = ch.sh_g, .u = ch.sh_u, .h = ch.sh_h }, ch.moeOut(e), n <= 20);
+        if (shared_pre_rotated) {
+            try fitq_linear.sharedSwigluPreFusedOpt(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, ch.fql.?, ch.sh_g, ch.sh_u, ch.x, d, ch.moeOut(e), d, n, c.swiglu_limit, true);
+        } else {
+            try sharedExpert(e, ch, sh, ch.x, n, .{ .g = ch.sh_g, .u = ch.sh_u, .h = ch.sh_h }, ch.moeOut(e), n <= 20);
+        }
         if (e.hin_tap) |ht| try ht.recordSharedW2In(e, li, ch.sh_h, n, sh.w1.n);
     }
 }
@@ -1520,6 +1550,12 @@ pub fn sharedExpert(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x
         if (ch.fql) |fsc| {
             if (fitq_linear.canFuseSharedSwiglu(e.fql, sh.w1, sh.w3, sh.w2, fsc, n)) {
                 return fitq_linear.sharedSwigluFused(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, fsc, x, d, out, d, n, e.c.swiglu_limit);
+            }
+        }
+    } else if (!window and n > 16 and b.g != 0 and b.u != 0) {
+        if (ch.fql) |fsc| {
+            if (fitq_linear.canFuseSharedSwigluPre(e.fql, sh.w1, sh.w3, sh.w2, fsc, n)) {
+                return fitq_linear.sharedSwigluPreFused(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, fsc, b.g, b.u, x, d, out, d, n, e.c.swiglu_limit);
             }
         }
     }

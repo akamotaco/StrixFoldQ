@@ -57,6 +57,7 @@ pub const Args = extern struct {
 
 pub const Kernels = struct {
     rot_quant_in: gpu.Function,
+    rot_quant_in_dual: ?gpu.Function = null,
     rot_quant_in_route: ?gpu.Function = null,
     rot_quant_mid: gpu.Function,
     decode_route: gpu.Function,
@@ -196,15 +197,38 @@ pub fn decode(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, sc: Scr
     try launchOne(k.combine, s, ((ex.d / 4) + 255) / 256, @intCast(rows), 256, args);
 }
 
+pub const SharedB128Out = struct {
+    sign_in: u64,
+    act_i8: u64,
+    act_scale: u64,
+    act_sum: u64,
+};
+
 /// FITQ routed MoE prefill path (WMMA_I8, 64..cap rows; supports EP=2 and TP=2, zero host sync).
 pub fn prompt(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, sc: Scratch, x: u64, ldx: usize, pick: u64, wts: u64, pick_stride: usize, out: u64, ldo: usize, rows: usize, top_k: usize, limit: f32) !void {
+    return promptWithSharedB128(k, s, ex, sc, x, ldx, pick, wts, pick_stride, out, ldo, rows, top_k, limit, null);
+}
+
+/// Same as `prompt`, optionally emitting FITQ 2.0 shared_experts Block-128 A8 in the same `rot_quant_in` pass.
+pub fn promptWithSharedB128(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, sc: Scratch, x: u64, ldx: usize, pick: u64, wts: u64, pick_stride: usize, out: u64, ldo: usize, rows: usize, top_k: usize, limit: f32, sh_b128: ?SharedB128Out) !void {
     if (rows == 0) return;
     if (rows > sc.cap or top_k > sc.top_k or ex.d != 5120 or (ex.inter != 1152 and ex.inter != 2304) or ex.e_local > 512 or (ldo & 3) != 0) return error.UnsupportedShape;
     const args = makeArgs(ex, sc, x, ldx, pick, wts, pick_stride, out, ldo, rows, top_k, 64, limit);
     const slots: u32 = @intCast(rows * top_k);
     const max_tiles: u32 = @min(slots, ex.e_local + (slots + 63) / 64);
     const use_dn_bf16 = prefill_down_bf16 and k.down_pre_bf16 != null and k.combine_bf16 != null;
-    try launchOne(k.rot_quant_in, s, @intCast(rows), 1, 640, args);
+    if (sh_b128) |sh| {
+        const f_dual = k.rot_quant_in_dual orelse return error.MissingKernel;
+        var da: gpu.Args = .{};
+        da.add(args);
+        da.add(sh.sign_in);
+        da.add(sh.act_i8);
+        da.add(sh.act_scale);
+        da.add(sh.act_sum);
+        try gpu.launch.launch(f_dual, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 640 } }, s, &da);
+    } else {
+        try launchOne(k.rot_quant_in, s, @intCast(rows), 1, 640, args);
+    }
     try launchOne(k.prefill_route, s, 1, 1, 512, args);
     try launchOne(k.gateup_pre, s, ex.inter / 128, max_tiles, 512, args);
     try launchOne(k.rot_quant_mid, s, slots, 1, 288, args);
