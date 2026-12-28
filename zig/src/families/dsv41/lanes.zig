@@ -795,6 +795,7 @@ pub const Lanes = struct {
     drawn: [ring]u32 = undefined,
     next: u64 = 0,
     snaps: std.ArrayList(*Snap) = .empty, // kept prompt states, least recently used first (made, or last resumed)
+    snap_free: std.ArrayList(gpu.DeviceBuffer) = .empty, // dropped snapBytes() buffers kept for reuse on next snapSave (avoids hipFree/hipMalloc TTM order-9 compaction stalls)
     next_snap: u64 = 1,
     next_seq: u64 = 0, // the requests whose prompt logits were read (round_sha's keys)
     /// The tokenizer's bytes for structured output (native.zig loads it); null: requests with a structure refused.
@@ -822,6 +823,8 @@ pub const Lanes = struct {
             self.gpa.destroy(sn);
         }
         self.snaps.deinit(self.gpa);
+        for (self.snap_free.items) |*b| b.free();
+        self.snap_free.deinit(self.gpa);
         for ([_]?Fill{ self.fill, self.held }) |f| if (f) |x| self.gpa.free(x.spans);
         if (self.peer != null) self.send(.done) catch {};
         if (self.disk) |d| d.close(); // (its queued writes finish first, as rank 1's do after done)
@@ -1823,6 +1826,27 @@ pub const Lanes = struct {
         return of(ptr).m.snapBytes();
     }
 
+    pub fn snapSpareFn(ptr: *anyopaque) u64 {
+        const self = of(ptr);
+        return @as(u64, self.snap_free.items.len) * self.m.snapBytes();
+    }
+
+    pub fn snapReusesFn(ptr: *anyopaque, _: u32) bool {
+        return of(ptr).snap_free.items.len > 0;
+    }
+
+    fn takeSnapBuf(self: *Lanes) !gpu.DeviceBuffer {
+        if (self.snap_free.pop()) |b| return b;
+        return gpu.DeviceBuffer.alloc(self.m.ctx.d, self.m.snapBytes());
+    }
+
+    fn parkSnapBuf(self: *Lanes, buf: gpu.DeviceBuffer) void {
+        self.snap_free.append(self.gpa, buf) catch {
+            var b = buf;
+            b.free();
+        };
+    }
+
     /// The live state at `at` (the pass stands at that chunk end): the slot's own part copied, the extent's rows kept.
     pub fn snapSaveFn(ptr: *anyopaque, owner: ?*anyopaque, at: u32) anyerror!*anyopaque {
         return snapSave(ptr, owner, at) catch |err| {
@@ -1837,12 +1861,13 @@ pub const Lanes = struct {
         const l = self.streams.getPtr(s) orelse return error.UnknownStream;
         if (at == 0 or at % model.chunk_rows != 0 or at > s.prompt_len -| self.m.cfg.window) return error.NotAChunkEnd;
         const key = keyOf(s) orelse return error.NoCacheKey; // (a prompt with images and no key keeps nothing)
+        try self.snaps.ensureUnusedCapacity(self.gpa, 1);
         const sn = try self.gpa.create(Snap);
         errdefer self.gpa.destroy(sn);
-        sn.* = .{ .id = self.next_snap, .at = at, .base = l.base, .end = l.end, .path = pathKey(key[0..at], s.cache_spans), .buf = try gpu.DeviceBuffer.alloc(self.m.ctx.d, self.m.snapBytes()) };
-        errdefer sn.buf.free();
-        try self.snaps.append(self.gpa, sn);
-        errdefer _ = self.snaps.pop(); // (the errdefers above free it: the list must not keep it)
+        sn.* = .{ .id = self.next_snap, .at = at, .base = l.base, .end = l.end, .path = pathKey(key[0..at], s.cache_spans), .buf = try self.takeSnapBuf() };
+        errdefer self.parkSnapBuf(sn.buf);
+        self.snaps.appendAssumeCapacity(sn);
+        errdefer _ = self.snaps.pop(); // (the errdefers above park/destroy it: the list must not keep it)
         self.next_snap += 1;
         if (try self.begin(.snap_save)) {
             try self.wire.int(self.gpa, u64, sn.id);
@@ -2062,7 +2087,7 @@ pub const Lanes = struct {
             std.log.warn("dsv41: rank 1 keeps a dropped prompt state: {s}", .{@errorName(err)});
             ended(err); // a lost link is the pair's failure; the rank-1 copy of a state never sent is only memory
         };
-        sn.buf.free();
+        self.parkSnapBuf(sn.buf);
         self.gpa.destroy(sn);
     }
 
@@ -2396,10 +2421,12 @@ fn deviceFatal(err: anyerror) bool {
     return err == error.GpuContextFailed or err == error.DeviceFault;
 }
 
-/// What follow holds on this rank's GPU: rank 0's kept states (this rank's part) and the sf-disk tier (GPU scratch).
+/// What follow holds on this rank's GPU: rank 0's kept states (this rank's part), dropped snapshot buffers parked
+/// for reuse on the next snap_save (avoiding hipFree/hipMalloc TTM compaction stalls), and the sf-disk tier (GPU scratch).
 fn Held(comptime Buffer: type, comptime Tier: type) type {
     return struct {
         kept: std.AutoHashMapUnmanaged(u64, Buffer) = .empty,
+        free_bufs: std.ArrayList(Buffer) = .empty,
         disk: ?*Tier = null,
         device_failed: bool = false, // a GPU free or a tier close could wait on the failed device: they are skipped
 
@@ -2415,23 +2442,35 @@ fn Held(comptime Buffer: type, comptime Tier: type) type {
             return error.GpuContextFailed;
         }
 
-        /// Rank 0 dropped kept state `id`: its buffer freed, on a healthy device only.
-        fn drop(h: *@This(), m: anytype, id: u64) !void {
-            try h.healthy(m);
-            if (h.kept.fetchRemove(id)) |kv| {
-                var b = kv.value;
-                b.free();
-            }
+        /// Reuse a parked snapshot buffer if one is free; null tells the caller to allocate.
+        fn take(h: *@This()) ?Buffer {
+            return h.free_bufs.pop();
         }
 
-        /// The tier closed and the buffers freed, unless the device failed; the map's host memory either way.
+        /// Park a healthy snapshot buffer for reuse on the next snap_save; fall back to freeing it on host OOM.
+        fn park(h: *@This(), gpa: std.mem.Allocator, buf: Buffer) void {
+            h.free_bufs.append(gpa, buf) catch {
+                var b = buf;
+                b.free();
+            };
+        }
+
+        /// Rank 0 dropped kept state `id`: its buffer parked for reuse, on a healthy device only.
+        fn drop(h: *@This(), gpa: std.mem.Allocator, m: anytype, id: u64) !void {
+            try h.healthy(m);
+            if (h.kept.fetchRemove(id)) |kv| h.park(gpa, kv.value);
+        }
+
+        /// The tier closed and all buffers (kept and parked) freed, unless the device failed; host memory either way.
         fn release(h: *@This(), gpa: std.mem.Allocator) void {
             if (!h.device_failed) {
                 if (h.disk) |d| d.close();
                 var ki = h.kept.valueIterator();
                 while (ki.next()) |b| b.free();
+                for (h.free_bufs.items) |*b| b.free();
             }
             h.kept.deinit(gpa);
+            h.free_bufs.deinit(gpa);
         }
     };
 }
@@ -2517,7 +2556,7 @@ test "a device that failed under a swallowed disk error: the follower's end and 
             .shutdown => try std.testing.expectError(error.GpuContextFailed, followEnd(&h, &dev, {})),
             // rank 0 drops a kept state next
             .drop => {
-                try std.testing.expectError(error.GpuContextFailed, h.drop(&dev, 1));
+                try std.testing.expectError(error.GpuContextFailed, h.drop(gpa, &dev, 1));
                 try std.testing.expect(h.kept.contains(1));
                 try std.testing.expectError(error.GpuContextFailed, followEnd(&h, &dev, error.GpuContextFailed));
             },
@@ -2529,9 +2568,10 @@ test "a device that failed under a swallowed disk error: the follower's end and 
                 try std.testing.expectEqual(asked, dev.asked);
             },
             .healthy => {
-                try h.drop(&dev, 1);
-                try std.testing.expectEqual(@as(usize, 1), frees);
-                try h.drop(&dev, 1); // (no such state now)
+                try h.drop(gpa, &dev, 1);
+                try std.testing.expectEqual(@as(usize, 0), frees); // parked for reuse until release
+                try std.testing.expectEqual(@as(usize, 1), h.free_bufs.items.len);
+                try h.drop(gpa, &dev, 1); // (no such state now)
                 try followEnd(&h, &dev, {});
             },
         }
@@ -2539,6 +2579,59 @@ test "a device that failed under a swallowed disk error: the follower's end and 
         h.release(gpa);
         try std.testing.expectEqual(@as(usize, if (case == .healthy) 2 else 0), frees);
         try std.testing.expectEqual(@as(usize, if (case == .healthy) 1 else 0), tier.closes);
+    }
+}
+
+test "follower reuses dropped snapshot buffers without freeing and skips parked frees on device failure" {
+    const Buf = struct {
+        tag: u64,
+        frees: *usize,
+        pub fn free(b: *@This()) void {
+            b.frees.* += 1;
+        }
+    };
+    const Tier = struct {
+        pub fn close(_: *@This()) void {}
+    };
+    const Device = struct {
+        failed: bool = false,
+        pub fn contextFailed(d: *@This()) bool {
+            return d.failed;
+        }
+    };
+    const gpa = std.testing.allocator;
+    // Healthy reuse: drop parks buffer, take returns the exact buffer with 0 frees, release frees all once.
+    {
+        var frees: usize = 0;
+        var dev: Device = .{};
+        var h: Held(Buf, Tier) = .{};
+        try h.kept.put(gpa, 10, .{ .tag = 0xAA, .frees = &frees });
+        try h.kept.put(gpa, 11, .{ .tag = 0xBB, .frees = &frees });
+        try h.drop(gpa, &dev, 10);
+        try std.testing.expectEqual(@as(usize, 0), frees);
+        try std.testing.expect(!h.kept.contains(10));
+        const reused = h.take() orelse return error.ExpectedParkedBuffer;
+        try std.testing.expectEqual(@as(u64, 0xAA), reused.tag);
+        try std.testing.expectEqual(@as(?Buf, null), h.take());
+        try h.kept.put(gpa, 12, reused);
+        try h.drop(gpa, &dev, 11);
+        try std.testing.expectEqual(@as(usize, 0), frees);
+        h.release(gpa);
+        try std.testing.expectEqual(@as(usize, 2), frees); // 1 kept (id 12) + 1 parked (0xBB)
+    }
+    // Fault after healthy drop: neither kept nor parked buffers are freed on release.
+    {
+        var frees: usize = 0;
+        var dev: Device = .{};
+        var h: Held(Buf, Tier) = .{};
+        try h.kept.put(gpa, 1, .{ .tag = 1, .frees = &frees });
+        try h.kept.put(gpa, 2, .{ .tag = 2, .frees = &frees });
+        try h.drop(gpa, &dev, 1);
+        try std.testing.expectEqual(@as(usize, 1), h.free_bufs.items.len);
+        dev.failed = true;
+        try std.testing.expectError(error.GpuContextFailed, followEnd(&h, &dev, {}));
+        h.release(gpa);
+        try std.testing.expectEqual(@as(usize, 0), frees);
     }
 }
 
@@ -2814,13 +2907,16 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 const s: usize = try r.int(u32);
                 try r.end();
                 if (s >= max_streams) return error.BadSlot;
-                var b = try gpu.DeviceBuffer.alloc(m.ctx.d, m.snapBytes());
+                const b = held.take() orelse try gpu.DeviceBuffer.alloc(m.ctx.d, m.snapBytes());
                 m.snapCopy(s, b.ptr, true) catch |err| {
                     try refused(m, err); // (a failed device's buffer is left: its free could wait on it)
-                    b.free();
+                    held.park(gpa, b);
                     continue;
                 };
-                try kept.put(gpa, id, b);
+                kept.put(gpa, id, b) catch |err| {
+                    held.park(gpa, b);
+                    return err;
+                };
             },
             .snap_restore => {
                 const id = try r.int(u64);
@@ -2838,7 +2934,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
             .snap_drop => {
                 const id = try r.int(u64);
                 try r.end();
-                try held.drop(m, id);
+                try held.drop(gpa, m, id);
             },
             .disk_sync => {
                 const total = try r.int(u32);
@@ -4406,4 +4502,45 @@ test "nextChunkLen preserves 2048-token cache marks, last_end, and splitAt feasi
     try std.testing.expectEqual(3 * c, Lanes.nextChunkLenWithMidSnap(0, 4 * c, 3 * c, 4 * c - 128, &.{}, 4 * c, 256, .{ 2 * c, 2 * c }));
     // cached server on 12288t starting at 8192 (last_end=10240): mid-split lands on 10240 -> stays full 4096
     try std.testing.expectEqual(2 * c, Lanes.nextChunkLenWithMidSnap(4 * c, 6 * c, 5 * c, 6 * c - 128, &.{}, 4 * c, 256, .{ 2 * c, 2 * c }));
+}
+
+test "rank 0 prompt cache parks dropped snapshot buffers for reuse and reports spare bytes" {
+    const gpa = std.testing.allocator;
+    var m: Model = undefined;
+    var rings: [1]u64 = .{0};
+    var cfg: @TypeOf(m.eng.c.*) = undefined;
+    cfg.window = 128;
+    cfg.head_dim = 64;
+    cfg.layers = 1;
+    m.rings = &rings;
+    m.eng.c = &cfg;
+    m.caches.raw_kv[0] = 1;
+    m.caches.raw_score[0] = 0;
+    const expected_bytes = m.snapBytes();
+    try std.testing.expect(expected_bytes > 0);
+
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
+    defer ln.snaps.deinit(gpa);
+    defer ln.snap_free.deinit(gpa);
+
+    const sn = try gpa.create(Snap);
+    sn.* = .{ .id = 7, .at = model.chunk_rows, .base = 0, .buf = .{ .d = undefined, .ptr = 0x123400, .len = expected_bytes } };
+    try ln.snaps.append(gpa, sn);
+
+    try std.testing.expect(!Lanes.snapReusesFn(&ln, model.chunk_rows));
+    try std.testing.expectEqual(@as(u64, 0), Lanes.snapSpareFn(&ln));
+
+    // Dropping a snapshot parks its device buffer instead of calling hipFree.
+    Lanes.snapDropFn(&ln, sn);
+    try std.testing.expectEqual(@as(usize, 0), ln.snaps.items.len);
+    try std.testing.expectEqual(@as(usize, 1), ln.snap_free.items.len);
+    try std.testing.expect(Lanes.snapReusesFn(&ln, model.chunk_rows));
+    try std.testing.expectEqual(@as(u64, expected_bytes), Lanes.snapSpareFn(&ln));
+
+    // Next save pops the exact parked buffer without invoking hipMalloc.
+    const reused = try ln.takeSnapBuf();
+    try std.testing.expectEqual(@as(u64, 0x123400), reused.ptr);
+    try std.testing.expectEqual(expected_bytes, reused.len);
+    try std.testing.expect(!Lanes.snapReusesFn(&ln, model.chunk_rows));
+    try std.testing.expectEqual(@as(u64, 0), Lanes.snapSpareFn(&ln));
 }
