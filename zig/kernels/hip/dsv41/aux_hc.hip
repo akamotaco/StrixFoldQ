@@ -453,6 +453,142 @@ extern "C" __global__ __launch_bounds__(320) void tf_ds_aux_hc_finish_c_d5120(tf
 }
 
 namespace {
+template <bool DualPlain8>
+__device__ __forceinline__ void hc_finish_c_rot_body(tf_ds_aux_hc_finish_rot_args a) {
+    const int r = blockIdx.x;
+    if (r >= a.base.rows) return;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    const TF_GLOBAL uint16_t* nw = gp<const uint16_t>(a.base.nw);
+    TF_GLOBAL uint16_t* out = gp<uint16_t>(a.base.out) + (int64_t)r * D;
+
+    __shared__ float s_wsum[10];
+    __shared__ float s_mix[25];
+    __shared__ __attribute__((aligned(16))) uint16_t s_bf16[10][256]; // 5,120 B wave-private staging (0-bit exact ss_c!)
+
+    float c[16];
+    float ss_c = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int col = k * 2560 + tid * 8;
+        const tf_u32x4 cp = __builtin_nontemporal_load(reinterpret_cast<const TF_GLOBAL tf_u32x4*>(out + col));
+        const uint32_t ac[4] = {cp.x, cp.y, cp.z, cp.w};
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const float vl = lo_f(ac[u]);
+            const float vh = hi_f(ac[u]);
+            c[k * 8 + u * 2 + 0] = vl;
+            c[k * 8 + u * 2 + 1] = vh;
+            ss_c = fmaf(vl, vl, fmaf(vh, vh, ss_c));
+        }
+    }
+    const float w_ss = wave_sum32(ss_c);
+    if (lane == 0) s_wsum[wave] = w_ss;
+    if (tid < 25) {
+        const TF_GLOBAL float* part = gp<const float>(a.base.part) + (int64_t)r * NB * 32;
+        float acc = 0.0f;
+#pragma unroll 4
+        for (int b = 0; b < NB; ++b) acc += part[b * 32 + tid];
+        s_mix[tid] = acc;
+    }
+    lds_sync();
+
+    float total_ss = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 10; ++w) total_ss += s_wsum[w];
+    const float rinv = 1.0f / sqrtf(total_ss / static_cast<float>(D) + a.base.eps);
+
+    const bool write_out = (a.rot_flags & 1u) == 0u;
+    const uint32_t n_blocks = static_cast<uint32_t>(D) >> 7;
+    tf_ds_cgptr_t<uint32_t> sig1 = tf_ds_gconst<uint32_t>(a.sign_in1);
+    tf_ds_gptr_t<uint32_t> dst1 = tf_ds_gmut<uint32_t>(a.act_i8_1) + static_cast<uint64_t>(r) * (D >> 2);
+    tf_ds_gptr_t<float> sc1 = tf_ds_gmut<float>(a.act_scale_1) + static_cast<uint64_t>(r) * n_blocks;
+    tf_ds_gptr_t<int32_t> sm1 = DualPlain8 ? static_cast<tf_ds_gptr_t<int32_t>>(nullptr)
+                                           : (tf_ds_gmut<int32_t>(a.act_sum_1) + static_cast<uint64_t>(r) * n_blocks);
+    tf_ds_cgptr_t<uint32_t> sig2 = DualPlain8 ? tf_ds_gconst<uint32_t>(a.sign_in2) : static_cast<tf_ds_cgptr_t<uint32_t>>(nullptr);
+    tf_ds_gptr_t<uint32_t> dst2 = DualPlain8 ? (tf_ds_gmut<uint32_t>(a.act_i8_2) + static_cast<uint64_t>(r) * (D >> 2)) : static_cast<tf_ds_gptr_t<uint32_t>>(nullptr);
+    tf_ds_gptr_t<float> sc2 = DualPlain8 ? (tf_ds_gmut<float>(a.act_scale_2) + static_cast<uint64_t>(r) * n_blocks) : static_cast<tf_ds_gptr_t<float>>(nullptr);
+
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int col = k * 2560 + tid * 8;
+        const tf_u32x4 wp = *reinterpret_cast<const TF_GLOBAL tf_u32x4*>(nw + col);
+        const uint32_t ww[4] = {wp.x, wp.y, wp.z, wp.w};
+        uint32_t ow[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const uint32_t ol = bf16_rne(lo_f(ww[u]) * (c[k * 8 + u * 2 + 0] * rinv));
+            const uint32_t oh = bf16_rne(hi_f(ww[u]) * (c[k * 8 + u * 2 + 1] * rinv));
+            ow[u] = ol | (oh << 16);
+        }
+        const tf_u32x4 packed = tf_u32x4{ow[0], ow[1], ow[2], ow[3]};
+        if (write_out) {
+            __builtin_nontemporal_store(packed, reinterpret_cast<TF_GLOBAL tf_u32x4*>(out + col));
+        }
+        *reinterpret_cast<tf_u32x4*>(&s_bf16[wave][lane * 8]) = packed;
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const uint32_t b = static_cast<uint32_t>(k * 20 + wave * 2 + sub);
+            const uint32_t col_b = b * 128u + static_cast<uint32_t>(lane) * 4u;
+            const tf_u32x2 bp = *reinterpret_cast<const tf_u32x2*>(&s_bf16[wave][sub * 128 + lane * 4]);
+            float v1[4] = {lo_f(bp.x), hi_f(bp.x), lo_f(bp.y), hi_f(bp.y)};
+            if constexpr (DualPlain8) {
+                float v2[4] = {v1[0], v1[1], v1[2], v1[3]};
+                tf_ds_wave_rot_quant_b128<false>(v1, sig1, col_b, dst1 + b * 32u, sc1 + b, static_cast<tf_ds_gptr_t<int32_t>>(nullptr), lane);
+                tf_ds_wave_rot_quant_b128<false>(v2, sig2, col_b, dst2 + b * 32u, sc2 + b, static_cast<tf_ds_gptr_t<int32_t>>(nullptr), lane);
+            } else {
+                tf_ds_wave_rot_quant_b128<true>(v1, sig1, col_b, dst1 + b * 32u, sc1 + b, sm1 + b, lane);
+            }
+        }
+    }
+
+    if (wave == 0) {
+        const TF_GLOBAL float* base = gp<const float>(a.base.base);
+        const TF_GLOBAL float* sc = gp<const float>(a.base.scale);
+        const float inv_norm = 1.0f / sqrtf(s_mix[24] / static_cast<float>(WIDE) + a.base.eps);
+        const float s0 = sc[0], s1 = sc[1], s2 = sc[2];
+        const float hc_eps = a.base.hc_eps;
+        if (lane < 4) {
+            gp<float>(a.base.pre_out)[(int64_t)r * 4 + lane] = 1.0f / (1.0f + expf(-(s_mix[lane] * inv_norm * s0 + base[lane]))) + hc_eps;
+            gp<float>(a.base.post)[(int64_t)r * 4 + lane] = 2.0f * (1.0f / (1.0f + expf(-(s_mix[4 + lane] * inv_norm * s1 + base[4 + lane]))));
+        }
+        float v = (lane < 16) ? (s_mix[8 + lane] * inv_norm * s2 + base[8 + lane]) : 0.0f;
+        float rmax = fmaxf(v, __shfl_xor(v, 1, 32));
+        rmax = fmaxf(rmax, __shfl_xor(rmax, 2, 32));
+        float ce = expf(v - rmax);
+        float rsum = ce + __shfl_xor(ce, 1, 32);
+        rsum += __shfl_xor(rsum, 2, 32);
+        float comb = ce / rsum + hc_eps;
+        float csum = comb + __shfl_xor(comb, 4, 32);
+        csum += __shfl_xor(csum, 8, 32);
+        comb = comb / (csum + hc_eps);
+        for (int it = 1; it < a.base.iters; ++it) {
+            float rs = comb + __shfl_xor(comb, 1, 32);
+            rs += __shfl_xor(rs, 2, 32);
+            comb = comb / (rs + hc_eps);
+            float cs = comb + __shfl_xor(comb, 4, 32);
+            cs += __shfl_xor(cs, 8, 32);
+            comb = comb / (cs + hc_eps);
+        }
+        if (lane < 16) gp<float>(a.base.comb)[(int64_t)r * 16 + lane] = comb;
+    }
+}
+}  // namespace
+
+/* Stage 5: fused hc_finish_c + Block-128 rotated A8 quant (single-output MoE with act_sum, 0-bit exact). */
+extern "C" __global__ __launch_bounds__(320) void tf_ds_aux_hc_finish_c_rot_q1_d5120(tf_ds_aux_hc_finish_rot_args a) {
+    hc_finish_c_rot_body<false>(a);
+}
+
+/* Stage 5: fused hc_finish_c + dual plain8 Block-128 rotated A8 quant (wq_a + wkv, optional skip_out, 0-bit exact). */
+extern "C" __global__ __launch_bounds__(320) void tf_ds_aux_hc_finish_c_rot_q2_d5120(tf_ds_aux_hc_finish_rot_args a) {
+    hc_finish_c_rot_body<true>(a);
+}
+
+namespace {
 template <bool NT>
 __device__ __forceinline__ void engram_gate_body(tf_ds_aux_engram_gate_args a) {
     const int r = blockIdx.x;

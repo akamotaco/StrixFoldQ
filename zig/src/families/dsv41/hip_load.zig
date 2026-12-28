@@ -51,6 +51,7 @@ pub const params = struct {
     pub const AuxHcMix = extern struct { a: tri_aux.HcMixArgs };
     pub const AuxHcMixC = extern struct { a: tri_aux.HcMixCArgs };
     pub const AuxHcFinish = extern struct { a: tri_aux.HcFinishArgs };
+    pub const AuxHcFinishRot = extern struct { a: tri_aux.HcFinishRotArgs };
     pub const AuxEngramGate = extern struct { a: tri_aux.EngramGateArgs };
     pub const AuxGate = extern struct { a: tri_aux.GateArgs };
     pub const AuxRoute = extern struct { a: tri_aux.RouteArgs };
@@ -136,6 +137,7 @@ comptime {
     sameLayout(tri_aux.HcMixArgs, C.tf_ds_aux_hc_mix_args);
     sameLayout(tri_aux.HcMixCArgs, C.tf_ds_aux_hc_mix_c_args);
     sameLayout(tri_aux.HcFinishArgs, C.tf_ds_aux_hc_finish_args);
+    sameLayout(tri_aux.HcFinishRotArgs, C.tf_ds_aux_hc_finish_rot_args);
     sameLayout(tri_aux.EngramGateArgs, C.tf_ds_aux_engram_gate_args);
     sameLayout(tri_aux.RouteArgs, C.tf_ds_aux_route_args);
     sameLayout(tri_aux.RowmmPartsArgs, C.tf_ds_aux_rowmm_parts_args);
@@ -399,6 +401,8 @@ pub fn aux(kit: *const gpu.Kit, which: tri_aux.Which) !tri_aux.Aux {
         .hc_mix_c = if (which.hc) (try gpu.Kernel("aux.hc_mix_pf_c", p.AuxHcMixC).bind(kit, &aux_specs.hc)).f else null,
         .hc_mix_dec = if (which.hc) try optionalSpec(kit, "aux.hc_mix_dec", p.AuxHcMix, &aux_specs.hc) else null,
         .hc_finish_c = if (which.hc) (try gpu.Kernel("aux.hc_finish_c", p.AuxHcFinish).bind(kit, &aux_specs.hc)).f else null,
+        .hc_finish_c_rot_q1 = if (which.hc) try optionalSpec(kit, "aux.hc_finish_c_rot_q1", p.AuxHcFinishRot, &aux_specs.hc) else null,
+        .hc_finish_c_rot_q2 = if (which.hc) try optionalSpec(kit, "aux.hc_finish_c_rot_q2", p.AuxHcFinishRot, &aux_specs.hc) else null,
         .engram_gate = if (which.hc) try optionalSpec(kit, "aux.engram_gate", p.AuxEngramGate, &aux_specs.engram_gate) else null,
         .gate = if (which.gate) (try gpu.Kernel("aux.gate_logits", p.AuxGate).bind(kit, &aux_specs.gate)).f else null,
         .gate32 = if (which.idxw) (try gpu.Kernel("aux.gate_logits", p.AuxGate).bind(kit, &aux_specs.gate32)).f else null,
@@ -441,6 +445,8 @@ test "the aux kernels' specs are registry.json's" {
         .{ "aux.topk_pruned_f32", &aux_specs.topk_pruned, tri_aux.topk_pruned_block },
         .{ "aux.hc_mix_pf_c", &aux_specs.hc, 256 },
         .{ "aux.hc_mix_dec", &aux_specs.hc, tri_aux.hc_dec_block }, .{ "aux.hc_finish_c", &aux_specs.hc, tri_aux.hc_finish_block },
+        .{ "aux.hc_finish_c_rot_q1", &aux_specs.hc, tri_aux.hc_finish_block },
+        .{ "aux.hc_finish_c_rot_q2", &aux_specs.hc, tri_aux.hc_finish_block },
         .{ "aux.engram_gate", &aux_specs.engram_gate, tri_aux.engram_gate_block },
         .{ "aux.gate_logits", &aux_specs.gate, 256 }, .{ "aux.gate_logits", &aux_specs.gate32, tri_aux.gate32_block },
         .{ "aux.route", &aux_specs.rope, tri_aux.route_block },

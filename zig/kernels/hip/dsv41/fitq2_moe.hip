@@ -544,7 +544,12 @@ static __device__ __forceinline__ void Fq2CombineBody(tf_ds_fitq2_moe_args a) {
             tf_ds_u32x2_t raw[6];
 #pragma unroll
             for (int k = 0; k < 6; ++k) {
-                raw[k] = (pos[k] >= 0) ? down_out[static_cast<uint64_t>(pos[k]) * d4 + col4] : tf_ds_u32x2_t{0u, 0u};
+                if (pos[k] >= 0) {
+                    const uint64_t idx = static_cast<uint64_t>(pos[k]) * d4 + col4;
+                    raw[k] = NT ? __builtin_nontemporal_load(&down_out[idx]) : down_out[idx];
+                } else {
+                    raw[k] = tf_ds_u32x2_t{0u, 0u};
+                }
             }
 #pragma unroll
             for (int k = 0; k < 6; ++k) {
@@ -560,7 +565,12 @@ static __device__ __forceinline__ void Fq2CombineBody(tf_ds_fitq2_moe_args a) {
             tf_ds_f32x4_t v[6];
 #pragma unroll
             for (int k = 0; k < 6; ++k) {
-                v[k] = (pos[k] >= 0) ? down_out[static_cast<uint64_t>(pos[k]) * d4 + col4] : tf_ds_f32x4_t{0.0f, 0.0f, 0.0f, 0.0f};
+                if (pos[k] >= 0) {
+                    const uint64_t idx = static_cast<uint64_t>(pos[k]) * d4 + col4;
+                    v[k] = NT ? __builtin_nontemporal_load(&down_out[idx]) : down_out[idx];
+                } else {
+                    v[k] = tf_ds_f32x4_t{0.0f, 0.0f, 0.0f, 0.0f};
+                }
             }
 #pragma unroll
             for (int k = 0; k < 6; ++k) {

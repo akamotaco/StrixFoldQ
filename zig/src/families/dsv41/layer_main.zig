@@ -1218,6 +1218,7 @@ fn runChunk(run: *Run, eng: *const prompt.Engine, ch: *prompt.Chunk, caches: *co
     run.rows = ch.n;
     defer run.row_off = 0;
     var tap_cut: [c.dspark_taps.items.len][2]usize = undefined;
+    ch.keep_x = checked;
     for (0..layers) |li| {
         const l: i64 = @intCast(li);
         run.layer = l;

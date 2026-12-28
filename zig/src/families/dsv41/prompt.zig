@@ -312,6 +312,12 @@ pub const Chunk = struct {
     head_l: u64 = 0, // fp32 [1, this rank's vocabulary columns]: its logits
     head_g: u64 = 0, // fp32 [world, 1, columns]: their gather (the prompt's logits, rank after rank)
     pending: bool = false, // gm holds a MoE gather whose post is not in h yet
+    keep_x: bool = false, // force writing BF16 ch.x in attnMixes (layer_main --check / dump)
+    attn_rot_ready: bool = false, // attnMixes already emitted dual plain8 rotated A8 into fql / attn_rot_sc2
+    attn_rot_n: usize = 0,
+    attn_rot_sc2: fitq_linear.Scratch = .{ .cap = 0, .x_rot_cap = 0, .act_i8 = 0, .act_scale = 0, .act_sum = 0, .x_rot = 0 },
+    moe_rot_ready: bool = false, // ffnMixes already emitted MoE gu_sign_in rotated A8 into fitq
+    moe_rot_n: usize = 0,
     // the last moe()'s router input (what tri_norm.route read): fp32 chunk sums [n, route_kc, E] (rowmm_gate, a
     // decode-sized chunk), else fp32 logits [n, E] (route_kc 0: hipBLAS / cuBLAS, or rowmm2's fallback)
     route_in: u64 = 0,
@@ -1089,10 +1095,41 @@ fn swapStreams(ch: *Chunk, src: u64) void {
 pub fn attnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
     const lay = e.w.layers[li];
     const c = e.c;
+    ch.attn_rot_ready = false;
     if (ch.pending) {
-        const src = try tri_hc.hcPrePf(e.t, ch.h, lay.hc_attn[0], lay.hc_attn[1], lay.hc_attn[2], ch.pre, lay.attn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_a, ch.post, ch.comb, ch.part, .{ .gathered = ch.gm, .world = e.world, .h_out = chunkHAlt(ch) }, ch.n, c.hidden);
-        swapStreams(ch, src);
+        var rot: ?tri_hc.FinishRot = null;
+        var sc2: fitq_linear.Scratch = ch.attn_rot_sc2;
+        if (ch.n > 128) if (ch.fql) |fsc| {
+            if (fitq_linear.canPairRotPlain8(e.fql, lay.wq_a, lay.wkv, fsc, ch.n) and lay.wq_a.k == c.hidden) {
+                const i8_off = std.mem.alignForward(usize, ch.n * c.hidden, 256);
+                const sc_off = std.mem.alignForward(usize, ch.n * (c.hidden / 128) * 4, 256);
+                sc2 = .{
+                    .cap = fsc.cap,
+                    .x_rot_cap = fsc.x_rot_cap,
+                    .act_i8 = fsc.act_i8 + i8_off,
+                    .act_scale = fsc.act_scale + sc_off,
+                    .act_sum = fsc.act_sum,
+                    .x_rot = fsc.x_rot,
+                };
+                rot = .{ .q2 = .{
+                    .sign_in1 = lay.wq_a.fitq.?.sign_in,
+                    .act_i8_1 = fsc.act_i8,
+                    .act_scale_1 = fsc.act_scale,
+                    .sign_in2 = lay.wkv.fitq.?.sign_in,
+                    .act_i8_2 = sc2.act_i8,
+                    .act_scale_2 = sc2.act_scale,
+                    .skip_out = !ch.keep_x and e.hin_tap == null and lay.comp_wkv == null and lay.idx_wq_b == null,
+                } };
+            }
+        };
+        const res = try tri_hc.hcPrePfRot(e.t, ch.h, lay.hc_attn[0], lay.hc_attn[1], lay.hc_attn[2], ch.pre, lay.attn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_a, ch.post, ch.comb, ch.part, .{ .gathered = ch.gm, .world = e.world, .h_out = chunkHAlt(ch) }, rot, ch.n, c.hidden);
+        swapStreams(ch, res.src);
         ch.pending = false;
+        if (res.rotated) {
+            ch.attn_rot_ready = true;
+            ch.attn_rot_n = ch.n;
+            ch.attn_rot_sc2 = sc2;
+        }
     } else {
         try tri_basic.hcPre(e.t, ch.h, lay.hc_attn[0], lay.hc_attn[1], lay.hc_attn[2], ch.pre, lay.attn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_a, ch.post, ch.comb, ch.part, ch.n, c.hidden);
     }
@@ -1192,7 +1229,14 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     const one_split = !ring_mode and n <= tri.decode_rows;
     // attn_in: wq_a and wkv of x, one prompt GEMM each, or one group up to 128 rows
     if (e.hin_tap) |ht| try ht.recordAttnIn(e, li, ch.x, n, c.hidden);
-    if (n > 128) {
+    const attn_pre_rot = ch.attn_rot_ready and ch.attn_rot_n == n;
+    ch.attn_rot_ready = false;
+    if (attn_pre_rot) {
+        const fql = e.fql.?;
+        const fsc = ch.fql.?;
+        try fitq_linear.linearPreRotated(fql, e.s, lay.wq_a, fsc, ch.qa, lay.wq_a.n, n, true, false);
+        try fitq_linear.linearPreRotated(fql, e.s, lay.wkv, ch.attn_rot_sc2, ch.y, hd, n, true, false);
+    } else if (n > 128) {
         try mmPair(e, ch, lay.wq_a, lay.wkv, ch.x, c.hidden, ch.qa, .bf16, lay.wq_a.n, ch.y, .bf16, hd);
     } else {
         try grouped(e, ch, n, &.{ lay.wq_a, lay.wkv }, &.{ ch.x, ch.x }, &.{ c.hidden, c.hidden }, &.{ ch.qa, ch.y }, &.{ lay.wq_a.n, hd }, &.{ .bf16, .bf16 });
@@ -1674,8 +1718,25 @@ pub fn gather(e: *const Engine, ch: *const Chunk, src: u64, dst: u64, site: coll
 pub fn ffnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
     const lay = e.w.layers[li];
     const c = e.c;
-    const src = try tri_hc.hcPrePf(e.t, ch.h, lay.hc_ffn[0], lay.hc_ffn[1], lay.hc_ffn[2], ch.pre_a, lay.ffn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_f, ch.post, ch.comb, ch.part, .{ .gathered = ch.ga, .world = e.world, .h_out = chunkHAlt(ch) }, ch.n, c.hidden);
-    swapStreams(ch, src);
+    ch.moe_rot_ready = false;
+    var rot: ?tri_hc.FinishRot = null;
+    if (ch.n >= fitq_experts.prefill_min_rows) if (lay.fitq_experts) |fex| if (ch.fitq) |fsc| {
+        if (fex.desc != 0 and fex.gu_sign_in != 0 and ch.n <= fsc.cap and fex.d == c.hidden) {
+            rot = .{ .q1 = .{
+                .sign_in = fex.gu_sign_in,
+                .act_i8 = fsc.act_i8,
+                .act_scale = fsc.act_scale,
+                .act_sum = fsc.act_sum,
+                .skip_out = false,
+            } };
+        }
+    };
+    const res = try tri_hc.hcPrePfRot(e.t, ch.h, lay.hc_ffn[0], lay.hc_ffn[1], lay.hc_ffn[2], ch.pre_a, lay.ffn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_f, ch.post, ch.comb, ch.part, .{ .gathered = ch.ga, .world = e.world, .h_out = chunkHAlt(ch) }, rot, ch.n, c.hidden);
+    swapStreams(ch, res.src);
+    if (res.rotated) {
+        ch.moe_rot_ready = true;
+        ch.moe_rot_n = ch.n;
+    }
 }
 
 /// Model.moe of a prompt chunk: the gate's logits in fp32 (x.float() @ gate_w.float().t(), one cuBLAS GEMM as torch
@@ -1709,6 +1770,8 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     const fex = lay.fitq_experts orelse return error.MissingExperts;
     const fk = e.fk orelse return error.NoFitqKernels;
     const fsc = ch.fitq orelse return error.NoFitqScratch;
+    const moe_pre_rot = ch.moe_rot_ready and ch.moe_rot_n == n;
+    ch.moe_rot_ready = false;
     var fq2_shared_split = false;
     if (n < fitq_experts.prefill_min_rows) {
         try fitq_experts.decode(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
@@ -1720,7 +1783,9 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
                 if (ch.fql) |fql_sc| {
                     if (fitq_linear.canFuseSharedSwigluPre(e.fql, sh.w1, sh.w3, sh.w2, fql_sc, n)) {
                         // Single WHT128 A8 pass shared between FITQ 2.0 MoE and shared_experts.{w1,w3}.
-                        try fitq_experts.promptFq2Prep(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
+                        if (!moe_pre_rot) {
+                            try fitq_experts.promptFq2Prep(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
+                        }
                         try fitq_linear.sharedSwigluPreW13WithIn(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, .{
                             .act_i8 = fsc.act_i8,
                             .act_scale = fsc.act_scale,
@@ -1733,7 +1798,11 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
             }
         }
         if (!fq2_shared_split) {
-            try fitq_experts.prompt(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
+            if (moe_pre_rot) {
+                try fitq_experts.promptFq2RunPrepped(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
+            } else {
+                try fitq_experts.prompt(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
+            }
         }
     }
     if (lay.shared) |sh| {

@@ -298,6 +298,25 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, hc_eps) == 84, "hc_eps");
 TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, rows) == 88, "rows");
 TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, iters) == 92, "iters");
 TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, flags) == 96, "flags");
+
+/* Stage 5: fused hc_finish_c + Block-128 rotated A8 quant (single-output MoE q1 or dual-output plain8 attn q2).
+ * rot_flags bit 0: skip writing BF16 base.out when no downstream consumer reads ch.x. 0-bit exact. */
+typedef struct {
+    tf_ds_aux_hc_finish_args base;
+    uint64_t sign_in1, act_i8_1, act_scale_1, act_sum_1;
+    uint64_t sign_in2, act_i8_2, act_scale_2;
+    uint32_t rot_flags, rot_pad0;
+} tf_ds_aux_hc_finish_rot_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_hc_finish_rot_args) == 168, "tf_ds_aux_hc_finish_rot_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_rot_args, base) == 0, "base");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_rot_args, sign_in1) == 104, "sign_in1");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_rot_args, act_i8_1) == 112, "act_i8_1");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_rot_args, act_scale_1) == 120, "act_scale_1");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_rot_args, act_sum_1) == 128, "act_sum_1");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_rot_args, sign_in2) == 136, "sign_in2");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_rot_args, act_i8_2) == 144, "act_i8_2");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_rot_args, act_scale_2) == 152, "act_scale_2");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_rot_args, rot_flags) == 160, "rot_flags");
 TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, pad0) == 100, "pad0");
 
 /* OPT-5: single-pass mHC Engram gate (aux_hc.hip, tf_ds_aux_engram_gate_d5120), replacing Triton _engram_gate.

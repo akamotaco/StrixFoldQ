@@ -182,11 +182,22 @@ pub fn hcMixPf(t: Tri, h: u64, fn_w: u64, part: u64, posted: ?Posted, post: u64,
     return h;
 }
 
-/// hc_pre_pf: hc_pre's outputs for a prompt chunk (the same bits): hcMixPf, then hc_pre's finish of what it returns.
-pub fn hcPrePf(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, norm_w: u64, eps: f32, hc_eps: f32, iters: usize, out: u64, pre_out: u64, post: u64, comb: u64, part: u64, posted: ?Posted, rows: usize, d: usize) !u64 {
+/// Optional Stage 5 Block-128 rotated A8 quantization fused directly into aux.hc_finish_c (0-bit exact).
+pub const FinishRot = union(enum) {
+    q1: struct { sign_in: u64, act_i8: u64, act_scale: u64, act_sum: u64, skip_out: bool = false },
+    q2: struct { sign_in1: u64, act_i8_1: u64, act_scale_1: u64, sign_in2: u64, act_i8_2: u64, act_scale_2: u64, skip_out: bool = false },
+};
+
+pub const HcPrePfResult = struct {
+    src: u64,
+    rotated: bool,
+};
+
+/// hc_pre_pf with optional fused Block-128 rotated A8 output in aux.hc_finish_c_rot_q{1,2}.
+pub fn hcPrePfRot(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, norm_w: u64, eps: f32, hc_eps: f32, iters: usize, out: u64, pre_out: u64, post: u64, comb: u64, part: u64, posted: ?Posted, rot: ?FinishRot, rows: usize, d: usize) !HcPrePfResult {
     if (t.aux) |ax| if (ax.hc_mix_c != null and ax.hc_finish_c != null and d == tri_aux.hc_d and hc_blocks == tri_aux.hc_nb and iters >= 1 and (h | norm_w | out) % 16 == 0 and out != h and (if (posted) |ps| ps.world <= 2 and ps.h_out % 16 == 0 and out != ps.h_out else true)) {
         // Pack D2: compute exact pre-collapsed c = bf16(sum_s pre_in[s]*xo[s]) into `out` while xo[0..3] are in registers,
-        // then run slim hc_finish_c reading 1 stream (out) instead of 4 streams (xo) (0-bit exact).
+        // then run slim hc_finish_c (or Stage 5 fused hc_finish_c_rot_q{1,2}) reading 1 stream (out) instead of 4 streams (xo) (0-bit exact).
         var a: tri_aux.HcMixCArgs = .{ .x = h, .xo = h, .g = h, .post = part, .comb = part, .@"fn" = fn_w, .part = part, .pre_in = pre_in, .c_out = out, .rs = 0, .rows = @intCast(rows), .world = 1, .flags = 0 };
         const src = if (posted) |ps| blk: {
             std.debug.assert(ps.h_out != h);
@@ -194,16 +205,48 @@ pub fn hcPrePf(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, no
             break :blk ps.h_out;
         } else h;
         try t.runHip("aux.hc_mix_pf_c", ax.hc_mix_c.?, tri_aux.hcGrid(rows), a);
-        try t.runHipBlock("aux.hc_finish_c", ax.hc_finish_c.?, .{ u(rows), 1, 1 }, tri_aux.hc_finish_block, tri_aux.HcFinishArgs{
+        const fin: tri_aux.HcFinishArgs = .{
             .x = src, .part = part, .base = base, .scale = scale, .pre_in = pre_in, .nw = norm_w,
             .out = out, .pre_out = pre_out, .post = post, .comb = comb,
             .eps = eps, .hc_eps = hc_eps, .rows = @intCast(rows), .iters = @intCast(iters), .flags = 0,
-        });
-        return src;
+        };
+        if (rot) |r| switch (r) {
+            .q1 => |q| if (ax.hc_finish_c_rot_q1) |kf| {
+                try t.runHipBlock("aux.hc_finish_c_rot_q1", kf, .{ u(rows), 1, 1 }, tri_aux.hc_finish_block, tri_aux.HcFinishRotArgs{
+                    .base = fin,
+                    .sign_in1 = q.sign_in,
+                    .act_i8_1 = q.act_i8,
+                    .act_scale_1 = q.act_scale,
+                    .act_sum_1 = q.act_sum,
+                    .rot_flags = if (q.skip_out) 1 else 0,
+                });
+                return .{ .src = src, .rotated = true };
+            },
+            .q2 => |q| if (ax.hc_finish_c_rot_q2) |kf| {
+                try t.runHipBlock("aux.hc_finish_c_rot_q2", kf, .{ u(rows), 1, 1 }, tri_aux.hc_finish_block, tri_aux.HcFinishRotArgs{
+                    .base = fin,
+                    .sign_in1 = q.sign_in1,
+                    .act_i8_1 = q.act_i8_1,
+                    .act_scale_1 = q.act_scale_1,
+                    .sign_in2 = q.sign_in2,
+                    .act_i8_2 = q.act_i8_2,
+                    .act_scale_2 = q.act_scale_2,
+                    .rot_flags = if (q.skip_out) 1 else 0,
+                });
+                return .{ .src = src, .rotated = true };
+            },
+        };
+        try t.runHipBlock("aux.hc_finish_c", ax.hc_finish_c.?, .{ u(rows), 1, 1 }, tri_aux.hc_finish_block, fin);
+        return .{ .src = src, .rotated = false };
     };
     const src = try hcMixPf(t, h, fn_w, part, posted, post, comb, rows, d);
     try t.run("_hc_finish", .{ u(rows), 1, 1 }, &finishArgs(src, part, base, scale, pre_in, norm_w, out, pre_out, post, comb, eps, hc_eps), &.{ ci("D", d), ci("NB", hc_blocks), ci("ITERS", iters), ci("BLOCK", 1024) });
-    return src;
+    return .{ .src = src, .rotated = false };
+}
+
+/// hc_pre_pf: hc_pre's outputs for a prompt chunk (the same bits): hcMixPf, then hc_pre's finish of what it returns.
+pub fn hcPrePf(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, norm_w: u64, eps: f32, hc_eps: f32, iters: usize, out: u64, pre_out: u64, post: u64, comb: u64, part: u64, posted: ?Posted, rows: usize, d: usize) !u64 {
+    return (try hcPrePfRot(t, h, fn_w, scale, base, pre_in, norm_w, eps, hc_eps, iters, out, pre_out, post, comb, part, posted, null, rows, d)).src;
 }
 
 // -- conformance with the recorded launches ----------------------------------------------------------------------

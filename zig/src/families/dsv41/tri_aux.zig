@@ -170,6 +170,20 @@ pub const HcFinishArgs = extern struct {
     pad0: i32 = 0,
 };
 
+/// tf_ds_aux_hc_finish_rot_args: Stage 5 fused hc_finish_c + Block-128 rotated A8 quant (MoE q1 or dual plain8 attn q2).
+pub const HcFinishRotArgs = extern struct {
+    base: HcFinishArgs,
+    sign_in1: u64,
+    act_i8_1: u64,
+    act_scale_1: u64,
+    act_sum_1: u64 = 0,
+    sign_in2: u64 = 0,
+    act_i8_2: u64 = 0,
+    act_scale_2: u64 = 0,
+    rot_flags: u32 = 0,
+    rot_pad0: u32 = 0,
+};
+
 /// tf_ds_aux_engram_gate_args: single-pass mHC Engram gate (reads V once/row, H once/stream).
 pub const EngramGateArgs = extern struct {
     h: u64,
@@ -406,6 +420,8 @@ pub const Aux = struct {
     hc_mix_c: ?gpu.Function = null,
     hc_mix_dec: ?gpu.Function = null,
     hc_finish_c: ?gpu.Function = null,
+    hc_finish_c_rot_q1: ?gpu.Function = null,
+    hc_finish_c_rot_q2: ?gpu.Function = null,
     engram_gate: ?gpu.Function = null,
     gate: ?gpu.Function = null, // aux.gate_logits, ne a multiple of 64 (the router)
     gate32: ?gpu.Function = null, // aux.gate_logits, ne = 32 (the indexer's head weights)
