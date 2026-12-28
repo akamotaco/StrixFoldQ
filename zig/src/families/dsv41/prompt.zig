@@ -231,6 +231,7 @@ pub const Chunk = struct {
     pos0: u64, // int64 [cap]: the chunk's positions (begin() writes them, a replay cut its rows')
     h: u64, // bf16 [cap, hc, D]: the streams
     h_alt: u64, // their second buffer (hc_pre_pf writes the posted streams there)
+    h_alt_shared: ?*u64 = null, // when split-prefill shares one spare h_alt across ch & ch2 (-160 MiB @ 8K, 0-bit exact)
     x: u64, // bf16 [cap, D]: a block's input rows
     part: u64, // fp32 [cap * HC_BLOCKS * 32]
     pre: u64, // fp32 [cap, hc]: the layer's input pre (the previous layer's FFN pre_out)
@@ -376,7 +377,8 @@ pub const Chunk = struct {
         ch.pos0 = try a.take(cap * 8);
         ch.pos = ch.pos0;
         ch.h = try a.take(cap * hc * d * 2);
-        ch.h_alt = try a.take(cap * hc * d * 2);
+        ch.h_alt = if (shared) |s| s.h_alt else try a.take(cap * hc * d * 2);
+        ch.h_alt_shared = null;
         ch.x = sh.x;
         ch.part = sh.part;
         ch.pre = try a.take(cap * hc * 4);
@@ -504,6 +506,7 @@ pub const Chunk = struct {
 /// Chunk scratch buffers safe to share between split-prefill's sequential halves (`ch` & `ch2`).
 /// All fields here are strictly ephemeral within a single half's step on the single engine stream.
 pub const SharedScratch = struct {
+    h_alt: u64 = 0,
     fitq: ?fitq_experts.Scratch,
     fql: ?fitq_linear.Scratch,
     blas_ws: u64,
@@ -589,10 +592,70 @@ pub fn allocSharedScratch(e: *const Engine, a: *Arena, cap: usize, tokens: usize
         };
     }
     const need_gate_fallback = e.t.aux == null or e.t.aux.?.gate == null or e.t.aux.?.gate32 == null;
-    const q_bytes = cap * hl * hd * 2;
-    const o_bytes = cap * hl * hd * 2;
-    const u_bytes = cap * groups * o_lora * 2;
+    const align256 = struct {
+        fn go(n: usize) usize {
+            return std.mem.alignForward(usize, n, 256);
+        }
+    }.go;
+
+    const q_bytes = align256(cap * hl * hd * 2);
+    const o_bytes = align256(cap * hl * hd * 2);
+    const u_bytes = align256(cap * groups * o_lora * 2);
+
+    var min_ratio: usize = 0;
+    for (e.w.layers) |lay| {
+        if (lay.ratio != 0 and (min_ratio == 0 or lay.ratio < min_ratio)) min_ratio = lay.ratio;
+    }
+    var keys_bytes: usize = 0;
+    if (min_ratio != 0) {
+        const max_comp = tokens / min_ratio;
+        const ke: usize = @min(cap * max_comp, key_elems);
+        keys_bytes = align256(ke * 8);
+    }
+
+    var ew_k_max: usize = 0;
+    var ew_n_max: usize = 0;
+    for (e.w.layers) |lay| if (lay.engram_wkv) |ew| {
+        ew_k_max = @max(ew_k_max, ew.k);
+        ew_n_max = @max(ew_n_max, ew.n);
+    };
+    const kv_bytes = if (ew_n_max > 0) align256(cap * ew_n_max * 2) else 0;
+    const eb_bytes = if (ew_k_max > 0) align256(cap * ew_k_max * 2) else 0;
+
+    var sh_g_b: usize = 0;
+    var sh_u_b: usize = 0;
+    var sh_h_b: usize = 0;
+    for (e.w.layers) |lay| {
+        const sf = lay.shared orelse continue;
+        sh_g_b = align256(cap * sf.w1.n * 4);
+        sh_u_b = align256(cap * sf.w3.n * 4);
+        sh_h_b = align256(cap * sf.w1.n * 2);
+        break;
+    }
+    const sh_tot = sh_g_b + sh_u_b + sh_h_b;
+
+    var fitq_mid_b: usize = 0;
+    var fitq_down_b: usize = 0;
+    for (e.w.layers) |lay| {
+        const fex = lay.fitq_experts orelse continue;
+        const fsz = fitq_experts.Scratch.sizesForMode(cap, c.top_k, fex.d, fex.inter, fex.e_local, fitq_experts.prefill_down_bf16, fex.desc != 0);
+        fitq_mid_b = align256(fsz[3]);
+        fitq_down_b = align256(fsz[4]);
+        break;
+    }
+
+    // Mutually-exclusive single-stream phases share ONE ephemeral pool (-455 MiB/node @ 8K, -224 MiB/node @ 4K, 0-bit exact):
+    //   Phase A (Engram):    kv + eb
+    //   Phase B (Attention): q + o + keys/score
+    //   Phase C (MoE):       shared(sh_g + sh_u + sh_h) + fitq.mid + fitq.down_out
+    const attn_pool = q_bytes + o_bytes + keys_bytes;
+    const engram_pool = kv_bytes + eb_bytes;
+    const moe_pool = sh_tot + fitq_mid_b + fitq_down_b;
+    const eph_bytes = @max(attn_pool, @max(engram_pool, moe_pool));
+    const eph = try a.take(eph_bytes);
+
     var sh: SharedScratch = .{
+        .h_alt = try a.take(cap * c.hc * d * 2),
         .fitq = null,
         .fql = fql,
         .blas_ws = try a.take(blas.Blas.workspace_bytes),
@@ -601,9 +664,9 @@ pub fn allocSharedScratch(e: *const Engine, a: *Arena, cap: usize, tokens: usize
         .qa = try a.take(cap * l0.wq_a.n * 2),
         .y = try a.take(cap * hd * 2),
         .qr = try a.take(cap * l0.wq_a.n * 2),
-        .q = try a.take(q_bytes),
+        .q = eph,
         .wsrc = try a.take((c.window - 1 + cap) * hd * 2),
-        .o = try a.take(o_bytes),
+        .o = eph + q_bytes,
         .u = try a.take(u_bytes),
         .pm_ = try a.take(ring_extra * hl * tri_attn.attn_splits * 4),
         .pl_ = try a.take(ring_extra * hl * tri_attn.attn_splits * 4),
@@ -613,38 +676,16 @@ pub fn allocSharedScratch(e: *const Engine, a: *Arena, cap: usize, tokens: usize
         .logits = try a.take(cap * c.experts * 4),
         .pick = try a.take(cap * sl * 4),
         .wts = try a.take(cap * sl * 4),
-        .sh_g = 0,
-        .sh_u = 0,
-        .sh_h = 0,
+        .sh_g = if (sh_g_b > 0) eph else 0,
+        .sh_u = if (sh_u_b > 0) eph + sh_g_b else 0,
+        .sh_h = if (sh_h_b > 0) eph + sh_g_b + sh_u_b else 0,
         .pick_vl = try a.take(cap * sl * 4),
         .wts_vl = try a.take(cap * sl * 4),
     };
-    // attention() and moe() run strictly sequentially on the single stream, so ephemeral MoE scratch
-    // (sh_g/u/h, fitq.act_i8/mid/down_out) safely aliases ephemeral attention buffers (sh.q, sh.u, sh.o, sh.keys).
-    for (e.w.layers) |lay| {
-        const sf = lay.shared orelse continue;
-        const g_b = std.mem.alignForward(usize, cap * sf.w1.n * 4, 256);
-        const u_b = std.mem.alignForward(usize, cap * sf.w3.n * 4, 256);
-        const h_b = std.mem.alignForward(usize, cap * sf.w1.n * 2, 256);
-        if (q_bytes >= g_b + u_b + h_b) {
-            sh.sh_g = sh.q;
-            sh.sh_u = sh.q + g_b;
-            sh.sh_h = sh.q + g_b + u_b;
-        } else {
-            sh.sh_g = try a.take(cap * sf.w1.n * 4);
-            sh.sh_u = try a.take(cap * sf.w3.n * 4);
-            sh.sh_h = try a.take(cap * sf.w1.n * 2);
-        }
-        break;
-    }
-    var min_ratio: usize = 0;
-    for (e.w.layers) |lay| {
-        if (lay.ratio != 0 and (min_ratio == 0 or lay.ratio < min_ratio)) min_ratio = lay.ratio;
-    }
-    var keys_bytes: usize = 0;
     if (min_ratio != 0) {
         const ih = c.index_heads * c.index_head_dim;
         const max_comp = tokens / min_ratio;
+        const ke: usize = @min(cap * max_comp, key_elems);
         sh.kvc = try a.take(cap * c.head_dim * 4);
         sh.scc = try a.take(cap * c.head_dim * 4);
         sh.lat = try a.take(cap * c.head_dim * 2);
@@ -654,11 +695,8 @@ pub fn allocSharedScratch(e: *const Engine, a: *Arena, cap: usize, tokens: usize
         sh.iq4 = try a.take(cap * ih * 2);
         sh.wl = try a.take(cap * c.index_heads * 4);
         sh.iw = try a.take(cap * c.index_heads * 2);
-        const ke: usize = @min(cap * max_comp, key_elems);
-        keys_bytes = ke * 8;
-        // sh.keys (ke * 8 B = 128 MiB) holds either ke int64 keys or 2 * ke fp32 scores (aux.index_rows_st);
-        // sh.score aliases sh.keys since keyed and non-keyed indexer layers never execute concurrently (-64 MiB VRAM).
-        sh.keys = try a.take(keys_bytes);
+        // sh.keys (128 MiB) shares eph with attention (after q + o); sh.score aliases sh.keys.
+        sh.keys = eph + q_bytes + o_bytes;
         sh.score = sh.keys;
         sh.tmax = try a.take(((2 * ke) / tri_index.tile + cap) * 8);
         sh.ktop = try a.take(cap * c.index_topk * 8);
@@ -687,11 +725,9 @@ pub fn allocSharedScratch(e: *const Engine, a: *Arena, cap: usize, tokens: usize
             };
         }
     }
-    for (e.w.layers) |lay| {
-        const ew = lay.engram_wkv orelse continue;
-        sh.eb = try a.take(cap * ew.k * 2);
-        sh.kv = try a.take(cap * ew.n * 2);
-        break;
+    if (ew_n_max > 0) {
+        sh.kv = eph;
+        sh.eb = eph + kv_bytes;
     }
     sh.gl = try a.take(16 * (d / 256) * c.experts * 4);
     {
@@ -703,8 +739,8 @@ pub fn allocSharedScratch(e: *const Engine, a: *Arena, cap: usize, tokens: usize
     sh.taps = try a.take(@max(c.dspark_taps.slice().len, 1) * cap * d * 2);
     sh.fitq = try allocFitqScratchReuse(e, a, cap, .{
         .act_i8 = .{ sh.u, u_bytes },
-        .mid = .{ sh.o, o_bytes },
-        .down_out = .{ sh.keys, keys_bytes },
+        .mid = .{ eph + sh_tot, fitq_mid_b },
+        .down_out = .{ eph + sh_tot + fitq_mid_b, fitq_down_b },
     });
     return sh;
 }
@@ -975,11 +1011,22 @@ pub fn embedSpans(e: *const Engine, ch: *Chunk) !void {
     }
 }
 
+fn chunkHAlt(ch: *const Chunk) u64 {
+    return if (ch.h_alt_shared) |sp| sp.* else ch.h_alt;
+}
+
 /// The streams' second buffer becomes the streams (hc_pre_pf wrote the posted ones there) and the old one the spare.
 fn swapStreams(ch: *Chunk, src: u64) void {
-    std.debug.assert(src == ch.h_alt);
-    ch.h_alt = ch.h;
-    ch.h = src;
+    if (ch.h_alt_shared) |sp| {
+        std.debug.assert(src == sp.*);
+        sp.* = ch.h;
+        ch.h = src;
+        ch.h_alt = sp.*;
+    } else {
+        std.debug.assert(src == ch.h_alt);
+        ch.h_alt = ch.h;
+        ch.h = src;
+    }
 }
 
 /// Layer `li`'s attention mixes: x = RMSNorm of the streams mixed by pre, pre_a / post / comb from their own mixes;
@@ -988,7 +1035,7 @@ pub fn attnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     if (ch.pending) {
-        const src = try tri_hc.hcPrePf(e.t, ch.h, lay.hc_attn[0], lay.hc_attn[1], lay.hc_attn[2], ch.pre, lay.attn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_a, ch.post, ch.comb, ch.part, .{ .gathered = ch.gm, .world = e.world, .h_out = ch.h_alt }, ch.n, c.hidden);
+        const src = try tri_hc.hcPrePf(e.t, ch.h, lay.hc_attn[0], lay.hc_attn[1], lay.hc_attn[2], ch.pre, lay.attn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_a, ch.post, ch.comb, ch.part, .{ .gathered = ch.gm, .world = e.world, .h_out = chunkHAlt(ch) }, ch.n, c.hidden);
         swapStreams(ch, src);
         ch.pending = false;
     } else {
@@ -1573,7 +1620,7 @@ pub fn gather(e: *const Engine, ch: *const Chunk, src: u64, dst: u64, site: coll
 pub fn ffnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
     const lay = e.w.layers[li];
     const c = e.c;
-    const src = try tri_hc.hcPrePf(e.t, ch.h, lay.hc_ffn[0], lay.hc_ffn[1], lay.hc_ffn[2], ch.pre_a, lay.ffn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_f, ch.post, ch.comb, ch.part, .{ .gathered = ch.ga, .world = e.world, .h_out = ch.h_alt }, ch.n, c.hidden);
+    const src = try tri_hc.hcPrePf(e.t, ch.h, lay.hc_ffn[0], lay.hc_ffn[1], lay.hc_ffn[2], ch.pre_a, lay.ffn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_f, ch.post, ch.comb, ch.part, .{ .gathered = ch.ga, .world = e.world, .h_out = chunkHAlt(ch) }, ch.n, c.hidden);
     swapStreams(ch, src);
 }
 
@@ -2100,13 +2147,15 @@ pub fn engramGate(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, gath
             for (0..2) |q| try e.ops.copyRows(e.s, halvesSums(ch, en) + q * n * hb, hb, ch.kv + q * hb, en * 2, hb, n);
         } else try e.ops.add2Bf16(e.s, ch.ekg, ch.ekg + n * en * 4, ch.kv, n * en);
     }
-    try tri_basic.engramGate(e.t, ch.h, ch.kv, lay.engram_qk, ch.h_alt, c.eps, n, c.hidden);
-    swapStreams(ch, ch.h_alt);
+    const dst_h = chunkHAlt(ch);
+    try tri_basic.engramGate(e.t, ch.h, ch.kv, lay.engram_qk, dst_h, c.eps, n, c.hidden);
+    swapStreams(ch, dst_h);
     // image spans take no Engram contribution: their rows keep the streams they came with (engram_mask)
     const rowb = c.hc * c.hidden * 2;
+    const prev_h = chunkHAlt(ch);
     for (ch.spans) |sp| {
         const o = overlap(sp, ch.start, n) orelse continue;
-        try e.ops.copyRows(e.s, ch.h_alt + o[0] * rowb, rowb, ch.h + o[0] * rowb, rowb, rowb, o[1] - o[0]);
+        try e.ops.copyRows(e.s, prev_h + o[0] * rowb, rowb, ch.h + o[0] * rowb, rowb, rowb, o[1] - o[0]);
     }
     if (eh.io != null) {
         eh.p_gate += lap(e, eh, tq);
@@ -2488,8 +2537,9 @@ pub fn replayCut(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     const c = e.c;
     const n = ch.n - first;
     const row_h = c.hc * c.hidden * 2;
-    try e.ops.copyRows(e.s, ch.h + first * row_h, row_h, ch.h_alt, row_h, row_h, n);
-    std.mem.swap(u64, &ch.h, &ch.h_alt);
+    const dst_h = chunkHAlt(ch);
+    try e.ops.copyRows(e.s, ch.h + first * row_h, row_h, dst_h, row_h, row_h, n);
+    swapStreams(ch, dst_h);
     const row_p = c.hc * 4;
     try e.ops.copyRows(e.s, ch.pre + first * row_p, row_p, ch.pre_f, row_p, row_p, n);
     std.mem.swap(u64, &ch.pre, &ch.pre_f);

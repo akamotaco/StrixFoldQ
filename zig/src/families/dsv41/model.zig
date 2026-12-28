@@ -186,6 +186,7 @@ pub const Model = struct {
     // TF_DS_PREFILL_SPLIT: a chunk's second half (fillSplit; ch then holds the first), and the fewest rows of a first
     // half worth splitting for (0: off)
     ch2: ?prompt.Chunk = null,
+    h_alt_shared: u64 = 0, // single spare h_alt rotated across ch & ch2 in split-prefill (-160 MiB @ 8K, 0-bit exact)
     split_min: usize = 0,
     prefill_chunk: usize = chunk_rows, // TF_DS_PREFILL_CHUNK (2048 default; 4096 with split_min > 0 -> 2x2048 halves)
     // TF_DS_ENGRAM_ROWS=0: fillSplit's Engram phase 0 moves the fp32 projections of the peer's columns, as before the
@@ -351,13 +352,14 @@ pub const Model = struct {
             if (std.mem.eql(u8, s, "1")) break :blk true;
             return error.BadSetting;
         } else false;
-        fitq_linear.fq2_prefill_row_mode = if (std.c.getenv("TF_DS_FQ2_PREFILL_ROW")) |v| blk: {
+        const fq2_row_env: ?u8 = if (std.c.getenv("TF_DS_FQ2_PREFILL_ROW")) |v| blk: {
             const s = std.mem.span(v);
-            if (s.len == 0) break :blk 2;
+            if (s.len == 0) break :blk null;
             const val = std.fmt.parseInt(u8, s, 10) catch return error.BadSetting;
             if (val > 3) return error.BadSetting;
             break :blk val;
-        } else 2;
+        } else null;
+        fitq_linear.fq2_prefill_row_mode = fq2_row_env orelse 2;
         prompt.index_approx_mode = if (std.c.getenv("TF_DS_INDEX_APPROX")) |v| blk: {
             const s = std.mem.span(v);
             if (s.len == 0 or std.mem.eql(u8, s, "0")) break :blk 0;
@@ -514,6 +516,7 @@ pub const Model = struct {
         // (a touch into the 32 MB memory-side cache); a kit without it refuses TF_DS_L2_PREFETCH here
         if (o.prefetch and m.ops.l2_prefetch == null) return error.NoL2Prefetch;
         // a checkpoint with dense projections or FITQ experts needs dense.hip / fitq_moe.hip kernels
+        var is_pure_fitq2 = false;
         for (m.w.layers) |lay| {
             const any_dense = lay.wq_a.dense != 0 or lay.wq_b.dense != 0 or lay.wkv.dense != 0 or lay.wo_a[0].dense != 0 or lay.wo_b.dense != 0 or (lay.shared != null and (lay.shared.?.w1.dense != 0 or lay.shared.?.w2.dense != 0));
             const any_bf16_dense = (lay.wq_a.dense != 0 and lay.wq_a.fp8_scales == 0) or
@@ -539,6 +542,7 @@ pub const Model = struct {
                     return error.MissingKernel;
                 }
                 if (fex.desc != 0) {
+                    is_pure_fitq2 = true;
                     const fk = m.fk.?;
                     if (fk.fq2_rot_in == null or fk.fq2_rot_mid == null or fk.fq2_dec_route == null or fk.fq2_pre_route == null or
                         fk.fq2_gateup_dec == null or fk.fq2_down_dec == null or fk.fq2_gateup_pre == null or fk.fq2_down_pre == null or fk.fq2_combine == null)
@@ -580,6 +584,10 @@ pub const Model = struct {
                     }
                 }
             }
+        }
+        if (fq2_row_env == null and is_pure_fitq2) {
+            // Pure FITQ 2.0 (3.25bpw): exact Block-128 prefill (mode=0) preserves 0-bit KLD parity & wo_a->wo_b fusion.
+            fitq_linear.fq2_prefill_row_mode = 0;
         }
         if (m.w.head.dense != 0 and m.dk == null) {
             std.log.err("head is dense and the kit has no dense.gemv", .{});
@@ -677,8 +685,11 @@ pub const Model = struct {
         } else null;
         if (caps[1] > 0) {
             const shared = try prompt.allocSharedScratch(&m.eng, &m.arena, @max(caps[0], caps[1]), m.context_cap);
+            m.h_alt_shared = shared.h_alt;
             m.ch = try prompt.Chunk.initWithDirect(&m.eng, &m.arena, caps[0], m.context_cap, shared, dir0);
             m.ch2 = try prompt.Chunk.initWithDirect(&m.eng, &m.arena, caps[1], m.context_cap, shared, dir1);
+            m.ch.h_alt_shared = &m.h_alt_shared;
+            m.ch2.?.h_alt_shared = &m.h_alt_shared;
         } else {
             m.ch = try prompt.Chunk.initWithDirect(&m.eng, &m.arena, caps[0], m.context_cap, null, dir0);
         }
