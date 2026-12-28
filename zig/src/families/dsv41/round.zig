@@ -453,6 +453,7 @@ pub const Round = struct {
     /// bytes (the served launches move at most 16 MiB, 8 MiB behind wo_b).
     fn prefetch(rd: *Round, e: *const Engine, ranges: []const [2]u64, budget: u64) !void {
         const s = rd.pf orelse return;
+        if (budget == 0) return;
         var a: ops_mod.Prefetch = .{};
         var left = budget;
         for (ranges) |r| {
@@ -669,7 +670,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         var r: [5][2]u64 = @splat(.{ 0, 0 });
         for (lay.wo_a[0..lay.groups], 0..) |wo, j| r[j] = linearBytes(wo);
         r[4] = linearBytes(lay.wo_b);
-        try rd.prefetch(e, &r, prefetch_budget);
+        try rd.prefetch(e, &r, prefetchBudget());
     }
     try rd.mark(e, .a_q);
     // _kv_idx: the compressor's caches (a kv source) and the indexer's selection
@@ -861,7 +862,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     const sh_g = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w1) else [2]u64{ 0, 0 };
     const sh_u = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w3) else [2]u64{ 0, 0 };
     const sh_d = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w2) else [2]u64{ 0, 0 };
-    try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, sh_g, sh_u, sh_d }, prefetch_budget);
+    try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, sh_g, sh_u, sh_d }, prefetchBudget());
 }
 
 /// Model.moe of a decode window: gate chunk sums (rowmm_gate), routing, FITQ routed experts, standalone shared expert.
@@ -902,12 +903,13 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
     // 4 MiB of its wkv), after the last layer the head
     if (li + 1 < e.w.layers.len) {
         const nx = e.w.layers[li + 1];
+        const pb = prefetchBudget();
         if (nx.engram_wkv) |ew| {
-            try rd.prefetch(e, &.{linearBytes(ew)}, prefetch_budget / 4);
+            try rd.prefetch(e, &.{linearBytes(ew)}, pb / 4);
         } else {
-            try rd.prefetch(e, &.{ .{ nx.hc_attn[0], hcFnBytes(c) }, linearBytes(nx.wq_a), linearBytes(nx.wkv), if (nx.comp_wkv) |x| linearBytes(x) else .{ 0, 0 }, if (nx.comp_wgate) |x| linearBytes(x) else .{ 0, 0 }, linearBytes(nx.wq_b) }, prefetch_budget);
+            try rd.prefetch(e, &.{ .{ nx.hc_attn[0], hcFnBytes(c) }, linearBytes(nx.wq_a), linearBytes(nx.wkv), if (nx.comp_wkv) |x| linearBytes(x) else .{ 0, 0 }, if (nx.comp_wgate) |x| linearBytes(x) else .{ 0, 0 }, linearBytes(nx.wq_b) }, pb);
         }
-    } else try rd.prefetch(e, &.{linearBytes(e.w.head)}, prefetch_budget);
+    } else try rd.prefetch(e, &.{linearBytes(e.w.head)}, prefetchBudget());
 }
 
 /// A FITQ native stream buffer or a dense BF16/FP8 weight (first byte and length).
@@ -920,6 +922,13 @@ fn linearBytes(l: weights.Linear) [2]u64 {
 /// A paced prefetch launch's most bytes (the served launch trace: 16 MiB; 8 MiB behind wo_b, 4 MiB before an Engram
 /// layer).
 const prefetch_budget: u64 = 16 << 20;
+
+/// Optional runtime override `TF_DS_L2_PREFETCH_MIB` (0 disables; default 16 MiB).
+fn prefetchBudget() u64 {
+    const raw = std.c.getenv("TF_DS_L2_PREFETCH_MIB") orelse return prefetch_budget;
+    const mib = std.fmt.parseInt(u64, std.mem.span(raw), 10) catch return prefetch_budget;
+    return mib << 20;
+}
 
 /// An mHC mix's weights hc_*_fn: fp32 [24, hc * d].
 fn hcFnBytes(c: anytype) u64 {
