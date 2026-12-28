@@ -1799,7 +1799,9 @@ fn runDrafted(run: *Run, eng: *const prompt.Engine, ch: *prompt.Chunk, caches: *
 fn dumpEngram(a: std.mem.Allocator, io: std.Io, dir: []const u8, li: usize, rank: u32, eh: *const prompt.EngramHost, n: usize) !void {
     const m = n * (eh.hi - eh.lo);
     const t = eh.tables.layers.get(@intCast(li)) orelse return error.MissingEngramTable;
-    for ([_][]const u8{ "ids.i64", "rows.bf16" }, [_][]const u8{ std.mem.sliceAsBytes(eh.flat[0..m]), std.mem.sliceAsBytes(eh.rows[0 .. m * t.row_w]) }) |ext, bytes| {
+    const flat = if (eh.last_flat.len >= m) eh.last_flat[0..m] else eh.flat[0..m];
+    const rows = if (eh.last_rows.len >= m * t.row_w) eh.last_rows[0 .. m * t.row_w] else eh.rows[0 .. m * t.row_w];
+    for ([_][]const u8{ "ids.i64", "rows.bf16" }, [_][]const u8{ std.mem.sliceAsBytes(flat), std.mem.sliceAsBytes(rows) }) |ext, bytes| {
         const path = try std.fmt.allocPrint(a, "{s}/engram-L{d}-r{d}.{s}", .{ dir, li, rank, ext });
         var f = try std.Io.Dir.cwd().createFile(io, path, .{});
         defer f.close(io);

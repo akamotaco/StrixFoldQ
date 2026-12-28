@@ -66,8 +66,8 @@ pub const Arena = struct {
     reserved: usize = 0,
 
     const max_blocks = 1024;
-    const block: usize = 64 << 20;
-    const own: usize = 64 << 20;
+    const block: usize = 16 << 20;
+    const own: usize = 16 << 20;
 
     pub fn init(d: *const gpu.Driver, bytes: usize) !Arena {
         var a: Arena = .{ .d = d };
@@ -692,7 +692,8 @@ pub fn allocSharedScratchFor(e: *const Engine, a: *Arena, cap: usize, tokens: us
         align256(cap * (ew_n_max / 2) * 4)
     else
         0;
-    const enc_bytes = (if (split) @as(usize, 2) else @as(usize, 1)) * ek_one_b;
+    // Split halves share ONE ek buffer (fillSplit's schedule finishes A.sum before B.rows, -200 MiB/node @ 8K).
+    const enc_bytes = ek_one_b;
     const taps_bytes = align256(@max(c.dspark_taps.slice().len, 1) * cap * d * 2);
 
     var sh: SharedScratch = .{
@@ -728,14 +729,14 @@ pub fn allocSharedScratchFor(e: *const Engine, a: *Arena, cap: usize, tokens: us
         const slab = if (slab_bytes > 0) try a.take(slab_bytes) else 0;
         if (ek_one_b > 0) {
             sh.ek[0] = slab;
-            if (split) sh.ek[1] = slab + ek_one_b;
+            if (split) sh.ek[1] = slab;
         }
         sh.pool = if (pool_bytes > 0) slab else 0;
         sh.taps = slab + pool_bytes;
     } else {
         if (ek_one_b > 0) {
             sh.ek[0] = try a.take(ek_one_b);
-            if (split) sh.ek[1] = try a.take(ek_one_b);
+            if (split) sh.ek[1] = sh.ek[0];
         }
         sh.pool = if (pool_bytes > 0 and pool_after_cut) try a.take(pool_bytes) else 0;
         sh.taps = try a.take(taps_bytes);
@@ -1835,15 +1836,18 @@ pub const EngramHost = struct {
     t_upload: u64 = 0,
     calls: u64 = 0,
     // a prompt chunk's rows read ahead on a thread (engramReadAhead): Engram layer j's rows of the chunk at
-    // [ahead_start, ahead_start + ahead_n), ready when ahead_ready[j]
-    ahead_w: [2][]u8 = .{ &.{}, &.{} },
-    ahead_s: [2][]u8 = .{ &.{}, &.{} },
+    // [ahead_start, ahead_start + ahead_n), ready when ahead_ready[j].
+    // ahead_w / ahead_s are shared sequentially across j=0,1 and sync fallback; flat/w/s/rows are decode-sized (-95 MiB/node).
+    ahead_w: []u8 = &.{},
+    ahead_s: []u8 = &.{},
     ahead_rows: [2][]u16 = .{ &.{}, &.{} },
     ahead_flat: [2][]i64 = .{ &.{}, &.{} },
     ahead_ready: [2]bool = .{ false, false },
     ahead_start: usize = 0,
     ahead_n: usize = 0,
     ahead_err: ?anyerror = null,
+    last_flat: []const i64 = &.{},
+    last_rows: []const u16 = &.{},
     // a profile's prompt Engram split (ns summed, the stream synchronized at each cut): the rows ready on the host,
     // their upload, the projection, the quarters' exchange, the sum and gate
     p_rows: u64 = 0,
@@ -1864,10 +1868,8 @@ pub const EngramHost = struct {
         if (eh.locked) return 0;
         var got: usize = 0;
         const bufs = [_][]const u8{
-            eh.ahead_w[0],
-            eh.ahead_w[1],
-            eh.ahead_s[0],
-            eh.ahead_s[1],
+            eh.ahead_w,
+            eh.ahead_s,
             std.mem.sliceAsBytes(eh.ahead_rows[0]),
             std.mem.sliceAsBytes(eh.ahead_rows[1]),
             std.mem.sliceAsBytes(eh.ahead_flat[0]),
@@ -1887,10 +1889,8 @@ pub const EngramHost = struct {
     pub fn unlockMemory(eh: *EngramHost) void {
         if (!eh.locked) return;
         const bufs = [_][]const u8{
-            eh.ahead_w[0],
-            eh.ahead_w[1],
-            eh.ahead_s[0],
-            eh.ahead_s[1],
+            eh.ahead_w,
+            eh.ahead_s,
             std.mem.sliceAsBytes(eh.ahead_rows[0]),
             std.mem.sliceAsBytes(eh.ahead_rows[1]),
             std.mem.sliceAsBytes(eh.ahead_flat[0]),
@@ -1916,20 +1916,22 @@ pub const EngramHost = struct {
         const mapped = try engram.rankCols(c.*, rank, world, shard, &cmap);
         const k = mapped.len;
         const t = tables.layers.get(@intCast(c.engram_layers.slice()[0])) orelse return error.MissingEngramTable;
-        var aw: [2][]u8 = .{ &.{}, &.{} };
-        var as: [2][]u8 = .{ &.{}, &.{} };
+        var max_rw: usize = t.row_w;
+        var max_rs: usize = t.row_s;
         var ar: [2][]u16 = .{ &.{}, &.{} };
         var af: [2][]i64 = .{ &.{}, &.{} };
         for (0..@min(2, c.engram_layers.slice().len)) |j| {
             const tj = tables.layers.get(@intCast(c.engram_layers.slice()[j])) orelse return error.MissingEngramTable;
-            aw[j] = try gpa.alloc(u8, cap * k * tj.row_w);
-            as[j] = try gpa.alloc(u8, cap * k * tj.row_s);
+            max_rw = @max(max_rw, tj.row_w);
+            max_rs = @max(max_rs, tj.row_s);
             ar[j] = try gpa.alloc(u16, cap * k * tj.row_w);
             af[j] = try gpa.alloc(i64, cap * k);
         }
+        // Decode rounds hold up to 2 layers * round.max_rows (48) = 96 rows in flat/w/s/rows (< 1 MiB).
+        const dec_cap: usize = @min(cap, 2 * 48);
         return .{
-            .ahead_w = aw,
-            .ahead_s = as,
+            .ahead_w = try gpa.alloc(u8, cap * k * max_rw),
+            .ahead_s = try gpa.alloc(u8, cap * k * max_rs),
             .ahead_rows = ar,
             .ahead_flat = af,
             .hasher = hasher,
@@ -1939,10 +1941,10 @@ pub const EngramHost = struct {
             .hi = hi,
             .cols_map = cmap,
             .n_cols = k,
-            .flat = try gpa.alloc(i64, cap * k),
-            .w = try gpa.alloc(u8, cap * k * t.row_w),
-            .s = try gpa.alloc(u8, cap * k * t.row_s),
-            .rows = try gpa.alloc(u16, cap * k * t.row_w),
+            .flat = try gpa.alloc(i64, dec_cap * k),
+            .w = try gpa.alloc(u8, dec_cap * k * max_rw),
+            .s = try gpa.alloc(u8, dec_cap * k * max_rs),
+            .rows = try gpa.alloc(u16, dec_cap * k * max_rw),
         };
     }
 };
@@ -1979,8 +1981,8 @@ fn engramAhead1(eh: *EngramHost, c: *const Config, seq: []const i32, start: usiz
         eh.hasher.hashesColsSplit(seq, start, n, cmap, outs[0..n_el]);
     }
     // by AIO on the prompt's ring when it is open (the main thread reads by it only after joining this one)
-    try readEngramBatch(eh, j, t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]);
-    engram.decodeRowsFmt(t.format, eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s], eh.ahead_rows[j][0 .. m * t.row_w], m, t.row_w, t.row_s, 8);
+    try readEngramBatch(eh, j, t, eh.ahead_flat[j][0..m], eh.ahead_w[0 .. m * t.row_w], eh.ahead_s[0 .. m * t.row_s]);
+    engram.decodeRowsFmt(t.format, eh.ahead_w[0 .. m * t.row_w], eh.ahead_s[0 .. m * t.row_s], eh.ahead_rows[j][0 .. m * t.row_w], m, t.row_w, t.row_s, 8);
     eh.ahead_ready[j] = true;
 }
 
@@ -2103,15 +2105,22 @@ pub fn engramRows(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq:
     const prof = eh.io != null;
     var tq = if (prof) pstamp(e, eh) else 0;
     // the rows read ahead (fillChunk's thread) when they cover this chunk's, else read here
-    var rows: []u16 = eh.rows;
+    var rows: []const u16 = undefined;
     if (l < 2 and eh.ahead_ready[l] and eh.ahead_start <= ch.start and ch.start + n <= eh.ahead_start + eh.ahead_n) {
-        rows = eh.ahead_rows[l][(ch.start - eh.ahead_start) * k * t.row_w ..];
+        const base_idx = (ch.start - eh.ahead_start) * k;
+        eh.last_flat = eh.ahead_flat[l][base_idx .. base_idx + m];
+        rows = eh.ahead_rows[l][base_idx * t.row_w .. (base_idx + m) * t.row_w];
         if (ch.start + n == eh.ahead_start + eh.ahead_n) eh.ahead_ready[l] = false;
     } else {
-        eh.hasher.hashesColsLayer(seq, ch.start, n, l, cmap, eh.flat[0..m]);
-        try readEngramBatch(eh, l, t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]);
-        engram.decodeRowsFmt(t.format, eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s], eh.rows[0 .. m * t.row_w], m, t.row_w, t.row_s, 8); // the rows on 8 threads
+        const slot_l = @min(l, 1);
+        eh.hasher.hashesColsLayer(seq, ch.start, n, l, cmap, eh.ahead_flat[slot_l][0..m]);
+        try readEngramBatch(eh, l, t, eh.ahead_flat[slot_l][0..m], eh.ahead_w[0 .. m * t.row_w], eh.ahead_s[0 .. m * t.row_s]);
+        engram.decodeRowsFmt(t.format, eh.ahead_w[0 .. m * t.row_w], eh.ahead_s[0 .. m * t.row_s], eh.ahead_rows[slot_l][0 .. m * t.row_w], m, t.row_w, t.row_s, 8); // the rows on 8 threads
+        eh.ahead_ready[slot_l] = false;
+        eh.last_flat = eh.ahead_flat[slot_l][0..m];
+        rows = eh.ahead_rows[slot_l][0 .. m * t.row_w];
     }
+    eh.last_rows = rows;
     if (m * t.row_w != n * ew.k) return error.EngramShape;
     if (prof) eh.p_rows += lap(e, eh, &tq);
     const rows_x = halves and engramPeer(e, li) != null; // the rows exchange (engramPeerLoad)
@@ -2150,6 +2159,13 @@ pub fn engramPost(e: *const Engine, ch: *Chunk) !void {
     }
 }
 
+/// Unpack gathered engramHalves Phase-1 column halves from `halvesSums(ch, en)` into `ch.kv` (`sh.kv`).
+pub fn engramUnpackHalves(e: *const Engine, ch: *const Chunk, li: usize) !void {
+    const en = (e.w.layers[li].engram_wkv orelse return error.NotAnEngramLayer).n;
+    const hb = (en / 2) * 2;
+    for (0..2) |q| try e.ops.copyRows(e.s, halvesSums(ch, en) + q * ch.n * hb, hb, ch.kv + q * hb, en * 2, hb, ch.n);
+}
+
 /// engramApply after its gather: the ranks' projections summed in rank order and rounded to bf16 (`gathered`: where
 /// that sum is), then the gate into the streams (image span rows keep theirs).
 pub fn engramGate(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, gathered: EngramGathered, tq: *u64) !void {
@@ -2160,8 +2176,7 @@ pub fn engramGate(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, gath
         if (e.world != 2) return notPorted(@src()); // Comm.sum of more ranks: acc += g[r]
         const en = (lay.engram_wkv orelse return error.NotAnEngramLayer).n;
         if (gathered == .halves) {
-            const hb = (en / 2) * 2;
-            for (0..2) |q| try e.ops.copyRows(e.s, halvesSums(ch, en) + q * n * hb, hb, ch.kv + q * hb, en * 2, hb, n);
+            try engramUnpackHalves(e, ch, li);
         } else try e.ops.add2Bf16(e.s, ch.ekg, ch.ekg + n * en * 4, ch.kv, n * en);
     }
     const dst_h = chunkHAlt(ch);

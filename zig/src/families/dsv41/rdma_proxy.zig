@@ -155,7 +155,8 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     const direct_kib = try tcp_proxy.envU("TF_COLL_DIRECT_KIB", if (slot_kib >= 20480) 81920 else 0);
     const direct_bytes: u64 = if (direct_kib > 0) std.mem.alignForward(u64, direct_kib << 10, 4096) else 0;
     const direct_count: u32 = if (direct_bytes > 0) 4 else 0;
-    const direct_extra_bytes: u64 = if (direct_bytes > 0) std.mem.alignForward(u64, direct_bytes * 16 / 5, 4096) else 0;
+    // Shared single-set engram_direct (p0 + p1: 248 MiB at cap=4096, 124 MiB at cap=2048) fits in direct_bytes * 8 / 5 (256 / 128 MiB).
+    const direct_extra_bytes: u64 = if (direct_bytes > 0) std.mem.alignForward(u64, direct_bytes * 8 / 5, 4096) else 0;
     const proxy_cpu: i32 = try tcp_proxy.envI("TF_COLL_PROXY_CPU", 6);
     const stripe_kib = try tcp_proxy.envU("TF_COLL_PROXY_STRIPE_KIB", 0);
     if (stripe_kib != 0) {

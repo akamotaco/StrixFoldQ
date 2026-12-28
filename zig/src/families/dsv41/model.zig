@@ -564,11 +564,11 @@ pub const Model = struct {
             ew_k = @max(ew_k, ew.k);
             ew_n = @max(ew_n, ew.n);
         };
-        const p0_0 = std.mem.alignForward(usize, sp.world * caps[0] * ew_k * 2, 4096);
-        const p1_0 = std.mem.alignForward(usize, sp.world * caps[0] * (ew_n / 2) * 2, 4096);
-        const p0_1 = std.mem.alignForward(usize, sp.world * caps[1] * ew_k * 2, 4096);
-        const p1_1 = std.mem.alignForward(usize, sp.world * caps[1] * (ew_n / 2) * 2, 4096);
-        const engram_direct_need = p0_0 + p1_0 + (if (caps[1] > 0) p0_1 + p1_1 else 0);
+        const engram_cap = @max(caps[0], caps[1]);
+        const p0_sz = std.mem.alignForward(usize, sp.world * engram_cap * ew_k * 2, 4096);
+        const p1_sz = std.mem.alignForward(usize, sp.world * engram_cap * (ew_n / 2) * 2, 4096);
+        // Split halves share ONE engram_direct (p0 + p1) pair; fillSplit's schedule guarantees strict non-overlap (-256 MiB/node slab).
+        const engram_direct_need = p0_sz + p1_sz;
         const use_direct_engram = use_direct and m.engram_rows and ew_n > 0 and prompt.engramHalves(&m.eng) and
             m.coll.direct_engram_base != 0 and m.coll.direct_engram_bytes >= engram_direct_need;
         var all_engram_fused_add = use_direct_engram;
@@ -586,19 +586,19 @@ pub const Model = struct {
                 }
             };
         }
-        const engram_other: u64 = if (use_direct_engram and !all_engram_fused_add) try m.arena.take(@max(caps[0], caps[1]) * (ew_n / 2) * 4) else 0;
+        const engram_other: u64 = if (use_direct_engram and !all_engram_fused_add) try m.arena.take(engram_cap * (ew_n / 2) * 4) else 0;
         const dir0: ?prompt.Chunk.Direct = if (use_direct) .{
             .ga = m.coll.direct_bufs[0],
             .gm = m.coll.direct_bufs[1],
             .ekg_p0 = if (use_direct_engram) m.coll.direct_engram_base else 0,
-            .ekg_p1 = if (use_direct_engram) m.coll.direct_engram_base + p0_0 else 0,
+            .ekg_p1 = if (use_direct_engram) m.coll.direct_engram_base + p0_sz else 0,
             .ekg_other = engram_other,
         } else null;
         const dir1: ?prompt.Chunk.Direct = if (use_direct and caps[1] > 0) .{
             .ga = m.coll.direct_bufs[2],
             .gm = m.coll.direct_bufs[3],
-            .ekg_p0 = if (use_direct_engram) m.coll.direct_engram_base + p0_0 + p1_0 else 0,
-            .ekg_p1 = if (use_direct_engram) m.coll.direct_engram_base + p0_0 + p1_0 + p0_1 else 0,
+            .ekg_p0 = if (use_direct_engram) m.coll.direct_engram_base else 0,
+            .ekg_p1 = if (use_direct_engram) m.coll.direct_engram_base + p0_sz else 0,
             .ekg_other = engram_other,
         } else null;
         if (caps[1] > 0) {
@@ -1552,7 +1552,8 @@ pub const Model = struct {
             if (early) {
                 const eh = if (m.eh) |*x| x else return error.NoEngramTables;
                 const next_li = li + 1;
-                // Step 1 (covers prev_B.gm): A.attnMixes + A.attention + A.rows(li+1) -> begin A.p0
+                // Shared single-set (ek, ekg_p0, ekg_p1) zero-overlap early Engram schedule (-456 MiB/node):
+                // Step 1 (covers prev_B.gm): A.attnMixes + A.attention + A.rows(li+1) -> end prev_B.gm, begin A.p0
                 try prompt.attnMixes(e, hs[0], li);
                 if (taps) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, hs[0], j);
                 try prompt.attention(e, hs[0], &m.view, &sh[0], li, m.ring_view[li], 0, false);
@@ -1565,57 +1566,93 @@ pub const Model = struct {
                 tq[0] = try prompt.engramRows(e, hs[0], eh, next_li, seq, true, false);
                 const xa0 = prompt.engramXchg(e, hs[0], next_li, 0);
                 try Zip.next(e, &pend, .at(.prompt_engram, next_li), xa0.send, xa0.recv, xa0.count, xa0.dtype);
-                // Step 2 (covers A.p0): B.rows(li+1) -> end A.p0, begin A.ga(li)
-                tq[1] = try prompt.engramRows(e, hs[1], eh, next_li, seq, true, false);
-                try m.engramAheadNext(next_li, seq, start, n, &ahead);
-                try Zip.next(e, &pend, .at(.prompt_attn, li), hs[0].attnOut(e), hs[0].ga, hs[0].n * c.hidden, .f32);
-                // Step 3 (covers A.ga(li)): B.attnMixes + B.attention -> end A.ga(li), begin B.p0
+                // Step 2 (covers A.p0): B.attnMixes + B.attention -> end A.p0, begin A.ga(li)
                 try prompt.attnMixes(e, hs[1], li);
                 if (taps) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, hs[1], j);
                 try prompt.attention(e, hs[1], &m.view, &sh[1], li, m.ring_view[li], 0, false);
+                try Zip.next(e, &pend, .at(.prompt_attn, li), hs[0].attnOut(e), hs[0].ga, hs[0].n * c.hidden, .f32);
+                // Step 3 (covers A.ga(li)): A.sum(li+1) [frees ek & ekg_p0] + B.rows(li+1) [reuses ek & ekg_p0] -> end A.ga(li), begin B.p0
+                try prompt.engramSum(e, hs[0], next_li);
+                tq[1] = try prompt.engramRows(e, hs[1], eh, next_li, seq, true, false);
+                try m.engramAheadNext(next_li, seq, start, n, &ahead);
                 const xb0 = prompt.engramXchg(e, hs[1], next_li, 0);
                 try Zip.next(e, &pend, .at(.prompt_engram, next_li), xb0.send, xb0.recv, xb0.count, xb0.dtype);
-                // Step 4 (covers B.p0): A.sum(li+1) -> end B.p0, begin B.ga(li)
-                try prompt.engramSum(e, hs[0], next_li);
-                try Zip.next(e, &pend, .at(.prompt_attn, li), hs[1].attnOut(e), hs[1].ga, hs[1].n * c.hidden, .f32);
-                // Step 5 (covers B.ga(li)): A.ffnMixes + A.moe -> end B.ga(li), begin A.p1
+                // Step 4a (covers B.p0): A.ffnMixes -> end B.p0, begin B.ga(li)
                 try prompt.ffnMixes(e, hs[0], li);
+                try Zip.next(e, &pend, .at(.prompt_attn, li), hs[1].attnOut(e), hs[1].ga, hs[1].n * c.hidden, .f32);
+                // Step 4b (covers B.ga(li)): A.moe -> end B.ga(li), begin A.p1
                 try prompt.moe(e, hs[0], li);
                 prompt.endLayer(hs[0]);
                 const xa1 = prompt.engramXchg(e, hs[0], next_li, 1);
                 try Zip.next(e, &pend, .at(.prompt_engram, next_li), xa1.send, xa1.recv, xa1.count, xa1.dtype);
-                // Step 6 (covers A.p1): B.ffnMixes + B.moe -> end A.p1, begin A.gm(li)
+                // Step 5 (covers A.p1): B.ffnMixes + B.moe -> end A.p1, begin A.gm(li)
                 try prompt.ffnMixes(e, hs[1], li);
                 try prompt.moe(e, hs[1], li);
                 prompt.endLayer(hs[1]);
                 try Zip.next(e, &pend, .at(.prompt_moe, li), hs[0].moeOut(e), hs[0].gm, hs[0].n * c.hidden, .f32);
-                // Step 7 (covers A.gm(li)): B.sum(li+1) -> end A.gm(li), begin B.gm(li)
+                // Step 6 (covers A.gm(li)): unpack A.ekg_p1 -> sh.kv [frees ekg_p1] + B.sum(li+1) [reuses ekg_p1; fql.act_i8 is past tail_base] -> end A.gm(li), begin B.gm(li)
+                try prompt.engramUnpackHalves(e, hs[0], next_li);
                 try prompt.engramSum(e, hs[1], next_li);
                 try Zip.next(e, &pend, .at(.prompt_moe, li), hs[1].moeOut(e), hs[1].gm, hs[1].n * c.hidden, .f32);
                 early_staged = next_li;
                 continue;
             }
             if (early_staged == li) {
-                // Step 8 (covers prev_B.gm): A.engramPost + A.engramGate + A.attnMixes -> end prev_B.gm, begin B.p1
+                // Step 7 (covers prev_B.gm): A.engramPost [doesn't touch sh.kv] + A.engramGate(.summed) + A.attnMixes -> end prev_B.gm, begin B.p1
                 try prompt.engramPost(e, hs[0]);
-                try prompt.engramGate(e, hs[0], &m.eh.?, li, .halves, &tq[0]);
+                try prompt.engramGate(e, hs[0], &m.eh.?, li, .summed, &tq[0]);
                 try prompt.attnMixes(e, hs[0], li);
                 if (taps) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, hs[0], j);
                 const xb1 = prompt.engramXchg(e, hs[1], li, 1);
                 try Zip.next(e, &pend, .at(.prompt_engram, li), xb1.send, xb1.recv, xb1.count, xb1.dtype);
-                // Step 9 (covers B.p1): A.attention -> end B.p1, begin A.ga(li)
+                // Step 8 (covers B.p1): A.attention -> end B.p1, begin A.ga(li)
                 try prompt.attention(e, hs[0], &m.view, &sh[0], li, m.ring_view[li], 0, false);
                 if (capture_mid) try m.captureMidSnapLayer(li);
                 try Zip.next(e, &pend, .at(.prompt_attn, li), hs[0].attnOut(e), hs[0].ga, hs[0].n * c.hidden, .f32);
-                // Step 10 (covers A.ga(li)): B.engramPost + B.engramGate + B.attnMixes + B.attention -> end A.ga(li), begin B.ga(li)
+                // Step 9 (covers A.ga(li)): B.engramPost + B.engramGate(.halves) + B.attnMixes + B.attention -> end A.ga(li), begin B.ga(li)
                 try prompt.engramPost(e, hs[1]);
                 try prompt.engramGate(e, hs[1], &m.eh.?, li, .halves, &tq[1]);
                 try prompt.attnMixes(e, hs[1], li);
                 if (taps) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, hs[1], j);
                 try prompt.attention(e, hs[1], &m.view, &sh[1], li, m.ring_view[li], 0, false);
                 try Zip.next(e, &pend, .at(.prompt_attn, li), hs[1].attnOut(e), hs[1].ga, hs[1].n * c.hidden, .f32);
+            } else if (lay.engram_wkv != null and halves) {
+                // Non-early halves path (Chunk 0 Layer 1 when !pre_read, or non-direct chunked_p1):
+                // Run each half's Engram + Attention sequentially so shared (ek, ekg_p0, ekg_p1) never overlap;
+                // half B's engramRows overlaps half A's ga gather.
+                const eh = if (m.eh) |*x| x else return error.NoEngramTables;
+                const chunked_p1 = !is_direct_p1 and (@max(hs[0].n, hs[1].n) * (lay.engram_wkv.?.n / 2) * 2 > p1_limit);
+                if (ahead) |th| {
+                    th.join();
+                    ahead = null;
+                }
+                if (eh.ahead_err) |err| return err;
+                for (hs, &sh, &tq, 0..) |ch, *shh, *t, hi| {
+                    // For hi == 1, finish prev_B.gm (if any) was already done by A's p0, and A.ga is in flight in pend.
+                    t.* = try prompt.engramRows(e, ch, eh, li, seq, true, true);
+                    if (hi == 1) try m.engramAheadNext(li, seq, start, n, &ahead);
+                    const x0 = prompt.engramXchg(e, ch, li, 0);
+                    try Zip.next(e, &pend, .at(.prompt_engram, li), x0.send, x0.recv, x0.count, x0.dtype);
+                    if (pend) |q| {
+                        try e.comm.gatherEnd(q, e.s);
+                        pend = null;
+                    }
+                    try prompt.engramSum(e, ch, li);
+                    if (chunked_p1) {
+                        try prompt.engramPhase1Chunked(e, ch, li);
+                        try prompt.engramGate(e, ch, &m.eh.?, li, .summed, t);
+                    } else {
+                        const x1 = prompt.engramXchg(e, ch, li, 1);
+                        try e.comm.allGather(.at(.prompt_engram, li), x1.send, x1.recv, x1.count, x1.dtype, e.s);
+                        try prompt.engramGate(e, ch, &m.eh.?, li, .halves, t);
+                    }
+                    try prompt.attnMixes(e, ch, li);
+                    if (taps) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j);
+                    try prompt.attention(e, ch, &m.view, shh, li, m.ring_view[li], 0, false);
+                    if (capture_mid and hi == 0) try m.captureMidSnapLayer(li);
+                    try Zip.next(e, &pend, .at(.prompt_attn, li), ch.attnOut(e), ch.ga, ch.n * c.hidden, .f32);
+                }
             } else {
-                const chunked_p1 = !is_direct_p1 and halves and lay.engram_wkv != null and (@max(hs[0].n, hs[1].n) * (lay.engram_wkv.?.n / 2) * 2 > p1_limit);
                 if (lay.engram_wkv) |ew| {
                     const eh = if (m.eh) |*x| x else return error.NoEngramTables;
                     if (ahead) |th| {
@@ -1624,47 +1661,14 @@ pub const Model = struct {
                     }
                     if (eh.ahead_err) |err| return err;
                     for (hs, &tq) |ch, *t| {
-                        t.* = try prompt.engramRows(e, ch, eh, li, seq, halves, true);
-                        if (halves) {
-                            const x = prompt.engramXchg(e, ch, li, 0);
-                            try Zip.next(e, &pend, .at(.prompt_engram, li), x.send, x.recv, x.count, x.dtype);
-                        } else try Zip.next(e, &pend, .at(.prompt_engram, li), ch.engramOut(e, ew.n), ch.ekg, ch.n * ew.n, .f32);
+                        t.* = try prompt.engramRows(e, ch, eh, li, seq, false, true);
+                        try Zip.next(e, &pend, .at(.prompt_engram, li), ch.engramOut(e, ew.n), ch.ekg, ch.n * ew.n, .f32);
                     }
                     try m.engramAheadNext(li, seq, start, n, &ahead);
-                    if (halves) {
-                        if (chunked_p1) {
-                            for (hs) |ch| {
-                                try prompt.engramSum(e, ch, li);
-                                const x0 = try prompt.engramPhase1StagePart(e, ch, li, 0);
-                                try Zip.next(e, &pend, .at(.prompt_engram, li), x0.send, x0.recv, x0.count, x0.dtype);
-                            }
-                            for (hs) |ch| {
-                                try prompt.engramPost(e, ch);
-                                const x1 = try prompt.engramPhase1StagePart(e, ch, li, 1);
-                                if (x1.count > 0) {
-                                    try Zip.next(e, &pend, .at(.prompt_engram, li), x1.send, x1.recv, x1.count, x1.dtype);
-                                } else if (pend) |q| {
-                                    try e.comm.gatherEnd(q, e.s);
-                                    pend = null;
-                                }
-                            }
-                        } else {
-                            for (hs) |ch| {
-                                try prompt.engramSum(e, ch, li);
-                                const x = prompt.engramXchg(e, ch, li, 1);
-                                try Zip.next(e, &pend, .at(.prompt_engram, li), x.send, x.recv, x.count, x.dtype);
-                            }
-                        }
-                    }
                 }
                 for (hs, &sh, &tq, 0..) |ch, *shh, *t, hi| {
                     if (lay.engram_wkv != null) {
-                        if (chunked_p1) {
-                            try prompt.engramPhase1Unpack(e, ch, li);
-                        } else if (halves) {
-                            try prompt.engramPost(e, ch);
-                        }
-                        try prompt.engramGate(e, ch, &m.eh.?, li, if (chunked_p1) .summed else if (halves) .halves else .whole, t);
+                        try prompt.engramGate(e, ch, &m.eh.?, li, .whole, t);
                     }
                     try prompt.attnMixes(e, ch, li);
                     if (taps) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j); // (after the mixes, U52)
