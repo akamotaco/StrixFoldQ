@@ -222,33 +222,75 @@ const Loader = struct {
 
     fn applySparsePatch(L: *Loader, ov: OverrideCache, key: []const u8, total_bytes: u64, dst_host: ?[]u8, dst_dev: ?*gpu.DeviceBuffer) !void {
         var ikb: [320]u8 = undefined;
+        var lkb: [320]u8 = undefined;
         var dkb: [320]u8 = undefined;
-        const ik = std.fmt.bufPrint(&ikb, "{s}|patch_ids", .{key}) catch return error.NameTooLong;
         const dk = std.fmt.bufPrint(&dkb, "{s}|patch_data", .{key}) catch return error.NameTooLong;
-        const ie = ov.index.get(ik) orelse return;
-        const de = ov.index.get(dk) orelse return error.BadRankCache;
-        if (ie.dtype != .i32 or de.dtype != .u8 or de.rank != 2) return error.UnexpectedTensor;
-        const count = ie.numel();
-        if (de.shape[0] != count) return error.BadSize;
-        const stride: u64 = de.shape[1];
-        try L.aux.resize(L.gpa, @intCast(ie.bytes));
-        if (try ov.file.readPositionalAll(ov.io, L.aux.items, ie.offset) != ie.bytes) return error.ShortRead;
-        if (dst_dev != null) try L.host.resize(L.gpa, @intCast(stride));
-        for (0..count) |m| {
-            const id_i32 = std.mem.readInt(i32, L.aux.items[4 * m ..][0..4], .little);
-            if (id_i32 < 0) return error.BadRankCache;
-            const dst_off: u64 = @as(u64, @intCast(id_i32)) * stride;
-            if (dst_off + stride > total_bytes) return error.BadSize;
-            const src_off = de.offset + @as(u64, m) * stride;
-            if (dst_host) |out| {
-                if (try ov.file.readPositionalAll(ov.io, out[@intCast(dst_off)..][0..@intCast(stride)], src_off) != stride) return error.ShortRead;
-            } else if (dst_dev) |b| {
-                if (try ov.file.readPositionalAll(ov.io, L.host.items, src_off) != stride) return error.ShortRead;
-                try b.upload(@intCast(dst_off), L.host.items);
+        const ik = std.fmt.bufPrint(&ikb, "{s}|patch_ids", .{key}) catch return error.NameTooLong;
+        if (ov.index.get(ik)) |ie| {
+            const de = ov.index.get(dk) orelse return error.BadRankCache;
+            if (ie.dtype != .i32 or de.dtype != .u8 or de.rank != 2) return error.UnexpectedTensor;
+            const count = ie.numel();
+            if (de.shape[0] != count) return error.BadSize;
+            const stride: u64 = de.shape[1];
+            try L.aux.resize(L.gpa, @intCast(ie.bytes));
+            if (try ov.file.readPositionalAll(ov.io, L.aux.items, ie.offset) != ie.bytes) return error.ShortRead;
+            if (dst_dev != null) try L.host.resize(L.gpa, @intCast(stride));
+            for (0..count) |m| {
+                const id_i32 = std.mem.readInt(i32, L.aux.items[4 * m ..][0..4], .little);
+                if (id_i32 < 0) return error.BadRankCache;
+                const dst_off: u64 = @as(u64, @intCast(id_i32)) * stride;
+                if (dst_off + stride > total_bytes) return error.BadSize;
+                const src_off = de.offset + @as(u64, m) * stride;
+                if (dst_host) |out| {
+                    if (try ov.file.readPositionalAll(ov.io, out[@intCast(dst_off)..][0..@intCast(stride)], src_off) != stride) return error.ShortRead;
+                } else if (dst_dev) |b| {
+                    if (try ov.file.readPositionalAll(ov.io, L.host.items, src_off) != stride) return error.ShortRead;
+                    try b.upload(@intCast(dst_off), L.host.items);
+                }
             }
+            L.override_patches += count;
+            L.override_keys_used += 2;
+            L.override_bytes += de.bytes;
+            return;
         }
+        // Variable-length byte-range sparse patch (e.g. FITQ 2.0 mixed-code down_streams):
+        // `<key>|patch_offs` (i64 [M]) + `<key>|patch_lens` (i64 [M]) + `<key>|patch_data` (u8 [sum(lens)]).
+        const ok = std.fmt.bufPrint(&ikb, "{s}|patch_offs", .{key}) catch return error.NameTooLong;
+        const oe = ov.index.get(ok) orelse return;
+        const lk = std.fmt.bufPrint(&lkb, "{s}|patch_lens", .{key}) catch return error.NameTooLong;
+        const le = ov.index.get(lk) orelse return error.BadRankCache;
+        const de = ov.index.get(dk) orelse return error.BadRankCache;
+        if (oe.dtype != .i64 or le.dtype != .i64 or de.dtype != .u8 or de.rank != 1) return error.UnexpectedTensor;
+        const count = oe.numel();
+        if (le.numel() != count) return error.BadSize;
+        try L.aux.resize(L.gpa, @intCast(oe.bytes + le.bytes));
+        const offs_buf = L.aux.items[0..@intCast(oe.bytes)];
+        const lens_buf = L.aux.items[@intCast(oe.bytes)..][0..@intCast(le.bytes)];
+        if (try ov.file.readPositionalAll(ov.io, offs_buf, oe.offset) != oe.bytes) return error.ShortRead;
+        if (try ov.file.readPositionalAll(ov.io, lens_buf, le.offset) != le.bytes) return error.ShortRead;
+        var src_rel: u64 = 0;
+        for (0..count) |m| {
+            const off_i64 = std.mem.readInt(i64, offs_buf[8 * m ..][0..8], .little);
+            const len_i64 = std.mem.readInt(i64, lens_buf[8 * m ..][0..8], .little);
+            if (off_i64 < 0 or len_i64 < 0) return error.BadRankCache;
+            const dst_off: u64 = @intCast(off_i64);
+            const seg_len: u64 = @intCast(len_i64);
+            if (dst_off + seg_len > total_bytes or src_rel + seg_len > de.bytes) return error.BadSize;
+            const src_off = de.offset + src_rel;
+            if (seg_len > 0) {
+                if (dst_host) |out| {
+                    if (try ov.file.readPositionalAll(ov.io, out[@intCast(dst_off)..][0..@intCast(seg_len)], src_off) != seg_len) return error.ShortRead;
+                } else if (dst_dev) |b| {
+                    try L.host.resize(L.gpa, @intCast(seg_len));
+                    if (try ov.file.readPositionalAll(ov.io, L.host.items, src_off) != seg_len) return error.ShortRead;
+                    try b.upload(@intCast(dst_off), L.host.items);
+                }
+            }
+            src_rel += seg_len;
+        }
+        if (src_rel != de.bytes) return error.BadSize;
         L.override_patches += count;
-        L.override_keys_used += 2;
+        L.override_keys_used += 3;
         L.override_bytes += de.bytes;
     }
 
@@ -762,4 +804,62 @@ test "FitqLinearKind metadata covers Block-128 kinds and rejects legacy 1.0 kind
     try std.testing.expectEqual(FitqLinearKind.fq5p5_b128, try Loader.parseFitqKind(6));
     try std.testing.expectEqual(FitqLinearKind.plain8_b128, try Loader.parseFitqKind(7));
     try std.testing.expectError(error.UnexpectedTensor, Loader.parseFitqKind(8));
+}
+
+test "applySparsePatch supports variable-offset byte ranges (patch_offs + patch_lens + patch_data)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Write a minimal TFDSRK01 override file with patch_offs=[2, 10], patch_lens=[3, 4], patch_data="ABCwxyz".
+    var offs: [16]u8 = undefined;
+    std.mem.writeInt(i64, offs[0..8], 2, .little);
+    std.mem.writeInt(i64, offs[8..16], 10, .little);
+    var lens: [16]u8 = undefined;
+    std.mem.writeInt(i64, lens[0..8], 3, .little);
+    std.mem.writeInt(i64, lens[8..16], 4, .little);
+    const pdata = "ABCwxyz";
+    const json_idx =
+        "[[\"k|None|patch_offs\",\"int64\",[2],0,16]," ++
+        "[\"k|None|patch_lens\",\"int64\",[2],16,16]," ++
+        "[\"k|None|patch_data\",\"uint8\",[7],32,7]]";
+    var tail: [16]u8 = undefined;
+    std.mem.writeInt(u64, tail[0..8], 39, .little);
+    @memcpy(tail[8..16], rank_cache.magic);
+
+    {
+        var f = try tmp.dir.createFile(io, "ov.bin", .{});
+        defer f.close(io);
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(gpa);
+        try buf.appendSlice(gpa, &offs);
+        try buf.appendSlice(gpa, &lens);
+        try buf.appendSlice(gpa, pdata);
+        try buf.appendSlice(gpa, json_idx);
+        try buf.appendSlice(gpa, &tail);
+        try f.writeStreamingAll(io, buf.items);
+    }
+
+    var ov_file = try tmp.dir.openFile(io, "ov.bin", .{});
+    defer ov_file.close(io);
+    var ov_idx = try rank_cache.openFile(gpa, io, ov_file);
+    defer ov_idx.deinit();
+
+    var w: Weights = .{ .gpa = gpa };
+    defer w.deinit();
+    var L: Loader = .{
+        .gpa = gpa,
+        .d = undefined,
+        .src = .{ .shards = undefined },
+        .w = &w,
+    };
+    defer L.deinit();
+
+    var dst: [16]u8 = @splat('.');
+    try L.applySparsePatch(.{ .io = io, .file = ov_file, .index = &ov_idx }, "k|None", dst.len, &dst, null);
+    try std.testing.expectEqualStrings("..ABC.....wxyz..", &dst);
+    try std.testing.expectEqual(@as(usize, 2), L.override_patches);
+    try std.testing.expectEqual(@as(usize, 3), L.override_keys_used);
+    try std.testing.expectEqual(@as(u64, 7), L.override_bytes);
 }
