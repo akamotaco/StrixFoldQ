@@ -781,7 +781,7 @@ def main() -> None:
     if a8 != 128:
         raise ValueError(f"Expected a8_block_size=128, got {a8!r}")
 
-    cfg = ckpt.config
+    cfg = ckpt.config.get("text_config", ckpt.config)
     n_layers = int(cfg["num_hidden_layers"])
     d = int(cfg["hidden_size"])
     n_experts = int(cfg["n_routed_experts"])
@@ -878,8 +878,8 @@ def main() -> None:
                 write_exact_tensor(ckpt, writers, f"{p}.engram.q_weight", f"{p}.engram.q_weight|torch.float32", "float32")
                 write_exact_tensor(ckpt, writers, f"{p}.engram.k_weight", f"{p}.engram.k_weight|torch.float32", "float32")
 
-            # Evict old expert shards to keep virtual address space & page cache bounded (keep core shards 0, 1)
-            ckpt.evict_unused_shards({0, 1})
+            # Evict old expert shards to keep virtual address space & page cache bounded (keep native+core shards 0..2)
+            ckpt.evict_unused_shards({0, 1, 2})
             print(f"  layer {l:2d}/{n_layers - 1} done in {time.time() - tl:.2f}s (codes={hist})", flush=True)
 
         # 3. Copy DSpark MTP entries verbatim from existing rank caches
