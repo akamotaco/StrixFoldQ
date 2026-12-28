@@ -38,6 +38,7 @@ pub const Ops = struct {
     head_argmax_local: ?gpu.Function = null,
     head_topk64_local: ?gpu.Function = null,
     dspark_conf: ?gpu.Function = null,
+    embed_init_int8row: ?gpu.Function = null,
     gpu_clock: ?gpu.Function, // profiles only
     /// HIP: nanoseconds a tick of the device's constant wall clock in 32.32 fixed point, glue.clock's last parameter
     /// (CUDA's %globaltimer counts nanoseconds itself).
@@ -350,6 +351,33 @@ pub const Ops = struct {
         a.add(@as(i32, @intCast(n_streams)));
         a.add(@as(i64, @intCast(vocab)));
         try go(f, s, total, 256, &a);
+    }
+
+    /// Native FITQ 2.0 int8row embed_init: expands u8[tok, d] * fp16_scale[tok] -> bf16 h[rows, hc, d] + pre=(1,0,0,0).
+    pub fn embedInitInt8Row(
+        o: *const Ops,
+        s: gpu.Stream,
+        emb_u8: u64,
+        emb_scale: u64,
+        ids: u64,
+        h: u64,
+        pre: u64,
+        rows: usize,
+        d: usize,
+        hc: usize,
+    ) !void {
+        if (rows == 0) return;
+        if (d % 4 != 0) return error.UnsupportedShape;
+        const f = o.embed_init_int8row orelse return error.MissingKernel;
+        var a: gpu.Args = .{};
+        a.add(emb_u8);
+        a.add(emb_scale);
+        a.add(ids);
+        a.add(h);
+        a.add(pre);
+        a.add(@as(i32, @intCast(d)));
+        a.add(@as(i32, @intCast(hc)));
+        try go(f, s, rows, 256, &a);
     }
 
     /// The GPU clock (ns) into buf[i] when the stream reaches it (a profile; on HIP the wall clock scaled to ns).

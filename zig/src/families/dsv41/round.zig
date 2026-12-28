@@ -1160,7 +1160,11 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     const d = c.hidden;
     if (li == 0) {
         try rd.mark(e, .start);
-        try tri_basic.embedInit(t, w.embed, rd.ids, cy.h, cy.pre, R, d, c.hc);
+        if (w.embed_scale != 0) {
+            try e.ops.embedInitInt8Row(e.s, w.embed, w.embed_scale, rd.ids, cy.h, cy.pre, R, d, c.hc);
+        } else {
+            try tri_basic.embedInit(t, w.embed, rd.ids, cy.h, cy.pre, R, d, c.hc);
+        }
         try rd.mark(e, .embed);
     }
     var sh = cy.sh;

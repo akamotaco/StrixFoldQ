@@ -141,7 +141,8 @@ pub const Named = struct { name: []u8, ptr: u64, len: usize };
 
 pub const Weights = struct {
     gpa: std.mem.Allocator,
-    embed: u64 = 0, // [V, d] bf16
+    embed: u64 = 0, // [V, d] bf16, or [V, d] u8 when embed_scale != 0 (native FITQ 2.0 int8row)
+    embed_scale: u64 = 0, // [V] f16 per-row scale when embed is native int8row (0 for bf16)
     norm: u64 = 0,
     head: Linear = undefined, // this rank's vocabulary columns
     layers: []Layer = &.{},
@@ -822,7 +823,17 @@ pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config
     errdefer w.deinit();
     var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w };
     defer L.deinit();
-    w.embed = try L.plain("embed.weight", null);
+    const has_int8_embed = switch (src) {
+        .cache => |ca| ca.index.get("embed.weight.q|None") != null and ca.index.get("embed.weight.scales|None") != null,
+        .shards => false,
+    };
+    if (has_int8_embed) {
+        w.embed = try L.plain("embed.weight.q", null);
+        w.embed_scale = try L.plain("embed.weight.scales", null);
+        std.log.info("weights: loaded native int8row embed.weight (saves 631 MiB/node)", .{});
+    } else {
+        w.embed = try L.plain("embed.weight", null);
+    }
     w.norm = try L.plain("norm.weight", null);
     const vr = s.headCols(c);
     w.head = try L.linear("head", vr, null);

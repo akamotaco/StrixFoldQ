@@ -641,17 +641,26 @@ pub const Model = struct {
         const engram_direct_need = p0_0 + p1_0 + (if (caps[1] > 0) p0_1 + p1_1 else 0);
         const use_direct_engram = use_direct and m.engram_rows and ew_n > 0 and prompt.engramHalves(&m.eng) and
             m.coll.direct_engram_base != 0 and m.coll.direct_engram_bytes >= engram_direct_need;
-        var all_engram_fp8_add = use_direct_engram and m.dk != null and
-            m.dk.?.fp8_gemm_wmma_128_add_bf16 != null and m.dk.?.fp8_gemm_wmma_64_add_bf16 != null;
-        if (all_engram_fp8_add) {
+        var all_engram_fused_add = use_direct_engram;
+        if (all_engram_fused_add) {
+            const has_fp8_add = m.dk != null and
+                m.dk.?.fp8_gemm_wmma_128_add_bf16 != null and m.dk.?.fp8_gemm_wmma_64_add_bf16 != null;
+            const has_fq2_add = m.fql != null and
+                m.fql.?.fq2_rot_q_b128 != null and m.fql.?.fq2_pre128_plain8_add_bf16 != null;
             for (m.w.layers) |lay| if (lay.engram_wkv) |ew| {
-                if (ew.dense == 0 or ew.fp8_scales == 0 or ew.k % 32 != 0 or ew.dense % 16 != 0 or ew.n % 2 != 0) {
-                    all_engram_fp8_add = false;
+                const fp8_ok = has_fp8_add and ew.dense != 0 and ew.fp8_scales != 0 and ew.k % 32 == 0 and ew.dense % 16 == 0 and ew.n % 2 == 0;
+                const fq2_ok = has_fq2_add and if (ew.fitq) |fl|
+                    (fl.kind == .plain8_b128 and fl.rot_in == 128 and fl.rot_out == 128 and
+                        ew.k > 0 and ew.k <= 5120 and ew.k % 128 == 0 and (ew.n / 2) > 0 and (ew.n / 2) % 128 == 0)
+                else
+                    false;
+                if (!fp8_ok and !fq2_ok) {
+                    all_engram_fused_add = false;
                     break;
                 }
             };
         }
-        const engram_other: u64 = if (use_direct_engram and !all_engram_fp8_add) try m.arena.take(@max(caps[0], caps[1]) * (ew_n / 2) * 4) else 0;
+        const engram_other: u64 = if (use_direct_engram and !all_engram_fused_add) try m.arena.take(@max(caps[0], caps[1]) * (ew_n / 2) * 4) else 0;
         const dir0: ?prompt.Chunk.Direct = if (use_direct) .{
             .ga = m.coll.direct_bufs[0],
             .gm = m.coll.direct_bufs[1],

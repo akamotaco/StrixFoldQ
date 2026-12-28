@@ -509,6 +509,7 @@ def write_embed_bf16(
     writers: dict[int, TfdsrkWriter],
     mtp_readers: dict[int, TfdsrkReader],
     keep_bf16_embed: bool,
+    int8_embed: bool = True,
 ) -> None:
     if keep_bf16_embed and mtp_readers:
         for r, w in writers.items():
@@ -523,6 +524,14 @@ def write_embed_bf16(
         return
     if rec["kind"] != "int8row":
         raise ValueError(f"embed.weight: unexpected kind {rec['kind']!r}")
+
+    if int8_embed:
+        u8_view = ckpt.part_view("embed.weight", "u8")
+        sc_view = ckpt.part_view("embed.weight", "scale")
+        for w in writers.values():
+            w.add_bytes("embed.weight.q|None", "uint8", [V, D], bytes(u8_view))
+            w.add_bytes("embed.weight.scales|None", "float16", [V], bytes(sc_view))
+        return
 
     u8 = np.frombuffer(ckpt.part_view("embed.weight", "u8"), dtype=np.uint8).reshape(V, D)
     sc = np.frombuffer(ckpt.part_view("embed.weight", "scale"), dtype="<f2").reshape(V)
@@ -764,7 +773,8 @@ def main() -> None:
     ap.add_argument("--out-rank1", type=Path, help="Output path for rank 1 TFDSRK01 rank cache")
     ap.add_argument("--mtp-rank0", type=Path, help="Existing rank 0 TFDSRK01 cache to copy `mtp.*` DSpark weights from")
     ap.add_argument("--mtp-rank1", type=Path, help="Existing rank 1 TFDSRK01 cache to copy `mtp.*` DSpark weights from")
-    ap.add_argument("--keep-bf16-embed", action="store_true", help="Copy lossless BF16 embed.weight from --mtp-rank* instead of dequanting int8row")
+    ap.add_argument("--keep-bf16-embed", action="store_true", help="Copy lossless BF16 embed.weight from --mtp-rank* instead of int8row")
+    ap.add_argument("--bf16-embed", action="store_true", help="Dequantize int8row embed.weight to BF16 (legacy; +631 MiB/node) instead of native int8row")
     ap.add_argument("--export-gate-bias-vl", type=Path, help="Optional output path for gate_bias_vl.safetensors")
     args = ap.parse_args()
 
@@ -802,7 +812,7 @@ def main() -> None:
     try:
         # 1. Global tensors: embed, norm, head
         print("[build_fitq2_cache] Writing embed.weight, norm.weight, head...", flush=True)
-        write_embed_bf16(ckpt, writers, mtp_readers, args.keep_bf16_embed)
+        write_embed_bf16(ckpt, writers, mtp_readers, args.keep_bf16_embed, int8_embed=not args.bf16_embed)
         write_exact_tensor(ckpt, writers, "norm.weight", "norm.weight|None", "bfloat16")
         write_linear_tp2(ckpt, writers, "head.weight", "head", "split_n")
 

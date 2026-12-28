@@ -699,3 +699,39 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_glue_dspark_conf(
         if (lane == 0) ((__attribute__((address_space(1))) float*)conf_out)[idx] = v;
     }
 }
+
+// Native FITQ 2.0 int8row embed_init: dequantizes u8[tok, d] * fp16_scale[tok] -> bf16 into all hc streams + pre=(1,0,0,0).
+// 0-bit identical to build_fitq2_cache.py's f32_to_bf16_bytes((u8 - 128) * f16_scale) + Triton _embed_init; saves 631 MiB/node!
+extern "C" __global__ void __launch_bounds__(256) tf_ds_glue_embed_init_int8row(
+    const uint8_t* __restrict__ emb_u8, const __half* __restrict__ emb_scale,
+    const int64_t* __restrict__ ids, uint16_t* __restrict__ h, float* __restrict__ pre,
+    int32_t d, int32_t hc) {
+    const int64_t row = (int64_t)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    const int64_t tok = gl(ids)[row];
+    const float sc = __half2float(gl(emb_scale)[tok]);
+    const __attribute__((address_space(1))) uint32_t* src4 =
+        reinterpret_cast<const __attribute__((address_space(1))) uint32_t*>(gl(emb_u8) + tok * (int64_t)d);
+    __attribute__((address_space(1))) uint2* h_base =
+        reinterpret_cast<__attribute__((address_space(1))) uint2*>((__attribute__((address_space(1))) uint16_t*)h);
+    const int d4 = d >> 2;
+    const int64_t h_row0 = row * (int64_t)hc * (int64_t)d4;
+    for (int i = tid; i < d4; i += 256) {
+        const uint32_t w = src4[i];
+        const float f0 = (float)((int)(w & 0xFFu) - 128) * sc;
+        const float f1 = (float)((int)((w >> 8) & 0xFFu) - 128) * sc;
+        const float f2 = (float)((int)((w >> 16) & 0xFFu) - 128) * sc;
+        const float f3 = (float)((int)(w >> 24) - 128) * sc;
+        const uint32_t u0 = __float_as_uint(f0), u1 = __float_as_uint(f1);
+        const uint32_t u2 = __float_as_uint(f2), u3 = __float_as_uint(f3);
+        const uint32_t b0 = (u0 + 0x7FFFu + ((u0 >> 16) & 1u)) >> 16;
+        const uint32_t b1 = (u1 + 0x7FFFu + ((u1 >> 16) & 1u)) >> 16;
+        const uint32_t b2 = (u2 + 0x7FFFu + ((u2 >> 16) & 1u)) >> 16;
+        const uint32_t b3 = (u3 + 0x7FFFu + ((u3 >> 16) & 1u)) >> 16;
+        const uint2 packed = make_uint2(b0 | (b1 << 16), b2 | (b3 << 16));
+        for (int s = 0; s < hc; ++s) h_base[h_row0 + (int64_t)s * (int64_t)d4 + i] = packed;
+    }
+    if (tid < hc) {
+        ((__attribute__((address_space(1))) float*)pre)[row * (int64_t)hc + tid] = (tid == 0) ? 1.0f : 0.0f;
+    }
+}

@@ -98,6 +98,7 @@ pub const Kernels = struct {
     fq2_woa_dec_fq4_bf16: ?gpu.Function = null,
     fq2_woa_pre_fq4_bf16: ?gpu.Function = null,
     fq2_woa_dec_plain8_bf16: ?gpu.Function = null,
+    fq2_woa_dec_plain8_rot_q_b128: ?gpu.Function = null,
     fq2_woa_pre_plain8_bf16: ?gpu.Function = null,
     fq2_head_fq4_f32: ?gpu.Function = null,
     fq2_head_fq5_f32: ?gpu.Function = null,
@@ -119,6 +120,7 @@ pub const Kernels = struct {
     fq2_pre128_fq6_bf16: ?gpu.Function = null,
     fq2_pre128_plain8_f32: ?gpu.Function = null,
     fq2_pre128_plain8_bf16: ?gpu.Function = null,
+    fq2_pre128_plain8_add_bf16: ?gpu.Function = null,
     fq2_pre256_fq3p5_f32: ?gpu.Function = null,
     fq2_pre256_fq3p5_bf16: ?gpu.Function = null,
     fq2_pre256_fq4_f32: ?gpu.Function = null,
@@ -140,6 +142,7 @@ pub const Kernels = struct {
     fq2_woa_pre128_fq3p5_rot_q_b128: ?gpu.Function = null,
     fq2_woa_pre128_fq4_rot_q_b128: ?gpu.Function = null,
     fq2_woa_pre256_fq4_rot_q_b128: ?gpu.Function = null,
+    fq2_woa_pre128_plain8_rot_q_b128: ?gpu.Function = null,
     fq2_shared_swiglu_rot_q_pre128_fq4: ?gpu.Function = null,
     // Pack B (Prefill V8): Pure-INT32 Per-Row A8 Prefill kernels (M > 64)
     fq2_rot_q_row: ?gpu.Function = null,
@@ -154,6 +157,18 @@ pub const Kernels = struct {
     fq2_pre256_row_fq4_bf16_rope: ?gpu.Function = null,
     fq2_pre128_row_fq5_f32: ?gpu.Function = null,
     fq2_pre256_row_fq5_f32: ?gpu.Function = null,
+    fq2_pre128_row_fq5p5_bf16_rope: ?gpu.Function = null,
+    fq2_pre256_row_fq5p5_bf16_rope: ?gpu.Function = null,
+    fq2_pre128_row_fq6_f32: ?gpu.Function = null,
+    fq2_pre256_row_fq6_f32: ?gpu.Function = null,
+    fq2_pre128_row_fq6_bf16_rope: ?gpu.Function = null,
+    fq2_pre256_row_fq6_bf16_rope: ?gpu.Function = null,
+    fq2_pre128_row_plain8_f32: ?gpu.Function = null,
+    fq2_pre256_row_plain8_f32: ?gpu.Function = null,
+    fq2_pre128_row_plain8_bf16: ?gpu.Function = null,
+    fq2_pre256_row_plain8_bf16: ?gpu.Function = null,
+    fq2_pre128_row_plain8_bf16_rope: ?gpu.Function = null,
+    fq2_pre256_row_plain8_bf16_rope: ?gpu.Function = null,
     fq2_shared_swiglu_rot_q_pre128_row_fq4: ?gpu.Function = null,
     fq2_shared_swiglu_bf16_pre128_row_fq4: ?gpu.Function = null,
 };
@@ -213,6 +228,11 @@ fn fq2PreRowKernel(k: *const Kernels, kind: weights.FitqLinearKind, out_bf16: bo
         else
             (if (bm == 256) k.fq2_pre256_row_fq4_f32 else k.fq2_pre128_row_fq4_f32),
         .fq5_b128 => if (out_bf16) null else if (bm == 256) k.fq2_pre256_row_fq5_f32 else k.fq2_pre128_row_fq5_f32,
+        .fq6_b128 => if (out_bf16) null else if (bm == 256) k.fq2_pre256_row_fq6_f32 else k.fq2_pre128_row_fq6_f32,
+        .plain8_b128 => if (out_bf16)
+            (if (bm == 256) k.fq2_pre256_row_plain8_bf16 else k.fq2_pre128_row_plain8_bf16)
+        else
+            (if (bm == 256) k.fq2_pre256_row_plain8_f32 else k.fq2_pre128_row_plain8_f32),
         else => null,
     };
 }
@@ -220,6 +240,9 @@ fn fq2PreRowKernel(k: *const Kernels, kind: weights.FitqLinearKind, out_bf16: bo
 fn fq2RopeRowKernel(k: *const Kernels, kind: weights.FitqLinearKind, bm: usize) ?gpu.Function {
     return switch (kind) {
         .fq4_b128 => if (bm == 256) k.fq2_pre256_row_fq4_bf16_rope else k.fq2_pre128_row_fq4_bf16_rope,
+        .fq5p5_b128 => if (bm == 256) k.fq2_pre256_row_fq5p5_bf16_rope else k.fq2_pre128_row_fq5p5_bf16_rope,
+        .fq6_b128 => if (bm == 256) k.fq2_pre256_row_fq6_bf16_rope else k.fq2_pre128_row_fq6_bf16_rope,
+        .plain8_b128 => if (bm == 256) k.fq2_pre256_row_plain8_bf16_rope else k.fq2_pre128_row_plain8_bf16_rope,
         else => null,
     };
 }
@@ -227,21 +250,27 @@ fn fq2RopeRowKernel(k: *const Kernels, kind: weights.FitqLinearKind, bm: usize) 
 /// Whether FITQ 2.0 linear `fl` should use Pure-INT32 Per-Row A8 for `rows` tokens in prefill.
 /// Modes (`TF_DS_FQ2_PREFILL_ROW`):
 ///   0 = off (100% Exact Block-128 everywhere)
-///   1 = post-norm/attn only (`wq_b` K=1280 + `wo_b` K=2048; keeps raw 5120-dim `wq_a`/`wkv`/`shared` Exact Block-128)
-///   2 = mode 1 + `shared.w1+w3` (keeps `wq_a`/`wkv` KV-cache & `shared.w2` Exact Block-128)
-///   3 = all (`wq_a`/`wkv`/`wq_b`/`wo_b`/`shared.w1+w3`/`shared.w2`)
+///   1 = post-norm/attn only (`wq_b` K=1280 + `wo_b` K=4096; keeps raw 5120-dim `wq_a`/`wkv`/`shared` & `engram` Exact Block-128)
+///   2 = mode 1 + `shared.w1+w3` (keeps `wq_a`/`wkv` KV-cache, `shared.w2`, & `engram` Exact Block-128)
+///   3 = all (`wq_a`/`wkv`/`wq_b`/`wo_b`/`shared.w1+w3`/`shared.w2`; keeps `engram` Exact Block-128 for rank-halves parity)
 pub fn useRowPrefill(k: ?*const Kernels, fl: weights.FitqLinear, rows: usize, out_bf16: bool, with_rope: bool) bool {
     const fql = k orelse return false;
     if (fq2_prefill_row_mode == 0 or rows <= 64 or fl.rot_in != 128 or fl.rot_out != 128) return false;
     if (out_bf16 and !with_rope and fq2_prefill_row_mode < 3) return false;
     const kind_ok = switch (fl.kind) {
-        .fq3p5_b128, .fq4_b128 => true,
+        .fq3p5_b128, .fq4_b128, .fq5p5_b128, .fq6_b128, .plain8_b128 => true,
         .fq5_b128 => fq2_prefill_row_mode >= 3,
         else => false,
     };
     if (!kind_ok) return false;
     if (with_rope) return fql.fq2_rmsnorm_rot_q_row != null and fq2RopeRowKernel(fql, fl.kind, 128) != null;
     return fql.fq2_rot_q_row != null and fq2PreRowKernel(fql, fl.kind, out_bf16, 128) != null;
+}
+
+fn useRowPrefillLin(k: ?*const Kernels, l: weights.Linear, fl: weights.FitqLinear, rows: usize, out_bf16: bool, with_rope: bool) bool {
+    // Keep engram_wkv (plain8 f32, n > 5120) exact Block-128 so engramRows & engramSum (gemmAddBf16) match 0-bit identically.
+    if (fl.kind == .plain8_b128 and !out_bf16 and !with_rope and l.n > 5120) return false;
+    return useRowPrefill(k, fl, rows, out_bf16, with_rope);
 }
 
 /// Whether shared_experts prefill (`w1+w3` fq4) should use Pure-INT32 Per-Row A8 input.
@@ -399,8 +428,62 @@ fn fq2WoaRotQKernel(k: *const Kernels, kind: weights.FitqLinearKind, bm: usize) 
         .t4 => if (bm == 256) k.woa_pre_t4_256_rot_q_b128 else k.woa_pre_t4_128_rot_q_b128,
         .fq3p5_b128 => if (bm == 128) k.fq2_woa_pre128_fq3p5_rot_q_b128 else null,
         .fq4_b128 => if (bm == 256) k.fq2_woa_pre256_fq4_rot_q_b128 else k.fq2_woa_pre128_fq4_rot_q_b128,
+        .plain8_b128 => if (bm == 128) k.fq2_woa_pre128_plain8_rot_q_b128 else null,
         else => null,
     };
+}
+
+/// Whether `engram_wkv` peer half (`plain8_b128`) can run fused `gemmAddBf16` (skips `ekg_other` 100-200 MiB/rank + `add2_bf16`, 0-bit exact for M>64).
+pub fn canGemmAddBf16(k: ?*const Kernels, l: weights.Linear, sc: Scratch, rows: usize) bool {
+    const fql = k orelse return false;
+    const fl = l.fitq orelse return false;
+    return fl.kind == .plain8_b128 and fl.rot_in == 128 and fl.rot_out == 128 and
+        rows > 0 and rows <= sc.cap and
+        l.k > 0 and l.k <= 5120 and l.k % 128 == 0 and
+        l.n > 0 and l.n % 128 == 0 and
+        fql.fq2_rot_q_b128 != null and fql.fq2_pre128_plain8_add_bf16 != null;
+}
+
+/// Fused FITQ 2.0 `plain8_b128` GEMM + FP32 elementwise add -> BF16 (`bf16(add_src + x @ W^T)`).
+pub fn gemmAddBf16(
+    k: *const Kernels,
+    s: gpu.Stream,
+    l: weights.Linear,
+    sc: Scratch,
+    x: u64,
+    ldx: usize,
+    add_src: u64,
+    out: u64,
+    ldo: usize,
+    rows: usize,
+) !void {
+    if (rows == 0) return;
+    const fl = l.fitq orelse return error.NotFitqLinear;
+    if (fl.kind != .plain8_b128 or fl.rot_in != 128 or fl.rot_out != 128 or
+        rows > sc.cap or l.k == 0 or l.k > 5120 or l.k % 128 != 0 or
+        l.n == 0 or l.n % 128 != 0 or ldx < l.k or ldo < l.n or ldo % 4 != 0)
+    {
+        return error.UnsupportedShape;
+    }
+    const f = k.fq2_pre128_plain8_add_bf16 orelse return error.MissingKernel;
+    try rotQuantB128(k, s, fl.sign_in, sc, x, ldx, rows, l.k);
+    const blocks: u32 = ((@as(u32, @intCast(rows)) + 127) / 128) * (l.n / 128);
+    var a: gpu.Args = .{};
+    a.add(fl.streams);
+    a.add(fl.s_row);
+    a.add(fl.out_signs);
+    a.add(sc.act_i8);
+    a.add(sc.act_scale);
+    a.add(sc.act_sum);
+    a.add(add_src);
+    a.add(out);
+    a.add(@as(i32, @intCast(rows)));
+    a.add(@as(i32, @intCast(l.n)));
+    a.add(@as(i32, @intCast(l.k)));
+    a.add(@as(i64, @intCast(ldo)));
+    a.add(fl.unit);
+    a.add(fl.c_shift);
+    try gpu.launch.launch(f, .{ .grid = .{ .x = blocks }, .block = .{ .x = 512 } }, s, &a);
 }
 
 fn launchFq2(
@@ -835,7 +918,7 @@ pub fn linearPreRotated(
         if (rows > sc.cap or l.k == 0 or l.k > 5120 or l.k % 128 != 0 or l.n == 0 or l.n % 128 != 0 or ldy < l.n or (out_bf16 and ldy % 4 != 0) or (fl.rot_out != 128 and fl.rot_out != 1) or (out_bf16 and accumulate)) {
             return error.UnsupportedShape;
         }
-        if (useRowPrefill(k, fl, rows, out_bf16, false)) {
+        if (useRowPrefillLin(k, l, fl, rows, out_bf16, false)) {
             return launchFq2Row(k, s, l, fl, sc, y, ldy, rows, out_bf16, accumulate);
         }
         return launchFq2(k, s, l, fl, sc, y, ldy, rows, out_bf16, accumulate);
@@ -942,7 +1025,7 @@ pub fn linear(
             if (rows > sc.cap or l.k == 0 or l.k > 5120 or l.k % 128 != 0 or fl.rot_in != 128 or l.n == 0 or l.n % 128 != 0 or ldx < l.k or ldy < l.n or (out_bf16 and ldy % 4 != 0) or (fl.rot_out != 128 and fl.rot_out != 1) or (out_bf16 and accumulate)) {
                 return error.UnsupportedShape;
             }
-            if (useRowPrefill(k, fl, rows, out_bf16, false)) {
+            if (useRowPrefillLin(k, l, fl, rows, out_bf16, false)) {
                 try rotQuantRow(k, s, fl.sign_in, sc, x, ldx, rows, l.k);
                 try launchFq2Row(k, s, l, fl, sc, y, ldy, rows, out_bf16, accumulate);
             } else {
@@ -1036,7 +1119,7 @@ fn validateWoa(ws: []const weights.Linear, sc: Scratch, rows: usize, ldy: usize)
     return fl0;
 }
 
-/// Whether decode (`rows <= 16`) can fuse `attn_merge_rope_rot1024 -> woa_dec_t4_rot_q_b128 (into buf_u) -> wo_b`,
+/// Whether decode (`rows <= 16`) can fuse `attn_merge_rope_rot* -> woa_dec_*_rot_q_b128 (into buf_u) -> wo_b`,
 /// eliminating `rd.u` BF16 roundtrip + `fq2_rot_q_b128(wo_b)` (-40 launches/round, 0-bit identical).
 pub fn canFuseWoaWobDec(
     k: ?*const Kernels,
@@ -1052,10 +1135,17 @@ pub fn canFuseWoaWobDec(
     if (rows == 0 or rows > 16 or rows > sc.cap or ws.len != 4 or h != 32 or hd != 512 or rd == 0 or rd > 512 or (rd & 7) != 0) {
         return false;
     }
-    if (fql.attn_merge_rope_rot1024 == null or fql.woa_dec_t4_rot_q_b128 == null) return false;
     const fl0 = ws[0].fitq orelse return false;
     const flb = wob.fitq orelse return false;
-    if (fl0.kind != .t4 or ws[0].k != 4096 or fl0.rot_in != 1024 or fl0.rot_out != 128) return false;
+    if (fl0.kind == .t4) {
+        if (fql.attn_merge_rope_rot1024 == null or fql.woa_dec_t4_rot_q_b128 == null) return false;
+        if (ws[0].k != 4096 or fl0.rot_in != 1024 or fl0.rot_out != 128) return false;
+    } else if (fl0.kind == .plain8_b128) {
+        if (fql.fq2_attn_merge_rope_rot_b128 == null or fql.fq2_woa_dec_plain8_rot_q_b128 == null) return false;
+        if (ws[0].k != 4096 or fl0.rot_in != 128 or fl0.rot_out != 128) return false;
+    } else {
+        return false;
+    }
     if (!flb.kind.isB128() or fq2DecKernel(fql, flb.kind, flb.rot_out, false) == null) return false;
     const uw = ws.len * ws[0].n;
     if (wob.k != uw or wob.n == 0 or wob.n % 128 != 0 or flb.rot_in != 128 or flb.rot_out != 128) return false;
@@ -1066,7 +1156,7 @@ pub fn canFuseWoaWobDec(
 }
 
 /// Fused decode attention output projection:
-/// attn_merge_rope_rot1024 -> woa_dec_t4_rot_q_b128 (writing wo_b's Block-128 A8 into `buf_u`) -> wo_b (fq2_dec).
+/// attn_merge_rope_rot* -> woa_dec_*_rot_q_b128 (writing wo_b's Block-128 A8 into `buf_u`) -> wo_b (fq2_dec).
 pub fn woaWobDecFromAttnParts(
     k: *const Kernels,
     s: gpu.Stream,
@@ -1093,10 +1183,18 @@ pub fn woaWobDecFromAttnParts(
     const uw: usize = ws.len * ws[0].n;
     const fl0 = try validateWoa(ws, sc, rows, uw);
     const flb = wob.fitq orelse return error.NotFitqLinear;
-    if (fl0.kind != .t4 or !flb.kind.isB128() or wob.k != uw) return error.UnsupportedShape;
+    if ((fl0.kind != .t4 and fl0.kind != .plain8_b128) or !flb.kind.isB128() or wob.k != uw) return error.UnsupportedShape;
 
-    const f_merge = k.attn_merge_rope_rot1024 orelse return error.MissingKernel;
-    const f_woa = k.woa_dec_t4_rot_q_b128 orelse return error.MissingKernel;
+    const is_b128 = fl0.kind.isB128();
+    const f_merge = if (is_b128)
+        (k.fq2_attn_merge_rope_rot_b128 orelse return error.MissingKernel)
+    else
+        (k.attn_merge_rope_rot1024 orelse return error.MissingKernel);
+    const f_woa = if (is_b128)
+        (k.fq2_woa_dec_plain8_rot_q_b128 orelse return error.MissingKernel)
+    else
+        (k.woa_dec_t4_rot_q_b128 orelse return error.MissingKernel);
+    const merge_blk: u32 = if (is_b128) 256 else 512;
     {
         var a: gpu.Args = .{};
         a.add(AttnRot1024Args{
@@ -1104,7 +1202,7 @@ pub fn woaWobDecFromAttnParts(
             .sign_in = fl0.sign_in, .act_i8 = sc.act_i8, .act_scale = sc.act_scale, .act_sum = sc.act_sum,
             .rows = @intCast(rows), .groups = @intCast(ws.len), .splits = @intCast(splits), .rd = @intCast(rd),
         });
-        try gpu.launch.launch(f_merge, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(ws.len) }, .block = .{ .x = 512 } }, s, &a);
+        try gpu.launch.launch(f_merge, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(ws.len) }, .block = .{ .x = merge_blk } }, s, &a);
     }
 
     const i8_bytes = std.mem.alignForward(usize, rows * uw, 256);
@@ -1690,7 +1788,7 @@ pub fn sharedSwigluPreFusedOpt(
     const fl3 = w3.fitq orelse return error.NotFitqLinear;
     const fl2 = w2.fitq orelse return error.NotFitqLinear;
     const use_row_w13 = useSharedRowPrefill(k, w1, w3, rows);
-    const use_row_w2 = use_row_w13 and buf_h != 0 and k.fq2_shared_swiglu_bf16_pre128_row_fq4 != null and useRowPrefill(k, fl2, rows, false, false);
+    const use_row_w2 = use_row_w13 and fq2_prefill_row_mode >= 3 and buf_h != 0 and k.fq2_shared_swiglu_bf16_pre128_row_fq4 != null and useRowPrefillLin(k, w2, fl2, rows, false, false);
     if (!pre_rotated) {
         if (use_row_w13) {
             try rotQuantRow(k, s, fl1.sign_in, sc, x, ldx, rows, w1.k);

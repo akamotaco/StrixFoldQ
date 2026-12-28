@@ -956,7 +956,11 @@ pub fn begin(e: *const Engine, ch: *Chunk, ids: []const i64, start: usize, host_
     try upload(e, ch.ids, ids.ptr, n * 8);
     ch.pos = ch.pos0;
     try upload(e, ch.pos, host_pos.ptr, n * 8);
-    try tri_basic.embedInit(e.t, e.w.embed, ch.ids, ch.h, ch.pre, n, e.c.hidden, e.c.hc);
+    if (e.w.embed_scale != 0) {
+        try e.ops.embedInitInt8Row(e.s, e.w.embed, e.w.embed_scale, ch.ids, ch.h, ch.pre, n, e.c.hidden, e.c.hc);
+    } else {
+        try tri_basic.embedInit(e.t, e.w.embed, ch.ids, ch.h, ch.pre, n, e.c.hidden, e.c.hc);
+    }
 }
 
 /// merge_image_embeddings on the chunk: each span row's embedding (in every one of the hc streams) replaced by its
@@ -1179,9 +1183,11 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     }
     const groups = lay.groups;
     const fused_woa_rope = e.hin_tap == null and lay.wo_a[0].fitq != null and groups <= 4 and fitq_linear.canFuseWoaInvRope(e.fql, lay.wo_a[0..groups], hd, rd);
+    const woa_is_b128 = lay.wo_a[0].fitq != null and lay.wo_a[0].fitq.?.kind.isB128() and lay.wo_a[0].fitq.?.rot_in == 128;
+    const woa_is_t4 = lay.wo_a[0].fitq != null and lay.wo_a[0].fitq.?.kind == .t4 and lay.wo_a[0].fitq.?.rot_in == 1024;
     const fuse_attn_rot1024 = fused_woa_rope and groups == 4 and ch.fql != null and
-        lay.wo_a[0].fitq.?.kind == .t4 and lay.wo_a[0].fitq.?.rot_in == 1024 and
-        tri_attn.canFuseAttnRot1024(e.t, n, hl, hd, c.window, n_idx, one_split, rd);
+        ((woa_is_t4 and tri_attn.canFuseAttnRot1024(e.t, n, hl, hd, c.window, n_idx, one_split, rd)) or
+            (woa_is_b128 and tri_attn.canFuseAttnRotB128(e.t, n, hl, hd, c.window, n_idx, one_split, rd)));
     try tri_attn.sparseAttn(e.t, .{
         .q = ch.q,
         .out = ch.o,
@@ -1209,6 +1215,7 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
             .act_scale = ch.fql.?.act_scale,
             .act_sum = ch.fql.?.act_sum,
             .rd = rd,
+            .b128 = woa_is_b128,
         } else null,
     });
     if (!fused_woa_rope) {
@@ -2159,10 +2166,13 @@ pub fn engramSum(e: *const Engine, ch: *const Chunk, li: usize) !void {
     var other = ch.ekg + (1 - r) * per * 4;
     if (engramPeer(e, li)) |pl| {
         const peer_x = engramRowsAt(e, ch, ew.k, 1 - r);
-        // Fused FP8 peer GEMM + rank-sum -> BF16: skips ekg_other (200 MiB/rank) + glue.add2_bf16 (0-bit exact).
+        // Fused FP8 or FITQ 2.0 plain8 peer GEMM + rank-sum -> BF16: skips ekg_other (100-200 MiB/rank) + glue.add2_bf16 (0-bit exact).
         if (dense.canGemmAddBf16(e.dk, pl, peer_x, pl.k, en / 2, ch.n)) {
             return dense.gemmAddBf16(e.dk.?, e.s, pl, peer_x, pl.k, ch.ek, out, en / 2, ch.n);
         }
+        if (ch.fql) |fsc| if (fitq_linear.canGemmAddBf16(e.fql, pl, fsc, ch.n)) {
+            return fitq_linear.gemmAddBf16(e.fql.?, e.s, pl, fsc, peer_x, pl.k, ch.ek, out, en / 2, ch.n);
+        };
         other = engramRowsAt(e, ch, ew.k, e.world);
         try mm(e, ch, pl, peer_x, pl.k, other, .fp32, en / 2);
     }

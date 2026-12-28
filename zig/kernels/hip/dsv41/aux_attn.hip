@@ -130,7 +130,7 @@ __device__ inline void fp4x4_bf16(uint32_t c, tf_h2 sc2, uint32_t& lo, uint32_t&
 }
 
 namespace {
-template <bool FuseRot1024, class ArgsT>
+template <int RotMode, class ArgsT>
 __device__ __forceinline__ void sparse_attn_h32_d512_body(ArgsT a) {
     // Union reuses the 42.2 KB KV-loop LDS (kc + kt + pc + sp) for the fused rot_q_1024 epilogue:
     //   out_buf.s_o[32][512] bf16 sits at bytes [8192..40960);
@@ -163,10 +163,10 @@ __device__ __forceinline__ void sparse_attn_h32_d512_body(ArgsT a) {
     auto& pc = sh.attn.pc;
     auto& sp = sh.attn.sp;
 
-    const int r = blockIdx.x, split = FuseRot1024 ? 0 : blockIdx.z, splits = FuseRot1024 ? 1 : gridDim.z;
+    const int r = blockIdx.x, split = (RotMode > 0) ? 0 : blockIdx.z, splits = (RotMode > 0) ? 1 : gridDim.z;
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
     const bool ring = a.flags & 1, has_comp = a.flags & 2, packed = a.flags & 4,
-               final_ = FuseRot1024 ? true : ((a.flags & 8) != 0),
+               final_ = (RotMode > 0) ? true : ((a.flags & 8) != 0),
                has_base = a.flags & 16;
     const TF_GLOBAL __bf16* q = gp<const __bf16>(a.q) + (int64_t)r * H * HD;
     const int64_t p = gp<const int64_t>(a.pos)[r];
@@ -359,7 +359,7 @@ __device__ __forceinline__ void sparse_attn_h32_d512_body(ArgsT a) {
             // gfx11 s_waitcnt vmcnt(0) (simm16=0x03F7): drain the prior chunk's prefetched loads unconditionally
             // before stage()'s conditional branches so SIInsertWaitcnts never emits a false vmcnt(0) stall between
             // pk = idx_of(c + 3 * splits) and nxt = load_row(c + 2 * splits).
-            if constexpr (FuseRot1024) __builtin_amdgcn_s_waitcnt(0x03F7);
+            if constexpr (RotMode > 0) __builtin_amdgcn_s_waitcnt(0x03F7);
             stage(it + 1);
             int32_t kind = -1;
             const int64_t row = (c + 2 * splits < nchunks) ? source(c + 2 * splits, sn, kind) : -1;
@@ -384,8 +384,8 @@ __device__ __forceinline__ void sparse_attn_h32_d512_body(ArgsT a) {
         lds_sync();
     }
 
-    // the split's state, the one-pass output, or Pack D1 fused inv-RoPE + rot_q_1024 epilogue
-    if constexpr (FuseRot1024) {
+    // the split's state, the one-pass output, or Pack D1 fused inv-RoPE + rot_q_{1024,b128} epilogue
+    if constexpr (RotMode > 0) {
         __builtin_amdgcn_sched_barrier(0);
         const TF_GLOBAL float* sink = gp<const float>(a.sink);
 #pragma unroll
@@ -421,6 +421,74 @@ __device__ __forceinline__ void sparse_attn_h32_d512_body(ArgsT a) {
             const uint64_t roff = static_cast<uint64_t>(p_epi) * static_cast<uint64_t>(a.rd >> 1) + pair0;
             c0 = cos_g[roff];      c1 = cos_g[roff + 1];
             s0 = -sin_g[roff];     s1 = -sin_g[roff + 1];
+        }
+
+        if constexpr (RotMode == 2) {
+            // Pure FITQ 2.0 Block-128 epilogue: Zero extra LDS, Zero extra barriers!
+            constexpr float kInvSqrt128 = 0.08838834764831844f;
+#pragma clang loop unroll(disable)
+            for (uint32_t g = 0u; g < 4u; ++g) {
+                const uint32_t slot = g * static_cast<uint32_t>(a.rows) + static_cast<uint32_t>(r);
+                TF_GLOBAL uint32_t* dst_u32 = reinterpret_cast<TF_GLOBAL uint32_t*>(
+                    act_i8 + static_cast<uint64_t>(slot) * 4096ULL);
+                TF_GLOBAL float* sc_row = act_scale + static_cast<uint64_t>(slot) * 32ULL;
+                TF_GLOBAL int32_t* sm_row = act_sum + static_cast<uint64_t>(slot) * 32ULL;
+#pragma unroll
+                for (int it = 0; it < 4; ++it) {
+                    const uint32_t hg = static_cast<uint32_t>(it * 2) + h_half;
+                    const uint32_t col0 = hg * 512u + d0;
+                    const uint32_t b = col0 >> 7;
+                    const uint2 h2 = *reinterpret_cast<const uint2*>(&sh.out_buf.s_o[g * 8u + hg][d0]);
+                    float v[4];
+                    v[0] = __uint_as_float(h2.x << 16);
+                    v[1] = __uint_as_float(h2.x & 0xFFFF0000u);
+                    v[2] = __uint_as_float(h2.y << 16);
+                    v[3] = __uint_as_float(h2.y & 0xFFFF0000u);
+                    if (do_rope) {
+                        const float re0 = fmaf(v[0], c0, -(v[1] * s0));
+                        const float im0 = fmaf(v[1], c0, v[0] * s0);
+                        const float re1 = fmaf(v[2], c1, -(v[3] * s1));
+                        const float im1 = fmaf(v[3], c1, v[2] * s1);
+                        v[0] = tf_ds_bf16_round_f32(re0);
+                        v[1] = tf_ds_bf16_round_f32(im0);
+                        v[2] = tf_ds_bf16_round_f32(re1);
+                        v[3] = tf_ds_bf16_round_f32(im1);
+                    }
+                    const uint32_t sw = sig_g[col0 >> 5];
+                    const uint32_t sb = col0 & 31u;
+                    v[0] = ((sw >> (sb + 0u)) & 1u) ? -v[0] : v[0];
+                    v[1] = ((sw >> (sb + 1u)) & 1u) ? -v[1] : v[1];
+                    v[2] = ((sw >> (sb + 2u)) & 1u) ? -v[2] : v[2];
+                    v[3] = ((sw >> (sb + 3u)) & 1u) ? -v[3] : v[3];
+                    tf_ds_wht128(v);
+                    float lmax = 0.0f;
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        v[k] *= kInvSqrt128;
+                        lmax = fmaxf(lmax, fabsf(v[k]));
+                    }
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) lmax = fmaxf(lmax, __shfl_xor(lmax, off, 32));
+                    const float amax = fmaxf(lmax, 1e-8f);
+                    const float inv_s = 127.0f / amax;
+                    uint32_t packed = 0u;
+                    int32_t lsum = 0;
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const int qv = max(-127, min(127, __float2int_rn(v[k] * inv_s)));
+                        lsum += qv;
+                        packed |= static_cast<uint32_t>(static_cast<uint8_t>(qv)) << (8 * k);
+                    }
+                    dst_u32[b * 32u + static_cast<uint32_t>(lane)] = packed;
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) lsum += __shfl_xor(lsum, off, 32);
+                    if (lane == 0) {
+                        sc_row[b] = amax / 127.0f;
+                        sm_row[b] = lsum;
+                    }
+                }
+            }
+            return;
         }
 
         const uint32_t ltid = static_cast<uint32_t>(tid & 127);
@@ -559,11 +627,17 @@ __device__ __forceinline__ void sparse_attn_h32_d512_body(ArgsT a) {
 // at most 6 waves a SIMD (VGPRs held to fit): three workgroups a WGP
 extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6)))
 void tf_ds_aux_sparse_attn_h32_d512(tf_ds_aux_attn_args a) {
-    sparse_attn_h32_d512_body<false>(a);
+    sparse_attn_h32_d512_body<0>(a);
 }
 
 // Pack D1: Fused one-pass prefill sparse attention + inv-RoPE + FITQ t4 rot_in=1024 A8 quant (0-bit exact, 42.7 KB LDS)
 extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6)))
 void tf_ds_aux_sparse_attn_h32_d512_rot1024(tf_ds_aux_attn_rot1024_args a) {
-    sparse_attn_h32_d512_body<true>(a);
+    sparse_attn_h32_d512_body<1>(a);
+}
+
+// Pack D1 (FITQ 2.0): Fused one-pass prefill sparse attention + inv-RoPE + Block-128 A8 quant (0-bit exact, 42.7 KB LDS)
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6)))
+void tf_ds_aux_sparse_attn_h32_d512_rot_b128(tf_ds_aux_attn_rot1024_args a) {
+    sparse_attn_h32_d512_body<2>(a);
 }

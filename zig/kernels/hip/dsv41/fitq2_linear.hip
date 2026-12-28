@@ -562,14 +562,15 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fq2_attn_merge_rope_rot_
     }
 }
 
-/* Shared WHT128 output unrotate + optional RoPE + coalesced store (or direct FP32 store when !HasRotOut). */
-template <bool OutBf16, bool WithRope = false, bool HasRotOut = true>
+/* Shared WHT128 output unrotate + optional RoPE + optional FP32-add->BF16 + coalesced store (or direct FP32 store when !HasRotOut). */
+template <bool OutBf16, bool WithRope = false, bool HasRotOut = true, bool AddBf16 = false>
 static __device__ __forceinline__ void Fq2UnrotateStore(
     const float* __restrict__ epi_row, const uint32_t* __restrict__ out_signs,
     void* __restrict__ dst_row, uint32_t row_base, uint32_t out_col_base,
     int32_t accumulate, int lane,
     const float* __restrict__ cos_t = nullptr, const float* __restrict__ sin_t = nullptr,
-    const int64_t* __restrict__ pos = nullptr, uint64_t row_idx = 0, int32_t rd = 0, int epi_swz = 0) {
+    const int64_t* __restrict__ pos = nullptr, uint64_t row_idx = 0, int32_t rd = 0, int epi_swz = 0,
+    const float* __restrict__ add_row = nullptr) {
     float v[4];
     const float4 fv = reinterpret_cast<const float4*>(epi_row)[lane ^ epi_swz];
     v[0] = fv.x; v[1] = fv.y; v[2] = fv.z; v[3] = fv.w;
@@ -585,6 +586,13 @@ static __device__ __forceinline__ void Fq2UnrotateStore(
         v[3] *= ((sw >> (sb + 3u)) & 1u) ? -kInvSqrt128 : kInvSqrt128;
     }
     if constexpr (OutBf16) {
+        if constexpr (AddBf16) {
+            const float4 cur = reinterpret_cast<const float4*>(add_row + out_col_base + row_base)[lane];
+            v[0] = cur.x + v[0];
+            v[1] = cur.y + v[1];
+            v[2] = cur.z + v[2];
+            v[3] = cur.w + v[3];
+        }
         if constexpr (WithRope) {
             const uint32_t col_in_head = (row_base & 511u) + static_cast<uint32_t>(lane) * 4u;
             const uint32_t rope_start = 512u - static_cast<uint32_t>(rd);
@@ -729,7 +737,7 @@ template <> struct Fq2DecEp<true> {
     float y[8][128];
 };
 
-template <int Code, bool OutBf16, bool WithRope = false, bool HasRotOut = true>
+template <int Code, bool OutBf16, bool WithRope = false, bool HasRotOut = true, bool RotQOut = false>
 static __device__ __forceinline__ void tf_ds_fq2_dec_body(
     const uint32_t* __restrict__ streams, const float* __restrict__ s_row,
     const uint32_t* __restrict__ out_signs, const int8_t* __restrict__ act_i8,
@@ -737,7 +745,9 @@ static __device__ __forceinline__ void tf_ds_fq2_dec_body(
     void* __restrict__ y, int32_t n, int32_t k, int32_t rows, int64_t ldy,
     float unit, float c_shift, int32_t accumulate, uint32_t blk_id, uint32_t out_col_base,
     const float* __restrict__ cos_t = nullptr, const float* __restrict__ sin_t = nullptr,
-    const int64_t* __restrict__ pos = nullptr, int32_t rd = 0) {
+    const int64_t* __restrict__ pos = nullptr, int32_t rd = 0,
+    const uint32_t* __restrict__ sign_in_next = nullptr,
+    float* __restrict__ out_act_scale = nullptr, int32_t* __restrict__ out_act_sum = nullptr) {
     (void)n;
     constexpr uint32_t kW = Fq2TileWords<Code>();
     const int tid = threadIdx.x;
@@ -800,12 +810,36 @@ static __device__ __forceinline__ void tf_ds_fq2_dec_body(
                 __syncthreads();
                 if (wave < sr_n) {
                     const uint64_t row_idx = static_cast<uint64_t>(r0 + sub + wave);
-                    void* dst_row = OutBf16
-                        ? static_cast<void*>(reinterpret_cast<__hip_bfloat16*>(y) + row_idx * ldy)
-                        : static_cast<void*>(reinterpret_cast<float*>(y) + row_idx * ldy);
-                    Fq2UnrotateStore<OutBf16, WithRope, true>(
-                        ep.y[wave], out_signs, dst_row, blk_id * 128u, out_col_base,
-                        accumulate, lane, cos_t, sin_t, pos, row_idx, rd);
+                    if constexpr (RotQOut) {
+                        constexpr float kInvSqrt128 = 0.08838834764831844f;
+                        const float4 fv = reinterpret_cast<const float4*>(ep.y[wave])[lane];
+                        float v[4] = {fv.x, fv.y, fv.z, fv.w};
+                        tf_ds_wht128(v);
+                        const uint32_t idx0 = blk_id * 128u + static_cast<uint32_t>(lane) * 4u;
+                        const uint32_t sw = out_signs[idx0 >> 5];
+                        const uint32_t sb = idx0 & 31u;
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const float s = ((sw >> (sb + static_cast<uint32_t>(i))) & 1u) ? -kInvSqrt128 : kInvSqrt128;
+                            v[i] = tf_ds_bf16_round_f32(v[i] * s);
+                        }
+                        const uint32_t b_out = (out_col_base >> 7) + blk_id;
+                        const uint32_t col_out = b_out * 128u + static_cast<uint32_t>(lane) * 4u;
+                        const uint32_t n_out_blk = static_cast<uint32_t>(ldy) >> 7;
+                        uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(
+                            reinterpret_cast<int8_t*>(y) + row_idx * static_cast<uint64_t>(ldy));
+                        float* dst_sc = out_act_scale + row_idx * n_out_blk;
+                        int32_t* dst_sm = out_act_sum + row_idx * n_out_blk;
+                        Fq2WaveRotQuantBlock128(
+                            v, sign_in_next, col_out, dst_u32 + b_out * 32u, dst_sc + b_out, dst_sm + b_out, lane);
+                    } else {
+                        void* dst_row = OutBf16
+                            ? static_cast<void*>(reinterpret_cast<__hip_bfloat16*>(y) + row_idx * ldy)
+                            : static_cast<void*>(reinterpret_cast<float*>(y) + row_idx * ldy);
+                        Fq2UnrotateStore<OutBf16, WithRope, true>(
+                            ep.y[wave], out_signs, dst_row, blk_id * 128u, out_col_base,
+                            accumulate, lane, cos_t, sin_t, pos, row_idx, rd);
+                    }
                 }
             } else {
                 // Unrotated-output LM head (rot_out=1, FP32): ks==0 stores directly (0 ep.y LDS, -1 barrier).
@@ -1154,6 +1188,27 @@ tf_ds_fq2_woa_pre_##NAME##_bf16(                                                
 DEFINE_FQ2_WOA_KERNELS(fq3p5,  kFq3p5)
 DEFINE_FQ2_WOA_KERNELS(fq4,    kFq4)
 DEFINE_FQ2_WOA_KERNELS(plain8, kFqPlain8)
+
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512)))
+tf_ds_fq2_woa_dec_plain8_rot_q_b128(
+    const uint32_t* st0, const uint32_t* st1, const uint32_t* st2, const uint32_t* st3,
+    const float* sr0, const float* sr1, const float* sr2, const float* sr3,
+    const uint32_t* os0, const uint32_t* os1, const uint32_t* os2, const uint32_t* os3,
+    const uint32_t* sign_in_wob,
+    const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,
+    int8_t* out_act_i8, float* out_act_scale, int32_t* out_act_sum,
+    int32_t n_group, int32_t k, int32_t groups, int32_t rows,
+    int64_t ldy, float unit, float c_shift) {
+    const uint32_t g = blockIdx.y;
+    if (g >= static_cast<uint32_t>(groups)) return;
+    const Fq2WoaGroup wg = Fq2WoaSelectGroup(
+        g, st0, st1, st2, st3, sr0, sr1, sr2, sr3, os0, os1, os2, os3,
+        act_i8, act_scale, act_sum, n_group, k, rows);
+    tf_ds_fq2_dec_body<kFqPlain8, true, false, true, true>(
+        wg.st, wg.sr, wg.os, wg.act_i8, wg.act_scale, wg.act_sum,
+        out_act_i8, n_group, k, rows, ldy, unit, c_shift, 0, blockIdx.x, wg.out_col_base,
+        nullptr, nullptr, nullptr, 0, sign_in_wob, out_act_scale, out_act_sum);
+}
 
 /* Unrotated-output LM head (rot_out=1, out_signs unused) for fq4, fq5 & fq6 -> FP32 logits */
 extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512)))
@@ -1509,7 +1564,7 @@ static __device__ __forceinline__ void Fq2UnpackWide(
     }
 }
 
-template <int Code, bool OutBf16, int BM, bool WithRope = false, bool RotOutA8 = false>
+template <int Code, bool OutBf16, int BM, bool WithRope = false, bool RotOutA8 = false, bool AddBf16 = false>
 static __device__ __forceinline__ void tf_ds_fq2_pre_wide_body(
     const uint32_t* __restrict__ streams, const float* __restrict__ s_row,
     const uint32_t* __restrict__ out_signs, const int8_t* __restrict__ act_i8,
@@ -1519,7 +1574,8 @@ static __device__ __forceinline__ void tf_ds_fq2_pre_wide_body(
     const float* __restrict__ cos_t = nullptr, const float* __restrict__ sin_t = nullptr,
     const int64_t* __restrict__ pos = nullptr, int32_t rd = 0,
     const uint32_t* __restrict__ sign_in_next = nullptr,
-    float* __restrict__ out_act_scale = nullptr, int32_t* __restrict__ out_act_sum = nullptr) {
+    float* __restrict__ out_act_scale = nullptr, int32_t* __restrict__ out_act_sum = nullptr,
+    const float* __restrict__ add_src = nullptr) {
     static_assert(BM == 128 || BM == 256, "BM must be 128 or 256");
     constexpr uint32_t kW = Fq2TileWords<Code>();
     constexpr int WaveM = BM / 4;          // 32 or 64
@@ -1842,9 +1898,10 @@ static __device__ __forceinline__ void tf_ds_fq2_pre_wide_body(
                     void* dst_row = OutBf16
                         ? static_cast<void*>(reinterpret_cast<__hip_bfloat16*>(y) + row_idx * ldy)
                         : static_cast<void*>(reinterpret_cast<float*>(y) + row_idx * ldy);
-                    Fq2UnrotateStore<OutBf16, WithRope, true>(
+                    const float* add_row = AddBf16 ? (add_src + row_idx * ldy) : nullptr;
+                    Fq2UnrotateStore<OutBf16, WithRope, true, AddBf16>(
                         sh.epi[epi_r], out_signs, dst_row, static_cast<uint32_t>(tile_n) * 128u,
-                        out_col_base, accumulate, lane, cos_t, sin_t, pos, row_idx, rd);
+                        out_col_base, accumulate, lane, cos_t, sin_t, pos, row_idx, rd, 0, add_row);
                 }
             }
         }
@@ -1880,6 +1937,17 @@ DEFINE_FQ2_PRE_WIDE(fq5,    kFq5,      128, 12)
 DEFINE_FQ2_PRE_WIDE(fq5p5,  kFq5p5,    128, 12)
 DEFINE_FQ2_PRE_WIDE(fq6,    kFq6,      128, 12)
 DEFINE_FQ2_PRE_WIDE(plain8, kFqPlain8, 128, 12)
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(12, 16)))
+tf_ds_fq2_pre128_plain8_add_bf16(
+    const uint32_t* streams, const float* s_row, const uint32_t* out_signs,
+    const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,
+    const float* add_src, __hip_bfloat16* y, int32_t m, int32_t n, int32_t k, int64_t ldy,
+    float unit, float c_shift) {
+    tf_ds_fq2_pre_wide_body<kFqPlain8, true, 128, false, false, true>(
+        streams, s_row, out_signs, act_i8, act_scale, act_sum,
+        y, m, n, k, ldy, unit, c_shift, 0, 0u,
+        nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr, add_src);
+}
 DEFINE_FQ2_PRE_WIDE(fq3p5,  kFq3p5,    256, 4)
 DEFINE_FQ2_PRE_WIDE(fq4,    kFq4,      256, 8)
 DEFINE_FQ2_PRE_WIDE(fq5,    kFq5,      256, 4)
@@ -1952,9 +2020,10 @@ tf_ds_fq2_woa_pre##BM_VAL##_##NAME##_rot_q_b128(                                
         nullptr, nullptr, nullptr, 0, sign_in_wob, out_act_scale, out_act_sum);                     \
 }
 
-DEFINE_FQ2_WOA_WIDE_ROT_Q(fq3p5, kFq3p5, 128, 12)
-DEFINE_FQ2_WOA_WIDE_ROT_Q(fq4,   kFq4,   128, 12)
-DEFINE_FQ2_WOA_WIDE_ROT_Q(fq4,   kFq4,   256, 8)
+DEFINE_FQ2_WOA_WIDE_ROT_Q(fq3p5,  kFq3p5,    128, 12)
+DEFINE_FQ2_WOA_WIDE_ROT_Q(fq4,    kFq4,      128, 12)
+DEFINE_FQ2_WOA_WIDE_ROT_Q(fq4,    kFq4,      256, 8)
+DEFINE_FQ2_WOA_WIDE_ROT_Q(plain8, kFqPlain8, 128, 12)
 
 /* ============================================================================
  * 8. Fused 3-in-1 Prefill Shared Experts: w1(fq4) + w3(fq4) + WHT128 + BF16 SwiGLU
@@ -2675,8 +2744,20 @@ DEFINE_FQ2_PRE_ROW_BF16(fq4,  kFq4,   128, 16)
 DEFINE_FQ2_PRE_ROW_BF16(fq4,  kFq4,   256, 12)
 DEFINE_FQ2_PRE_ROW_ROPE(fq4,  kFq4,   128, 16)
 DEFINE_FQ2_PRE_ROW_ROPE(fq4,  kFq4,   256, 12)
-DEFINE_FQ2_PRE_ROW_F32(fq5,   kFq5,   128, 16)
-DEFINE_FQ2_PRE_ROW_F32(fq5,   kFq5,   256, 12)
+DEFINE_FQ2_PRE_ROW_F32(fq5,     kFq5,      128, 16)
+DEFINE_FQ2_PRE_ROW_F32(fq5,     kFq5,      256, 12)
+DEFINE_FQ2_PRE_ROW_ROPE(fq5p5,  kFq5p5,    128, 16)
+DEFINE_FQ2_PRE_ROW_ROPE(fq5p5,  kFq5p5,    256, 12)
+DEFINE_FQ2_PRE_ROW_F32(fq6,     kFq6,      128, 16)
+DEFINE_FQ2_PRE_ROW_F32(fq6,     kFq6,      256, 12)
+DEFINE_FQ2_PRE_ROW_ROPE(fq6,    kFq6,      128, 16)
+DEFINE_FQ2_PRE_ROW_ROPE(fq6,    kFq6,      256, 12)
+DEFINE_FQ2_PRE_ROW_F32(plain8,  kFqPlain8, 128, 16)
+DEFINE_FQ2_PRE_ROW_F32(plain8,  kFqPlain8, 256, 12)
+DEFINE_FQ2_PRE_ROW_BF16(plain8, kFqPlain8, 128, 16)
+DEFINE_FQ2_PRE_ROW_BF16(plain8, kFqPlain8, 256, 12)
+DEFINE_FQ2_PRE_ROW_ROPE(plain8, kFqPlain8, 128, 16)
+DEFINE_FQ2_PRE_ROW_ROPE(plain8, kFqPlain8, 256, 12)
 
 /* 9d. Pure-INT32 Per-Row Fused Shared Experts Prefill: w1(fq4) + w3(fq4) + WHT128 + BF16 SwiGLU.
  *     - OutBf16H == false: fuses exact Block-128 rot+A8 quant for shared.w2 (Mode 1: 3-kernel).

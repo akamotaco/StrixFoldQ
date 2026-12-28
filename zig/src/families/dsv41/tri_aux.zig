@@ -409,6 +409,7 @@ pub const Which = struct {
 pub const Aux = struct {
     attn: ?gpu.Function = null,
     attn_rot1024: ?gpu.Function = null,
+    attn_rot_b128: ?gpu.Function = null,
     index: ?gpu.Function = null,
     index_kt: ?gpu.Function = null,
     index_st: ?gpu.Function = null,
