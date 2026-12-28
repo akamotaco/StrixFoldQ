@@ -227,7 +227,7 @@ pub fn promptFq2Prep(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, 
     try launchOne(k.rot_in, s, @intCast(rows), 1, 256, args);
 }
 
-/// FITQ 2.0 mixed-code Block-128 prefill route + fused WMMA gate_up+rot_mid + WMMA down + combine (after `promptFq2Prep`).
+/// FITQ 2.0 mixed-code Block-128 prefill route + fused WMMA(BM=64, 2wm×4wn) gate_up+rot_mid + WMMA(BM=64) down + combine (after `promptFq2Prep`).
 pub fn promptFq2RunPrepped(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, sc: Scratch, x: u64, ldx: usize, pick: u64, wts: u64, pick_stride: usize, out: u64, ldo: usize, rows: usize, top_k: usize, limit: f32) !void {
     if (rows == 0) return;
     if (ex.desc == 0 or rows > sc.cap or top_k > sc.top_k or ex.d != 5120 or (ex.inter != 1152 and ex.inter != 2304) or ex.e_local > 512 or (ldo & 3) != 0) return error.UnsupportedShape;
@@ -237,7 +237,7 @@ pub fn promptFq2RunPrepped(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExp
     const max_tiles: u32 = @min(slots, ex.e_local + (slots + 63) / 64);
     try launchOne(k.pre_route, s, 1, 1, 512, args);
     try launchOne(k.gateup_pre, s, ex.inter / 128, max_tiles, 512, args);
-    try launchOne(if (use_dn_bf16) k.down_pre_bf16.? else k.down_pre, s, ex.d / 128, max_tiles, 512, args);
+    try launchOne(if (use_dn_bf16) k.down_pre_bf16.? else k.down_pre, s, ex.d / 128, max_tiles, 256, args);
     try launchOne(if (use_dn_bf16) k.combine_bf16.? else k.combine, s, ((ex.d / 4) + 255) / 256, @intCast(rows), 256, args);
 }
 

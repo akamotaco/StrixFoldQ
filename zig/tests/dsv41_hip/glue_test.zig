@@ -2328,7 +2328,7 @@ fn fitq2MoeGate0(r: *Receipt, e: *const Env) !void {
     const E_loc: usize = 10; // exercises ALL 10 codes (1=fq0p75 .. 10=fq4) on both gate_up and down!
     const TopK: usize = 6;
     const Stride: usize = TopK + 1;
-    const M_max: usize = 70;
+    const M_max: usize = 230; // 230*6/10 = 138 toks/expert -> exercises full BM=128 + multi-tile t_idx=1!
     const limit: f32 = 10.0;
 
     const code_w = [_]usize{ 0, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32 };
@@ -2530,7 +2530,7 @@ fn fitq2MoeGate0(r: *Receipt, e: *const Env) !void {
     const got = try e.gpa.alloc(f32, M_max * D);
     defer e.gpa.free(got);
 
-    // 1) Decode M=1 and M=4 + 0-bit row-0 invariance
+    // 1) Decode M=1, M=4 (m=2..4), and M=12 (m=6..8) + 0-bit row-0 invariance across ALL group sizes!
     try dsv41.fitq_experts.decode(&fk, e.s, fex, sc, d_x.ptr, D, d_pick.ptr, d_wts.ptr, Stride, d_out.ptr, D, 1, TopK, limit);
     try download(e, d_out, 0, got[0..D]);
     const err_d1 = relL2(got[0..D], ref_out[0..D]);
@@ -2538,13 +2538,16 @@ fn fitq2MoeGate0(r: *Receipt, e: *const Env) !void {
     var row0_m1: [D]u32 = undefined;
     for (0..D) |j| row0_m1[j] = @bitCast(got[j]);
 
-    try dsv41.fitq_experts.decode(&fk, e.s, fex, sc, d_x.ptr, D, d_pick.ptr, d_wts.ptr, Stride, d_out.ptr, D, ref_rows, TopK, limit);
-    try download(e, d_out, 0, got[0 .. ref_rows * D]);
-    const err_d4 = relL2(got[0 .. ref_rows * D], ref_out[0 .. ref_rows * D]);
-    try r.expect(err_d4 < 1e-3, "fitq2_moe dec M=4 rel_err={e:.3}", .{err_d4});
-    for (0..D) |j| {
-        try r.expect(@as(u32, @bitCast(got[j])) == row0_m1[j], "fitq2_moe row-0 invariance broken at col={d}", .{j});
+    for ([_]usize{ ref_rows, 12 }) |md| {
+        try dsv41.fitq_experts.decode(&fk, e.s, fex, sc, d_x.ptr, D, d_pick.ptr, d_wts.ptr, Stride, d_out.ptr, D, md, TopK, limit);
+        try download(e, d_out, 0, got[0 .. ref_rows * D]);
+        const err_dm = relL2(got[0 .. ref_rows * D], ref_out[0 .. ref_rows * D]);
+        try r.expect(err_dm < 1e-3, "fitq2_moe dec M={d} rel_err={e:.3}", .{ md, err_dm });
+        for (0..D) |j| {
+            try r.expect(@as(u32, @bitCast(got[j])) == row0_m1[j], "fitq2_moe row-0 invariance broken M={d} col={d}", .{ md, j });
+        }
     }
+    const err_d4 = relL2(got[0 .. ref_rows * D], ref_out[0 .. ref_rows * D]);
 
     // 2) decodeFq2Prep + decodeFq2RunPrepped(accumulate=true) -> exact 2x output
     try dsv41.fitq_experts.decodeFq2Prep(&fk, e.s, fex, sc, d_x.ptr, D, d_pick.ptr, d_wts.ptr, Stride, d_out.ptr, D, ref_rows, TopK, limit);
@@ -2575,6 +2578,8 @@ fn fitq2MoeGate0(r: *Receipt, e: *const Env) !void {
 
     // 4) Real-shape Pure FITQ 2.0 3.25bpw MoE GPU microbenchmark (E=384, D=5120, Inter=1152, TopK=6)
     var b_dec1_ms: f64 = 0.0;
+    var b_dec5_ms: f64 = 0.0;
+    var b_dec16_ms: f64 = 0.0;
     var b_pre2k_ms: f64 = 0.0;
     var b_pre4k_ms: f64 = 0.0;
     {
@@ -2636,14 +2641,26 @@ fn fitq2MoeGate0(r: *Receipt, e: *const Env) !void {
             .down_streams = d_bdn.ptr, .down_s_row = d_bdsr.ptr, .down_out_signs = d_bdos.ptr, .down_sign_in = d_bdsi.ptr,
             .desc = d_bdesc.ptr, .expert_lo = 0, .e_local = BE, .d = BD, .inter = BI,
         };
-        // Decode M=1 (warmup + 20 iters)
+        // Decode M=1, M=5, M=16 (warmup + 20 iters)
         try dsv41.fitq_experts.decode(&fk, e.s, bfex, bsc, d_bx.ptr, BD, d_bpick.ptr, d_bwts.ptr, BK, d_bo.ptr, BD, 1, BK, limit);
         try e.s.synchronize();
         const td0 = nowNs();
         for (0..20) |_| try dsv41.fitq_experts.decode(&fk, e.s, bfex, bsc, d_bx.ptr, BD, d_bpick.ptr, d_bwts.ptr, BK, d_bo.ptr, BD, 1, BK, limit);
         try e.s.synchronize();
         b_dec1_ms = @as(f64, @floatFromInt(nowNs() - td0)) / 20.0e6;
-        // Prefill M=2048 & M=4096 (warmup + 3 iters)
+        try dsv41.fitq_experts.decode(&fk, e.s, bfex, bsc, d_bx.ptr, BD, d_bpick.ptr, d_bwts.ptr, BK, d_bo.ptr, BD, 5, BK, limit);
+        try e.s.synchronize();
+        const td5 = nowNs();
+        for (0..20) |_| try dsv41.fitq_experts.decode(&fk, e.s, bfex, bsc, d_bx.ptr, BD, d_bpick.ptr, d_bwts.ptr, BK, d_bo.ptr, BD, 5, BK, limit);
+        try e.s.synchronize();
+        b_dec5_ms = @as(f64, @floatFromInt(nowNs() - td5)) / 20.0e6;
+        try dsv41.fitq_experts.decode(&fk, e.s, bfex, bsc, d_bx.ptr, BD, d_bpick.ptr, d_bwts.ptr, BK, d_bo.ptr, BD, 16, BK, limit);
+        try e.s.synchronize();
+        const td16 = nowNs();
+        for (0..10) |_| try dsv41.fitq_experts.decode(&fk, e.s, bfex, bsc, d_bx.ptr, BD, d_bpick.ptr, d_bwts.ptr, BK, d_bo.ptr, BD, 16, BK, limit);
+        try e.s.synchronize();
+        b_dec16_ms = @as(f64, @floatFromInt(nowNs() - td16)) / 10.0e6;
+        // Prefill M=2048, M=4096 (warmup + 3 iters)
         try dsv41.fitq_experts.prompt(&fk, e.s, bfex, bsc, d_bx.ptr, BD, d_bpick.ptr, d_bwts.ptr, BK, d_bo.ptr, BD, 2048, BK, limit);
         try e.s.synchronize();
         const tp2 = nowNs();
@@ -2658,7 +2675,7 @@ fn fitq2MoeGate0(r: *Receipt, e: *const Env) !void {
         b_pre4k_ms = @as(f64, @floatFromInt(nowNs() - tp4)) / 3.0e6;
     }
 
-    r.note("Gate 0 PASS: fitq2_moe ALL 10 codes (fq0p75..fq4) dec M=1/4 ({e:.2}/{e:.2}, 0-bit row0 inv, acc={e:.2}), pre M=70 f32={e:.2} bf16={e:.2} | 3.25bpw(E=384) M1={d:.3}ms M2048={d:.2}ms M4096={d:.2}ms", .{ err_d1, err_d4, err_acc, err_pre_f32, err_pre_bf16, b_dec1_ms, b_pre2k_ms, b_pre4k_ms });
+    r.note("Gate 0 PASS: fitq2_moe ALL 10 codes (fq0p75..fq4) dec M=1/4/12 ({e:.2}/{e:.2}, 0-bit row0 inv, acc={e:.2}), pre M=230 f32={e:.2} bf16={e:.2} | 3.25bpw(E=384) M1={d:.3}ms M5={d:.3}ms M16={d:.3}ms M2048={d:.2}ms M4096={d:.2}ms", .{ err_d1, err_d4, err_acc, err_pre_f32, err_pre_bf16, b_dec1_ms, b_dec5_ms, b_dec16_ms, b_pre2k_ms, b_pre4k_ms });
 }
 
 /// Wave 1 Gate-0 GPU parity checks:

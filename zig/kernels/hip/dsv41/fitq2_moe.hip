@@ -82,90 +82,50 @@ struct Fq2CodePlan {
     uint32_t load_cfg;  // bit0: has_w0, bit1: has_w1, bits 8..15: w1_off
 };
 
-/* Loop-invariant per-lane tile-fetch & shuffle plan computed ONCE before K-loop.
- * Eliminates all non-power-of-2 modulo ops (%192, %320, %384, %448, %640) and
- * code-switch loads from the inner K-loop across all 10 FITQ 2.0 MoE codes. */
+/* Compact loop-invariant per-lane tile-fetch & shuffle plan computed ONCE before K-loop.
+ * Table-driven (zero 10-way switch, zero integer modulo since 0 <= r*stride + bias < 2*mod for all 10 codes!)
+ * prevents LLVM from speculatively if-converting all 10 cases and spilling VGPRs across loops. */
 static __device__ __forceinline__ Fq2CodePlan MakeFq2Plan(uint32_t code, int r) {
+    struct PlanMeta {
+        uint32_t p0; // w0_lim | (w1_off << 8) | (w1_lim << 16) | (nw << 24)
+        uint32_t p1; // stride | (bias << 8) | (mod << 20)
+    };
+    constexpr auto P0 = [](uint32_t w0, uint32_t w1o, uint32_t w1, uint32_t nw) constexpr -> uint32_t {
+        return w0 | (w1o << 8) | (w1 << 16) | (nw << 24);
+    };
+    constexpr auto P1 = [](uint32_t st, uint32_t bi, uint32_t md) constexpr -> uint32_t {
+        return st | (bi << 8) | (md << 20);
+    };
+    static constexpr PlanMeta kTab[11] = {
+        {P0(16u, 16u, 16u, 16u), P1(0u, 0u, 32u)},    // 0: unused
+        {P0( 6u, 16u,  0u,  6u), P1(12u, 172u, 192u)}, // 1: fq0p75
+        {P0( 8u, 16u,  0u,  8u), P1(16u, 232u, 256u)}, // 2: fq1
+        {P0(10u, 16u,  0u, 10u), P1(20u, 298u, 320u)}, // 3: fq1p25
+        {P0(12u, 16u,  0u, 12u), P1(24u, 364u, 384u)}, // 4: fq1p5
+        {P0(14u, 16u,  0u, 14u), P1(28u, 423u, 448u)}, // 5: fq1p75
+        {P0(16u, 16u,  0u, 16u), P1( 0u,   0u,  32u)}, // 6: fq2
+        {P0(16u, 16u,  4u, 20u), P1(40u, 618u, 640u)}, // 7: fq2p5
+        {P0(16u, 16u,  8u, 16u), P1( 0u,   0u,  32u)}, // 8: fq3
+        {P0(12u, 12u, 16u, 12u), P1(24u, 366u, 384u)}, // 9: fq3p5
+        {P0(16u, 16u, 16u, 16u), P1( 0u,   0u,  32u)}, // 10: fq4
+    };
+    const uint32_t idx = (code <= 10u) ? code : 10u;
+    const uint32_t p0 = __builtin_amdgcn_readfirstlane(kTab[idx].p0);
+    const uint32_t p1 = __builtin_amdgcn_readfirstlane(kTab[idx].p1);
     const uint32_t ru = static_cast<uint32_t>(r);
-    uint32_t w0_lim = 16u, w1_off = 16u, w1_lim = 0u;
-    uint32_t wi = 0u, wi1 = 0u, wi2 = 0u, rsh = 0u;
-    switch (code) {
-        case kMoeFq0p75: {
-            w0_lim = 6u;
-            const uint32_t s0 = (ru * 12u + 172u) % 192u;
-            wi = s0 >> 5;
-            const uint32_t bo = s0 & 31u;
-            rsh = (bo == 0u) ? 0u : (32u - bo);
-            wi1 = (wi + 1u >= 6u) ? (wi - 5u) : (wi + 1u);
-            break;
-        }
-        case kMoeFq1: {
-            w0_lim = 8u;
-            const uint32_t s0 = (ru * 16u + 232u) & 255u;
-            wi = s0 >> 5;
-            rsh = 32u - (s0 & 31u);
-            wi1 = (wi + 1u) & 7u;
-            wi2 = (wi + 2u) & 7u;
-            break;
-        }
-        case kMoeFq1p25: {
-            w0_lim = 10u;
-            const uint32_t s0 = (ru * 20u + 298u) % 320u;
-            wi = s0 >> 5;
-            rsh = 32u - (s0 & 31u);
-            wi1 = (wi + 1u >= 10u) ? (wi - 9u) : (wi + 1u);
-            wi2 = (wi + 2u >= 10u) ? (wi - 8u) : (wi + 2u);
-            break;
-        }
-        case kMoeFq1p5: {
-            w0_lim = 12u;
-            const uint32_t s0 = (ru * 24u + 364u) % 384u;
-            wi = s0 >> 5;
-            rsh = 32u - (s0 & 31u);
-            wi1 = (wi + 1u >= 12u) ? (wi - 11u) : (wi + 1u);
-            wi2 = (wi + 2u >= 12u) ? (wi - 10u) : (wi + 2u);
-            break;
-        }
-        case kMoeFq1p75: {
-            w0_lim = 14u;
-            const uint32_t s0 = (ru * 28u + 423u) % 448u;
-            wi = s0 >> 5;
-            rsh = 32u - (s0 & 31u);
-            wi1 = (wi + 1u >= 14u) ? (wi - 13u) : (wi + 1u);
-            wi2 = (wi + 2u >= 14u) ? (wi - 12u) : (wi + 2u);
-            break;
-        }
-        case kMoeFq2: {
-            w0_lim = 16u;
-            break;
-        }
-        case kMoeFq2p5: {
-            w0_lim = 16u; w1_lim = 4u;
-            const uint32_t s0 = (ru * 40u + 618u) % 640u;
-            wi = s0 >> 5;
-            rsh = 32u - (s0 & 31u);
-            wi1 = (wi + 1u >= 20u) ? (wi - 19u) : (wi + 1u);
-            wi2 = (wi + 2u >= 20u) ? (wi - 18u) : (wi + 2u);
-            break;
-        }
-        case kMoeFq3: {
-            w0_lim = 16u; w1_lim = 8u;
-            break;
-        }
-        case kMoeFq3p5: {
-            w0_lim = 12u; w1_off = 12u; w1_lim = 16u;
-            const uint32_t s0 = (ru * 24u + 366u) % 384u;
-            wi = s0 >> 5;
-            rsh = 32u - (s0 & 31u);
-            wi1 = (wi + 1u >= 12u) ? (wi - 11u) : (wi + 1u);
-            wi2 = (wi + 2u >= 12u) ? (wi - 10u) : (wi + 2u);
-            break;
-        }
-        default: { // kMoeFq4
-            w0_lim = 16u; w1_lim = 16u;
-            break;
-        }
-    }
+    const uint32_t w0_lim = p0 & 255u;
+    const uint32_t w1_off = (p0 >> 8) & 255u;
+    const uint32_t w1_lim = (p0 >> 16) & 255u;
+    const uint32_t nw = p0 >> 24;
+    const uint32_t stride = p1 & 255u;
+    const uint32_t bias = (p1 >> 8) & 4095u;
+    const uint32_t mod = p1 >> 20;
+    uint32_t s0 = ru * stride + bias;
+    if (s0 >= mod) s0 -= mod;
+    const uint32_t wi = s0 >> 5;
+    const uint32_t rsh = (32u - (s0 & 31u)) & 31u;
+    const uint32_t wi1 = (wi + 1u >= nw) ? (wi + 1u - nw) : (wi + 1u);
+    const uint32_t wi2 = (wi + 2u >= nw) ? (wi + 2u - nw) : (wi + 2u);
     const uint32_t cfg = (ru < w0_lim ? 1u : 0u) | (ru < w1_lim ? 2u : 0u) | (w1_off << 8);
     const uint32_t pack = wi | (wi1 << 8) | (wi2 << 16) | (rsh << 24);
     return {pack, cfg};
@@ -442,30 +402,44 @@ static __device__ __forceinline__ void Fq2RouteBlock(
     }
 }
 
-/* Decode Block-128 grouped row accumulator (wave-uniform code, exact FORMAT.md §2.2 factored-centre).
- * Each K-split owns every KSplit-th Block-128 (8 tiles of 16 weights = 128 elements). */
+/* Wave-parallel Block-128 act_scale * act_sum reduction (0-bit row-invariant across m = 1..8). */
+static __device__ __forceinline__ float Fq2WaveTotSc(
+    tf_ds_cgptr_t<float> act_sc, tf_ds_cgptr_t<int32_t> act_sm,
+    uint32_t row_idx, uint32_t n_blk, int lane) {
+    const uint64_t base = static_cast<uint64_t>(row_idx) * n_blk;
+    float acc = 0.0f;
+    for (uint32_t b = static_cast<uint32_t>(lane); b < n_blk; b += 32u) {
+        acc = fmaf(act_sc[base + b], static_cast<float>(act_sm[base + b]), acc);
+    }
+    return tf_ds_wave_sum(acc);
+}
+
+/* Decode Block-128 grouped row accumulator (wave-uniform code, 2x software-pipelined across all m = 1..8).
+ * Each K-split owns every KSplit-th Block-128 (8 tiles of 16 weights = 128 elements).
+ * Factored-centre sum_sc is computed once outside the K-loop via Fq2WaveTotSc (-8 VGPRs, zero in-loop act_sum).
+ * Passing `rows_token` pointer instead of an 8-element SGPR array eliminates SGPR->VGPR spills on gateup_dec! */
 template <int KSplit, int MaxGroup, bool ContiguousRows>
 static __device__ __forceinline__ void Fq2MoeDecAccum(
     uint32_t code_uni, uint32_t w_uni,
     tf_ds_cgptr_t<uint32_t> e_streams,
     tf_ds_cgptr_t<tf_ds_u32x4_t> act_v4,
     tf_ds_cgptr_t<float> act_scale,
-    tf_ds_cgptr_t<int32_t> act_sum,
-    const int32_t r_tok[MaxGroup], uint32_t start_pos, int m,
+    tf_ds_cgptr_t<int32_t> rows_token, uint32_t start_pos, int m,
     uint32_t ti, int r, int half_base, uint32_t nt_k, uint32_t n_blk,
-    uint32_t ks_uni, float f_acc[MaxGroup], float sum_sc[MaxGroup]) {
+    uint32_t ks_uni, float f_acc[MaxGroup]) {
 #pragma unroll
-    for (int i = 0; i < MaxGroup; ++i) {
-        f_acc[i] = 0.0f;
-        sum_sc[i] = 0.0f;
-    }
+    for (int i = 0; i < MaxGroup; ++i) f_acc[i] = 0.0f;
     const uint64_t row_base = static_cast<uint64_t>(ti) * nt_k * w_uni;
     const Fq2CodePlan plan = MakeFq2Plan(code_uni, r);
+    auto rowAt = [&](int i) -> uint32_t {
+        if constexpr (ContiguousRows) return start_pos + static_cast<uint32_t>(i);
+        return static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(rows_token[start_pos + static_cast<uint32_t>(i)]));
+    };
     if (m == 1) {
-        const uint32_t row_idx = ContiguousRows ? start_pos : static_cast<uint32_t>(r_tok[0]);
+        const uint32_t row_idx = rowAt(0);
         const uint64_t act_row = static_cast<uint64_t>(row_idx) * nt_k;
         const uint64_t blk_row = static_cast<uint64_t>(row_idx) * n_blk;
-        float fa = 0.0f, scs = 0.0f;
+        float fa = 0.0f;
 #pragma clang loop unroll(disable)
         for (uint32_t b = ks_uni; b < n_blk; b += static_cast<uint32_t>(KSplit)) {
             int32_t acc = 0;
@@ -473,7 +447,7 @@ static __device__ __forceinline__ void Fq2MoeDecAccum(
             tf_ds_cgptr_t<uint32_t> tptr = e_streams + row_base + static_cast<uint64_t>(tj_base) * w_uni;
             Fq2Raw2 rw_cur = Fq2FetchRaw(tptr, r, plan);
             tf_ds_u32x4_t av_cur = act_v4[act_row + tj_base];
-#pragma unroll
+#pragma clang loop unroll(disable)
             for (uint32_t dt = 0; dt < 8u; ++dt) {
                 Fq2Raw2 rw_nxt;
                 tf_ds_u32x4_t av_nxt;
@@ -493,12 +467,9 @@ static __device__ __forceinline__ void Fq2MoeDecAccum(
                 }
             }
             const float sc = tf_ds_readfirstlane_f32(act_scale[blk_row + b]);
-            const float sm = static_cast<float>(__builtin_amdgcn_readfirstlane(act_sum[blk_row + b]));
             fa = fmaf(sc, static_cast<float>(acc), fa);
-            scs = fmaf(sc, sm, scs);
         }
         f_acc[0] = fa;
-        sum_sc[0] = scs;
         return;
     }
 
@@ -509,31 +480,40 @@ static __device__ __forceinline__ void Fq2MoeDecAccum(
         for (int i = 0; i < MaxGroup; ++i) acc[i] = 0;
         const uint32_t tj_base = b << 3;
         tf_ds_cgptr_t<uint32_t> tptr = e_streams + row_base + static_cast<uint64_t>(tj_base) * w_uni;
+        Fq2Raw2 rw_cur = Fq2FetchRaw(tptr, r, plan);
 #pragma clang loop unroll(disable)
         for (uint32_t dt = 0; dt < 8u; ++dt) {
+            Fq2Raw2 rw_nxt;
+            if (dt + 1u < 8u) rw_nxt = Fq2FetchRaw(tptr + static_cast<uint64_t>(dt + 1u) * w_uni, r, plan);
             uint32_t q[4];
-            const Fq2Raw2 rw = Fq2FetchRaw(tptr + static_cast<uint64_t>(dt) * w_uni, r, plan);
-            Fq2MoeDecodeFromRaw(code_uni, rw, plan, r, half_base, q);
-            for (int i = 0; i < m; ++i) {
-                const uint32_t row_idx = ContiguousRows
-                    ? (start_pos + static_cast<uint32_t>(i))
-                    : static_cast<uint32_t>(r_tok[i]);
-                const tf_ds_u32x4_t av = act_v4[static_cast<uint64_t>(row_idx) * nt_k + tj_base + dt];
-                acc[i] = tf_ds_sdot4(q[0], av.x, acc[i]);
-                acc[i] = tf_ds_sdot4(q[1], av.y, acc[i]);
-                acc[i] = tf_ds_sdot4(q[2], av.z, acc[i]);
-                acc[i] = tf_ds_sdot4(q[3], av.w, acc[i]);
+            Fq2MoeDecodeFromRaw(code_uni, rw_cur, plan, r, half_base, q);
+            const uint32_t tj = tj_base + dt;
+            if (m == 2) {
+                const tf_ds_u32x4_t av0 = act_v4[static_cast<uint64_t>(rowAt(0)) * nt_k + tj];
+                const tf_ds_u32x4_t av1 = act_v4[static_cast<uint64_t>(rowAt(1)) * nt_k + tj];
+                acc[0] = tf_ds_sdot4(q[0], av0.x, acc[0]);
+                acc[1] = tf_ds_sdot4(q[0], av1.x, acc[1]);
+                acc[0] = tf_ds_sdot4(q[1], av0.y, acc[0]);
+                acc[1] = tf_ds_sdot4(q[1], av1.y, acc[1]);
+                acc[0] = tf_ds_sdot4(q[2], av0.z, acc[0]);
+                acc[1] = tf_ds_sdot4(q[2], av1.z, acc[1]);
+                acc[0] = tf_ds_sdot4(q[3], av0.w, acc[0]);
+                acc[1] = tf_ds_sdot4(q[3], av1.w, acc[1]);
+            } else {
+                for (int i = 0; i < m; ++i) {
+                    const tf_ds_u32x4_t av = act_v4[static_cast<uint64_t>(rowAt(i)) * nt_k + tj];
+                    acc[i] = tf_ds_sdot4(q[0], av.x, acc[i]);
+                    acc[i] = tf_ds_sdot4(q[1], av.y, acc[i]);
+                    acc[i] = tf_ds_sdot4(q[2], av.z, acc[i]);
+                    acc[i] = tf_ds_sdot4(q[3], av.w, acc[i]);
+                }
             }
+            if (dt + 1u < 8u) rw_cur = rw_nxt;
         }
         for (int i = 0; i < m; ++i) {
-            const uint32_t row_idx = ContiguousRows
-                ? (start_pos + static_cast<uint32_t>(i))
-                : static_cast<uint32_t>(r_tok[i]);
-            const uint64_t bidx = static_cast<uint64_t>(row_idx) * n_blk + b;
+            const uint64_t bidx = static_cast<uint64_t>(rowAt(i)) * n_blk + b;
             const float sc = tf_ds_readfirstlane_f32(act_scale[bidx]);
-            const float sm = static_cast<float>(__builtin_amdgcn_readfirstlane(act_sum[bidx]));
             f_acc[i] = fmaf(sc, static_cast<float>(acc[i]), f_acc[i]);
-            sum_sc[i] = fmaf(sc, sm, sum_sc[i]);
         }
     }
 }
@@ -635,8 +615,8 @@ static __device__ __forceinline__ void Fq2DownPreBody(tf_ds_fitq2_moe_args a) {
     const uint32_t t_idx = static_cast<uint32_t>(tile_code >> 16);
     const int tid = threadIdx.x;
     const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
-    const int wm = wave >> 3;   // 0..1 (32 tokens = 2 tok-tiles per M-wave)
-    const int wn = wave & 7;    // 0..7 (16 cols per N-wave -> 128 cols)
+    const int wm = wave >> 2;   // 0..1 (32 tokens = 2 tok-tiles per M-wave -> BM=64)
+    const int wn = wave & 3;    // 0..3 (32 cols = 2 N-tiles per N-wave -> BN=128, 1.0 WMMA/LDS!)
     const int lane = tid & 31;
     const int sub_lane = lane & 15;
     const int half_id = lane >> 4;
@@ -658,27 +638,25 @@ static __device__ __forceinline__ void Fq2DownPreBody(tf_ds_fitq2_moe_args a) {
 
     const uint32_t nt_k = a.inter >> 4;
     const uint32_t n_blk = a.inter >> 7;
+    const int jb = wm * 2;
+    const int nb = wn * 2;
 
+    // Exact 12,288 B LDS -> 5 WGs/CU (40 waves/CU = 10w/SIMD), 8-wave barrier, 1.0 WMMA/LDS!
     __shared__ union {
         struct {
-            int32x4_t b[4][4][16];
-            int32x4_t a[4][8][16];
-        } k;
-        float epi[32][128];
+            int32x4_t b[2][4][16];  // 2,048 B (BM=64 x BK=32)
+            int32x4_t a[2][8][16];  // 4,096 B (BN=128 x BK=32)
+        } p[2];                     // 12,288 B double-buffered ping-pong (1 barrier/step!)
+        float epi[16][128];         // 8,192 B (16 rows/pass, 2 rows/wave)
     } sh;
-    __shared__ float s_sr[128];
 
-    if (tid < 128) {
-        s_sr[tid] = tf_ds_gconst<float>(a.down_s_row)[static_cast<uint64_t>(le) * a.d + blk * 128u + static_cast<uint32_t>(tid)];
-    }
-    __syncthreads();
-
-    const uint32_t hw = static_cast<uint32_t>(tid >> 4);
+    const uint32_t hw = static_cast<uint32_t>(tid >> 4); // 0..15 (16 half-waves = 8 ti x 2 dt!)
     const uint32_t dec_ti = hw & 7u;
     const uint32_t dec_dt = hw >> 3;
-    const uint32_t m_ld = static_cast<uint32_t>(tid) >> 2;  // 0..127 (only < 64 active)
-    const uint32_t dt_ld = static_cast<uint32_t>(tid) & 3u;
-    const bool v_mld = (static_cast<int>(m_ld) < m_rows);
+    const uint32_t rm = static_cast<uint32_t>(tid) >> 1; // 0..63 for tid < 128
+    const uint32_t dt_ld = static_cast<uint32_t>(tid) & 1u;
+    const bool act_ld = (tid < 128);
+    const bool v_rm = act_ld && (static_cast<int>(rm) < m_rows);
 
     tf_ds_cgptr_t<uint32_t> row_w = tf_ds_gconst<uint32_t>(a.down_streams) + e_off +
                                     static_cast<uint64_t>(blk * 8u + dec_ti) * nt_k * w_tile;
@@ -687,114 +665,148 @@ static __device__ __forceinline__ void Fq2DownPreBody(tf_ds_fitq2_moe_args a) {
     tf_ds_cgptr_t<float> act_sc = tf_ds_gconst<float>(ma.sc_addr);
     tf_ds_cgptr_t<int32_t> act_sm = tf_ds_gconst<int32_t>(ma.sm_addr);
 
-    float f_acc[2][8];
+    float f_acc[2][2][8];
     float sum_sc[2] = {0.0f, 0.0f};
 #pragma unroll
-    for (int j = 0; j < 2; ++j)
+    for (int im = 0; im < 2; ++im)
 #pragma unroll
-        for (int l = 0; l < 8; ++l) f_acc[j][l] = 0.0f;
+        for (int in = 0; in < 2; ++in)
+#pragma unroll
+            for (int l = 0; l < 8; ++l) f_acc[im][in][l] = 0.0f;
 
     const int live_tok_tiles = (m_rows + 15) >> 4;
     const int my_tiles = min(2, max(0, live_tok_tiles - wm * 2));
     const Fq2CodePlan plan = MakeFq2Plan(code, sub_lane);
 
-    // Software-pipelined BK=64 loop (2 halves per Block-128): fetch next half BEFORE WMMA to overlap DRAM+WMMA!
-    const uint32_t total_steps = n_blk << 1;
+    // Ping-pong BK=32 loop (4 steps/Block-128): single Fq2MoeDecodeFromRaw, 1 tf_ds_lds_sync()/step!
+    const uint32_t total_steps = n_blk << 2;
     Fq2Raw2 rw = Fq2FetchRaw(row_w + static_cast<uint64_t>(dec_dt) * w_tile, sub_lane, plan);
-    int32x4_t rx = (m_ld < 64u && v_mld)
-        ? act_v4[static_cast<uint64_t>(row0 + static_cast<int32_t>(m_ld)) * nt_k + dt_ld]
+    int32x4_t rx = v_rm
+        ? act_v4[static_cast<uint64_t>(row0 + static_cast<int32_t>(rm)) * nt_k + dt_ld]
         : int32x4_t{0, 0, 0, 0};
 
-    int32x8_t blk_acc[2] = {{0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0}};
+    int32x8_t blk_acc[2][2];
+#pragma clang loop unroll(disable)
     for (uint32_t step = 0; step < total_steps; ++step) {
-        if (m_ld < 64u) {
-            sh.k.b[dt_ld][m_ld >> 4][(m_ld & 15u) ^ (dt_ld << 1)] = rx;
-        }
+        const int buf = static_cast<int>(step & 1u);
+        if (act_ld) sh.p[buf].b[dt_ld][rm >> 4][(rm & 15u) ^ (dt_ld << 2)] = rx;
         uint32_t qw[4];
         Fq2MoeDecodeFromRaw(code, rw, plan, sub_lane, half_base, qw);
-        sh.k.a[dec_dt][dec_ti][sub_lane] = {
+        sh.p[buf].a[dec_dt][dec_ti][sub_lane] = {
             static_cast<int>(qw[0]), static_cast<int>(qw[1]), static_cast<int>(qw[2]), static_cast<int>(qw[3])};
-        __syncthreads();
+        tf_ds_lds_sync();
 
         if (step + 1u < total_steps) {
-            const uint32_t tj_n = (step + 1u) << 2;
+            const uint32_t tj_n = (step + 1u) << 1;
             rw = Fq2FetchRaw(row_w + static_cast<uint64_t>(tj_n + dec_dt) * w_tile, sub_lane, plan);
-            rx = (m_ld < 64u && v_mld)
-                ? act_v4[static_cast<uint64_t>(row0 + static_cast<int32_t>(m_ld)) * nt_k + tj_n + dt_ld]
+            rx = v_rm
+                ? act_v4[static_cast<uint64_t>(row0 + static_cast<int32_t>(rm)) * nt_k + tj_n + dt_ld]
                 : int32x4_t{0, 0, 0, 0};
         }
 
-        if (my_tiles > 0) {
-            const int jb = wm * 2;
+        if ((step & 3u) == 0u) {
 #pragma unroll
-            for (uint32_t d = 0; d < 4u; ++d) {
-                const uint32_t sl = static_cast<uint32_t>(sub_lane) ^ (d << 1);
-                const int32x4_t a_v = sh.k.a[d][wn][sub_lane];
-                const int32x4_t b0 = sh.k.b[d][jb + 0][sl];
-                const int32x4_t b1 = (my_tiles > 1) ? sh.k.b[d][jb + 1][sl] : int32x4_t{0, 0, 0, 0};
+            for (int im = 0; im < 2; ++im)
+#pragma unroll
+                for (int in = 0; in < 2; ++in) blk_acc[im][in] = {0, 0, 0, 0, 0, 0, 0, 0};
+        }
+
+        if (my_tiles > 0) {
+#pragma unroll
+            for (uint32_t d = 0; d < 2u; ++d) {
+                const uint32_t sl = static_cast<uint32_t>(sub_lane) ^ (d << 2);
+                const int32x4_t b0 = sh.p[buf].b[d][jb + 0][sl];
+                const int32x4_t b1 = (my_tiles > 1) ? sh.p[buf].b[d][jb + 1][sl] : int32x4_t{0, 0, 0, 0};
+                const int32x4_t a0 = sh.p[buf].a[d][nb + 0][sub_lane];
                 __builtin_amdgcn_sched_barrier(0);
-                blk_acc[0] = tf_ds_wmma_i8(a_v, b0, blk_acc[0]);
-                if (my_tiles > 1)
-                    blk_acc[1] = tf_ds_wmma_i8(a_v, b1, blk_acc[1]);
+                blk_acc[0][0] = tf_ds_wmma_i8(a0, b0, blk_acc[0][0]);
+                if (my_tiles > 1) blk_acc[1][0] = tf_ds_wmma_i8(a0, b1, blk_acc[1][0]);
+                __builtin_amdgcn_sched_barrier(0);
+                const int32x4_t a1 = sh.p[buf].a[d][nb + 1][sub_lane];
+                __builtin_amdgcn_sched_barrier(0);
+                blk_acc[0][1] = tf_ds_wmma_i8(a1, b0, blk_acc[0][1]);
+                if (my_tiles > 1) blk_acc[1][1] = tf_ds_wmma_i8(a1, b1, blk_acc[1][1]);
                 __builtin_amdgcn_sched_barrier(0);
             }
         }
-        if ((step & 1u) == 1u) {
-            const uint32_t b = step >> 1;
+        if ((step & 3u) == 3u) {
+            const uint32_t b = step >> 2;
 #pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                const int ml = wm * 32 + j * 16 + sub_lane;
+            for (int im = 0; im < 2; ++im) {
+                const int ml = wm * 32 + im * 16 + sub_lane;
                 if (ml < m_rows) {
                     const uint64_t bidx = static_cast<uint64_t>(row0 + ml) * n_blk + b;
                     const float sc = act_sc[bidx];
-                    sum_sc[j] = fmaf(sc, static_cast<float>(act_sm[bidx]), sum_sc[j]);
+                    sum_sc[im] = fmaf(sc, static_cast<float>(act_sm[bidx]), sum_sc[im]);
 #pragma unroll
-                    for (int l = 0; l < 8; ++l) {
-                        f_acc[j][l] = fmaf(sc, static_cast<float>(blk_acc[j][l]), f_acc[j][l]);
+                    for (int in = 0; in < 2; ++in) {
+#pragma unroll
+                        for (int l = 0; l < 8; ++l) {
+                            f_acc[im][in][l] = fmaf(sc, static_cast<float>(blk_acc[im][in][l]), f_acc[im][in][l]);
+                        }
                     }
                 }
-                blk_acc[j] = {0, 0, 0, 0, 0, 0, 0, 0};
             }
         }
-        __syncthreads();
+    }
+    tf_ds_lds_sync();
+
+    tf_ds_cgptr_t<float> sr_e = tf_ds_gconst<float>(a.down_s_row) + static_cast<uint64_t>(le) * a.d + blk * 128u;
+    float sr_reg[2][8];
+#pragma unroll
+    for (int in = 0; in < 2; ++in) {
+#pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            sr_reg[in][l] = sr_e[(nb + in) * 16 + 2 * l + half_id];
+        }
     }
 
     tf_ds_cgptr_t<uint32_t> os_e = tf_ds_gconst<uint32_t>(a.down_out_signs) +
                                    static_cast<uint64_t>(le) * ((a.d + 31u) >> 5);
 
 #pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        const int ml = wm * 32 + j * 16 + sub_lane;
-        if (ml < m_rows) {
-            const int epi_r = wm * 16 + sub_lane;
-            const int sw_epi = (epi_r & 7) << 2;
-            float* dst = sh.epi[epi_r];
-            const float ct = centre * sum_sc[j];
+    for (int wm_p = 0; wm_p < 2; ++wm_p) {
+        if (wm_p == 1 && m_rows <= 32) break;
 #pragma unroll
-            for (int l = 0; l < 8; ++l) {
-                const int rl = wn * 16 + 2 * l + half_id;
-                dst[rl ^ sw_epi] = (f_acc[j][l] - ct) * unit * s_sr[rl];
-            }
-        }
-        __syncthreads();
+        for (int im = 0; im < 2; ++im) {
+            const int base_m = wm_p * 32 + im * 16;
+            if (base_m >= m_rows) break;
+            if (wm == wm_p) {
+                const int ml = base_m + sub_lane;
+                if (ml < m_rows) {
+                    const int sw_epi = (sub_lane & 7) << 2;
+                    float* dst = sh.epi[sub_lane];
+                    const float ct = centre * sum_sc[im];
 #pragma unroll
-        for (int u = 0; u < 2; ++u) {
-            const int epi_r = wave * 2 + u;
-            const int out_ml = (epi_r >> 4) * 32 + j * 16 + (epi_r & 15);
-            if (out_ml < m_rows) {
-                float v[4];
-                UnrotateOut128Reg(sh.epi[epi_r], os_e, blk * 128u, lane, v, epi_r & 7);
-                const uint64_t out_base = static_cast<uint64_t>(row0 + out_ml) * a.d + blk * 128u;
-                if constexpr (Bf16Out) {
-                    const tf_ds_u32x2_t p = PackBf16x4(v[0], v[1], v[2], v[3]);
-                    reinterpret_cast<tf_ds_gptr_t<tf_ds_u32x2_t>>(tf_ds_gmut<uint16_t>(a.down_out) + out_base)[lane] = p;
-                } else {
-                    const tf_ds_f32x4_t p = {v[0], v[1], v[2], v[3]};
-                    reinterpret_cast<tf_ds_gptr_t<tf_ds_f32x4_t>>(tf_ds_gmut<float>(a.down_out) + out_base)[lane] = p;
+                    for (int in = 0; in < 2; ++in) {
+#pragma unroll
+                        for (int l = 0; l < 8; ++l) {
+                            const int rl = (nb + in) * 16 + 2 * l + half_id;
+                            dst[rl ^ sw_epi] = (f_acc[im][in][l] - ct) * unit * sr_reg[in][l];
+                        }
+                    }
                 }
             }
+            tf_ds_lds_sync();
+#pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                const int epi_r = wave * 2 + u;
+                const int out_ml = base_m + epi_r;
+                if (out_ml < m_rows) {
+                    float v[4];
+                    UnrotateOut128Reg(sh.epi[epi_r], os_e, blk * 128u, lane, v, epi_r & 7);
+                    const uint64_t out_base = static_cast<uint64_t>(row0 + out_ml) * a.d + blk * 128u;
+                    if constexpr (Bf16Out) {
+                        const tf_ds_u32x2_t p = PackBf16x4(v[0], v[1], v[2], v[3]);
+                        reinterpret_cast<tf_ds_gptr_t<tf_ds_u32x2_t>>(tf_ds_gmut<uint16_t>(a.down_out) + out_base)[lane] = p;
+                    } else {
+                        const tf_ds_f32x4_t p = {v[0], v[1], v[2], v[3]};
+                        reinterpret_cast<tf_ds_gptr_t<tf_ds_f32x4_t>>(tf_ds_gmut<float>(a.down_out) + out_base)[lane] = p;
+                    }
+                }
+            }
+            if (base_m + 16 < m_rows) tf_ds_lds_sync();
         }
-        if (j + 1 < 2) __syncthreads();
     }
 }
 
@@ -870,8 +882,9 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_fq2_moe_pre_route(tf_ds_
 }
 
 /* 5. Grouped Decode Gate+Up 128-row KSplit4 2-Pass (FITQ 2.0 mixed-code, Block-128 A8, FP32 s_row).
+ * Exact 16,384 B LDS + wave-reduced factored-centre inside ks==0 (zero ct_val/sum_sc live in K-loop) -> 4 WGs/CU (16w/SIMD)!
  * Grid: (inter / 128, max_slots, 1), Block: 512. */
-extern "C" __global__ void __launch_bounds__(512) tf_ds_fq2_moe_gateup_dec(tf_ds_fitq2_moe_args a) {
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16))) tf_ds_fq2_moe_gateup_dec(tf_ds_fitq2_moe_args a) {
     constexpr int kMaxGroup = 8;
     const uint32_t gidx = blockIdx.y;
     const uint32_t n_groups = __builtin_amdgcn_readfirstlane(tf_ds_gconst<uint32_t>(a.counters)[0]);
@@ -898,24 +911,15 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_fq2_moe_gateup_dec(tf_ds
     const uint32_t nt_k = a.d >> 4;
     const uint32_t n_blk = a.d >> 7;
 
-    __shared__ float s_y[2][kMaxGroup][128];
+    // Exact 16,384 B LDS (4,096 B y0 + 12,288 B s_tmp; pass==1 writes up into s_tmp[0], zero prologue barrier!)
+    __shared__ float s_y0[kMaxGroup][128];
     __shared__ float s_tmp[3][kMaxGroup][128];
-    __shared__ float s_ct[3][kMaxGroup];
-    __shared__ int32_t s_tok[kMaxGroup];
 
-    if (tid < m) {
-        s_tok[tid] = tf_ds_gconst<int32_t>(a.rows_token)[start + static_cast<uint32_t>(tid)];
-    }
-    __syncthreads();
-
-    int32_t r_tok[kMaxGroup];
-#pragma unroll
-    for (int i = 0; i < kMaxGroup; ++i)
-        r_tok[i] = (i < m) ? __builtin_amdgcn_readfirstlane(s_tok[i]) : 0;
-
+    tf_ds_cgptr_t<int32_t> rows_token = tf_ds_gconst<int32_t>(a.rows_token);
     tf_ds_cgptr_t<tf_ds_u32x4_t> act_v4 = tf_ds_gconst<tf_ds_u32x4_t>(a.act_i8);
     tf_ds_cgptr_t<float> act_sc = tf_ds_gconst<float>(a.act_scale);
     tf_ds_cgptr_t<int32_t> act_sm = tf_ds_gconst<int32_t>(a.act_sum);
+
     tf_ds_cgptr_t<uint32_t> e_streams = tf_ds_gconst<uint32_t>(a.gu_streams) + e_off;
     const int row_local = tid & 127;
     const uint32_t ks = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(tid >> 7));
@@ -927,25 +931,24 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_fq2_moe_gateup_dec(tf_ds
     for (int pass = 0; pass < 2; ++pass) {
         const uint32_t ti = (pass ? (half_n >> 4) : 0u) + ti_base;
         float f_acc[kMaxGroup];
-        float sum_sc[kMaxGroup];
         Fq2MoeDecAccum<4, kMaxGroup, false>(
-            code, w_tile, e_streams, act_v4, act_sc, act_sm,
-            r_tok, 0u, m, ti, r_in_tile, half_base, nt_k, n_blk, ks, f_acc, sum_sc);
+            code, w_tile, e_streams, act_v4, act_sc,
+            rows_token, start, m, ti, r_in_tile, half_base, nt_k, n_blk, ks, f_acc);
 
         if (ks > 0u) {
-            for (int i = 0; i < m; ++i) {
-                s_tmp[ks - 1u][i][row_local] = f_acc[i];
-                if (row_local == 0) s_ct[ks - 1u][i] = sum_sc[i];
-            }
+            for (int i = 0; i < m; ++i) s_tmp[ks - 1u][i][row_local] = f_acc[i];
         }
         __syncthreads();
         if (ks == 0u) {
             tf_ds_cgptr_t<float> sr_e = tf_ds_gconst<float>(a.gu_s_row) + static_cast<uint64_t>(le) * full_n;
-            const float sr = sr_e[(pass ? half_n : 0u) + blk * 128u + static_cast<uint32_t>(row_local)] * unit;
+            const float sr = sr_e[(pass ? half_n : 0u) + blk * 128u + static_cast<uint32_t>(row_local)];
             for (int i = 0; i < m; ++i) {
+                const uint32_t tok = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(rows_token[start + static_cast<uint32_t>(i)]));
+                const float ct = centre * Fq2WaveTotSc(act_sc, act_sm, tok, n_blk, lane);
                 const float tot = f_acc[i] + s_tmp[0][i][row_local] + s_tmp[1][i][row_local] + s_tmp[2][i][row_local];
-                const float tot_sc = sum_sc[i] + s_ct[0][i] + s_ct[1][i] + s_ct[2][i];
-                s_y[pass][i][row_local] = (tot - centre * tot_sc) * sr;
+                const float val = (tot - ct) * unit * sr;
+                if (pass == 0) s_y0[i][row_local] = val;
+                else s_tmp[0][i][row_local] = val;
             }
         }
         __syncthreads();
@@ -955,8 +958,8 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_fq2_moe_gateup_dec(tf_ds
         tf_ds_cgptr_t<uint32_t> os_e = tf_ds_gconst<uint32_t>(a.gu_out_signs) +
                                        static_cast<uint64_t>(le) * ((full_n + 31u) >> 5);
         float vg[4], vu[4];
-        UnrotateOut128Reg(s_y[0][wave], os_e, blk * 128u, lane, vg);
-        UnrotateOut128Reg(s_y[1][wave], os_e, half_n + blk * 128u, lane, vu);
+        UnrotateOut128Reg(s_y0[wave], os_e, blk * 128u, lane, vg);
+        UnrotateOut128Reg(s_tmp[0][wave], os_e, half_n + blk * 128u, lane, vu);
         float v[4] = {
             tf_ds_act_swiglu_clamp(vg[0], vu[0], a.swiglu_limit),
             tf_ds_act_swiglu_clamp(vg[1], vu[1], a.swiglu_limit),
@@ -977,6 +980,7 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_fq2_moe_gateup_dec(tf_ds
 }
 
 /* 6. Grouped Decode Down 128-row KSplit3 (FITQ 2.0 mixed-code, Block-128 A8, FP32 s_row; exact for 9 & 18 blocks).
+ * Exact 8,192 B LDS (zero prologue barriers!) + wave-reduced factored-centre inside ks==0.
  * Grid: (d / 128 = 40, max_slots, 1), Block: 384 (3 K-splits x 128 rows). */
 extern "C" __global__ void __launch_bounds__(384) tf_ds_fq2_moe_down_dec(tf_ds_fitq2_moe_args a) {
     constexpr int kMaxGroup = 8;
@@ -1003,14 +1007,13 @@ extern "C" __global__ void __launch_bounds__(384) tf_ds_fq2_moe_down_dec(tf_ds_f
     const uint32_t nt_k = a.inter >> 4;
     const uint32_t n_blk = a.inter >> 7;
 
-    __shared__ float s_y[kMaxGroup][128];
-    __shared__ float s_tmp[2][kMaxGroup][128];
-    __shared__ float s_ct[2][kMaxGroup];
+    __shared__ float s_tmp[2][kMaxGroup][128]; // 8,192 B LDS (output written into s_tmp[0]!)
 
     const Fq2MidA8 ma = Fq2MidA8Layout(a);
     tf_ds_cgptr_t<tf_ds_u32x4_t> act_v4 = tf_ds_gconst<tf_ds_u32x4_t>(ma.i8_addr);
     tf_ds_cgptr_t<float> act_sc = tf_ds_gconst<float>(ma.sc_addr);
     tf_ds_cgptr_t<int32_t> act_sm = tf_ds_gconst<int32_t>(ma.sm_addr);
+
     tf_ds_cgptr_t<uint32_t> e_streams = tf_ds_gconst<uint32_t>(a.down_streams) + e_off;
     const int row_local = tid & 127;
     const uint32_t ks = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(tid >> 7));
@@ -1018,28 +1021,23 @@ extern "C" __global__ void __launch_bounds__(384) tf_ds_fq2_moe_down_dec(tf_ds_f
     const int r_in_tile = row_local & 15;
     const int half_base = lane & 16;
 
-    int32_t dummy_tok[kMaxGroup];
     float f_acc[kMaxGroup];
-    float sum_sc[kMaxGroup];
     Fq2MoeDecAccum<3, kMaxGroup, true>(
-        code, w_tile, e_streams, act_v4, act_sc, act_sm,
-        dummy_tok, start, m, ti, r_in_tile, half_base, nt_k, n_blk, ks, f_acc, sum_sc);
+        code, w_tile, e_streams, act_v4, act_sc,
+        nullptr, start, m, ti, r_in_tile, half_base, nt_k, n_blk, ks, f_acc);
 
     if (ks > 0u) {
-        for (int i = 0; i < m; ++i) {
-            s_tmp[ks - 1u][i][row_local] = f_acc[i];
-            if (row_local == 0) s_ct[ks - 1u][i] = sum_sc[i];
-        }
+        for (int i = 0; i < m; ++i) s_tmp[ks - 1u][i][row_local] = f_acc[i];
     }
     __syncthreads();
 
     if (ks == 0u) {
         tf_ds_cgptr_t<float> sr_e = tf_ds_gconst<float>(a.down_s_row) + static_cast<uint64_t>(le) * a.d;
-        const float sr = sr_e[blk * 128u + static_cast<uint32_t>(row_local)] * unit;
+        const float sr = sr_e[blk * 128u + static_cast<uint32_t>(row_local)];
         for (int i = 0; i < m; ++i) {
+            const float ct = centre * Fq2WaveTotSc(act_sc, act_sm, start + static_cast<uint32_t>(i), n_blk, lane);
             const float tot = f_acc[i] + s_tmp[0][i][row_local] + s_tmp[1][i][row_local];
-            const float tot_sc = sum_sc[i] + s_ct[0][i] + s_ct[1][i];
-            s_y[i][row_local] = (tot - centre * tot_sc) * sr;
+            s_tmp[0][i][row_local] = (tot - ct) * unit * sr;
         }
     }
     __syncthreads();
@@ -1048,15 +1046,15 @@ extern "C" __global__ void __launch_bounds__(384) tf_ds_fq2_moe_down_dec(tf_ds_f
         tf_ds_cgptr_t<uint32_t> os_e = tf_ds_gconst<uint32_t>(a.down_out_signs) +
                                        static_cast<uint64_t>(le) * ((a.d + 31u) >> 5);
         float v[4];
-        UnrotateOut128Reg(s_y[wave], os_e, blk * 128u, lane, v);
+        UnrotateOut128Reg(s_tmp[0][wave], os_e, blk * 128u, lane, v);
         const uint64_t out_base = static_cast<uint64_t>(start + static_cast<uint32_t>(wave)) * a.d + blk * 128u;
         reinterpret_cast<tf_ds_gptr_t<tf_ds_f32x4_t>>(tf_ds_gmut<float>(a.down_out) + out_base)[lane] =
             tf_ds_f32x4_t{v[0], v[1], v[2], v[3]};
     }
 }
 
-/* 7. Prefill Compacted Gate+Up 64-token Tile WMMA (2wm x 8wn, M=64, N=128, BK=64 = 2 halves/Block-128, 20 KiB LDS).
- * Exact Block-128 FP32 rescale + factored-centre epilogue + SwiGLU(clamp), software-pipelined, cacheable stores.
+/* 7. Prefill Compacted Gate+Up 64-token Tile WMMA (2wm x 8wn, BM=64, BN=128, BK=64, 17,664 B LDS -> 3 WGs/CU = 48w/CU).
+ * Compact MakeFq2Plan + tf_ds_lds_sync() + full 512-thread BK=128 act_v4 bursts + rx prefetched + fused SwiGLU + A8 quant.
  * Grid: (inter / 128, max_tiles, 1), Block: 512. */
 extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(12, 16))) tf_ds_fq2_moe_gateup_pre(tf_ds_fitq2_moe_args a) {
     if (blockIdx.y >= __builtin_amdgcn_readfirstlane(tf_ds_gconst<uint32_t>(a.counters)[0])) return;
@@ -1067,8 +1065,8 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
     const uint32_t t_idx = static_cast<uint32_t>(tile_code >> 16);
     const int tid = threadIdx.x;
     const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
-    const int wm = wave >> 3;
-    const int wn = wave & 7;
+    const int wm = wave >> 3;   // 0..1 (32 tokens = 2 tok-tiles per M-wave -> BM=64)
+    const int wn = wave & 7;    // 0..7 (16 cols per N-wave -> BN=128)
     const int lane = tid & 31;
     const int sub_lane = lane & 15;
     const int half_id = lane >> 4;
@@ -1092,13 +1090,17 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
     const uint32_t full_n = half_n * 2u;
     const uint32_t nt_k = a.d >> 4;
     const uint32_t n_blk = a.d >> 7;
+    const int jb = wm * 2;
 
     __shared__ union {
         struct {
-            int32x4_t b[8][4][16];  // 8,192 B: full Block-128 activations (shared by Gate & Up!)
-            int32x4_t a[4][8][16];  // 8,192 B: half-block weights (reused Gate0/1, Up0/1 -> -16 VGPR & -5.4 KiB LDS!)
+            int32x4_t b[8][4][16]; // 8,192 B: full BM=64 x BK=128 activations (shared by Gate & Up!)
+            int32x4_t a[4][8][16]; // 8,192 B: BN=128 x BK=64 weights
         } k;
-        float epi[2][16][128];      // 16,384 B
+        struct {
+            float g[16][128];      // 8,192 B
+            float u[16][128];      // 8,192 B
+        } epi;
     } sh;
     __shared__ int32_t s_tok[64];
     __shared__ float s_sr[256];
@@ -1107,25 +1109,23 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
         s_tok[tid] = (tid < m_rows) ? tf_ds_gconst<int32_t>(a.rows_token)[row0 + tid] : 0;
     }
     if (tid < 256) {
-        tf_ds_cgptr_t<float> sr_e = tf_ds_gconst<float>(a.gu_s_row) + static_cast<uint64_t>(le) * full_n;
-        const uint32_t row_off = (tid < 128)
-            ? (blk * 128u + static_cast<uint32_t>(tid))
-            : (half_n + blk * 128u + static_cast<uint32_t>(tid - 128));
-        s_sr[tid] = sr_e[row_off];
+        const uint32_t base_col = (tid < 128) ? (blk * 128u + static_cast<uint32_t>(tid))
+                                              : (half_n + blk * 128u + static_cast<uint32_t>(tid - 128));
+        s_sr[tid] = tf_ds_gconst<float>(a.gu_s_row)[static_cast<uint64_t>(le) * full_n + base_col];
     }
     __syncthreads();
 
     const uint32_t hw = static_cast<uint32_t>(tid >> 4);
     const uint32_t dec_ti = hw & 7u;
     const uint32_t dec_dt = hw >> 3;
-    const uint32_t m_ld = static_cast<uint32_t>(tid) >> 3;  // 0..63 (all 512 threads load 64x8 = 512 tiles!)
-    const uint32_t dt_b = static_cast<uint32_t>(tid) & 7u;  // 0..7
+    const uint32_t m_ld = static_cast<uint32_t>(tid) >> 3; // 0..63 (all 512 threads active!)
+    const uint32_t dt_b = static_cast<uint32_t>(tid) & 7u;
     const bool v_mld = (static_cast<int>(m_ld) < m_rows);
     const int32_t tok_mld = s_tok[m_ld];
 
     tf_ds_cgptr_t<uint32_t> e_streams = tf_ds_gconst<uint32_t>(a.gu_streams) + e_off;
     tf_ds_cgptr_t<uint32_t> row_g = e_streams + static_cast<uint64_t>(blk * 8u + dec_ti) * nt_k * w_tile;
-    tf_ds_cgptr_t<uint32_t> row_u = e_streams + static_cast<uint64_t>((half_n >> 4) + blk * 8u + dec_ti) * nt_k * w_tile;
+    const uint64_t up_off = static_cast<uint64_t>(half_n >> 4) * nt_k * w_tile;
     tf_ds_cgptr_t<int32x4_t> act_v4 = tf_ds_gconst<int32x4_t>(a.act_i8);
     tf_ds_cgptr_t<float> act_sc = tf_ds_gconst<float>(a.act_scale);
     tf_ds_cgptr_t<int32_t> act_sm = tf_ds_gconst<int32_t>(a.act_sum);
@@ -1144,14 +1144,8 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
     const int my_tiles = min(2, max(0, live_tok_tiles - wm * 2));
     const Fq2CodePlan plan = MakeFq2Plan(code, sub_lane);
 
-    // 4-stage software-pipelined Block-128 loop (Gate0 -> Gate1 -> Up0 -> Up1):
-    // single blk_acc[2] (-16 VGPR), single Fq2Raw2 rw (-2 VGPR), single sh.k.a (-8 KiB LDS)!
-    Fq2Raw2 rw = Fq2FetchRaw(row_g + static_cast<uint64_t>(dec_dt) * w_tile, sub_lane, plan);
-    int32x4_t rx = v_mld ? act_v4[static_cast<uint64_t>(tok_mld) * nt_k + dt_b] : int32x4_t{0, 0, 0, 0};
-
     auto run_half_wmma = [&](uint32_t d_off, int32x8_t acc[2]) {
         if (my_tiles > 0) {
-            const int jb = wm * 2;
 #pragma unroll
             for (uint32_t d = 0; d < 4u; ++d) {
                 const uint32_t db = d_off + d;
@@ -1166,6 +1160,9 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
             }
         }
     };
+
+    Fq2Raw2 rw = Fq2FetchRaw(row_g + static_cast<uint64_t>(dec_dt) * w_tile, sub_lane, plan);
+    int32x4_t rx = v_mld ? act_v4[static_cast<uint64_t>(tok_mld) * nt_k + dt_b] : int32x4_t{0, 0, 0, 0};
 
     for (uint32_t b = 0; b < n_blk; ++b) {
         const uint32_t tj0 = b << 3;
@@ -1187,7 +1184,7 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
         sh.k.a[dec_dt][dec_ti][sub_lane] = {
             static_cast<int>(q[0]), static_cast<int>(q[1]), static_cast<int>(q[2]), static_cast<int>(q[3])};
         __syncthreads();
-        rw = Fq2FetchRaw(row_u + static_cast<uint64_t>(tj0 + dec_dt) * w_tile, sub_lane, plan);
+        rw = Fq2FetchRaw(row_g + up_off + static_cast<uint64_t>(tj0 + dec_dt) * w_tile, sub_lane, plan);
         run_half_wmma(4u, blk_acc);
         float sc_b[2] = {0.0f, 0.0f};
 #pragma unroll
@@ -1211,7 +1208,7 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
         sh.k.a[dec_dt][dec_ti][sub_lane] = {
             static_cast<int>(q[0]), static_cast<int>(q[1]), static_cast<int>(q[2]), static_cast<int>(q[3])};
         __syncthreads();
-        rw = Fq2FetchRaw(row_u + static_cast<uint64_t>(tj0 + 4u + dec_dt) * w_tile, sub_lane, plan);
+        rw = Fq2FetchRaw(row_g + up_off + static_cast<uint64_t>(tj0 + 4u + dec_dt) * w_tile, sub_lane, plan);
         run_half_wmma(0u, blk_acc);
         __syncthreads();
 
@@ -1247,38 +1244,41 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
     const uint32_t n_mid_blk = half_n >> 7;
     const uint32_t col0 = blk * 128u + static_cast<uint32_t>(lane) * 4u;
 
+#pragma unroll
     for (int wm_p = 0; wm_p < 2; ++wm_p) {
         if (wm_p == 1 && m_rows <= 32) break;
-        const int wm_base = wm_p * 32;
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
-            const int base_m = wm_base + j * 16;
+            const int base_m = wm_p * 32 + j * 16;
             if (base_m >= m_rows) break;
-            const int n_grp = min(16, m_rows - base_m);
-            if (wm == wm_p && sub_lane < n_grp) {
-                const float ct = centre * sum_sc[j];
-                const int sw_epi = (sub_lane & 7) << 2;
-                float* dg = sh.epi[0][sub_lane];
-                float* du = sh.epi[1][sub_lane];
+            if (wm == wm_p) {
+                const int ml = base_m + sub_lane;
+                if (ml < m_rows) {
+                    const int sw_epi = (sub_lane & 7) << 2;
+                    const float ct = centre * sum_sc[j];
+                    float* dg = sh.epi.g[sub_lane];
+                    float* du = sh.epi.u[sub_lane];
 #pragma unroll
-                for (int l = 0; l < 8; ++l) {
-                    const int rl = wn * 16 + 2 * l + half_id;
-                    dg[rl ^ sw_epi] = (fg[j][l] - ct) * unit * s_sr[rl];
-                    du[rl ^ sw_epi] = (fu[j][l] - ct) * unit * s_sr[128 + rl];
+                    for (int l = 0; l < 8; ++l) {
+                        const int rl = wn * 16 + 2 * l + half_id;
+                        dg[rl ^ sw_epi] = (fg[j][l] - ct) * unit * s_sr[rl];
+                        du[rl ^ sw_epi] = (fu[j][l] - ct) * unit * s_sr[128 + rl];
+                    }
                 }
             }
             __syncthreads();
-            if (wave < n_grp) {
+            const int out_ml = base_m + wave;
+            if (out_ml < m_rows) {
                 const int sw_w = wave & 7;
                 float vg[4], vu[4];
-                UnrotateOut128Reg(sh.epi[0][wave], os_e, blk * 128u, lane, vg, sw_w);
-                UnrotateOut128Reg(sh.epi[1][wave], os_e, half_n + blk * 128u, lane, vu, sw_w);
+                UnrotateOut128Reg(sh.epi.g[wave], os_e, blk * 128u, lane, vg, sw_w);
+                UnrotateOut128Reg(sh.epi.u[wave], os_e, half_n + blk * 128u, lane, vu, sw_w);
                 float v[4] = {
                     tf_ds_act_swiglu_clamp(vg[0], vu[0], a.swiglu_limit),
                     tf_ds_act_swiglu_clamp(vg[1], vu[1], a.swiglu_limit),
                     tf_ds_act_swiglu_clamp(vg[2], vu[2], a.swiglu_limit),
                     tf_ds_act_swiglu_clamp(vg[3], vu[3], a.swiglu_limit)};
-                const uint64_t pos = static_cast<uint64_t>(row0 + base_m + wave);
+                const uint64_t pos = static_cast<uint64_t>(row0 + out_ml);
                 Fq2WaveQuantBlock128(
                     v, sig_dn, col0,
                     tf_ds_gmut<uint32_t>(ma.i8_addr) + pos * (half_n >> 2) + blk * 32u,
@@ -1290,13 +1290,13 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
     }
 }
 
-/* 8. Prefill Compacted Down 64-token Tile WMMA (FP32 and BF16 down_out).
- * Grid: (d / 128 = 40, max_tiles, 1), Block: 512. */
-extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(12, 16))) tf_ds_fq2_moe_down_pre(tf_ds_fitq2_moe_args a) {
+/* 8. Prefill Compacted Down 64-token Tile WMMA (FP32 and BF16 down_out, BK=32 ping-pong 12,288 B LDS -> 5 WGs/CU).
+ * Grid: (d / 128 = 40, max_tiles, 1), Block: 256. */
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(10, 16))) tf_ds_fq2_moe_down_pre(tf_ds_fitq2_moe_args a) {
     Fq2DownPreBody<false>(a);
 }
 
-extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(12, 16))) tf_ds_fq2_moe_down_pre_bf16(tf_ds_fitq2_moe_args a) {
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(10, 16))) tf_ds_fq2_moe_down_pre_bf16(tf_ds_fitq2_moe_args a) {
     Fq2DownPreBody<true>(a);
 }
 
