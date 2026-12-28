@@ -256,6 +256,7 @@
     {"id": "fitq2.lin.head_fq5_f32", "symbol": "tf_ds_fq2_head_fq5_f32", "block": [512, 1, 1], "numerics": "fitq2_linear_row_invariant"},
     {"id": "fitq2.lin.head_fq6_f32", "symbol": "tf_ds_fq2_head_fq6_f32", "block": [512, 1, 1], "numerics": "fitq2_linear_row_invariant"},
     {"id": "fitq2.lin.head_plain8_f32", "symbol": "tf_ds_fq2_head_plain8_f32", "block": [512, 1, 1], "numerics": "fitq2_linear_row_invariant"},
+    {"id": "fitq2.lin.head_plain8_m32_f32", "symbol": "tf_ds_fq2_head_plain8_m32_f32", "block": [512, 1, 1], "numerics": "fitq2_linear_row_invariant"},
     {"id": "fitq2.lin.dec_small2_fq4", "symbol": "tf_ds_fq2_dec_small2_fq4", "block": [256, 1, 1], "numerics": "fitq2_linear_row_invariant"},
     {"id": "fitq2.lin.dec_small2_fq5", "symbol": "tf_ds_fq2_dec_small2_fq5", "block": [256, 1, 1], "numerics": "fitq2_linear_row_invariant"},
     {"id": "fitq2.lin.dec_small2_plain8", "symbol": "tf_ds_fq2_dec_small2_plain8", "block": [256, 1, 1], "numerics": "fitq2_linear_row_invariant"},

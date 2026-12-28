@@ -852,7 +852,7 @@ static __device__ void tf_ds_q4_moe_hybrid16_body(const tf_ds_fitq2_moe_args& a)
                         x_base + int64_t(__builtin_amdgcn_readfirstlane(rows_token[pos0 + r0 + 0])) * x_stride,
                         x_base + int64_t(__builtin_amdgcn_readfirstlane(rows_token[pos0 + r0 + 1])) * x_stride
                     };
-#pragma unroll
+#pragma clang loop unroll(disable)
                     for (int ci = 0; ci < ColsPerWave; ++ci) {
                         const int col = bn + wave * ColsPerWave + ci;
                         if (col < n) tf_ds_q4_gu_scalar_m<2>(w_base + exp_w_off + uint64_t(col) * kh, s_base + exp_s_off + uint64_t(col) * ks,
@@ -864,7 +864,7 @@ static __device__ void tf_ds_q4_moe_hybrid16_body(const tf_ds_fitq2_moe_args& a)
                     tf_ds_cgptr_t<uint16_t> xp[1] = {
                         x_base + int64_t(__builtin_amdgcn_readfirstlane(rows_token[pos0 + r0])) * x_stride
                     };
-#pragma unroll
+#pragma clang loop unroll(disable)
                     for (int ci = 0; ci < ColsPerWave; ++ci) {
                         const int col = bn + wave * ColsPerWave + ci;
                         if (col < n) tf_ds_q4_gu_scalar_m<1>(w_base + exp_w_off + uint64_t(col) * kh, s_base + exp_s_off + uint64_t(col) * ks,
@@ -901,6 +901,7 @@ static __device__ void tf_ds_q4_moe_hybrid16_body(const tf_ds_fitq2_moe_args& a)
     }
 
     // rr >= 3 (up to 16!): Coalesced KSplit LDS-WMMA (reads expert weights ONCE for all rr tokens!).
+    // IsGateUp reuses sW[16][BK_U4] for W1 then W3 -> 16,384 B LDS (vs 24,576 B) + 12w/SIMD (3 WGs/CU).
     const int l16 = lane & 15;
     const int half_id = lane >> 4;
     const int lr = tid / LanesPerRow;
@@ -912,7 +913,16 @@ static __device__ void tf_ds_q4_moe_hybrid16_body(const tf_ds_fitq2_moe_args& a)
     const int n_steps = k / BK;
     const int s0 = (blockIdx.x * 5) % n_steps;
 
-    __shared__ __attribute__((aligned(16))) Fp8DecSharedMem<KSplit, BN, BK_U4, IsGateUp> sh;
+    __shared__ __attribute__((aligned(16))) union {
+        struct {
+            tf_ds_u32x4_t sX[16][BK_U4];
+            tf_ds_u32x4_t sW[BN][BK_U4];
+        } tile;
+        struct {
+            float g[KSplit][16][BN];
+            float u[IsGateUp ? KSplit : 1][16][BN];
+        } red;
+    } sh;
 
     auto load_q4_mat = [&](const tf_ds_u32x4_t (&mat)[16][BK_U4], int base_u4) -> tf_ds_fp8_bf16x16_t {
         tf_ds_fp8_bf16_pack p;
@@ -962,49 +972,65 @@ static __device__ void tf_ds_q4_moe_hybrid16_body(const tf_ds_fitq2_moe_args& a)
         {
             const float bs1 = __half2float(__ushort_as_half(rs1));
             const float n8 = -8.0f * bs1;
-            sh.tile.sW1[lr][c_u4 ^ sw_lr] = tf_ds_q4_u32_to_bf16_u4(rw1.x, bs1, n8);
-            sh.tile.sW1[lr][(c_u4 + 1) ^ sw_lr] = tf_ds_q4_u32_to_bf16_u4(rw1.y, bs1, n8);
+            sh.tile.sW[lr][c_u4 ^ sw_lr] = tf_ds_q4_u32_to_bf16_u4(rw1.x, bs1, n8);
+            sh.tile.sW[lr][(c_u4 + 1) ^ sw_lr] = tf_ds_q4_u32_to_bf16_u4(rw1.y, bs1, n8);
         }
-        if constexpr (IsGateUp) {
-            const float bs3 = __half2float(__ushort_as_half(rs3));
-            const float n8 = -8.0f * bs3;
-            sh.tile.sW3[lr][c_u4 ^ sw_lr] = tf_ds_q4_u32_to_bf16_u4(rw3.x, bs3, n8);
-            sh.tile.sW3[lr][(c_u4 + 1) ^ sw_lr] = tf_ds_q4_u32_to_bf16_u4(rw3.y, bs3, n8);
-        }
-        __syncthreads();
+        tf_ds_lds_sync();
 
-        if (step + 1 < n_steps) {
-            st_idx += 1;
-            if (st_idx >= n_steps) st_idx -= n_steps;
-            const int kn = st_idx * BK, ksn = kn >> 5;
-            if (vx) {
-                tf_ds_cgptr_t<tf_ds_u32x4_t> xp = reinterpret_cast<tf_ds_cgptr_t<tf_ds_u32x4_t>>(px + kn);
-                rx_a = xp[0];
-                rx_b = xp[1];
-            }
-            if (vw) {
-                rw1 = *reinterpret_cast<tf_ds_cgptr_t<tf_ds_u32x2_t>>(pw1 + (kn >> 1));
-                rs1 = ps1[ksn];
-                if constexpr (IsGateUp) {
-                    rw3 = *reinterpret_cast<tf_ds_cgptr_t<tf_ds_u32x2_t>>(pw3 + (kn >> 1));
-                    rs3 = ps3[ksn];
+        if constexpr (!IsGateUp) {
+            if (step + 1 < n_steps) {
+                st_idx += 1;
+                if (st_idx >= n_steps) st_idx -= n_steps;
+                const int kn = st_idx * BK, ksn = kn >> 5;
+                if (vx) {
+                    tf_ds_cgptr_t<tf_ds_u32x4_t> xp = reinterpret_cast<tf_ds_cgptr_t<tf_ds_u32x4_t>>(px + kn);
+                    rx_a = xp[0];
+                    rx_b = xp[1];
+                }
+                if (vw) {
+                    rw1 = *reinterpret_cast<tf_ds_cgptr_t<tf_ds_u32x2_t>>(pw1 + (kn >> 1));
+                    rs1 = ps1[ksn];
                 }
             }
         }
 
         const tf_ds_fp8_bf16x16_t a0 = load_q4_mat(sh.tile.sX, wave * 4 + 0);
         const tf_ds_fp8_bf16x16_t a1 = load_q4_mat(sh.tile.sX, wave * 4 + 2);
-        const tf_ds_fp8_bf16x16_t b0 = load_q4_mat(sh.tile.sW1, wave * 4 + 0);
-        const tf_ds_fp8_bf16x16_t b1 = load_q4_mat(sh.tile.sW1, wave * 4 + 2);
+        const tf_ds_fp8_bf16x16_t b0 = load_q4_mat(sh.tile.sW, wave * 4 + 0);
+        const tf_ds_fp8_bf16x16_t b1 = load_q4_mat(sh.tile.sW, wave * 4 + 2);
         ag = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b0, ag);
         ag = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b1, ag);
         if constexpr (IsGateUp) {
-            const tf_ds_fp8_bf16x16_t u0 = load_q4_mat(sh.tile.sW3, wave * 4 + 0);
-            const tf_ds_fp8_bf16x16_t u1 = load_q4_mat(sh.tile.sW3, wave * 4 + 2);
+            tf_ds_lds_sync();
+            {
+                const float bs3 = __half2float(__ushort_as_half(rs3));
+                const float n8 = -8.0f * bs3;
+                sh.tile.sW[lr][c_u4 ^ sw_lr] = tf_ds_q4_u32_to_bf16_u4(rw3.x, bs3, n8);
+                sh.tile.sW[lr][(c_u4 + 1) ^ sw_lr] = tf_ds_q4_u32_to_bf16_u4(rw3.y, bs3, n8);
+            }
+            tf_ds_lds_sync();
+            if (step + 1 < n_steps) {
+                st_idx += 1;
+                if (st_idx >= n_steps) st_idx -= n_steps;
+                const int kn = st_idx * BK, ksn = kn >> 5;
+                if (vx) {
+                    tf_ds_cgptr_t<tf_ds_u32x4_t> xp = reinterpret_cast<tf_ds_cgptr_t<tf_ds_u32x4_t>>(px + kn);
+                    rx_a = xp[0];
+                    rx_b = xp[1];
+                }
+                if (vw) {
+                    rw1 = *reinterpret_cast<tf_ds_cgptr_t<tf_ds_u32x2_t>>(pw1 + (kn >> 1));
+                    rs1 = ps1[ksn];
+                    rw3 = *reinterpret_cast<tf_ds_cgptr_t<tf_ds_u32x2_t>>(pw3 + (kn >> 1));
+                    rs3 = ps3[ksn];
+                }
+            }
+            const tf_ds_fp8_bf16x16_t u0 = load_q4_mat(sh.tile.sW, wave * 4 + 0);
+            const tf_ds_fp8_bf16x16_t u1 = load_q4_mat(sh.tile.sW, wave * 4 + 2);
             au = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, u0, au);
             au = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, u1, au);
         }
-        __syncthreads();
+        tf_ds_lds_sync();
     }
 
 #pragma unroll
@@ -1013,7 +1039,7 @@ static __device__ void tf_ds_q4_moe_hybrid16_body(const tf_ds_fitq2_moe_args& a)
         sh.red.g[wave][r][l16] = ag[i];
         if constexpr (IsGateUp) sh.red.u[wave][r][l16] = au[i];
     }
-    __syncthreads();
+    tf_ds_lds_sync();
 
     for (int idx = tid; idx < rr * BN; idx += Threads) {
         const int r = idx >> 4;
@@ -1037,7 +1063,8 @@ static __device__ void tf_ds_q4_moe_hybrid16_body(const tf_ds_fitq2_moe_args& a)
 }
 
 // Grid: ((inter + 15) / 16, rows * top_k, 1), Block: 256 (KSplit=8, BN=16, MaxGroup=16).
-extern "C" __global__ void __launch_bounds__(256) tf_ds_fp8_moe_q4_gateup(tf_ds_fitq2_moe_args a) {
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(12, 16)))
+tf_ds_fp8_moe_q4_gateup(tf_ds_fitq2_moe_args a) {
     tf_ds_q4_moe_hybrid16_body<8, true>(a);
 }
 

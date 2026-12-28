@@ -77,6 +77,7 @@ pub const Kernels = struct {
     fq2_head_fq5_f32: ?gpu.Function = null,
     fq2_head_fq6_f32: ?gpu.Function = null,
     fq2_head_plain8_f32: ?gpu.Function = null,
+    fq2_head_plain8_m32_f32: ?gpu.Function = null,
     fq2_dec_small2_fq4: ?gpu.Function = null,
     fq2_dec_small2_fq5: ?gpu.Function = null,
     fq2_dec_small2_plain8: ?gpu.Function = null,
@@ -290,9 +291,10 @@ fn launchFq2(
     accumulate: bool,
 ) !void {
     if (rows <= 16 or fl.rot_out <= 1) {
-        // tf_ds_fq2_dec_body loops r0 = 0..rows in 16-row passes, so rot_out <= 1 (lm_head)
-        // cleanly supports DSpark Par4 head_r = 20 (or any rows <= sc.cap).
-        const f = fq2DecKernel(k, fl.kind, fl.rot_out, out_bf16) orelse return error.MissingKernel;
+        // Stage 6: 1-pass up-to-32-row plain8 LM head (grid N/64, reads 331 MB weights ONCE for rows=9..32,
+        // 0-bit exact to head_plain8_f32). Cuts Par4 drafter head_r=20 latency in half (~-1.5 ms/pass).
+        const use_head_m32 = rows > 8 and fl.rot_out <= 1 and fl.kind == .plain8_b128 and !out_bf16 and k.fq2_head_plain8_m32_f32 != null;
+        const f = if (use_head_m32) k.fq2_head_plain8_m32_f32.? else (fq2DecKernel(k, fl.kind, fl.rot_out, out_bf16) orelse return error.MissingKernel);
         var a: gpu.Args = .{};
         a.add(fl.streams);
         a.add(fl.s_row);
@@ -308,7 +310,8 @@ fn launchFq2(
         a.add(fl.unit);
         a.add(fl.c_shift);
         if (!out_bf16) a.add(@as(i32, @intFromBool(accumulate)));
-        try gpu.launch.launch(f, .{ .grid = .{ .x = l.n / 128 }, .block = .{ .x = 512 } }, s, &a);
+        const gx: u32 = if (use_head_m32) (l.n / 64) else (l.n / 128);
+        try gpu.launch.launch(f, .{ .grid = .{ .x = gx }, .block = .{ .x = 512 } }, s, &a);
     } else {
         const fn128 = if (rows > 64) fq2Pre128Kernel(k, fl.kind, out_bf16) else null;
         var a: gpu.Args = .{};

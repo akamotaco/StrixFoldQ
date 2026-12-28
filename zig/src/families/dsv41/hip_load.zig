@@ -271,6 +271,7 @@ pub fn fitqLinear(kit: *const gpu.Kit) !?fitq_linear.Kernels {
         .fq2_head_fq5_f32 = try optional(kit, "fitq2.lin.head_fq5_f32", p.FitqLinDecT4F32),
         .fq2_head_fq6_f32 = try optional(kit, "fitq2.lin.head_fq6_f32", p.FitqLinDecT4F32),
         .fq2_head_plain8_f32 = try optional(kit, "fitq2.lin.head_plain8_f32", p.FitqLinDecT4F32),
+        .fq2_head_plain8_m32_f32 = try optional(kit, "fitq2.lin.head_plain8_m32_f32", p.FitqLinDecT4F32),
         .fq2_dec_small2_fq4 = try optional(kit, "fitq2.lin.dec_small2_fq4", p.Fitq2DecSmall2),
         .fq2_dec_small2_fq5 = try optional(kit, "fitq2.lin.dec_small2_fq5", p.Fitq2DecSmall2),
         .fq2_dec_small2_plain8 = try optional(kit, "fitq2.lin.dec_small2_plain8", p.Fitq2DecSmall2Plain8),
@@ -722,7 +723,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
         .fq2_woa_dec_fq3p5_bf16 = fake(&n), .fq2_woa_pre_fq3p5_bf16 = fake(&n),
         .fq2_woa_dec_fq4_bf16 = fake(&n), .fq2_woa_pre_fq4_bf16 = fake(&n),
         .fq2_woa_dec_plain8_bf16 = fake(&n), .fq2_woa_dec_plain8_rot_q_b128 = fake(&n), .fq2_woa_pre_plain8_bf16 = fake(&n),
-        .fq2_head_fq4_f32 = fake(&n), .fq2_head_fq5_f32 = fake(&n), .fq2_head_fq6_f32 = fake(&n), .fq2_head_plain8_f32 = fake(&n),
+        .fq2_head_fq4_f32 = fake(&n), .fq2_head_fq5_f32 = fake(&n), .fq2_head_fq6_f32 = fake(&n), .fq2_head_plain8_f32 = fake(&n), .fq2_head_plain8_m32_f32 = fake(&n),
         .fq2_dec_small2_fq4 = fake(&n), .fq2_dec_small2_plain8 = fake(&n), .fq2_unrot2_bf16 = fake(&n), .fq2_unrot_swiglu_rot_q_b128 = fake(&n),
         .fq2_pre128_fq3p5_f32 = fake(&n), .fq2_pre128_fq3p5_bf16 = fake(&n),
         .fq2_pre128_fq4_f32 = fake(&n), .fq2_pre128_fq4_bf16 = fake(&n),
@@ -796,7 +797,8 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(fitq_linear.woaWobPreFused(&flk, s, &fq2_p8_woa, fq2_p8_wob, flsc, 0x1000, 16384, 0x3000, 0x4000, 0x5000, 64, true, false, 0x600000, 0x700000, 5120, 128), .{ .{ flk.fq2_woa_rot_q_b128_rope.?, p.FitqRotQRope }, .{ flk.fq2_woa_pre128_plain8_rot_q_b128.?, p.Fitq2WoaRotQ }, .{ flk.fq2_pre128_plain8_f32.?, p.FitqLinPreT4F32 } });
     const fq2_p8_eng: weights.Linear = .{ .k = 3072, .n = 12800, .fitq = .{ .kind = .plain8_b128, .streams = 0x1000, .s_row = 0x2000, .out_signs = 0x3000, .sign_in = 0x4000, .sign_in_hash = 0x8e, .rot_in = 128, .rot_out = 128, .unit = 1.0, .c_shift = 0.0, .stream_bytes = 39321600 } };
     try expectPacked(fitq_linear.gemmAddBf16(&flk, s, fq2_p8_eng, flsc, 0x1000, 3072, 0x2000, 0x3000, 12800, 128), .{ .{ flk.fq2_rot_q_b128, p.FitqRotQ }, .{ flk.fq2_pre128_plain8_add_bf16.?, p.FitqLinPreAddBf16 } });
-    try expectPacked(fitq_linear.linear(&flk, s, fq2_p8_head, flsc, 0x1000, 5120, 0x2000, 64640, 20, false, false), .{ .{ flk.fq2_rot_q_b128, p.FitqRotQ }, .{ flk.fq2_head_plain8_f32.?, p.FitqLinDecT4F32 } });
+    try expectPacked(fitq_linear.linear(&flk, s, fq2_p8_head, flsc, 0x1000, 5120, 0x2000, 64640, 4, false, false), .{ .{ flk.fq2_rot_q_b128, p.FitqRotQ }, .{ flk.fq2_head_plain8_f32.?, p.FitqLinDecT4F32 } });
+    try expectPacked(fitq_linear.linear(&flk, s, fq2_p8_head, flsc, 0x1000, 5120, 0x2000, 64640, 20, false, false), .{ .{ flk.fq2_rot_q_b128, p.FitqRotQ }, .{ flk.fq2_head_plain8_m32_f32.?, p.FitqLinDecT4F32 } });
     const fq2_p8_wqa: weights.Linear = .{ .k = 5120, .n = 1280, .fitq = .{ .kind = .plain8_b128, .streams = 0x1000, .s_row = 0x2000, .out_signs = 0x3000, .sign_in = 0x4000, .sign_in_hash = 0x91, .rot_in = 128, .rot_out = 128, .unit = 1.0, .c_shift = 0.0, .stream_bytes = 6553600 } };
     const fq2_p8_wkv: weights.Linear = .{ .k = 5120, .n = 512, .fitq = .{ .kind = .plain8_b128, .streams = 0x5000, .s_row = 0x6000, .out_signs = 0x7000, .sign_in = 0x8000, .sign_in_hash = 0x92, .rot_in = 128, .rot_out = 128, .unit = 1.0, .c_shift = 0.0, .stream_bytes = 2621440 } };
     try expectPacked(fitq_linear.pairSmallBf16(&flk, s, fq2_p8_wqa, fq2_p8_wkv, flsc, 0x1000, 5120, 0x2000, 1280, 0x3000, 512, 6), .{ .{ flk.fq2_rot_q2_b128.?, p.FitqRotQ2 }, .{ flk.fq2_dec_small2_plain8.?, p.Fitq2DecSmall2Plain8 }, .{ flk.fq2_unrot2_bf16.?, p.Fitq2Unrot2Bf16 } });

@@ -266,6 +266,24 @@ extern "C" __global__ __launch_bounds__(384) void tf_ds_aux_hc_mix_dec_d5120(tf_
     const bool posted = (a.flags & 1) != 0;
 
     __shared__ __attribute__((aligned(16))) uint16_t xs[16][KB];
+    __shared__ float s_cp[16][5]; // 320 B: comb[r, 0..3, s] and post[r, s]
+
+    if (posted && tid < rows) {
+        const int r = tid;
+        s_cp[r][0] = gp<const float>(a.comb)[(int64_t)r * 16 + 0 * 4 + s];
+        s_cp[r][1] = gp<const float>(a.comb)[(int64_t)r * 16 + 1 * 4 + s];
+        s_cp[r][2] = gp<const float>(a.comb)[(int64_t)r * 16 + 2 * 4 + s];
+        s_cp[r][3] = gp<const float>(a.comb)[(int64_t)r * 16 + 3 * 4 + s];
+        s_cp[r][4] = gp<const float>(a.post)[(int64_t)r * 4 + s];
+    }
+    if (posted) lds_sync();
+
+    // Prefetch ml=0 fn weights while loading/computing x.
+    const TF_GLOBAL tf_f32x4* fn0 = reinterpret_cast<const TF_GLOBAL tf_f32x4*>(gp<const float>(a.fn) + (int64_t)wave * WIDE + b * KB);
+    const tf_f32x4 w0_0 = fn0[0 * 32 + lane];
+    const tf_f32x4 w1_0 = fn0[1 * 32 + lane];
+    const tf_f32x4 w2_0 = fn0[2 * 32 + lane];
+    const tf_f32x4 w3_0 = fn0[3 * 32 + lane];
 
     const int total_q = rows * NQ;
     for (int idx = tid; idx < total_q; idx += 384) {
@@ -274,11 +292,11 @@ extern "C" __global__ __launch_bounds__(384) void tf_ds_aux_hc_mix_dec_d5120(tf_
         const int col = col0 + q * 4;
         tf_u32x2 packed;
         if (posted) {
-            const float c0 = gp<const float>(a.comb)[(int64_t)r * 16 + 0 * 4 + s];
-            const float c1 = gp<const float>(a.comb)[(int64_t)r * 16 + 1 * 4 + s];
-            const float c2 = gp<const float>(a.comb)[(int64_t)r * 16 + 2 * 4 + s];
-            const float c3 = gp<const float>(a.comb)[(int64_t)r * 16 + 3 * 4 + s];
-            const float ps = gp<const float>(a.post)[(int64_t)r * 4 + s];
+            const float c0 = s_cp[r][0];
+            const float c1 = s_cp[r][1];
+            const float c2 = s_cp[r][2];
+            const float c3 = s_cp[r][3];
+            const float ps = s_cp[r][4];
             const TF_GLOBAL float* gr = gp<const float>(a.g) + (int64_t)r * D + col;
             tf_f32x4 ya = *reinterpret_cast<const TF_GLOBAL tf_f32x4*>(gr);
             if (a.world > 1) {
@@ -309,14 +327,14 @@ extern "C" __global__ __launch_bounds__(384) void tf_ds_aux_hc_mix_dec_d5120(tf_
     }
     lds_sync();
 
-    for (int ml = 0; ml < 2; ++ml) {
-        const int m = wave + ml * 12;
-        const TF_GLOBAL tf_f32x4* fn_m = reinterpret_cast<const TF_GLOBAL tf_f32x4*>(gp<const float>(a.fn) + (int64_t)m * WIDE + b * KB);
-        const tf_f32x4 w0 = fn_m[0 * 32 + lane];
-        const tf_f32x4 w1 = fn_m[1 * 32 + lane];
-        const tf_f32x4 w2 = fn_m[2 * 32 + lane];
-        const tf_f32x4 w3 = fn_m[3 * 32 + lane];
+    // Prefetch ml=1 fn weights before running ml=0 loop to overlap memory latency.
+    const TF_GLOBAL tf_f32x4* fn1 = reinterpret_cast<const TF_GLOBAL tf_f32x4*>(gp<const float>(a.fn) + (int64_t)(wave + 12) * WIDE + b * KB);
+    const tf_f32x4 w0_1 = fn1[0 * 32 + lane];
+    const tf_f32x4 w1_1 = fn1[1 * 32 + lane];
+    const tf_f32x4 w2_1 = fn1[2 * 32 + lane];
+    const tf_f32x4 w3_1 = fn1[3 * 32 + lane];
 
+    auto run_m = [&](int m, tf_f32x4 w0, tf_f32x4 w1, tf_f32x4 w2, tf_f32x4 w3) {
         for (int r = 0; r < rows; ++r) {
             const tf_u32x2 x0 = *reinterpret_cast<const tf_u32x2*>(&xs[r][0 * 128 + lane * 4]);
             const tf_u32x2 x1 = *reinterpret_cast<const tf_u32x2*>(&xs[r][1 * 128 + lane * 4]);
@@ -355,7 +373,9 @@ extern "C" __global__ __launch_bounds__(384) void tf_ds_aux_hc_mix_dec_d5120(tf_
                 if (lane == 0) gp<float>(a.part)[((int64_t)r * NB + b) * 32 + 24] = tot_s;
             }
         }
-    }
+    };
+    run_m(wave, w0_0, w1_0, w2_0, w3_0);
+    run_m(wave + 12, w0_1, w1_1, w2_1, w3_1);
 }
 
 /* Pack D2: slim mHC finish reading pre-collapsed c[r, 5120] from a.out (4x less reads, 0-bit exact). */
