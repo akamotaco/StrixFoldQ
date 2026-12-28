@@ -62,6 +62,7 @@ Full copy-paste walkthroughs: [`docs/GETTING-STARTED.md`](docs/GETTING-STARTED.m
      ```bash
      sudo loginctl enable-linger "$USER"
      ```
+   - Disable proactive memory compaction, watermark boost, aggressive swap, and synchronous THP defrag on **both** boxes (`vm.compaction_proactiveness=0`, `vm.watermark_boost_factor=0`, `vm.swappiness=1`, `transparent_hugepage/defrag=never`) to prevent `kcompactd`/`kswapd` from triggering 2–5 s `amdgpu_amdkfd_restore_userptr_worker` GPU queue freezes under 110+ GiB pinned GTT ([Troubleshooting](#random-25-s-inference-freezes--rdma-proxy-exchange--after-2xxx-ms-warnings-kcompactd--kfd-userptr-eviction) / [`GETTING-STARTED.md §2c`](docs/GETTING-STARTED.md#2c-beelink-gtr9-pro-ubuntu-2604--linux-70--our-verified-production-stack)).
 2. **Link the Two Boxes**:
    - Connect **2 × certified 40 Gbps USB4 cables** and configure passwordless SSH (`node0` & `node0-lan`) from `node1` ([`GETTING-STARTED.md §3`](docs/GETTING-STARTED.md#3-link-the-two-boxes)).
    - *(Optional, max speed)*: Add a direct 10GbE Ethernet cable (`10.42.0.1` ↔ `10.42.0.2`) and install [`tools/usb4-rdma/`](tools/usb4-rdma/README.md) (`./usb4_rdma_ctl.sh build && sync-node0 && install`). Validate 40G+40G & 0 lost frames with [`tools/dsv41-hip/usb4_cable_test.sh`](tools/dsv41-hip/usb4_cable_test.sh).
@@ -125,6 +126,25 @@ Marginal `USB4 40Gbps` cables often silently downshift to `10.0 Gb/s × 2` (`20 
   ```bash
   sudo loginctl enable-linger "$USER"
   loginctl show-user "$USER" -p Linger   # expect: Linger=yes
+  ```
+
+### Random 2–5 s Inference Freezes & `rdma proxy exchange ... after 2xxx ms` Warnings (`kcompactd` / KFD `userptr` Eviction)
+
+- **Symptom**: After extended uptime (especially on `node1` when host dev tools or long-context caches are active), `rank0.log` logs repeated `warning: collectives: rank 0 rdma proxy exchange of gather ... after 2xxx–5xxx ms: done` on both bulk prefill and tiny 122 KiB decode gathers, while `dmesg`/`journalctl -k` on the slow node shows `amdgpu_amdkfd_restore_userptr_worker` / `svm_range_restore_work` hogging CPU and `tf-dsv41-lanes` accumulates hundreds of MiB in `VmSwap` even with `4–5 GiB` of free RAM.
+- **Cause**: With `~111 GiB` of unmovable GPU GTT + `mlock` pinned out of `122.7 GiB`, contiguous `order-9` (`2 MiB`) pageblocks drop near zero. Ubuntu's default `vm.compaction_proactiveness=20`, `vm.watermark_boost_factor=15000`, `vm.swappiness=60`, and `transparent_hugepage/defrag=madvise` enter an endless reclaim/compaction loop (100% `compact_fail`), attempting to migrate/swap pages inside AMD KFD `userptr`/`SVM` mappings and firing MMU-notifier GPU queue evictions that freeze the GPU for 2–5 s per stall.
+- **Fix (live, no server restart or reboot needed; permanent across reboots — run on BOTH `node0` and `node1`)**:
+  ```bash
+  sudo tee /etc/sysctl.d/99-strixfold-mm.conf >/dev/null <<'EOF'
+  # Strix Halo 110+ GiB pinned GTT: prevent kcompactd/kswapd storm & KFD userptr GPU queue evictions
+  vm.compaction_proactiveness = 0
+  vm.watermark_boost_factor = 0
+  vm.swappiness = 1
+  EOF
+  sudo sysctl --system >/dev/null
+  echo never | sudo tee /sys/kernel/mm/transparent_hugepage/defrag >/dev/null
+  sudo tee /etc/tmpfiles.d/strixfold-thp.conf >/dev/null <<'EOF'
+  w /sys/kernel/mm/transparent_hugepage/defrag - - - - never
+  EOF
   ```
 
 ---

@@ -99,7 +99,22 @@ On **both** `node0` and `node1`:
    sudo loginctl enable-linger "$USER"
    loginctl show-user "$USER" -p Linger   # expect: Linger=yes
    ```
-4. **SMU H2H (Beelink GTR9 Pro USB4 full bandwidth)**: Ensure `gtr9-usb4-h2h` is applied on boot (`[ -f /run/gtr9-usb4-h2h.applied ]`) if using Dual USB4 TCP or RDMA.
+4. **Prevent `kcompactd`/`kswapd` KFD GPU queue freezes under 110+ GiB pinned GTT (recommended on both nodes)**:
+   With ~111 GiB of unmovable GPU GTT pinned, `order-9` (`2 MiB`) blocks run dry and Ubuntu's default proactive compaction (`20`), watermark boost (`15000`), `swappiness=60`, and `THP defrag=madvise` can continuously thrash swap/compaction and trigger 2–5 s `amdgpu_amdkfd_restore_userptr_worker` stalls. Apply once on **both** `node0` and `node1` (live + persistent across reboots):
+   ```bash
+   sudo tee /etc/sysctl.d/99-strixfold-mm.conf >/dev/null <<'EOF'
+   # Strix Halo 110+ GiB pinned GTT: prevent kcompactd/kswapd storm & KFD userptr GPU queue evictions
+   vm.compaction_proactiveness = 0
+   vm.watermark_boost_factor = 0
+   vm.swappiness = 1
+   EOF
+   sudo sysctl --system >/dev/null
+   echo never | sudo tee /sys/kernel/mm/transparent_hugepage/defrag >/dev/null
+   sudo tee /etc/tmpfiles.d/strixfold-thp.conf >/dev/null <<'EOF'
+   w /sys/kernel/mm/transparent_hugepage/defrag - - - - never
+   EOF
+   ```
+5. **SMU H2H (Beelink GTR9 Pro USB4 full bandwidth)**: Ensure `gtr9-usb4-h2h` is applied on boot (`[ -f /run/gtr9-usb4-h2h.applied ]`) if using Dual USB4 TCP or RDMA.
 
 Then go to step 3.
 
