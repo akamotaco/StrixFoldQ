@@ -1289,10 +1289,6 @@ fn relL2(got: []const f32, ref: []const f64) f64 {
 }
 
 fn fitq2LinearGate0(r: *Receipt, e: *const Env) !void {
-    const saved_row_mode = dsv41.fitq_linear.fq2_prefill_row_mode;
-    defer dsv41.fitq_linear.fq2_prefill_row_mode = saved_row_mode;
-    dsv41.fitq_linear.fq2_prefill_row_mode = 0;
-
     const fql_opt = try hip_load.fitqLinear(e.kit);
     try r.expect(fql_opt != null, "fitq_linear kernels present", .{});
     const fql = fql_opt.?;
@@ -2051,15 +2047,6 @@ fn fitq2LinearGate0(r: *Receipt, e: *const Env) !void {
             for (0..m * N2_p) |j| h_ref64[j] = h_ref_f[j];
             const err_sp = relL2(h_wide[0 .. m * N2_p], h_ref64[0 .. m * N2_p]);
             try r.expect(err_sp < 5e-4, "sharedSwigluPreFused M={d} rel_err={e:.3}", .{ m, err_sp });
-
-            // Pack B (mode=2): verify pure-INT32 per-row A8 sharedSwigluPreFused against exact Block-128 reference.
-            dsv41.fitq_linear.fq2_prefill_row_mode = 2;
-            try d_yw_wide.upload(0, std.mem.sliceAsBytes(init_p));
-            try dsv41.fitq_linear.sharedSwigluPreFused(&fql, e.s, pw1.l, pw3.l, pw2.l, sc_w, d_bg.ptr, d_bu.ptr, d_bh.ptr, d_xw.ptr, Kw, d_yw_wide.ptr, N2_p, m, 7.0);
-            dsv41.fitq_linear.fq2_prefill_row_mode = 0;
-            try download(e, d_yw_wide, 0, h_wide[0 .. m * N2_p]);
-            const err_sp_row = relL2(h_wide[0 .. m * N2_p], h_ref64[0 .. m * N2_p]);
-            try r.expect(err_sp_row < 2e-2, "sharedSwigluPreFused(PackB row) M={d} rel_err={e:.3}", .{ m, err_sp_row });
         }
 
         // Test wide 4-group wo_a (BM=128 @ M=130, BM=256 @ M=260) + fused wo_a -> wo_b rot_q_b128 vs unfused BM=64!
@@ -2151,14 +2138,6 @@ fn fitq2LinearGate0(r: *Receipt, e: *const Env) !void {
             for (0..m * Nob_p) |j| h_ob_ref64[j] = h_ob_ref[j];
             const err_wb = relL2(h_ob_wide[0 .. m * Nob_p], h_ob_ref64[0 .. m * Nob_p]);
             try r.expect(err_wb < 5e-4, "woaWobPreFused M={d} rel_err={e:.3}", .{ m, err_wb });
-
-            // Pack B (mode=2): verify pure-INT32 per-row A8 woaWobPreFused vs exact Block-128 reference.
-            dsv41.fitq_linear.fq2_prefill_row_mode = 2;
-            try dsv41.fitq_linear.woaWobPreFused(&fql, e.s, &woa_ls, wob_mat.l, sc_w, d_xo.ptr, Gw_p * Kw_p, 0, 0, 0, 0, false, d_ch_u.ptr, d_ob_f.ptr, Nob_p, m);
-            dsv41.fitq_linear.fq2_prefill_row_mode = 0;
-            try download(e, d_ob_f, 0, h_ob_wide[0 .. m * Nob_p]);
-            const err_wb_row = relL2(h_ob_wide[0 .. m * Nob_p], h_ob_ref64[0 .. m * Nob_p]);
-            try r.expect(err_wb_row < 2e-2, "woaWobPreFused(PackB row) M={d} rel_err={e:.3}", .{ m, err_wb_row });
         }
 
         // Test hybrid FITQ 1.5 Pro Apex: t4(rot_in=1024, fp16 s_row) wo_a -> fq3p5_b128 wo_b fused prefill (M=130 BM=128 & M=260 BM=256)!
@@ -2191,14 +2170,6 @@ fn fitq2LinearGate0(r: *Receipt, e: *const Env) !void {
             for (0..m * Nob_p) |j| h_ob_ref64[j] = h_ob_ref[j];
             const err_t4_wb = relL2(h_ob_wide[0 .. m * Nob_p], h_ob_ref64[0 .. m * Nob_p]);
             try r.expect(err_t4_wb < 5e-4, "woaWobPreFused(t4) M={d} rel_err={e:.3}", .{ m, err_t4_wb });
-
-            // Pack B (mode=2): verify pure-INT32 per-row A8 t4 woa -> wo_b vs exact Block-128 reference.
-            dsv41.fitq_linear.fq2_prefill_row_mode = 2;
-            try dsv41.fitq_linear.woaWobPreFused(&fql, e.s, &woa_t4_ls, wob_mat.l, sc_w, d_xo.ptr, Gw_p * Kw_p, 0, 0, 0, 0, false, d_ch_u.ptr, d_ob_f.ptr, Nob_p, m);
-            dsv41.fitq_linear.fq2_prefill_row_mode = 0;
-            try download(e, d_ob_f, 0, h_ob_wide[0 .. m * Nob_p]);
-            const err_t4_wb_row = relL2(h_ob_wide[0 .. m * Nob_p], h_ob_ref64[0 .. m * Nob_p]);
-            try r.expect(err_t4_wb_row < 2e-2, "woaWobPreFused(t4 PackB row) M={d} rel_err={e:.3}", .{ m, err_t4_wb_row });
         }
     }
 
@@ -3171,15 +3142,12 @@ fn wave1Gate0(r: *Receipt, e: *const Env) !void {
     r.note("Wave 1 Gate-0 PASS: dspark_conf, fp8 XOR-swizzle (ks8/ks4/multi/swiglu M=1,4,16), woaWobDecFromAttnParts (0-bit M=1,4,16), rot_in_route_dual + combine_add (0-bit M=16)", .{});
 }
 
-/// Wave 2 Gate-0: verifies + A/B microbenchmarks all Wave 2 prefill optimizations:
+/// Wave 2 Gate-0: verifies + A/B microbenchmarks Wave 2 prefill optimizations:
 /// - fp8_gemm_wmma_128_{f32,bf16,add_bf16} (BK=32 12-wave + DPP BF16 stores) & 64_add_bf16 (FP64 ref + 0-bit add_bf16)
-/// - fitq.moe.rot_in_dual_row (0-bit single-read register sv_reg vs rot_in + fq2_rot_q_row)
-/// - fitq2.lin.{rot_q_row,rmsnorm_rot_q_row,pre256_row_fq4_bf16_rope,shared_swiglu_{rot_q,bf16}_pre128_row_fq4}
 /// - fitq.moe.{gateup_pre128,down_pre128_bf16} parity vs tile=64 + real-shape A/B timing (E_loc=192, M=1024/2048/4096)
 fn wave2Gate0(r: *Receipt, e: *const Env) !void {
     const dk = (try hip_load.dense(e.kit)) orelse return error.MissingKernel;
     const fk = (try hip_load.fitqExperts(e.kit)) orelse return error.MissingKernel;
-    const fql = (try hip_load.fitqLinear(e.kit)) orelse return error.MissingKernel;
     var rng = std.Random.DefaultPrng.init(0x5741_5632);
     const rnd = rng.random();
 
@@ -3320,326 +3288,7 @@ fn wave2Gate0(r: *Receipt, e: *const Env) !void {
         fp8_add_ms = @as(f64, @floatFromInt(nowNs() - t1)) / 4.0e6;
     }
 
-    // 3. fitq.moe.rot_in_dual_row + fitq2.lin.{rot_q_row, rmsnorm_rot_q_row, pre256_row_fq4_bf16_rope, shared_swiglu_*_pre128_row_fq4}
-    {
-        const M: usize = 260;
-        const D: usize = 5120;
-        const h_x = try e.gpa.alloc(u16, M * D);
-        defer e.gpa.free(h_x);
-        for (h_x) |*v| v.* = f32ToBf16((rnd.float(f32) - 0.5) * 1.5);
-        var h_wn: [D]u16 = undefined;
-        for (&h_wn) |*v| v.* = f32ToBf16(0.5 + rnd.float(f32));
-        var h_sm: [D / 32]u32 = undefined;
-        var h_ss: [D / 32]u32 = undefined;
-        for (&h_sm) |*w| w.* = rnd.int(u32);
-        for (&h_ss) |*w| w.* = rnd.int(u32);
-        var d_x = try upload(e, h_x);
-        defer d_x.free();
-        var d_wn = try upload(e, &h_wn);
-        defer d_wn.free();
-        var d_sm = try upload(e, &h_sm);
-        defer d_sm.free();
-        var d_ss = try upload(e, &h_ss);
-        defer d_ss.free();
-
-        // 3a. rot_in_dual_row vs rot_in + fq2_rot_q_row (0-bit exact!)
-        var d_mi_f = try gpu.DeviceBuffer.alloc(e.d, M * D);
-        defer d_mi_f.free();
-        var d_ms_f = try gpu.DeviceBuffer.alloc(e.d, M * 4);
-        defer d_ms_f.free();
-        var d_mm_f = try gpu.DeviceBuffer.alloc(e.d, M * 4);
-        defer d_mm_f.free();
-        var d_si_f = try gpu.DeviceBuffer.alloc(e.d, M * D);
-        defer d_si_f.free();
-        var d_ss_f = try gpu.DeviceBuffer.alloc(e.d, M * 4);
-        defer d_ss_f.free();
-        var d_sm_f = try gpu.DeviceBuffer.alloc(e.d, M * 4);
-        defer d_sm_f.free();
-        var d_mi_r = try gpu.DeviceBuffer.alloc(e.d, M * D);
-        defer d_mi_r.free();
-        var d_ms_r = try gpu.DeviceBuffer.alloc(e.d, M * 4);
-        defer d_ms_r.free();
-        var d_mm_r = try gpu.DeviceBuffer.alloc(e.d, M * 4);
-        defer d_mm_r.free();
-        var d_si_r = try gpu.DeviceBuffer.alloc(e.d, M * D);
-        defer d_si_r.free();
-        var d_ss_r = try gpu.DeviceBuffer.alloc(e.d, M * 4);
-        defer d_ss_r.free();
-        var d_sm_r = try gpu.DeviceBuffer.alloc(e.d, M * 4);
-        defer d_sm_r.free();
-
-        const a_dual = dsv41.fitq_experts.Args{
-            .x = d_x.ptr, .out = 0, .pick = 0, .wts = 0,
-            .gu_streams = 0, .gu_s_row = 0, .gu_out_signs = 0, .gu_sign_in = d_sm.ptr,
-            .down_streams = 0, .down_s_row = 0, .down_out_signs = 0, .down_sign_in = 0,
-            .act_i8 = d_mi_f.ptr, .act_scale = d_ms_f.ptr, .act_sum = d_mm_f.ptr,
-            .mid = 0, .down_out = 0, .rows_token = 0, .rows_expert = 0, .slot_to_pos = 0, .groups = 0, .bounds = 0, .counters = 0,
-            .rows = M, .d = D, .inter = 1152, .e_local = 4, .expert_lo = 0, .top_k = 2,
-            .ldx = D, .ldo = D, .pick_stride = 2, .max_group = 64,
-            .unit_gu = 0.02, .unit_down = 0.02, .c_shift = -1.64453125, .swiglu_limit = 10.0,
-        };
-        var da: gpu.Args = .{};
-        da.add(a_dual);
-        da.add(d_ss.ptr);
-        da.add(d_si_f.ptr);
-        da.add(d_ss_f.ptr);
-        da.add(d_sm_f.ptr);
-        try gpu.launch.launch(fk.rot_quant_in_dual_row.?, .{ .grid = .{ .x = M }, .block = .{ .x = 640 } }, e.s, &da);
-
-        var a_ref = a_dual;
-        a_ref.act_i8 = d_mi_r.ptr;
-        a_ref.act_scale = d_ms_r.ptr;
-        a_ref.act_sum = d_mm_r.ptr;
-        var ra: gpu.Args = .{};
-        ra.add(a_ref);
-        try gpu.launch.launch(fk.rot_quant_in, .{ .grid = .{ .x = M }, .block = .{ .x = 640 } }, e.s, &ra);
-        var qa: gpu.Args = .{};
-        qa.add(d_x.ptr);
-        qa.add(d_ss.ptr);
-        qa.add(d_si_r.ptr);
-        qa.add(d_ss_r.ptr);
-        qa.add(d_sm_r.ptr);
-        qa.add(@as(i32, M));
-        qa.add(@as(i32, D));
-        qa.add(@as(i64, D));
-        try gpu.launch.launch(fql.fq2_rot_q_row.?, .{ .grid = .{ .x = M }, .block = .{ .x = 256 } }, e.s, &qa);
-
-        const bm_f = try e.gpa.alloc(u8, M * D);
-        defer e.gpa.free(bm_f);
-        const bm_r = try e.gpa.alloc(u8, M * D);
-        defer e.gpa.free(bm_r);
-        try download(e, d_mi_f, 0, bm_f);
-        try download(e, d_mi_r, 0, bm_r);
-        try r.expect(std.mem.eql(u8, bm_f, bm_r), "rot_in_dual_row MoE act_i8 0-bit match", .{});
-        try download(e, d_si_f, 0, bm_f);
-        try download(e, d_si_r, 0, bm_r);
-        try r.expect(std.mem.eql(u8, bm_f, bm_r), "rot_in_dual_row shared act_i8 0-bit match", .{});
-
-        // 3b. fq2_rmsnorm_rot_q_row (register-only rv[5][4]) vs CPU RMSNorm + fq2_rot_q_row (0-bit exact!)
-        var d_norm = try gpu.DeviceBuffer.alloc(e.d, M * D * 2);
-        defer d_norm.free();
-        var rn: gpu.Args = .{};
-        rn.add(d_x.ptr);
-        rn.add(d_wn.ptr);
-        rn.add(d_norm.ptr);
-        rn.add(d_ss.ptr);
-        rn.add(d_si_f.ptr);
-        rn.add(d_ss_f.ptr);
-        rn.add(d_sm_f.ptr);
-        rn.add(@as(i32, M));
-        rn.add(@as(i32, D));
-        rn.add(@as(i64, D));
-        rn.add(@as(i64, D));
-        rn.add(@as(f32, 1e-6));
-        try gpu.launch.launch(fql.fq2_rmsnorm_rot_q_row.?, .{ .grid = .{ .x = M }, .block = .{ .x = 256 } }, e.s, &rn);
-        var qa2: gpu.Args = .{};
-        qa2.add(d_norm.ptr);
-        qa2.add(d_ss.ptr);
-        qa2.add(d_si_r.ptr);
-        qa2.add(d_ss_r.ptr);
-        qa2.add(d_sm_r.ptr);
-        qa2.add(@as(i32, M));
-        qa2.add(@as(i32, D));
-        qa2.add(@as(i64, D));
-        try gpu.launch.launch(fql.fq2_rot_q_row.?, .{ .grid = .{ .x = M }, .block = .{ .x = 256 } }, e.s, &qa2);
-        try download(e, d_si_f, 0, bm_f);
-        try download(e, d_si_r, 0, bm_r);
-        try r.expect(std.mem.eql(u8, bm_f, bm_r), "fq2_rmsnorm_rot_q_row act_i8 0-bit match", .{});
-
-        // 3c. pre256_row_fq4_bf16_rope (XOR sh.epi) & shared_swiglu_{rot_q,bf16}_pre128_row_fq4 (BK=64 + XOR sh.epi)
-        const Nsw: usize = 512;
-        const Ksw: usize = 512;
-        const nw_sw = (Nsw / 16) * (Ksw / 16) * 32;
-        const st1 = try e.gpa.alloc(u32, nw_sw);
-        defer e.gpa.free(st1);
-        const st3 = try e.gpa.alloc(u32, nw_sw);
-        defer e.gpa.free(st3);
-        for (st1) |*w| w.* = rnd.int(u32);
-        for (st3) |*w| w.* = rnd.int(u32);
-        const sr1 = try e.gpa.alloc(f32, Nsw);
-        defer e.gpa.free(sr1);
-        const sr3 = try e.gpa.alloc(f32, Nsw);
-        defer e.gpa.free(sr3);
-        for (sr1) |*v| v.* = 0.015 + rnd.float(f32) * 0.02;
-        for (sr3) |*v| v.* = 0.015 + rnd.float(f32) * 0.02;
-        var os1: [Nsw / 32]u32 = undefined;
-        var os3: [Nsw / 32]u32 = undefined;
-        for (&os1) |*w| w.* = rnd.int(u32);
-        for (&os3) |*w| w.* = rnd.int(u32);
-        var d_st1 = try upload(e, st1);
-        defer d_st1.free();
-        var d_st3 = try upload(e, st3);
-        defer d_st3.free();
-        var d_sr1 = try upload(e, sr1);
-        defer d_sr1.free();
-        var d_sr3 = try upload(e, sr3);
-        defer d_sr3.free();
-        var d_os1 = try upload(e, &os1);
-        defer d_os1.free();
-        var d_os3 = try upload(e, &os3);
-        defer d_os3.free();
-        // Rotate x[:, :Ksw] per-row
-        var qsw: gpu.Args = .{};
-        qsw.add(d_x.ptr);
-        qsw.add(d_ss.ptr);
-        qsw.add(d_si_f.ptr);
-        qsw.add(d_ss_f.ptr);
-        qsw.add(d_sm_f.ptr);
-        qsw.add(@as(i32, M));
-        qsw.add(@as(i32, Ksw));
-        qsw.add(@as(i64, D));
-        try gpu.launch.launch(fql.fq2_rot_q_row.?, .{ .grid = .{ .x = M }, .block = .{ .x = 256 } }, e.s, &qsw);
-
-        var d_y1 = try gpu.DeviceBuffer.alloc(e.d, M * Nsw * 4);
-        defer d_y1.free();
-        var d_y3 = try gpu.DeviceBuffer.alloc(e.d, M * Nsw * 4);
-        defer d_y3.free();
-        var d_sh_bf16 = try gpu.DeviceBuffer.alloc(e.d, M * Nsw * 2);
-        defer d_sh_bf16.free();
-        var d_sh_i8 = try gpu.DeviceBuffer.alloc(e.d, M * Nsw);
-        defer d_sh_i8.free();
-        var d_sh_sc = try gpu.DeviceBuffer.alloc(e.d, M * (Nsw / 128) * 4);
-        defer d_sh_sc.free();
-        var d_sh_sm = try gpu.DeviceBuffer.alloc(e.d, M * (Nsw / 128) * 4);
-        defer d_sh_sm.free();
-        var d_sh_i8_ref = try gpu.DeviceBuffer.alloc(e.d, M * Nsw);
-        defer d_sh_i8_ref.free();
-
-        const blks_128: u32 = ((@as(u32, M) + 127) / 128) * (Nsw / 128);
-        inline for (.{ .{ d_st1.ptr, d_sr1.ptr, d_os1.ptr, d_y1.ptr }, .{ d_st3.ptr, d_sr3.ptr, d_os3.ptr, d_y3.ptr } }) |pr| {
-            var pa: gpu.Args = .{};
-            pa.add(pr[0]);
-            pa.add(pr[1]);
-            pa.add(pr[2]);
-            pa.add(d_si_f.ptr);
-            pa.add(d_ss_f.ptr);
-            pa.add(d_sm_f.ptr);
-            pa.add(pr[3]);
-            pa.add(@as(i32, M));
-            pa.add(@as(i32, Nsw));
-            pa.add(@as(i32, Ksw));
-            pa.add(@as(i64, Nsw));
-            pa.add(@as(f32, 0.12019884));
-            pa.add(@as(f32, 28.5));
-            pa.add(@as(i32, 0));
-            try gpu.launch.launch(fql.fq2_pre128_row_fq4_f32.?, .{ .grid = .{ .x = blks_128 }, .block = .{ .x = 512 } }, e.s, &pa);
-        }
-        // Fused Mode 2 (bf16 out) and Mode 1 (rot_q_b128 out)
-        inline for (.{ .{ fql.fq2_shared_swiglu_bf16_pre128_row_fq4.?, d_sh_bf16.ptr }, .{ fql.fq2_shared_swiglu_rot_q_pre128_row_fq4.?, d_sh_i8.ptr } }) |sf| {
-            var sa: gpu.Args = .{};
-            sa.add(d_st1.ptr);
-            sa.add(d_sr1.ptr);
-            sa.add(d_os1.ptr);
-            sa.add(d_st3.ptr);
-            sa.add(d_sr3.ptr);
-            sa.add(d_os3.ptr);
-            sa.add(d_sm.ptr);
-            sa.add(d_si_f.ptr);
-            sa.add(d_ss_f.ptr);
-            sa.add(d_sm_f.ptr);
-            sa.add(sf[1]);
-            sa.add(d_sh_sc.ptr);
-            sa.add(d_sh_sm.ptr);
-            sa.add(@as(i32, M));
-            sa.add(@as(i32, Nsw));
-            sa.add(@as(i32, Ksw));
-            sa.add(@as(f32, 0.12019884));
-            sa.add(@as(f32, 0.12019884));
-            sa.add(@as(f32, 28.5));
-            sa.add(@as(f32, 10.0));
-            try gpu.launch.launch(sf[0], .{ .grid = .{ .x = blks_128 }, .block = .{ .x = 512 } }, e.s, &sa);
-        }
-        // Reference Mode 2 BF16 via dense.swiglu on (d_y1, d_y3) + reference Mode 1 via fq2_rot_q_b128 on Mode 2 BF16 (0-bit exact!)
-        var d_sh_bf16_ref = try gpu.DeviceBuffer.alloc(e.d, M * Nsw * 2);
-        defer d_sh_bf16_ref.free();
-        try dsv41.dense.swiglu(&dk, e.s, d_y1.ptr, d_y3.ptr, Nsw, d_sh_bf16_ref.ptr, Nsw, M, Nsw, 10.0);
-        var qb: gpu.Args = .{};
-        qb.add(d_sh_bf16.ptr);
-        qb.add(d_sm.ptr);
-        qb.add(d_sh_i8_ref.ptr);
-        qb.add(d_sh_sc.ptr);
-        qb.add(d_sh_sm.ptr);
-        qb.add(@as(i32, M));
-        qb.add(@as(i32, Nsw));
-        qb.add(@as(i64, Nsw));
-        try gpu.launch.launch(fql.fq2_rot_q_b128.?, .{ .grid = .{ .x = M }, .block = .{ .x = 256 } }, e.s, &qb);
-
-        const hb_f = try e.gpa.alloc(u16, M * Nsw);
-        defer e.gpa.free(hb_f);
-        const hb_r = try e.gpa.alloc(u16, M * Nsw);
-        defer e.gpa.free(hb_r);
-        try download(e, d_sh_bf16, 0, hb_f);
-        try download(e, d_sh_bf16_ref, 0, hb_r);
-        const hf_sw = try e.gpa.alloc(f32, M * Nsw);
-        defer e.gpa.free(hf_sw);
-        const hr_sw = try e.gpa.alloc(f64, M * Nsw);
-        defer e.gpa.free(hr_sw);
-        for (0..M * Nsw) |j| {
-            hf_sw[j] = @floatCast(bf16ToF64(hb_f[j]));
-            hr_sw[j] = bf16ToF64(hb_r[j]);
-        }
-        const sw_err = relL2(hf_sw, hr_sw);
-        try r.expect(sw_err < 1e-4, "shared_swiglu_bf16_pre128_row_fq4 rel_err={e:.3}", .{sw_err});
-
-        const bi_f = try e.gpa.alloc(u8, M * Nsw);
-        defer e.gpa.free(bi_f);
-        const bi_r = try e.gpa.alloc(u8, M * Nsw);
-        defer e.gpa.free(bi_r);
-        try download(e, d_sh_i8, 0, bi_f);
-        try download(e, d_sh_i8_ref, 0, bi_r);
-        try r.expect(std.mem.eql(u8, bi_f, bi_r), "shared_swiglu_rot_q_pre128_row_fq4 0-bit match", .{});
-
-        // Also check pre256_row_fq4_bf16_rope vs pre128_row_fq4_bf16_rope (0-bit exact!)
-        var cos_t: [M * 32]f32 = undefined;
-        var sin_t: [M * 32]f32 = undefined;
-        var pos_t: [M]i64 = undefined;
-        for (0..M) |row| {
-            pos_t[row] = @intCast(row);
-            for (0..32) |j| {
-                const ang = @as(f32, @floatFromInt(row)) * 0.01 * @as(f32, @floatFromInt(j + 1));
-                cos_t[row * 32 + j] = @cos(ang);
-                sin_t[row * 32 + j] = @sin(ang);
-            }
-        }
-        var d_cos = try upload(e, &cos_t);
-        defer d_cos.free();
-        var d_sin = try upload(e, &sin_t);
-        defer d_sin.free();
-        var d_pos = try upload(e, &pos_t);
-        defer d_pos.free();
-        const blks_256: u32 = ((@as(u32, M) + 255) / 256) * (Nsw / 128);
-        inline for (.{
-            .{ fql.fq2_pre256_row_fq4_bf16_rope.?, blks_256, d_sh_bf16.ptr },
-            .{ fql.fq2_pre128_row_fq4_bf16_rope.?, blks_128, d_sh_bf16_ref.ptr },
-        }) |rp| {
-            var pa: gpu.Args = .{};
-            pa.add(d_st1.ptr);
-            pa.add(d_sr1.ptr);
-            pa.add(d_os1.ptr);
-            pa.add(d_si_f.ptr);
-            pa.add(d_ss_f.ptr);
-            pa.add(d_sm_f.ptr);
-            pa.add(rp[2]);
-            pa.add(d_cos.ptr);
-            pa.add(d_sin.ptr);
-            pa.add(d_pos.ptr);
-            pa.add(@as(i32, M));
-            pa.add(@as(i32, Nsw));
-            pa.add(@as(i32, Ksw));
-            pa.add(@as(i32, 64));
-            pa.add(@as(i64, Nsw));
-            pa.add(@as(f32, 0.12019884));
-            pa.add(@as(f32, 28.5));
-            try gpu.launch.launch(rp[0], .{ .grid = .{ .x = rp[1] }, .block = .{ .x = 512 } }, e.s, &pa);
-        }
-        try download(e, d_sh_bf16, 0, hb_f);
-        try download(e, d_sh_bf16_ref, 0, hb_r);
-        var rp_diff: usize = 0;
-        for (0..M * Nsw) |j| if (hb_f[j] != hb_r[j]) { rp_diff += 1; };
-        try r.expect(rp_diff == 0, "pre256_row_fq4_bf16_rope vs pre128_row 0-bit diff={d}", .{rp_diff});
-    }
-
-    // 4. FITQ MoE prefill: gateup_pre128 + down_pre128_bf16 parity vs tile=64 (M=260, E_loc=4, TopK=2)
+    // 3. FITQ MoE prefill: gateup_pre128 + down_pre128_bf16 parity vs tile=64 (M=260, E_loc=4, TopK=2)
     {
         const M: usize = 260;
         const D: usize = 5120;
@@ -3959,7 +3608,6 @@ fn wave3Gate0(r: *Receipt, e: *const Env) !void {
 /// 2) fitq2.lin.pre128_plain8_add_bf16: 0-bit exact vs plain8 linear(f32) + glue.add2_bf16 (M=130)
 /// 3) fitq2.lin.woa_dec_plain8_rot_q_b128 & woa_pre128_plain8_rot_q_b128: 0-bit exact vs unfused wo_a -> wo_b (M=1,4,16 & M=130)
 /// 4) aux.sparse_attn_rot_b128: 0-bit exact act_i8/scale/sum vs aux.sparse_attn -> fq2_woa_rot_q_b128_rope (M=20)
-/// 5) fitq2.lin.pre256_row_{fq5p5,fq6,plain8}: V8 Per-Row A8 sanity vs exact Block-128 (M=260)
 fn fitq2OptGate0(r: *Receipt, e: *const Env) !void {
     const fql = (try hip_load.fitqLinear(e.kit)) orelse return error.MissingKernel;
     const aux = try hip_load.aux(e.kit, .{});
@@ -4045,9 +3693,6 @@ fn fitq2OptGate0(r: *Receipt, e: *const Env) !void {
             .k = K, .n = N,
             .fitq = .{ .kind = .plain8_b128, .streams = d_st.ptr, .s_row = d_sr.ptr, .out_signs = d_os.ptr, .sign_in = d_si.ptr, .sign_in_hash = 0x1111, .rot_in = 128, .rot_out = 128, .unit = 1.0, .c_shift = 0.0, .stream_bytes = nw * 4 },
         };
-        const saved_mode = dsv41.fitq_linear.fq2_prefill_row_mode;
-        defer dsv41.fitq_linear.fq2_prefill_row_mode = saved_mode;
-        dsv41.fitq_linear.fq2_prefill_row_mode = 0;
         try r.expect(dsv41.fitq_linear.canGemmAddBf16(&fql, lin, sc, M), "canGemmAddBf16 true", .{});
         try dsv41.fitq_linear.gemmAddBf16(&fql, e.s, lin, sc, d_x.ptr, K, d_add.ptr, d_out_f.ptr, N, M);
         try dsv41.fitq_linear.linear(&fql, e.s, lin, sc, d_x.ptr, K, d_tmp.ptr, N, M, false, false);
@@ -4135,10 +3780,6 @@ fn fitq2OptGate0(r: *Receipt, e: *const Env) !void {
         var d_cos = try upload(e, h_cos); defer d_cos.free();
         var d_sin = try upload(e, h_sin); defer d_sin.free();
         var d_pos = try upload(e, h_pos); defer d_pos.free();
-
-        const saved_mode = dsv41.fitq_linear.fq2_prefill_row_mode;
-        defer dsv41.fitq_linear.fq2_prefill_row_mode = saved_mode;
-        dsv41.fitq_linear.fq2_prefill_row_mode = 0;
 
         // 3a. Decode (M=1,4,16)
         const M_dec: usize = 16;

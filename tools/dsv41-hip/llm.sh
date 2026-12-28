@@ -1086,7 +1086,6 @@ cmd_start() {
   local index_approx_val="$DEFAULT_INDEX_APPROX"
   local prefill_chunk_opt="${PREFILL_CHUNK:-}"
   local prefill_chunk_val=""
-  local fq2_prefill_row_opt="${FQ2_PREFILL_ROW:-}"
   local cut_in_opt="on"
   local cut_in_tokens="$DEFAULT_CUT_IN_TOKENS"
   local body_limit_mib="$DEFAULT_BODY_LIMIT_MIB"
@@ -1125,7 +1124,6 @@ cmd_start() {
       stock-16k)                                       is_fitq15=0; is_unbound=0; profile="16k" ;;
       fitq15-16k|fitq15-stock-16k)                     is_fitq15=1; is_unbound=0; profile="16k" ;;
       fitq15-unbound-16k)                              is_fitq15=1; is_unbound=1; profile="16k" ;;
-      --fq2-prefill-row=*)          fq2_prefill_row_opt="${arg#*=}" ;;
       --thermal=*)                  thermal_mode="${arg#--thermal=}" ;;
       --thermal|--thermal-on|--boost-140w) thermal_mode="boost-140w" ;;
       --thermal-off|--quiet)        thermal_mode="off" ;;
@@ -1170,7 +1168,7 @@ cmd_start() {
       --no-penalty|--no-penalties)                   freq_penalty="0"; pres_penalty="0"; rep_penalty="1.0" ;;
       "") ;;
       *)
-        err "알 수 없는 옵션/프로필: $arg (사용 가능: [524k|1m|wide|16k] [--stock|--unbound|--fitq15|--fitq15-unbound] [--fq2-prefill-row=0..3] [--thermal=off|boost-140w|summer-120w|summer-140w] [--prefill-chunk=8192|4096|2048|--chunk-8k|--chunk-4k|--chunk-2k] [--index-approx=0..5|off|safe|fast|--no-index-approx] [--thinking|--no-thinking] [--thinking-budget=N] [--thinking-budget-mode=hard|soft|--soft-cut|--hard-cut] [--thinking-budget-auto|--no-thinking-budget-auto] [--freq-penalty=X] [--pres-penalty=X] [--rep-penalty=X] [--penalty-window=N] [--no-penalty] [--cut-in=on|off|토큰수 | --no-cut-in] [--body-mib=32|128] [--image-tokens=64k|96k|128k] [--max-pixels=128m|256m|512m])"
+        err "알 수 없는 옵션/프로필: $arg (사용 가능: [524k|1m|wide|16k] [--stock|--unbound|--fitq15|--fitq15-unbound] [--thermal=off|boost-140w|summer-120w|summer-140w] [--prefill-chunk=8192|4096|2048|--chunk-8k|--chunk-4k|--chunk-2k] [--index-approx=0..5|off|safe|fast|--no-index-approx] [--thinking|--no-thinking] [--thinking-budget=N] [--thinking-budget-mode=hard|soft|--soft-cut|--hard-cut] [--thinking-budget-auto|--no-thinking-budget-auto] [--freq-penalty=X] [--pres-penalty=X] [--rep-penalty=X] [--penalty-window=N] [--no-penalty] [--cut-in=on|off|토큰수 | --no-cut-in] [--body-mib=32|128] [--image-tokens=64k|96k|128k] [--max-pixels=128m|256m|512m])"
         return 2
         ;;
     esac
@@ -1184,11 +1182,6 @@ cmd_start() {
     variant="unbound"
   else
     variant="stock"
-  fi
-
-  if [ -n "${fq2_prefill_row_opt:-}" ] && ! [[ "$fq2_prefill_row_opt" =~ ^[0-3]$ ]]; then
-    err "알 수 없는 --fq2-prefill-row 값: '${fq2_prefill_row_opt}' (사용 가능: 0=Exact Block-128, 1=wq_b/wo_b, 2=+shared.w1+w3 기본, 3=all)"
-    return 2
   fi
 
   case "${prefill_chunk_opt,,}" in
@@ -1359,9 +1352,6 @@ cmd_start() {
   if [ -n "$sidecar_tag" ]; then
     upsert_conf_key "$conf" "SERVE_NAME" "$model_id"
     upsert_conf_key "$conf" "WEIGHT_OVERRIDE" "'\$HOME/fitq15_sidecars/rank\${RANK}of2-${sidecar_tag}.bin'"
-    [ -n "${fq2_prefill_row_opt:-}" ] && upsert_conf_key "$conf" "FQ2_PREFILL_ROW" "$fq2_prefill_row_opt"
-  else
-    [ -n "${fq2_prefill_row_opt:-}" ] && upsert_conf_key "$conf" "FQ2_PREFILL_ROW" "$fq2_prefill_row_opt"
   fi
 
   [ -f "$conf" ] || { err "설정 파일이 없습니다: $conf"; return 1; }
@@ -1720,7 +1710,7 @@ menu_start_deepseek() {
   local tmode="off" cut_in_arg="on" body_arg="512"
   local th_args=("--no-thinking")
   local img_tok_arg="128k" px_arg="4g"
-  local idx_arg="3" chunk_arg="8192" fq2_row_arg=""
+  local idx_arg="3" chunk_arg="8192"
 
   echo ""
   echo "  실행 옵션 (${variant} · ${prof}):"
@@ -1775,23 +1765,6 @@ menu_start_deepseek() {
         0|q)       return 0 ;;
         *) warn "잘못된 선택입니다: $chchoice"; return 0 ;;
       esac
-
-      if [ "$variant" = "fitq15" ] || [ "$variant" = "fitq15-unbound" ]; then
-        echo ""
-        echo "  FITQ 1.5 대배치 프리필 A8 모드 (디코드·KV 캐시는 항상 Exact Block-128):"
-        echo "    1) Mode 2 — wq_b/wo_b/shared.w1+w3 per-row (1.0 추월 · HC flip 0) [기본]"
-        echo "    2) Mode 0 — 전체 Exact Block-128 (0-bit 기준)"
-        echo "    0) 취소"
-        local rchoice
-        read -r -p "  FITQ 1.5 모드 선택 [1-2, 기본 1(Mode 2)]: " rchoice || return 0
-        rchoice="${rchoice:-1}"
-        case "$rchoice" in
-          1|2) fq2_row_arg="2" ;;
-          2|0) fq2_row_arg="0" ;;
-          0|q) return 0 ;;
-          *) warn "잘못된 선택입니다: $rchoice"; return 0 ;;
-        esac
-      fi
 
       echo ""
       echo "  짧은 요청 새치기 (FILL_CUT_IN — 인터럽트 방식, 단독 시 오버헤드 0%):"
@@ -1892,9 +1865,7 @@ menu_start_deepseek() {
     esac
   fi
 
-  local extra_args=()
-  [ -n "${fq2_row_arg:-}" ] && extra_args+=("--fq2-prefill-row=${fq2_row_arg}")
-  cmd_start "$prof" "--${variant}" "--thermal=${tmode}" "--prefill-chunk=${chunk_arg}" "--index-approx=${idx_arg}" "--cut-in=${cut_in_arg}" "--body-mib=${body_arg}" "--image-tokens=${img_tok_arg}" "--max-pixels=${px_arg}" "${th_args[@]}" "${extra_args[@]}" || true
+  cmd_start "$prof" "--${variant}" "--thermal=${tmode}" "--prefill-chunk=${chunk_arg}" "--index-approx=${idx_arg}" "--cut-in=${cut_in_arg}" "--body-mib=${body_arg}" "--image-tokens=${img_tok_arg}" "--max-pixels=${px_arg}" "${th_args[@]}" || true
 }
 
 menu_start_mistral5() {
@@ -2105,7 +2076,7 @@ case "${1:-menu}" in
   poweroff|off|shutdown) shift; exec "$CLUSTER_POWER_SCRIPT" off "$@" ;;
   reboot)  shift; exec "$CLUSTER_POWER_SCRIPT" reboot "$@" ;;
   *)
-    echo "사용법: $0 [start [deepseek] [524k|1m|wide|16k] [--stock|--unbound|--fitq15|--fitq15-unbound] [--prefill-chunk=8192|4096|2048] [--fq2-prefill-row=0..3] [...] | start mistral5 [--orig|--ablit] [--mtp|--no-mtp|--draft-k=0..5] [--spec-ngram] [--draft-nvfp4] [--ctx=32k|64k|131k] [--slots=1|2|4] [--chunk=512|1024] [--rdma|--tcp] [--temp=X] [--thinking-budget=N] [--reserve-answer=N] [--thermal=off|boost-140w|summer-120w|summer-140w] | stop | status | test | info | models-json [--deepseek|--mistral5] [--https] [--text-only] [--ip=192.x.x.x] | ip | thermal [off|boost-140w|summer-120w|summer-140w|status] | dashboard [start|stop|restart|status] | poweroff | reboot]"
+    echo "사용법: $0 [start [deepseek] [524k|1m|wide|16k] [--stock|--unbound|--fitq15|--fitq15-unbound] [--prefill-chunk=8192|4096|2048] [...] | start mistral5 [--orig|--ablit] [--mtp|--no-mtp|--draft-k=0..5] [--spec-ngram] [--draft-nvfp4] [--ctx=32k|64k|131k] [--slots=1|2|4] [--chunk=512|1024] [--rdma|--tcp] [--temp=X] [--thinking-budget=N] [--reserve-answer=N] [--thermal=off|boost-140w|summer-120w|summer-140w] | stop | status | test | info | models-json [--deepseek|--mistral5] [--https] [--text-only] [--ip=192.x.x.x] | ip | thermal [off|boost-140w|summer-120w|summer-140w|status] | dashboard [start|stop|restart|status] | poweroff | reboot]"
     exit 2
     ;;
 esac

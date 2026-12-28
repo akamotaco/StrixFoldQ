@@ -70,7 +70,7 @@ pub const Arena = struct {
     reserved: usize = 0,
 
     const max_blocks = 1024;
-    const block: usize = 256 << 20;
+    const block: usize = 64 << 20;
     const own: usize = 64 << 20;
 
     pub fn init(d: *const gpu.Driver, bytes: usize) !Arena {
@@ -361,11 +361,15 @@ pub const Chunk = struct {
     }
 
     pub fn initWithDirect(e: *const Engine, a: *Arena, cap: usize, tokens: usize, shared: ?SharedScratch, direct: ?Direct) !Chunk {
+        return initWithDirectSlot(e, a, cap, tokens, shared, direct, 0);
+    }
+
+    pub fn initWithDirectSlot(e: *const Engine, a: *Arena, cap: usize, tokens: usize, shared: ?SharedScratch, direct: ?Direct, slot: u1) !Chunk {
         const c = e.c;
         const d = c.hidden;
         const hc = c.hc;
         const l0 = e.w.layers[0];
-        const sh = if (shared) |s| s else try allocSharedScratch(e, a, cap, tokens);
+        const sh = if (shared) |s| s else try allocSharedScratchFor(e, a, cap, tokens, false);
         var ch: Chunk = undefined;
         ch.spans = &.{};
         ch.img_rows = 0;
@@ -458,7 +462,7 @@ pub const Chunk = struct {
             const cb = c.candidate_block;
             ch.pool_ms = (ch.max_comp + cb - 1) / cb;
             if (ch.pool_ms > c.candidate_blocks) {
-                ch.pool = try a.take(cap * ch.pool_ms);
+                ch.pool = if (sh.pool != 0) sh.pool else try a.take(cap * ch.pool_ms);
                 ch.bmax = sh.bmax;
                 ch.pidx = sh.pidx;
             }
@@ -473,7 +477,7 @@ pub const Chunk = struct {
             const en = ew.n;
             ch.eb = sh.eb;
             // On TP2 HIP, engramHalves uses ch.ek strictly for this rank's ew.n/2 column half; non-halves HIP uses ch.ekg in place.
-            ch.ek = if (engramHalves(e)) try a.take(cap * (ew.n / 2) * 4) else if (gpu.backend == .hip) 0 else try a.take(cap * ew.n * 4);
+            ch.ek = if (sh.ek[slot] != 0) sh.ek[slot] else if (engramHalves(e)) try a.take(cap * (ew.n / 2) * 4) else if (gpu.backend == .hip) 0 else try a.take(cap * ew.n * 4);
             if (direct) |dg| if (engramHalves(e) and dg.ekg_p0 != 0 and dg.ekg_p1 != 0) {
                 ch.ekg_p0 = dg.ekg_p0;
                 ch.ekg_p1 = dg.ekg_p1;
@@ -546,10 +550,12 @@ pub const SharedScratch = struct {
     tmax: u64 = 0,
     ktop: u64 = 0,
     cidxp: u64 = 0,
+    pool: u64 = 0,
     bmax: u64 = 0,
     pidx: u64 = 0,
     every: u64 = 0,
     pbufs: tri_index.PrunedBufs = .{ .tpos = 0, .cand = 0, .every = 0 },
+    ek: [2]u64 = .{ 0, 0 },
     eb: u64 = 0,
     kv: u64 = 0,
     gl: u64 = 0,
@@ -559,8 +565,14 @@ pub const SharedScratch = struct {
     taps: u64 = 0,
 };
 
-/// Allocates one set of shared ephemeral chunk scratch buffers sized for `cap` rows and `tokens` context.
+/// Allocates one set of shared ephemeral chunk scratch buffers sized for `cap` rows and `tokens` context (split-prefill).
 pub fn allocSharedScratch(e: *const Engine, a: *Arena, cap: usize, tokens: usize) !SharedScratch {
+    return allocSharedScratchFor(e, a, cap, tokens, true);
+}
+
+/// Allocates one set of shared chunk scratch buffers sized for `cap` rows and `tokens` context.
+/// When `split` is true, reserves encoder `ek[0..2]` for both split-prefill halves inside the encoder/decoder phased slab.
+pub fn allocSharedScratchFor(e: *const Engine, a: *Arena, cap: usize, tokens: usize, split: bool) !SharedScratch {
     const c = e.c;
     const d = c.hidden;
     const l0 = e.w.layers[0];
@@ -578,25 +590,16 @@ pub fn allocSharedScratch(e: *const Engine, a: *Arena, cap: usize, tokens: usize
             }
         }
     }
-    var fql: ?fitq_linear.Scratch = null;
-    if (has_fitq_lin) {
-        const xrc = @max(@as(usize, 64), e.round_rows);
-        const lsz = fitq_linear.Scratch.sizes(cap, xrc);
-        fql = .{
-            .cap = cap,
-            .x_rot_cap = xrc,
-            .act_i8 = try a.take(lsz[0]),
-            .act_scale = try a.take(lsz[1]),
-            .act_sum = try a.take(lsz[2]),
-            .x_rot = try a.take(lsz[3]),
-        };
-    }
-    const need_gate_fallback = e.t.aux == null or e.t.aux.?.gate == null or e.t.aux.?.gate32 == null;
     const align256 = struct {
         fn go(n: usize) usize {
             return std.mem.alignForward(usize, n, 256);
         }
     }.go;
+
+    const xrc = @max(@as(usize, 64), e.round_rows);
+    const lsz = if (has_fitq_lin) fitq_linear.Scratch.sizes(cap, xrc) else [4]usize{ 0, 0, 0, 0 };
+    const fql_act_i8_b: usize = if (has_fitq_lin) align256(lsz[0]) else 0;
+    const need_gate_fallback = e.t.aux == null or e.t.aux.?.gate == null or e.t.aux.?.gate32 == null;
 
     const q_bytes = align256(cap * hl * hd * 2);
     const o_bytes = align256(cap * hl * hd * 2);
@@ -607,10 +610,16 @@ pub fn allocSharedScratch(e: *const Engine, a: *Arena, cap: usize, tokens: usize
         if (lay.ratio != 0 and (min_ratio == 0 or lay.ratio < min_ratio)) min_ratio = lay.ratio;
     }
     var keys_bytes: usize = 0;
+    var pool_bytes: usize = 0;
     if (min_ratio != 0) {
         const max_comp = tokens / min_ratio;
         const ke: usize = @min(cap * max_comp, key_elems);
         keys_bytes = align256(ke * 8);
+        const cb = c.candidate_block;
+        const pool_ms = (max_comp + cb - 1) / cb;
+        if (pool_ms > c.candidate_blocks) {
+            pool_bytes = align256(cap * pool_ms);
+        }
     }
 
     var ew_k_max: usize = 0;
@@ -644,15 +653,64 @@ pub fn allocSharedScratch(e: *const Engine, a: *Arena, cap: usize, tokens: usize
         break;
     }
 
-    // Mutually-exclusive single-stream phases share ONE ephemeral pool (-455 MiB/node @ 8K, -224 MiB/node @ 4K, 0-bit exact):
+    // Mutually-exclusive single-stream phases share ONE ephemeral slab (0-bit exact):
     //   Phase A (Engram):    kv + eb
-    //   Phase B (Attention): q + o + keys/score
-    //   Phase C (MoE):       shared(sh_g + sh_u + sh_h) + fitq.mid + fitq.down_out
+    //   Phase B (Attention): q + o + keys/score; keys/score is dead before sparseAttn/wo_a/wo_b/fql
+    //   Phase C (MoE):       shared(sh_g + sh_u + sh_h) + max(fitq.mid, fitq.down_out)
+    //                        (rot_mid consumes fitq.mid before down_pre writes fitq.down_out)
+    //   Tail [tail_base..]:  sh.u (aliased by fitq.act_i8) + fql.act_i8 (strictly disjoint from live phase buffers)
+    const fitq_peak_b = @max(fitq_mid_b, fitq_down_b);
     const attn_pool = q_bytes + o_bytes + keys_bytes;
     const engram_pool = kv_bytes + eb_bytes;
-    const moe_pool = sh_tot + fitq_mid_b + fitq_down_b;
-    const eph_bytes = @max(attn_pool, @max(engram_pool, moe_pool));
+    const moe_pool = sh_tot + fitq_peak_b;
+    const tail_base = @max(q_bytes + o_bytes, @max(engram_pool, moe_pool));
+    const eph_bytes = @max(attn_pool, tail_base + u_bytes + fql_act_i8_b);
     const eph = try a.take(eph_bytes);
+
+    var fql: ?fitq_linear.Scratch = null;
+    if (has_fitq_lin) {
+        fql = .{
+            .cap = cap,
+            .x_rot_cap = xrc,
+            .act_i8 = eph + tail_base + u_bytes,
+            .act_scale = try a.take(lsz[1]),
+            .act_sum = try a.take(lsz[2]),
+            .x_rot = try a.take(lsz[3]),
+        };
+    }
+
+    // Encoder/Decoder phased slab (0-bit exact, -632 MiB/node @ 8K, -316 MiB/node @ 4K):
+    // Layers 0..cut-1 (Encoder) use ch.ek[0..2] (Engram); layers cut..layers-1 (Decoder, single-chunk)
+    // use sh.pool (candidate mask, li >= candidate_source >= cut) and sh.taps (dspark taps, li >= cut).
+    const cut = c.layers / 2;
+    var all_engram_before_cut = true;
+    for (c.engram_layers.slice()) |li| {
+        if (li >= cut) {
+            all_engram_before_cut = false;
+            break;
+        }
+    }
+    var all_taps_after_cut = true;
+    for (c.dspark_taps.slice()) |li| {
+        if (li < cut) {
+            all_taps_after_cut = false;
+            break;
+        }
+    }
+    const pool_after_cut = c.candidate_source >= cut and
+        c.index_topk > 0 and (c.index_topk & (c.index_topk - 1) == 0) and
+        c.index_topk <= c.candidate_blocks * c.candidate_block;
+    const share_enc_dec = all_engram_before_cut and all_taps_after_cut and pool_after_cut;
+    const ek_one_b: usize = if (ew_n_max == 0)
+        0
+    else if (engramHalves(e))
+        align256(cap * (ew_n_max / 2) * 4)
+    else if (gpu.backend == .hip)
+        0
+    else
+        align256(cap * ew_n_max * 4);
+    const enc_bytes = (if (split) @as(usize, 2) else @as(usize, 1)) * ek_one_b;
+    const taps_bytes = align256(@max(c.dspark_taps.slice().len, 1) * cap * d * 2);
 
     var sh: SharedScratch = .{
         .h_alt = try a.take(cap * c.hc * d * 2),
@@ -667,7 +725,7 @@ pub fn allocSharedScratch(e: *const Engine, a: *Arena, cap: usize, tokens: usize
         .q = eph,
         .wsrc = try a.take((c.window - 1 + cap) * hd * 2),
         .o = eph + q_bytes,
-        .u = try a.take(u_bytes),
+        .u = eph + tail_base,
         .pm_ = try a.take(ring_extra * hl * tri_attn.attn_splits * 4),
         .pl_ = try a.take(ring_extra * hl * tri_attn.attn_splits * 4),
         .po_ = try a.take(ring_extra * hl * tri_attn.attn_splits * hd * 4),
@@ -682,6 +740,23 @@ pub fn allocSharedScratch(e: *const Engine, a: *Arena, cap: usize, tokens: usize
         .pick_vl = try a.take(cap * sl * 4),
         .wts_vl = try a.take(cap * sl * 4),
     };
+    if (share_enc_dec) {
+        const slab_bytes = @max(enc_bytes, pool_bytes + taps_bytes);
+        const slab = if (slab_bytes > 0) try a.take(slab_bytes) else 0;
+        if (ek_one_b > 0) {
+            sh.ek[0] = slab;
+            if (split) sh.ek[1] = slab + ek_one_b;
+        }
+        sh.pool = if (pool_bytes > 0) slab else 0;
+        sh.taps = slab + pool_bytes;
+    } else {
+        if (ek_one_b > 0) {
+            sh.ek[0] = try a.take(ek_one_b);
+            if (split) sh.ek[1] = try a.take(ek_one_b);
+        }
+        sh.pool = if (pool_bytes > 0 and pool_after_cut) try a.take(pool_bytes) else 0;
+        sh.taps = try a.take(taps_bytes);
+    }
     if (min_ratio != 0) {
         const ih = c.index_heads * c.index_head_dim;
         const max_comp = tokens / min_ratio;
@@ -736,11 +811,10 @@ pub fn allocSharedScratch(e: *const Engine, a: *Arena, cap: usize, tokens: usize
         sh.head_l = if (gpu.backend == .hip) 0 else try a.take(l.n * 4);
         sh.head_g = try a.take(e.world * l.n * 4);
     }
-    sh.taps = try a.take(@max(c.dspark_taps.slice().len, 1) * cap * d * 2);
     sh.fitq = try allocFitqScratchReuse(e, a, cap, .{
         .act_i8 = .{ sh.u, u_bytes },
         .mid = .{ eph + sh_tot, fitq_mid_b },
-        .down_out = .{ eph + sh_tot + fitq_mid_b, fitq_down_b },
+        .down_out = .{ eph + sh_tot, fitq_down_b },
     });
     return sh;
 }
@@ -848,14 +922,12 @@ pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights
     var last_ldx: usize = 0;
     var last_k: u32 = 0;
     var last_hash: u64 = 0;
-    var last_row: bool = false;
     for (ls, 0..) |l, i| {
         if (l.fitq) |fl| {
             const fql = e.fql orelse return error.NoFitqLinearKernels;
             const fsc = ch.fql orelse return error.NoFitqLinearScratch;
-            const cur_row = fitq_linear.useRowPrefill(fql, fl, m, types[i] == .bf16, false);
             if (fl.kind.isB128() and fl.rot_in == 128 and fl.sign_in_hash != 0 and
-                xs[i] == last_x and ldxs[i] == last_ldx and l.k == last_k and fl.sign_in_hash == last_hash and cur_row == last_row)
+                xs[i] == last_x and ldxs[i] == last_ldx and l.k == last_k and fl.sign_in_hash == last_hash)
             {
                 try fitq_linear.linearPreRotated(fql, e.s, l, fsc, outs[i], ldos[i], m, types[i] == .bf16, false);
             } else {
@@ -865,7 +937,6 @@ pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights
                     last_ldx = ldxs[i];
                     last_k = l.k;
                     last_hash = fl.sign_in_hash;
-                    last_row = cur_row;
                 } else {
                     last_hash = 0;
                 }
@@ -1092,18 +1163,10 @@ fn mmPair(
     if (fitq_linear.canShareRotB128(e.fql, l1, l2)) {
         const fql = e.fql.?;
         const fsc = ch.fql orelse return error.NoFitqLinearScratch;
-        const r1 = fitq_linear.useRowPrefill(fql, l1.fitq.?, ch.n, dt1 == .bf16, false);
-        const r2 = fitq_linear.useRowPrefill(fql, l2.fitq.?, ch.n, dt2 == .bf16, false);
-        if (r1 == r2) {
-            if (r1) {
-                try fitq_linear.rotQuantRow(fql, e.s, l1.fitq.?.sign_in, fsc, x, ldx, ch.n, l1.k);
-            } else {
-                try fitq_linear.rotQuantB128(fql, e.s, l1.fitq.?.sign_in, fsc, x, ldx, ch.n, l1.k);
-            }
-            try fitq_linear.linearPreRotated(fql, e.s, l1, fsc, out1, os1, ch.n, dt1 == .bf16, false);
-            try fitq_linear.linearPreRotated(fql, e.s, l2, fsc, out2, os2, ch.n, dt2 == .bf16, false);
-            return;
-        }
+        try fitq_linear.rotQuantB128(fql, e.s, l1.fitq.?.sign_in, fsc, x, ldx, ch.n, l1.k);
+        try fitq_linear.linearPreRotated(fql, e.s, l1, fsc, out1, os1, ch.n, dt1 == .bf16, false);
+        try fitq_linear.linearPreRotated(fql, e.s, l2, fsc, out2, os2, ch.n, dt2 == .bf16, false);
+        return;
     }
     try mm(e, ch, l1, x, ldx, out1, dt1, os1);
     try mm(e, ch, l2, x, ldx, out2, dt2, os2);
@@ -1665,9 +1728,7 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
                 sh.w1.fitq != null and sh.w1.fitq.?.sign_in_hash == fex.gu_sign_in_hash)
             {
                 if (ch.fql) |fql_sc| {
-                    if (fitq_linear.canFuseSharedSwigluPre(e.fql, sh.w1, sh.w3, sh.w2, fql_sc, n) and
-                        !fitq_linear.useSharedRowPrefill(e.fql, sh.w1, sh.w3, n))
-                    {
+                    if (fitq_linear.canFuseSharedSwigluPre(e.fql, sh.w1, sh.w3, sh.w2, fql_sc, n)) {
                         // Single WHT128 A8 pass shared between FITQ 2.0 MoE and shared_experts.{w1,w3}.
                         try fitq_experts.promptFq2Prep(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
                         try fitq_linear.sharedSwigluPreW13WithIn(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, .{
@@ -1689,19 +1750,14 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
         if (lay.shared) |sh| {
             if (e.hin_tap == null and ch.sh_g != 0 and ch.sh_u != 0 and n > 20) {
                 if (ch.fql) |fql_sc| {
-                    if (fitq_linear.canFuseSharedSwigluPre(e.fql, sh.w1, sh.w3, sh.w2, fql_sc, n)) {
-                        const sh_row = fitq_linear.useSharedRowPrefill(e.fql, sh.w1, sh.w3, n);
-                        const has_dual = if (sh_row) fk.rot_quant_in_dual_row != null else fk.rot_quant_in_dual != null;
-                        if (has_dual) {
-                            sh_b128 = .{
-                                .sign_in = sh.w1.fitq.?.sign_in,
-                                .act_i8 = fql_sc.act_i8,
-                                .act_scale = fql_sc.act_scale,
-                                .act_sum = fql_sc.act_sum,
-                                .per_row = sh_row,
-                            };
-                            shared_pre_rotated = true;
-                        }
+                    if (fitq_linear.canFuseSharedSwigluPre(e.fql, sh.w1, sh.w3, sh.w2, fql_sc, n) and fk.rot_quant_in_dual != null) {
+                        sh_b128 = .{
+                            .sign_in = sh.w1.fitq.?.sign_in,
+                            .act_i8 = fql_sc.act_i8,
+                            .act_scale = fql_sc.act_scale,
+                            .act_sum = fql_sc.act_sum,
+                        };
+                        shared_pre_rotated = true;
                     }
                 }
             }

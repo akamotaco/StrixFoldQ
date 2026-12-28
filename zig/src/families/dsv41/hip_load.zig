@@ -217,7 +217,6 @@ pub fn fitqExperts(kit: *const gpu.Kit) !?fitq_experts.Kernels {
     return .{
         .rot_quant_in = rot_in,
         .rot_quant_in_dual = try optional(kit, "fitq.moe.rot_in_dual", params.FitqMoeRotDual),
-        .rot_quant_in_dual_row = try optional(kit, "fitq.moe.rot_in_dual_row", params.FitqMoeRotDual),
         .rot_quant_in_route = try optional(kit, "fitq.moe.rot_in_route", p),
         .rot_quant_in_route_dual = try optional(kit, "fitq.moe.rot_in_route_dual", params.FitqMoeRotDual),
         .rot_quant_mid = try bind(kit, "fitq.moe.rot_mid", p),
@@ -372,32 +371,6 @@ pub fn fitqLinear(kit: *const gpu.Kit) !?fitq_linear.Kernels {
         .fq2_woa_pre256_fq4_rot_q_b128 = try optional(kit, "fitq2.lin.woa_pre256_fq4_rot_q_b128", p.Fitq2WoaRotQ),
         .fq2_woa_pre128_plain8_rot_q_b128 = try optional(kit, "fitq2.lin.woa_pre128_plain8_rot_q_b128", p.Fitq2WoaRotQ),
         .fq2_shared_swiglu_rot_q_pre128_fq4 = try optional(kit, "fitq2.lin.shared_swiglu_rot_q_pre128_fq4", p.Fitq2SharedSwigluPre128),
-        .fq2_rot_q_row = try optional(kit, "fitq2.lin.rot_q_row", p.FitqRotQ),
-        .fq2_rmsnorm_rot_q_row = try optional(kit, "fitq2.lin.rmsnorm_rot_q_row", p.FitqRmsnormRotQ256),
-        .fq2_pre128_row_fq3p5_f32 = try optional(kit, "fitq2.lin.pre128_row_fq3p5_f32", p.FitqLinPreT4F32),
-        .fq2_pre256_row_fq3p5_f32 = try optional(kit, "fitq2.lin.pre256_row_fq3p5_f32", p.FitqLinPreT4F32),
-        .fq2_pre128_row_fq4_f32 = try optional(kit, "fitq2.lin.pre128_row_fq4_f32", p.FitqLinPreT4F32),
-        .fq2_pre256_row_fq4_f32 = try optional(kit, "fitq2.lin.pre256_row_fq4_f32", p.FitqLinPreT4F32),
-        .fq2_pre128_row_fq4_bf16 = try optional(kit, "fitq2.lin.pre128_row_fq4_bf16", p.FitqLinPreT4Bf16),
-        .fq2_pre256_row_fq4_bf16 = try optional(kit, "fitq2.lin.pre256_row_fq4_bf16", p.FitqLinPreT4Bf16),
-        .fq2_pre128_row_fq4_bf16_rope = try optional(kit, "fitq2.lin.pre128_row_fq4_bf16_rope", p.FitqLinPreT4Bf16Rope),
-        .fq2_pre256_row_fq4_bf16_rope = try optional(kit, "fitq2.lin.pre256_row_fq4_bf16_rope", p.FitqLinPreT4Bf16Rope),
-        .fq2_pre128_row_fq5_f32 = try optional(kit, "fitq2.lin.pre128_row_fq5_f32", p.FitqLinPreT4F32),
-        .fq2_pre256_row_fq5_f32 = try optional(kit, "fitq2.lin.pre256_row_fq5_f32", p.FitqLinPreT4F32),
-        .fq2_pre128_row_fq5p5_bf16_rope = try optional(kit, "fitq2.lin.pre128_row_fq5p5_bf16_rope", p.FitqLinPreT4Bf16Rope),
-        .fq2_pre256_row_fq5p5_bf16_rope = try optional(kit, "fitq2.lin.pre256_row_fq5p5_bf16_rope", p.FitqLinPreT4Bf16Rope),
-        .fq2_pre128_row_fq6_f32 = try optional(kit, "fitq2.lin.pre128_row_fq6_f32", p.FitqLinPreT4F32),
-        .fq2_pre256_row_fq6_f32 = try optional(kit, "fitq2.lin.pre256_row_fq6_f32", p.FitqLinPreT4F32),
-        .fq2_pre128_row_fq6_bf16_rope = try optional(kit, "fitq2.lin.pre128_row_fq6_bf16_rope", p.FitqLinPreT4Bf16Rope),
-        .fq2_pre256_row_fq6_bf16_rope = try optional(kit, "fitq2.lin.pre256_row_fq6_bf16_rope", p.FitqLinPreT4Bf16Rope),
-        .fq2_pre128_row_plain8_f32 = try optional(kit, "fitq2.lin.pre128_row_plain8_f32", p.FitqLinPreT4F32),
-        .fq2_pre256_row_plain8_f32 = try optional(kit, "fitq2.lin.pre256_row_plain8_f32", p.FitqLinPreT4F32),
-        .fq2_pre128_row_plain8_bf16 = try optional(kit, "fitq2.lin.pre128_row_plain8_bf16", p.FitqLinPreT4Bf16),
-        .fq2_pre256_row_plain8_bf16 = try optional(kit, "fitq2.lin.pre256_row_plain8_bf16", p.FitqLinPreT4Bf16),
-        .fq2_pre128_row_plain8_bf16_rope = try optional(kit, "fitq2.lin.pre128_row_plain8_bf16_rope", p.FitqLinPreT4Bf16Rope),
-        .fq2_pre256_row_plain8_bf16_rope = try optional(kit, "fitq2.lin.pre256_row_plain8_bf16_rope", p.FitqLinPreT4Bf16Rope),
-        .fq2_shared_swiglu_rot_q_pre128_row_fq4 = try optional(kit, "fitq2.lin.shared_swiglu_rot_q_pre128_row_fq4", p.Fitq2SharedSwigluPre128),
-        .fq2_shared_swiglu_bf16_pre128_row_fq4 = try optional(kit, "fitq2.lin.shared_swiglu_bf16_pre128_row_fq4", p.Fitq2SharedSwigluPre128),
     };
 }
 
@@ -853,14 +826,6 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
         .fq2_woa_pre128_fq3p5_rot_q_b128 = fake(&n), .fq2_woa_pre128_fq4_rot_q_b128 = fake(&n),
         .fq2_woa_pre256_fq4_rot_q_b128 = fake(&n),
         .fq2_shared_swiglu_rot_q_pre128_fq4 = fake(&n),
-        .fq2_rot_q_row = fake(&n), .fq2_rmsnorm_rot_q_row = fake(&n),
-        .fq2_pre128_row_fq3p5_f32 = fake(&n), .fq2_pre256_row_fq3p5_f32 = fake(&n),
-        .fq2_pre128_row_fq4_f32 = fake(&n), .fq2_pre256_row_fq4_f32 = fake(&n),
-        .fq2_pre128_row_fq4_bf16 = fake(&n), .fq2_pre256_row_fq4_bf16 = fake(&n),
-        .fq2_pre128_row_fq4_bf16_rope = fake(&n), .fq2_pre256_row_fq4_bf16_rope = fake(&n),
-        .fq2_pre128_row_fq5_f32 = fake(&n), .fq2_pre256_row_fq5_f32 = fake(&n),
-        .fq2_shared_swiglu_rot_q_pre128_row_fq4 = fake(&n),
-        .fq2_shared_swiglu_bf16_pre128_row_fq4 = fake(&n),
     };
     const flsc: fitq_linear.Scratch = .{ .cap = 128, .x_rot_cap = 64, .act_i8 = 0x300000, .act_scale = 0x310000, .act_sum = 0x320000, .x_rot = 0x330000 };
     const fl_wob: weights.Linear = .{ .k = 4096, .n = 5120, .fitq = .{ .kind = .t4, .streams = 0x1000, .s_row = 0x2000, .out_signs = 0x3000, .sign_in = 0x4000, .rot_in = 128, .rot_out = 128, .unit = 0.12, .c_shift = 28.5, .stream_bytes = 10485760 } };
@@ -911,11 +876,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(fitq_linear.woaInvRope(&flk, s, &fq2_woa, flsc, 0x1000, 16384, 0x3000, 0x4000, 0x5000, 64, 0x2000, 4096, 64), .{ .{ flk.fq2_woa_rot_q_b128_rope.?, p.FitqRotQRope }, .{ flk.fq2_woa_pre_fq4_bf16.?, p.FitqWoaDecT4Bf16 } });
     try expectPacked(fitq_linear.woaFromAttnParts(&flk, s, &fq2_woa, flsc, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 8, 64, 0x8000, 4096, 4), .{ .{ flk.fq2_attn_merge_rope_rot_b128.?, p.FitqAttnRot1024 }, .{ flk.fq2_woa_dec_fq4_bf16.?, p.FitqWoaDecT4Bf16 } });
     try expectPacked(fitq_linear.linear(&flk, s, fq2_head, flsc, 0x1000, 5120, 0x2000, 64640, 4, false, false), .{ .{ flk.fq2_rot_q_b128.?, p.FitqRotQ }, .{ flk.fq2_head_fq6_f32.?, p.FitqLinDecT4F32 } });
-    // Wide long-prefill (BM=128 & BM=256) + fused sharedSwigluPreFused packing checks
-    // 1. Exact Block-128 mode (fq2_prefill_row_mode = 0)
-    const saved_row_mode = fitq_linear.fq2_prefill_row_mode;
-    defer fitq_linear.fq2_prefill_row_mode = saved_row_mode;
-    fitq_linear.fq2_prefill_row_mode = 0;
+    // Wide long-prefill (BM=128 exact Block-128) + fused sharedSwigluPreFused packing checks
     try expectPacked(fitq_linear.linear(&flk, s, fq2_wob, flsc, 0x1000, 4096, 0x2000, 5120, 128, false, false), .{ .{ flk.fq2_rot_q_b128.?, p.FitqRotQ }, .{ flk.fq2_pre128_fq3p5_f32.?, p.FitqLinPreT4F32 } });
     try expectPacked(fitq_linear.linear(&flk, s, fq2_wob, flsc_512, 0x1000, 4096, 0x2000, 5120, 512, false, true), .{ .{ flk.fq2_rot_q_b128.?, p.FitqRotQ }, .{ flk.fq2_pre128_fq3p5_f32.?, p.FitqLinPreT4F32 } });
     try expectPacked(fitq_linear.linearPreRotatedRope(&flk, s, fq2_wqb, flsc, 0x2000, 16384, 0x3000, 0x4000, 0x5000, 64, 128), .{.{ flk.fq2_pre128_fq4_bf16_rope.?, p.FitqLinPreT4Bf16Rope }});
@@ -923,16 +884,6 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     const fq2_sh_w1: weights.Linear = .{ .k = 5120, .n = 1152, .fitq = .{ .kind = .fq4_b128, .streams = 0x1000, .s_row = 0x2000, .out_signs = 0x3000, .sign_in = 0x4000, .sign_in_hash = 0x66, .rot_in = 128, .rot_out = 128, .unit = 0.120, .c_shift = 28.5, .stream_bytes = 2949120 } };
     const fq2_sh_w2: weights.Linear = .{ .k = 1152, .n = 5120, .fitq = .{ .kind = .fq5_b128, .streams = 0x5000, .s_row = 0x6000, .out_signs = 0x7000, .sign_in = 0x8000, .sign_in_hash = 0x77, .rot_in = 128, .rot_out = 128, .unit = 0.033, .c_shift = -13.5, .stream_bytes = 3686400 } };
     try expectPacked(fitq_linear.sharedSwigluPreFused(&flk, s, fq2_sh_w1, fq2_sh_w1, fq2_sh_w2, flsc_512, 0x9000, 0xa000, 0xb000, 0x1000, 5120, 0x2000, 5120, 512, 10.0), .{ .{ flk.fq2_rot_q_b128.?, p.FitqRotQ }, .{ flk.fq2_shared_swiglu_rot_q_pre128_fq4.?, p.Fitq2SharedSwigluPre128 }, .{ flk.fq2_pre128_fq5_f32.?, p.FitqLinPreT4F32 } });
-    // 2. Pack B V8 Pure-INT32 Per-Row mode 1 (wq_b/wo_b), mode 2 (+shared.w1+w3), mode 3 (all)
-    fitq_linear.fq2_prefill_row_mode = 1;
-    try expectPacked(fitq_linear.linear(&flk, s, fq2_wob, flsc_512, 0x1000, 4096, 0x2000, 5120, 512, false, false), .{ .{ flk.fq2_rot_q_row.?, p.FitqRotQ }, .{ flk.fq2_pre256_row_fq3p5_f32.?, p.FitqLinPreT4F32 } });
-    try expectPacked(fitq_linear.rmsnormRot256(&flk, s, fq2_wqb, flsc_512, 0x1000, 1280, 0x2000, 0x3000, 1280, 1e-6, 512), .{.{ flk.fq2_rmsnorm_rot_q_row.?, p.FitqRmsnormRotQ256 }});
-    try expectPacked(fitq_linear.linearPreRotatedRope(&flk, s, fq2_wqb, flsc_512, 0x2000, 16384, 0x3000, 0x4000, 0x5000, 64, 512), .{.{ flk.fq2_pre256_row_fq4_bf16_rope.?, p.FitqLinPreT4Bf16Rope }});
-    fitq_linear.fq2_prefill_row_mode = 2;
-    try expectPacked(fitq_linear.sharedSwigluPreFused(&flk, s, fq2_sh_w1, fq2_sh_w1, fq2_sh_w2, flsc_512, 0x9000, 0xa000, 0xb000, 0x1000, 5120, 0x2000, 5120, 512, 10.0), .{ .{ flk.fq2_rot_q_row.?, p.FitqRotQ }, .{ flk.fq2_shared_swiglu_rot_q_pre128_row_fq4.?, p.Fitq2SharedSwigluPre128 }, .{ flk.fq2_pre128_fq5_f32.?, p.FitqLinPreT4F32 } });
-    fitq_linear.fq2_prefill_row_mode = 3;
-    try expectPacked(fitq_linear.sharedSwigluPreFused(&flk, s, fq2_sh_w1, fq2_sh_w1, fq2_sh_w2, flsc_512, 0x9000, 0xa000, 0xb000, 0x1000, 5120, 0x2000, 5120, 512, 10.0), .{ .{ flk.fq2_rot_q_row.?, p.FitqRotQ }, .{ flk.fq2_shared_swiglu_bf16_pre128_row_fq4.?, p.Fitq2SharedSwigluPre128 }, .{ flk.fq2_rot_q_row.?, p.FitqRotQ }, .{ flk.fq2_pre256_row_fq5_f32.?, p.FitqLinPreT4F32 } });
-    fitq_linear.fq2_prefill_row_mode = 0;
     // Wide wo_a (BM=128 & BM=256) + fused wo_a -> wo_b rot_q_b128 packing checks
     try expectPacked(fitq_linear.woaInvRope(&flk, s, &fq2_woa, flsc, 0x1000, 16384, 0x3000, 0x4000, 0x5000, 64, 0x2000, 4096, 128), .{ .{ flk.fq2_woa_rot_q_b128_rope.?, p.FitqRotQRope }, .{ flk.fq2_woa_pre128_fq4_bf16.?, p.FitqWoaDecT4Bf16 } });
     try expectPacked(fitq_linear.woaInvRope(&flk, s, &fq2_woa, flsc_512, 0x1000, 16384, 0x3000, 0x4000, 0x5000, 64, 0x2000, 4096, 512), .{ .{ flk.fq2_woa_rot_q_b128_rope.?, p.FitqRotQRope }, .{ flk.fq2_woa_pre256_fq4_bf16.?, p.FitqWoaDecT4Bf16 } });
@@ -978,18 +929,6 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     flk2.fq2_head_plain8_f32 = fake(&n);
     flk2.fq2_dec_small2_fq4 = fake(&n);
     flk2.fq2_unrot_swiglu_rot_q_b128 = fake(&n);
-    flk2.fq2_pre128_row_fq5p5_bf16_rope = fake(&n);
-    flk2.fq2_pre256_row_fq5p5_bf16_rope = fake(&n);
-    flk2.fq2_pre128_row_fq6_f32 = fake(&n);
-    flk2.fq2_pre256_row_fq6_f32 = fake(&n);
-    flk2.fq2_pre128_row_fq6_bf16_rope = fake(&n);
-    flk2.fq2_pre256_row_fq6_bf16_rope = fake(&n);
-    flk2.fq2_pre128_row_plain8_f32 = fake(&n);
-    flk2.fq2_pre256_row_plain8_f32 = fake(&n);
-    flk2.fq2_pre128_row_plain8_bf16 = fake(&n);
-    flk2.fq2_pre256_row_plain8_bf16 = fake(&n);
-    flk2.fq2_pre128_row_plain8_bf16_rope = fake(&n);
-    flk2.fq2_pre256_row_plain8_bf16_rope = fake(&n);
 
     const fq2_5p5_wqb: weights.Linear = .{ .k = 1280, .n = 16384, .fitq = .{ .kind = .fq5p5_b128, .streams = 0x1000, .s_row = 0x2000, .out_signs = 0x3000, .sign_in = 0x4000, .sign_in_hash = 0x88, .rot_in = 128, .rot_out = 128, .unit = 0.03854, .c_shift = -30.5, .stream_bytes = 14417920 } };
     const fq2_6_wqb: weights.Linear = .{ .k = 1280, .n = 16384, .fitq = .{ .kind = .fq6_b128, .streams = 0x1000, .s_row = 0x2000, .out_signs = 0x3000, .sign_in = 0x4000, .sign_in_hash = 0x89, .rot_in = 128, .rot_out = 128, .unit = 0.0355, .c_shift = -8.0, .stream_bytes = 15728640 } };
@@ -1016,13 +955,6 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     const fq2_p8_eng: weights.Linear = .{ .k = 3072, .n = 12800, .fitq = .{ .kind = .plain8_b128, .streams = 0x1000, .s_row = 0x2000, .out_signs = 0x3000, .sign_in = 0x4000, .sign_in_hash = 0x8e, .rot_in = 128, .rot_out = 128, .unit = 1.0, .c_shift = 0.0, .stream_bytes = 39321600 } };
     try expectPacked(fitq_linear.gemmAddBf16(&flk2, s, fq2_p8_eng, flsc, 0x1000, 3072, 0x2000, 0x3000, 12800, 128), .{ .{ flk2.fq2_rot_q_b128.?, p.FitqRotQ }, .{ flk2.fq2_pre128_plain8_add_bf16.?, p.FitqLinPreAddBf16 } });
     try expectPacked(fitq_linear.linear(&flk2, s, fq2_p8_head, flsc, 0x1000, 5120, 0x2000, 64640, 4, false, false), .{ .{ flk2.fq2_rot_q_b128.?, p.FitqRotQ }, .{ flk2.fq2_head_plain8_f32.?, p.FitqLinDecT4F32 } });
-    // Pure FITQ 2.0 V8 per-row prefill packing checks (fq5p5, fq6, plain8)
-    fitq_linear.fq2_prefill_row_mode = 1;
-    try expectPacked(fitq_linear.linearPreRotatedRope(&flk2, s, fq2_5p5_wqb, flsc_512, 0x2000, 16384, 0x3000, 0x4000, 0x5000, 64, 512), .{.{ flk2.fq2_pre256_row_fq5p5_bf16_rope.?, p.FitqLinPreT4Bf16Rope }});
-    try expectPacked(fitq_linear.linearPreRotatedRope(&flk2, s, fq2_6_wqb, flsc_512, 0x2000, 16384, 0x3000, 0x4000, 0x5000, 64, 512), .{.{ flk2.fq2_pre256_row_fq6_bf16_rope.?, p.FitqLinPreT4Bf16Rope }});
-    try expectPacked(fitq_linear.linearPreRotatedRope(&flk2, s, fq2_p8_wqb, flsc_512, 0x2000, 16384, 0x3000, 0x4000, 0x5000, 64, 512), .{.{ flk2.fq2_pre256_row_plain8_bf16_rope.?, p.FitqLinPreT4Bf16Rope }});
-    try expectPacked(fitq_linear.linear(&flk2, s, fq2_p8_wob, flsc_512, 0x1000, 4096, 0x2000, 5120, 512, false, false), .{ .{ flk2.fq2_rot_q_row.?, p.FitqRotQ }, .{ flk2.fq2_pre256_row_plain8_f32.?, p.FitqLinPreT4F32 } });
-    fitq_linear.fq2_prefill_row_mode = 0;
 
     const fq2_sh_w2_4: weights.Linear = .{ .k = 1152, .n = 5120, .fitq = .{ .kind = .fq4_b128, .streams = 0x5000, .s_row = 0x6000, .out_signs = 0x7000, .sign_in = 0x8000, .sign_in_hash = 0x78, .rot_in = 128, .rot_out = 128, .unit = 0.120, .c_shift = 28.5, .stream_bytes = 2949120 } };
     try expectPacked(fitq_linear.sharedSwigluFusedWithIn(&flk2, s, fq2_sh_w1, fq2_sh_w1, fq2_sh_w2_4, flsc, .{ .act_i8 = 0xa000, .act_scale = 0xb000, .act_sum = 0xc000 }, 0x2000, 5120, 4, 10.0, false), .{ .{ flk2.fq2_dec_small2_fq4.?, p.Fitq2DecSmall2 }, .{ flk2.fq2_unrot_swiglu_rot_q_b128.?, p.Fitq2UnrotSwigluRotQ }, .{ flk2.fq2_dec_fq4_f32.?, p.FitqLinDecT4F32 } });

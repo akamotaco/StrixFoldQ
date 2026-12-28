@@ -112,7 +112,6 @@ pub const Fq2Args = extern struct {
 pub const Kernels = struct {
     rot_quant_in: gpu.Function,
     rot_quant_in_dual: ?gpu.Function = null,
-    rot_quant_in_dual_row: ?gpu.Function = null,
     rot_quant_in_route: ?gpu.Function = null,
     rot_quant_in_route_dual: ?gpu.Function = null,
     rot_quant_mid: gpu.Function,
@@ -417,7 +416,6 @@ pub const SharedB128Out = struct {
     act_i8: u64,
     act_scale: u64,
     act_sum: u64,
-    per_row: bool = false,
 };
 
 /// FITQ routed MoE prefill path (WMMA_I8, 64..cap rows; supports EP=2 and TP=2, zero host sync).
@@ -440,7 +438,7 @@ pub fn promptWithSharedB128(k: *const Kernels, s: gpu.Stream, ex: weights.FitqEx
     const slots: u32 = @intCast(rows * top_k);
     const max_tiles: u32 = @min(slots, ex.e_local + (slots + tile_rows - 1) / tile_rows);
     if (sh_b128) |sh| {
-        const f_dual = (if (sh.per_row) k.rot_quant_in_dual_row else k.rot_quant_in_dual) orelse return error.MissingKernel;
+        const f_dual = k.rot_quant_in_dual orelse return error.MissingKernel;
         var da: gpu.Args = .{};
         da.add(args);
         da.add(sh.sign_in);

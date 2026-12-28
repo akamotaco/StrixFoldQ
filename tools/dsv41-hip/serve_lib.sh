@@ -71,7 +71,6 @@ serve_load() {
   [ "$GRAPHS" = 0 ] || [ $((ROUND_ROWS * 64640 * 4 + rdma_trailer)) -le $((COLL_SLOT_KIB * 1024)) ] ||
     die "GRAPHS=1: the head gather at ROUND_ROWS=$ROUND_ROWS ($((ROUND_ROWS * 64640 * 4 + rdma_trailer)) B incl. trailer) exceeds COLL_SLOT_KIB=$COLL_SLOT_KIB"
   [[ ${COLL_DIRECT_KIB:-} =~ ^([0-9]{1,7})?$ ]] || die "COLL_DIRECT_KIB must be empty or a whole number of KiB, not $COLL_DIRECT_KIB"
-  [[ ${FQ2_PREFILL_ROW:-} =~ ^([0-3])?$ ]] || die "FQ2_PREFILL_ROW must be empty or 0..3, not $FQ2_PREFILL_ROW"
   # (a configuration written before these settings existed runs with them off)
   SPAWN_UNIT=${SPAWN_UNIT:-0}
   case $SPAWN_UNIT in 0|1) ;; *) die "SPAWN_UNIT must be 0 or 1, not $SPAWN_UNIT";; esac
@@ -283,7 +282,6 @@ serve_env() {
   [ "${DECODE_DIRECT:-1}" = 0 ] && SERVE_ENV+=(TF_DS_DECODE_DIRECT=0)
   [ "${MOE_PREFILL_BF16:-0}" != 0 ] && SERVE_ENV+=(TF_DS_MOE_PREFILL_BF16="$MOE_PREFILL_BF16")
   [ "${INDEX_APPROX:-0}" != 0 ] && SERVE_ENV+=(TF_DS_INDEX_APPROX="$INDEX_APPROX")
-  [ -n "${FQ2_PREFILL_ROW:-}" ] && SERVE_ENV+=(TF_DS_FQ2_PREFILL_ROW="$FQ2_PREFILL_ROW")
   # sf-disk, both ranks alike (the handshake compares " disk=1"); nothing at all when off
   if serve_disk_on; then
     mkdir -p "${PROMPT_DISK_DIR:-$HOME/strixfold-cache/prefix}" && chmod 700 "${PROMPT_DISK_DIR:-$HOME/strixfold-cache/prefix}" ||
