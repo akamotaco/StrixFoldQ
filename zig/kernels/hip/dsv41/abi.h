@@ -663,6 +663,75 @@ TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, unit_down) == 228, "unit_down");
 TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, c_shift) == 232, "c_shift");
 TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, swiglu_limit) == 236, "swiglu_limit");
 
+/* FITQ 2.0 Mixed-Code routed MoE per-expert descriptor (fitq2_moe.hip, 40 B).
+ * Canonical code IDs: 1=fq0p75, 2=fq1, 3=fq1p25, 4=fq1p5, 5=fq1p75, 6=fq2, 7=fq2p5, 8=fq3, 9=fq3p5, 10=fq4. */
+typedef struct {
+    uint64_t gu_word_off;
+    uint64_t dn_word_off;
+    float gu_unit;
+    float dn_unit;
+    float gu_centre;
+    float dn_centre;
+    uint32_t gu_code;
+    uint32_t dn_code;
+} tf_ds_fq2_expert_desc;
+TF_DS_ASSERT(sizeof(tf_ds_fq2_expert_desc) == 40, "tf_ds_fq2_expert_desc size");
+TF_DS_ASSERT(offsetof(tf_ds_fq2_expert_desc, gu_word_off) == 0, "gu_word_off");
+TF_DS_ASSERT(offsetof(tf_ds_fq2_expert_desc, dn_word_off) == 8, "dn_word_off");
+TF_DS_ASSERT(offsetof(tf_ds_fq2_expert_desc, gu_unit) == 16, "gu_unit");
+TF_DS_ASSERT(offsetof(tf_ds_fq2_expert_desc, dn_unit) == 20, "dn_unit");
+TF_DS_ASSERT(offsetof(tf_ds_fq2_expert_desc, gu_centre) == 24, "gu_centre");
+TF_DS_ASSERT(offsetof(tf_ds_fq2_expert_desc, dn_centre) == 28, "dn_centre");
+TF_DS_ASSERT(offsetof(tf_ds_fq2_expert_desc, gu_code) == 32, "gu_code");
+TF_DS_ASSERT(offsetof(tf_ds_fq2_expert_desc, dn_code) == 36, "dn_code");
+
+/* FITQ 2.0 Mixed-Code Block-128 A8 + FP32 s_row routed MoE args (fitq2_moe.hip, 240 B). */
+typedef struct {
+    uint64_t gu_streams;
+    uint64_t gu_s_row;
+    uint64_t gu_out_signs;
+    uint64_t gu_sign_in;
+    uint64_t down_streams;
+    uint64_t down_s_row;
+    uint64_t down_out_signs;
+    uint64_t down_sign_in;
+    uint64_t desc;
+    uint64_t x;
+    uint64_t pick;
+    uint64_t wts;
+    uint64_t out;
+    uint64_t act_i8;
+    uint64_t act_scale;
+    uint64_t act_sum;
+    uint64_t mid;
+    uint64_t down_out;
+    uint64_t rows_token;
+    uint64_t rows_expert;
+    uint64_t slot_to_pos;
+    uint64_t groups;
+    uint64_t bounds;
+    uint64_t counters;
+    uint32_t rows;
+    uint32_t top_k;
+    uint32_t pick_stride;
+    uint32_t expert_lo;
+    uint32_t e_local;
+    uint32_t d;
+    uint32_t inter;
+    uint32_t ldx;
+    uint32_t ldo;
+    uint32_t max_group;
+    float swiglu_limit;
+    uint32_t pad0;
+} tf_ds_fitq2_moe_args;
+TF_DS_ASSERT(sizeof(tf_ds_fitq2_moe_args) == 240, "tf_ds_fitq2_moe_args size");
+TF_DS_ASSERT(offsetof(tf_ds_fitq2_moe_args, desc) == 64, "desc");
+TF_DS_ASSERT(offsetof(tf_ds_fitq2_moe_args, x) == 72, "x");
+TF_DS_ASSERT(offsetof(tf_ds_fitq2_moe_args, counters) == 184, "counters");
+TF_DS_ASSERT(offsetof(tf_ds_fitq2_moe_args, rows) == 192, "rows");
+TF_DS_ASSERT(offsetof(tf_ds_fitq2_moe_args, swiglu_limit) == 232, "swiglu_limit");
+TF_DS_ASSERT(offsetof(tf_ds_fitq2_moe_args, pad0) == 236, "pad0");
+
 /* Phase 9B (D2.1): Multi-output FP8 E4M3fn + UE8M0 WMMA decode args (up to 4 outputs in 1 launch). */
 typedef struct {
     uint64_t w[4];

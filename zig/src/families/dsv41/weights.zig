@@ -18,10 +18,12 @@ pub const FitqLinearKind = enum(u8) {
     fq4_b128 = 3,
     fq5_b128 = 4,
     fq6_b128 = 5,
+    fq5p5_b128 = 6,
+    plain8_b128 = 7,
 
     pub fn isB128(self: FitqLinearKind) bool {
         return switch (self) {
-            .fq3p5_b128, .fq4_b128, .fq5_b128, .fq6_b128 => true,
+            .fq3p5_b128, .fq4_b128, .fq5_b128, .fq5p5_b128, .fq6_b128, .plain8_b128 => true,
             else => false,
         };
     }
@@ -31,7 +33,9 @@ pub const FitqLinearKind = enum(u8) {
             .fq3p5_b128 => 28,
             .t4, .fq4_b128 => 32,
             .fq5_b128 => 40,
+            .fq5p5_b128 => 44,
             .fq6_b128 => 48,
+            .plain8_b128 => 64,
             .plain8 => 0,
         };
     }
@@ -61,7 +65,8 @@ pub const Linear = struct { k: u32, n: u32, dense: u64 = 0, fp8_scales: u64 = 0,
 /// A block's shared expert (run standalone beside the routed experts).
 pub const SharedFfn = struct { w1: Linear, w3: Linear, w2: Linear };
 
-/// A layer's EP=2 FITQ t3 (3.0 bpw) local routed experts (fitq_moe.hip / fitq_experts.zig).
+/// A layer's routed FITQ experts: either FITQ 1.0 `t3` (`desc == 0`, fitq_moe.hip)
+/// or FITQ 2.0 mixed-code Block-128 A8 (`desc != 0`, fitq2_moe.hip).
 pub const FitqExperts = struct {
     gu_streams: u64,
     gu_s_row: u64,
@@ -71,6 +76,8 @@ pub const FitqExperts = struct {
     down_s_row: u64,
     down_out_signs: u64,
     down_sign_in: u64,
+    desc: u64 = 0, // FITQ 2.0 tf_ds_fq2_expert_desc[e_local] (0 for legacy FITQ 1.0 t3)
+    gu_sign_in_hash: u64 = 0, // 64-bit Wyhash over gu_sign_in bytes (shared WHT128 detection)
     expert_lo: u32,
     e_local: u32,
     d: u32,
@@ -361,6 +368,61 @@ const Loader = struct {
         return b.ptr;
     }
 
+    /// Loads a layer's FITQ 2.0 mixed-code Block-128 routed experts from the rank cache.
+    fn fitq2Experts(L: *Loader, p: []const u8) !FitqExperts {
+        var kb: [256]u8 = undefined;
+        var nb: [256]u8 = undefined;
+        const mi_bytes = try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.meta_i32|None", .{p}));
+        if (mi_bytes.len != 16) return error.UnexpectedTensor;
+        const expert_lo: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[0..4], .little));
+        const e_local: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[4..8], .little));
+        const d: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[8..12], .little));
+        const inter: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[12..16], .little));
+        const desc_bytes = try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.desc|None", .{p}));
+        if (desc_bytes.len != @as(usize, e_local) * 40) return error.BadSize;
+        const desc = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq2.desc", .{p}), desc_bytes);
+        const gu_si_bytes = try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.gu_sign_in|None", .{p}));
+        if (gu_si_bytes.len != (@as(usize, d) + 31) / 32 * 4) return error.BadSize;
+        const gu_sign_in_hash = std.hash.Wyhash.hash(0, gu_si_bytes);
+        const gu_sign_in = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq2.gu_sign_in", .{p}), gu_si_bytes);
+        const gu_sr_bytes = try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.gu_s_row|None", .{p}));
+        if (gu_sr_bytes.len != @as(usize, e_local) * 2 * inter * 4) return error.BadSize;
+        const gu_s_row = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq2.gu_s_row", .{p}), gu_sr_bytes);
+        const gu_os_bytes = try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.gu_out_signs|None", .{p}));
+        if (gu_os_bytes.len != @as(usize, e_local) * ((2 * @as(usize, inter) + 31) / 32) * 4) return error.BadSize;
+        const gu_out_signs = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq2.gu_out_signs", .{p}), gu_os_bytes);
+        const gu_streams = try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq2.gu_streams", .{p}), try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.gu_streams|None", .{p}));
+        const dn_si_bytes = try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.down_sign_in|None", .{p}));
+        if (dn_si_bytes.len != @as(usize, e_local) * ((@as(usize, inter) + 31) / 32) * 4) return error.BadSize;
+        const down_sign_in = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq2.down_sign_in", .{p}), dn_si_bytes);
+        const dn_sr_bytes = try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.down_s_row|None", .{p}));
+        if (dn_sr_bytes.len != @as(usize, e_local) * d * 4) return error.BadSize;
+        const down_s_row = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq2.down_s_row", .{p}), dn_sr_bytes);
+        const dn_os_bytes = try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.down_out_signs|None", .{p}));
+        if (dn_os_bytes.len != @as(usize, e_local) * ((@as(usize, d) + 31) / 32) * 4) return error.BadSize;
+        const down_out_signs = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq2.down_out_signs", .{p}), dn_os_bytes);
+        const down_streams = try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq2.down_streams", .{p}), try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.down_streams|None", .{p}));
+        return .{
+            .gu_streams = gu_streams,
+            .gu_s_row = gu_s_row,
+            .gu_out_signs = gu_out_signs,
+            .gu_sign_in = gu_sign_in,
+            .down_streams = down_streams,
+            .down_s_row = down_s_row,
+            .down_out_signs = down_out_signs,
+            .down_sign_in = down_sign_in,
+            .desc = desc,
+            .gu_sign_in_hash = gu_sign_in_hash,
+            .expert_lo = expert_lo,
+            .e_local = e_local,
+            .d = d,
+            .inter = inter,
+            .unit_gu = 0.0,
+            .unit_down = 0.0,
+            .c_shift = 0.0,
+        };
+    }
+
     /// Loads a layer's EP=2 FITQ t3 routed experts from the rank cache.
     fn fitqExperts(L: *Loader, p: []const u8) !FitqExperts {
         var kb: [256]u8 = undefined;
@@ -484,6 +546,8 @@ const Loader = struct {
             3 => .fq4_b128,
             4 => .fq5_b128,
             5 => .fq6_b128,
+            6 => .fq5p5_b128,
+            7 => .plain8_b128,
             else => error.UnexpectedTensor,
         };
     }
@@ -712,10 +776,13 @@ const Loader = struct {
         lay.gate_b = try L.plain(try std.fmt.bufPrint(&nb, "{s}.ffn.gate.bias", .{p}), .f32);
         const xp = s.expertParts(c);
         var kb2: [256]u8 = undefined;
+        const has_fitq2 = L.has(try std.fmt.bufPrint(&kb2, "{s}.ffn.fitq2.meta_i32|None", .{p}));
         const has_fitq = L.has(try std.fmt.bufPrint(&kb2, "{s}.ffn.fitq.meta_i32|None", .{p}));
         const has_q4_exp = L.has(try std.fmt.bufPrint(&kb2, "{s}.ffn.q4.meta_i32|None", .{p}));
         lay.n_experts = @intCast(n_experts);
-        if (has_fitq) {
+        if (has_fitq2) {
+            lay.fitq_experts = try L.fitq2Experts(p);
+        } else if (has_fitq) {
             lay.fitq_experts = try L.fitqExperts(p);
         } else if (has_q4_exp) {
             lay.q4_experts = try L.q4Experts(p);
@@ -797,4 +864,16 @@ pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config
         });
     }
     return w;
+}
+
+test "FitqLinearKind metadata covers fq5p5_b128 and plain8_b128" {
+    try std.testing.expect(!FitqLinearKind.t4.isB128());
+    try std.testing.expect(!FitqLinearKind.plain8.isB128());
+    try std.testing.expect(FitqLinearKind.fq5p5_b128.isB128());
+    try std.testing.expect(FitqLinearKind.plain8_b128.isB128());
+    try std.testing.expectEqual(@as(u32, 44), FitqLinearKind.fq5p5_b128.tileWords());
+    try std.testing.expectEqual(@as(u32, 64), FitqLinearKind.plain8_b128.tileWords());
+    try std.testing.expectEqual(FitqLinearKind.fq5p5_b128, try Loader.parseFitqKind(6));
+    try std.testing.expectEqual(FitqLinearKind.plain8_b128, try Loader.parseFitqKind(7));
+    try std.testing.expectError(error.UnexpectedTensor, Loader.parseFitqKind(8));
 }

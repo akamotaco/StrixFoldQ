@@ -71,21 +71,38 @@ pub const Kernels = struct {
     fq2_dec_fq5_bf16: ?gpu.Function = null,
     fq2_pre_fq5_f32: ?gpu.Function = null,
     fq2_pre_fq5_bf16: ?gpu.Function = null,
+    fq2_dec_fq5p5_f32: ?gpu.Function = null,
+    fq2_dec_fq5p5_bf16: ?gpu.Function = null,
+    fq2_pre_fq5p5_f32: ?gpu.Function = null,
+    fq2_pre_fq5p5_bf16: ?gpu.Function = null,
     fq2_dec_fq6_f32: ?gpu.Function = null,
     fq2_dec_fq6_bf16: ?gpu.Function = null,
     fq2_pre_fq6_f32: ?gpu.Function = null,
     fq2_pre_fq6_bf16: ?gpu.Function = null,
+    fq2_dec_plain8_f32: ?gpu.Function = null,
+    fq2_dec_plain8_bf16: ?gpu.Function = null,
+    fq2_pre_plain8_f32: ?gpu.Function = null,
+    fq2_pre_plain8_bf16: ?gpu.Function = null,
     fq2_dec_fq3p5_bf16_rope: ?gpu.Function = null,
     fq2_pre_fq3p5_bf16_rope: ?gpu.Function = null,
     fq2_dec_fq4_bf16_rope: ?gpu.Function = null,
     fq2_pre_fq4_bf16_rope: ?gpu.Function = null,
+    fq2_dec_fq5p5_bf16_rope: ?gpu.Function = null,
+    fq2_pre_fq5p5_bf16_rope: ?gpu.Function = null,
+    fq2_dec_fq6_bf16_rope: ?gpu.Function = null,
+    fq2_pre_fq6_bf16_rope: ?gpu.Function = null,
+    fq2_dec_plain8_bf16_rope: ?gpu.Function = null,
+    fq2_pre_plain8_bf16_rope: ?gpu.Function = null,
     fq2_woa_dec_fq3p5_bf16: ?gpu.Function = null,
     fq2_woa_pre_fq3p5_bf16: ?gpu.Function = null,
     fq2_woa_dec_fq4_bf16: ?gpu.Function = null,
     fq2_woa_pre_fq4_bf16: ?gpu.Function = null,
+    fq2_woa_dec_plain8_bf16: ?gpu.Function = null,
+    fq2_woa_pre_plain8_bf16: ?gpu.Function = null,
     fq2_head_fq4_f32: ?gpu.Function = null,
     fq2_head_fq5_f32: ?gpu.Function = null,
     fq2_head_fq6_f32: ?gpu.Function = null,
+    fq2_head_plain8_f32: ?gpu.Function = null,
     fq2_dec_small2_fq4: ?gpu.Function = null,
     fq2_dec_small2_fq5: ?gpu.Function = null,
     fq2_unrot2_bf16: ?gpu.Function = null,
@@ -96,8 +113,12 @@ pub const Kernels = struct {
     fq2_pre128_fq4_bf16: ?gpu.Function = null,
     fq2_pre128_fq5_f32: ?gpu.Function = null,
     fq2_pre128_fq5_bf16: ?gpu.Function = null,
+    fq2_pre128_fq5p5_f32: ?gpu.Function = null,
+    fq2_pre128_fq5p5_bf16: ?gpu.Function = null,
     fq2_pre128_fq6_f32: ?gpu.Function = null,
     fq2_pre128_fq6_bf16: ?gpu.Function = null,
+    fq2_pre128_plain8_f32: ?gpu.Function = null,
+    fq2_pre128_plain8_bf16: ?gpu.Function = null,
     fq2_pre256_fq3p5_f32: ?gpu.Function = null,
     fq2_pre256_fq3p5_bf16: ?gpu.Function = null,
     fq2_pre256_fq4_f32: ?gpu.Function = null,
@@ -106,12 +127,16 @@ pub const Kernels = struct {
     fq2_pre256_fq5_bf16: ?gpu.Function = null,
     fq2_pre128_fq3p5_bf16_rope: ?gpu.Function = null,
     fq2_pre128_fq4_bf16_rope: ?gpu.Function = null,
+    fq2_pre128_fq5p5_bf16_rope: ?gpu.Function = null,
+    fq2_pre128_fq6_bf16_rope: ?gpu.Function = null,
+    fq2_pre128_plain8_bf16_rope: ?gpu.Function = null,
     fq2_pre256_fq3p5_bf16_rope: ?gpu.Function = null,
     fq2_pre256_fq4_bf16_rope: ?gpu.Function = null,
     fq2_woa_pre128_fq3p5_bf16: ?gpu.Function = null,
     fq2_woa_pre256_fq3p5_bf16: ?gpu.Function = null,
     fq2_woa_pre128_fq4_bf16: ?gpu.Function = null,
     fq2_woa_pre256_fq4_bf16: ?gpu.Function = null,
+    fq2_woa_pre128_plain8_bf16: ?gpu.Function = null,
     fq2_woa_pre128_fq3p5_rot_q_b128: ?gpu.Function = null,
     fq2_woa_pre128_fq4_rot_q_b128: ?gpu.Function = null,
     fq2_woa_pre256_fq4_rot_q_b128: ?gpu.Function = null,
@@ -165,6 +190,7 @@ fn fq2DecKernel(k: *const Kernels, kind: weights.FitqLinearKind, rot_out: u32, o
             .fq4_b128 => k.fq2_head_fq4_f32,
             .fq5_b128 => k.fq2_head_fq5_f32,
             .fq6_b128 => k.fq2_head_fq6_f32,
+            .plain8_b128 => k.fq2_head_plain8_f32,
             else => null,
         };
     }
@@ -172,7 +198,9 @@ fn fq2DecKernel(k: *const Kernels, kind: weights.FitqLinearKind, rot_out: u32, o
         .fq3p5_b128 => if (out_bf16) k.fq2_dec_fq3p5_bf16 else k.fq2_dec_fq3p5_f32,
         .fq4_b128 => if (out_bf16) k.fq2_dec_fq4_bf16 else k.fq2_dec_fq4_f32,
         .fq5_b128 => if (out_bf16) k.fq2_dec_fq5_bf16 else k.fq2_dec_fq5_f32,
+        .fq5p5_b128 => if (out_bf16) k.fq2_dec_fq5p5_bf16 else k.fq2_dec_fq5p5_f32,
         .fq6_b128 => if (out_bf16) k.fq2_dec_fq6_bf16 else k.fq2_dec_fq6_f32,
+        .plain8_b128 => if (out_bf16) k.fq2_dec_plain8_bf16 else k.fq2_dec_plain8_f32,
         else => null,
     };
 }
@@ -297,7 +325,9 @@ fn fq2PreKernel(k: *const Kernels, kind: weights.FitqLinearKind, out_bf16: bool)
         .fq3p5_b128 => if (out_bf16) k.fq2_pre_fq3p5_bf16 else k.fq2_pre_fq3p5_f32,
         .fq4_b128 => if (out_bf16) k.fq2_pre_fq4_bf16 else k.fq2_pre_fq4_f32,
         .fq5_b128 => if (out_bf16) k.fq2_pre_fq5_bf16 else k.fq2_pre_fq5_f32,
+        .fq5p5_b128 => if (out_bf16) k.fq2_pre_fq5p5_bf16 else k.fq2_pre_fq5p5_f32,
         .fq6_b128 => if (out_bf16) k.fq2_pre_fq6_bf16 else k.fq2_pre_fq6_f32,
+        .plain8_b128 => if (out_bf16) k.fq2_pre_plain8_bf16 else k.fq2_pre_plain8_f32,
         else => null,
     };
 }
@@ -307,7 +337,9 @@ fn fq2Pre128Kernel(k: *const Kernels, kind: weights.FitqLinearKind, out_bf16: bo
         .fq3p5_b128 => if (out_bf16) k.fq2_pre128_fq3p5_bf16 else k.fq2_pre128_fq3p5_f32,
         .fq4_b128 => if (out_bf16) k.fq2_pre128_fq4_bf16 else k.fq2_pre128_fq4_f32,
         .fq5_b128 => if (out_bf16) k.fq2_pre128_fq5_bf16 else k.fq2_pre128_fq5_f32,
+        .fq5p5_b128 => if (out_bf16) k.fq2_pre128_fq5p5_bf16 else k.fq2_pre128_fq5p5_f32,
         .fq6_b128 => if (out_bf16) k.fq2_pre128_fq6_bf16 else k.fq2_pre128_fq6_f32,
+        .plain8_b128 => if (out_bf16) k.fq2_pre128_plain8_bf16 else k.fq2_pre128_plain8_f32,
         else => null,
     };
 }
@@ -324,6 +356,9 @@ fn fq2RopeKernel(k: *const Kernels, kind: weights.FitqLinearKind, is_decode: boo
     return switch (kind) {
         .fq3p5_b128 => if (is_decode) k.fq2_dec_fq3p5_bf16_rope else k.fq2_pre_fq3p5_bf16_rope,
         .fq4_b128 => if (is_decode) k.fq2_dec_fq4_bf16_rope else k.fq2_pre_fq4_bf16_rope,
+        .fq5p5_b128 => if (is_decode) k.fq2_dec_fq5p5_bf16_rope else k.fq2_pre_fq5p5_bf16_rope,
+        .fq6_b128 => if (is_decode) k.fq2_dec_fq6_bf16_rope else k.fq2_pre_fq6_bf16_rope,
+        .plain8_b128 => if (is_decode) k.fq2_dec_plain8_bf16_rope else k.fq2_pre_plain8_bf16_rope,
         else => null,
     };
 }
@@ -334,6 +369,9 @@ fn fq2RopeWideKernel(k: *const Kernels, kind: weights.FitqLinearKind, bm: usize)
     return switch (kind) {
         .fq3p5_b128 => k.fq2_pre128_fq3p5_bf16_rope,
         .fq4_b128 => k.fq2_pre128_fq4_bf16_rope,
+        .fq5p5_b128 => k.fq2_pre128_fq5p5_bf16_rope,
+        .fq6_b128 => k.fq2_pre128_fq6_bf16_rope,
+        .plain8_b128 => k.fq2_pre128_plain8_bf16_rope,
         else => null,
     };
 }
@@ -342,6 +380,7 @@ fn fq2WoaKernel(k: *const Kernels, kind: weights.FitqLinearKind, is_decode: bool
     return switch (kind) {
         .fq3p5_b128 => if (is_decode) k.fq2_woa_dec_fq3p5_bf16 else k.fq2_woa_pre_fq3p5_bf16,
         .fq4_b128 => if (is_decode) k.fq2_woa_dec_fq4_bf16 else k.fq2_woa_pre_fq4_bf16,
+        .plain8_b128 => if (is_decode) k.fq2_woa_dec_plain8_bf16 else k.fq2_woa_pre_plain8_bf16,
         else => null,
     };
 }
@@ -350,6 +389,7 @@ fn fq2WoaWideKernel(k: *const Kernels, kind: weights.FitqLinearKind, bm: usize) 
     return switch (kind) {
         .fq3p5_b128 => if (bm == 128) k.fq2_woa_pre128_fq3p5_bf16 else null,
         .fq4_b128 => if (bm == 256) k.fq2_woa_pre256_fq4_bf16 else k.fq2_woa_pre128_fq4_bf16,
+        .plain8_b128 => if (bm == 128) k.fq2_woa_pre128_plain8_bf16 else null,
         else => null,
     };
 }
@@ -376,6 +416,7 @@ fn launchFq2(
     accumulate: bool,
 ) !void {
     if (rows <= 16 or fl.rot_out <= 1) {
+        if (fl.rot_out <= 1 and rows > 16) return error.UnsupportedShape;
         const f = fq2DecKernel(k, fl.kind, fl.rot_out, out_bf16) orelse return error.MissingKernel;
         var a: gpu.Args = .{};
         a.add(fl.streams);
@@ -897,7 +938,7 @@ pub fn linear(
             }
             try launchT4(k, s, l, fl, sc, y, ldy, rows, out_bf16, accumulate);
         },
-        .fq3p5_b128, .fq4_b128, .fq5_b128, .fq6_b128 => {
+        .fq3p5_b128, .fq4_b128, .fq5_b128, .fq5p5_b128, .fq6_b128, .plain8_b128 => {
             if (rows > sc.cap or l.k == 0 or l.k > 5120 or l.k % 128 != 0 or fl.rot_in != 128 or l.n == 0 or l.n % 128 != 0 or ldx < l.k or ldy < l.n or (out_bf16 and ldy % 4 != 0) or (fl.rot_out != 128 and fl.rot_out != 1) or (out_bf16 and accumulate)) {
                 return error.UnsupportedShape;
             }
@@ -1431,6 +1472,149 @@ pub fn sharedSwigluFusedOpt(
         try gpu.launch.launch(f_ep, .{ .grid = .{ .x = @intCast(rows), .y = w1.n / 128 }, .block = .{ .x = 32 } }, s, &a);
     }
     try launchFq2(k, s, w2, fl2, sc, out, ldo, rows, false, accumulate);
+}
+
+/// Pre-rotated Block-128 A8 activation buffer triple (e.g. shared from `fitq_experts.Scratch`).
+pub const ActB128In = struct {
+    act_i8: u64,
+    act_scale: u64,
+    act_sum: u64,
+};
+
+/// Same as `sharedSwigluFusedOpt`, reading `w1+w3` inputs from `in_act` (leaving `in_act` untouched while `sc` holds `w2` A8).
+pub fn sharedSwigluFusedWithIn(
+    k: *const Kernels,
+    s: gpu.Stream,
+    w1: weights.Linear,
+    w3: weights.Linear,
+    w2: weights.Linear,
+    sc: Scratch,
+    in_act: ActB128In,
+    out: u64,
+    ldo: usize,
+    rows: usize,
+    limit: f32,
+    accumulate: bool,
+) !void {
+    if (rows == 0) return;
+    const fl1 = w1.fitq orelse return error.NotFitqLinear;
+    const fl3 = w3.fitq orelse return error.NotFitqLinear;
+    const fl2 = w2.fitq orelse return error.NotFitqLinear;
+    const f_dec = fq2Small2Kernel(k, fl1.kind) orelse return error.MissingKernel;
+    const f_ep = k.fq2_unrot_swiglu_rot_q_b128 orelse return error.MissingKernel;
+    const y1_rot = sc.x_rot;
+    const y3_rot = sc.x_rot + @as(u64, @intCast(rows)) * @as(u64, w1.n) * 4;
+    {
+        var a: gpu.Args = .{};
+        a.add(fl1.streams);
+        a.add(fl1.s_row);
+        a.add(fl3.streams);
+        a.add(fl3.s_row);
+        a.add(in_act.act_i8);
+        a.add(in_act.act_scale);
+        a.add(in_act.act_sum);
+        a.add(y1_rot);
+        a.add(y3_rot);
+        a.add(@as(i32, @intCast(w1.n)));
+        a.add(@as(i32, @intCast(w3.n)));
+        a.add(@as(i32, @intCast(w1.k)));
+        a.add(@as(i32, @intCast(rows)));
+        a.add(fl1.unit);
+        a.add(fl3.unit);
+        a.add(fl1.c_shift);
+        try gpu.launch.launch(f_dec, .{ .grid = .{ .x = (w1.n + w3.n) / 32 }, .block = .{ .x = 256 } }, s, &a);
+    }
+    {
+        var a: gpu.Args = .{};
+        a.add(y1_rot);
+        a.add(fl1.out_signs);
+        a.add(y3_rot);
+        a.add(fl3.out_signs);
+        a.add(fl2.sign_in);
+        a.add(sc.act_i8);
+        a.add(sc.act_scale);
+        a.add(sc.act_sum);
+        a.add(@as(i32, @intCast(w1.n)));
+        a.add(@as(i32, @intCast(rows)));
+        a.add(limit);
+        try gpu.launch.launch(f_ep, .{ .grid = .{ .x = @intCast(rows), .y = w1.n / 128 }, .block = .{ .x = 32 } }, s, &a);
+    }
+    try launchFq2(k, s, w2, fl2, sc, out, ldo, rows, false, accumulate);
+}
+
+/// Phase 1 of split shared-expert Block-128 prefill: runs fused `w1+w3 + SwiGLU + w2 rot_q_b128` reading
+/// `in_act` (without modifying `in_act`) and writing `w2`'s A8 into `buf_g`/`buf_u`.
+pub fn sharedSwigluPreW13WithIn(
+    k: *const Kernels,
+    s: gpu.Stream,
+    w1: weights.Linear,
+    w3: weights.Linear,
+    w2: weights.Linear,
+    in_act: ActB128In,
+    buf_g: u64,
+    buf_u: u64,
+    rows: usize,
+    limit: f32,
+) !void {
+    if (rows == 0) return;
+    const fl1 = w1.fitq orelse return error.NotFitqLinear;
+    const fl3 = w3.fitq orelse return error.NotFitqLinear;
+    const fl2 = w2.fitq orelse return error.NotFitqLinear;
+    const f_pre = k.fq2_shared_swiglu_rot_q_pre128_fq4 orelse return error.MissingKernel;
+    const blocks: u32 = ((@as(u32, @intCast(rows)) + 127) / 128) * (w1.n / 128);
+    const n_out_blk: usize = w1.n / 128;
+    const scale_bytes: usize = std.mem.alignForward(usize, rows * n_out_blk * 4, 256);
+    var a: gpu.Args = .{};
+    a.add(fl1.streams);
+    a.add(fl1.s_row);
+    a.add(fl1.out_signs);
+    a.add(fl3.streams);
+    a.add(fl3.s_row);
+    a.add(fl3.out_signs);
+    a.add(fl2.sign_in);
+    a.add(in_act.act_i8);
+    a.add(in_act.act_scale);
+    a.add(in_act.act_sum);
+    a.add(buf_g);
+    a.add(buf_u);
+    a.add(buf_u + scale_bytes);
+    a.add(@as(i32, @intCast(rows)));
+    a.add(@as(i32, @intCast(w1.n)));
+    a.add(@as(i32, @intCast(w1.k)));
+    a.add(fl1.unit);
+    a.add(fl3.unit);
+    a.add(fl1.c_shift);
+    a.add(limit);
+    try gpu.launch.launch(f_pre, .{ .grid = .{ .x = blocks }, .block = .{ .x = 512 } }, s, &a);
+}
+
+/// Phase 2 of split shared-expert Block-128 prefill: runs `w2` reading `buf_g`/`buf_u` populated by `sharedSwigluPreW13WithIn`.
+pub fn sharedSwigluPreW2Finish(
+    k: *const Kernels,
+    s: gpu.Stream,
+    w1: weights.Linear,
+    w2: weights.Linear,
+    sc: Scratch,
+    buf_g: u64,
+    buf_u: u64,
+    out: u64,
+    ldo: usize,
+    rows: usize,
+    accumulate: bool,
+) !void {
+    if (rows == 0) return;
+    const fl2 = w2.fitq orelse return error.NotFitqLinear;
+    const n_out_blk: usize = w1.n / 128;
+    const scale_bytes: usize = std.mem.alignForward(usize, rows * n_out_blk * 4, 256);
+    const sc_w2: Scratch = .{
+        .cap = sc.cap,
+        .x_rot_cap = sc.x_rot_cap,
+        .act_i8 = buf_g,
+        .act_scale = buf_u,
+        .act_sum = buf_u + scale_bytes,
+        .x_rot = sc.x_rot,
+    };
+    try launchFq2(k, s, w2, fl2, sc_w2, out, ldo, rows, false, accumulate);
 }
 
 /// Whether shared_experts prefill (`rows > 16`) can run the fused 3-in-1 INT8-WMMA kernel

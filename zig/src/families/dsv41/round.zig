@@ -877,27 +877,52 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
     const fex = lay.fitq_experts orelse return error.MissingExperts;
     const fk = e.fk orelse return error.NoFitqKernels;
     const fsc = ch.fitq orelse return error.NoFitqScratch;
-    const fuse_dual_shared = lay.shared != null and ch.fql != null and
-        fk.rot_quant_in_route_dual != null and fk.combine_add != null and
-        fitq_linear.canFuseSharedSwiglu(e.fql, lay.shared.?.w1, lay.shared.?.w3, lay.shared.?.w2, ch.fql.?, R);
-    if (fuse_dual_shared) {
-        const sh = lay.shared.?;
-        const fql_sc = ch.fql.?;
-        const fl1 = sh.w1.fitq.?;
-        // 1. Single launch: MoE rot_in=1024 + decode route + FITQ2 shared b128 A8 (-40 launches/round).
-        try fitq_experts.decodePrepDual(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit, .{
-            .sign_in = fl1.sign_in,
-            .act_i8 = fql_sc.act_i8,
-            .act_scale = fql_sc.act_scale,
-            .act_sum = fql_sc.act_sum,
-        });
-        // 2. Shared expert FIRST (accumulate=false) while shared.{w1,w3,w2} are hot in MALL from wo_b prefetch!
-        try fitq_linear.sharedSwigluFusedOpt(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, fql_sc, rd.x, c.hidden, rd.moeOut(e), c.hidden, R, c.swiglu_limit, false, true);
-        // 3. Routed MoE experts accumulating onto shared output (FP32 addition is bit-exact commutative).
-        try fitq_experts.decodeRunPrepped(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit, true);
+    if (fex.desc != 0) {
+        const fuse_fq2_shared = lay.shared != null and ch.fql != null and
+            fk.fq2_rot_in_route != null and fk.fq2_combine_add != null and
+            fex.gu_sign_in_hash != 0 and
+            lay.shared.?.w1.fitq != null and lay.shared.?.w1.fitq.?.sign_in_hash == fex.gu_sign_in_hash and
+            fitq_linear.canFuseSharedSwiglu(e.fql, lay.shared.?.w1, lay.shared.?.w3, lay.shared.?.w2, ch.fql.?, R);
+        if (fuse_fq2_shared) {
+            const sh = lay.shared.?;
+            const fql_sc = ch.fql.?;
+            // 1. Single launch: Block-128 WHT A8 into fsc.act_* + decode route (-40 launches/round).
+            try fitq_experts.decodeFq2Prep(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit);
+            // 2. Shared expert FIRST (accumulate=false) reading fsc.act_* directly while shared.{w1,w3,w2} are warm in MALL.
+            try fitq_linear.sharedSwigluFusedWithIn(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, fql_sc, .{
+                .act_i8 = fsc.act_i8,
+                .act_scale = fsc.act_scale,
+                .act_sum = fsc.act_sum,
+            }, rd.moeOut(e), c.hidden, R, c.swiglu_limit, false);
+            // 3. FITQ 2.0 mixed-code routed MoE accumulating onto shared output (fsc.act_* untouched by step 2).
+            try fitq_experts.decodeFq2RunPrepped(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit, true);
+        } else {
+            try fitq_experts.decodeFq2(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit);
+            if (lay.shared) |sh| try prompt.sharedExpert(e, ch, sh, rd.x, R, .{ .g = rd.sh_g, .u = rd.sh_u, .h = rd.sh_h }, rd.moeOut(e), true);
+        }
     } else {
-        try fitq_experts.decode(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit);
-        if (lay.shared) |sh| try prompt.sharedExpert(e, ch, sh, rd.x, R, .{ .g = rd.sh_g, .u = rd.sh_u, .h = rd.sh_h }, rd.moeOut(e), true);
+        const fuse_dual_shared = lay.shared != null and ch.fql != null and
+            fk.rot_quant_in_route_dual != null and fk.combine_add != null and
+            fitq_linear.canFuseSharedSwiglu(e.fql, lay.shared.?.w1, lay.shared.?.w3, lay.shared.?.w2, ch.fql.?, R);
+        if (fuse_dual_shared) {
+            const sh = lay.shared.?;
+            const fql_sc = ch.fql.?;
+            const fl1 = sh.w1.fitq.?;
+            // 1. Single launch: MoE rot_in=1024 + decode route + FITQ2 shared b128 A8 (-40 launches/round).
+            try fitq_experts.decodePrepDual(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit, .{
+                .sign_in = fl1.sign_in,
+                .act_i8 = fql_sc.act_i8,
+                .act_scale = fql_sc.act_scale,
+                .act_sum = fql_sc.act_sum,
+            });
+            // 2. Shared expert FIRST (accumulate=false) while shared.{w1,w3,w2} are hot in MALL from wo_b prefetch!
+            try fitq_linear.sharedSwigluFusedOpt(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, fql_sc, rd.x, c.hidden, rd.moeOut(e), c.hidden, R, c.swiglu_limit, false, true);
+            // 3. Routed MoE experts accumulating onto shared output (FP32 addition is bit-exact commutative).
+            try fitq_experts.decodeRunPrepped(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit, true);
+        } else {
+            try fitq_experts.decode(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit);
+            if (lay.shared) |sh| try prompt.sharedExpert(e, ch, sh, rd.x, R, .{ .g = rd.sh_g, .u = rd.sh_u, .h = rd.sh_h }, rd.moeOut(e), true);
+        }
     }
     // the prefetch behind the experts: the next layer's attention mix and input linears (an Engram layer: the first
     // 4 MiB of its wkv), after the last layer the head

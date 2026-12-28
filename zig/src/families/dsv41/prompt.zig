@@ -731,7 +731,7 @@ fn allocFitqScratchReuse(e: *const Engine, a: *Arena, cap: usize, reuse: FitqReu
         }
     }
     if (!has_fitq) return null;
-    const fsz = fitq_experts.Scratch.sizesFor(cap, e.c.top_k, fex_proto.d, fex_proto.inter, fex_proto.e_local, fitq_experts.prefill_down_bf16);
+    const fsz = fitq_experts.Scratch.sizesForMode(cap, e.c.top_k, fex_proto.d, fex_proto.inter, fex_proto.e_local, fitq_experts.prefill_down_bf16, fex_proto.desc != 0);
     var fsc: fitq_experts.Scratch = .{
         .cap = cap,
         .top_k = e.c.top_k,
@@ -1602,8 +1602,34 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     const fk = e.fk orelse return error.NoFitqKernels;
     const fsc = ch.fitq orelse return error.NoFitqScratch;
     var shared_pre_rotated = false;
+    var fq2_shared_split = false;
     if (n < fitq_experts.prefill_min_rows) {
         try fitq_experts.decode(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
+    } else if (fex.desc != 0) {
+        if (lay.shared) |sh| {
+            if (e.hin_tap == null and ch.sh_g != 0 and ch.sh_u != 0 and n > 20 and fex.gu_sign_in_hash != 0 and
+                sh.w1.fitq != null and sh.w1.fitq.?.sign_in_hash == fex.gu_sign_in_hash)
+            {
+                if (ch.fql) |fql_sc| {
+                    if (fitq_linear.canFuseSharedSwigluPre(e.fql, sh.w1, sh.w3, sh.w2, fql_sc, n) and
+                        !fitq_linear.useSharedRowPrefill(e.fql, sh.w1, sh.w3, n))
+                    {
+                        // Single WHT128 A8 pass shared between FITQ 2.0 MoE and shared_experts.{w1,w3}.
+                        try fitq_experts.promptFq2Prep(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
+                        try fitq_linear.sharedSwigluPreW13WithIn(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, .{
+                            .act_i8 = fsc.act_i8,
+                            .act_scale = fsc.act_scale,
+                            .act_sum = fsc.act_sum,
+                        }, ch.sh_g, ch.sh_u, n, c.swiglu_limit);
+                        try fitq_experts.promptFq2RunPrepped(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
+                        fq2_shared_split = true;
+                    }
+                }
+            }
+        }
+        if (!fq2_shared_split) {
+            try fitq_experts.promptFq2(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
+        }
     } else {
         var sh_b128: ?fitq_experts.SharedB128Out = null;
         if (lay.shared) |sh| {
@@ -1629,7 +1655,9 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
         try fitq_experts.promptWithSharedB128(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit, sh_b128);
     }
     if (lay.shared) |sh| {
-        if (shared_pre_rotated) {
+        if (fq2_shared_split) {
+            try fitq_linear.sharedSwigluPreW2Finish(e.fql.?, e.s, sh.w1, sh.w2, ch.fql.?, ch.sh_g, ch.sh_u, ch.moeOut(e), d, n, true);
+        } else if (shared_pre_rotated) {
             try fitq_linear.sharedSwigluPreFusedOpt(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, ch.fql.?, ch.sh_g, ch.sh_u, ch.sh_h, ch.x, d, ch.moeOut(e), d, n, c.swiglu_limit, true);
         } else {
             try sharedExpert(e, ch, sh, ch.x, n, .{ .g = ch.sh_g, .u = ch.sh_u, .h = ch.sh_h }, ch.moeOut(e), n <= 20);

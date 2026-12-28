@@ -29,6 +29,8 @@ enum Fq2Code : int {
     kFq4 = 1,
     kFq5 = 2,
     kFq6 = 3,
+    kFq5p5 = 4,
+    kFqPlain8 = 5,
 };
 
 template <int Code>
@@ -36,7 +38,9 @@ static constexpr uint32_t Fq2TileWords() {
     if constexpr (Code == kFq3p5) return 28u;
     else if constexpr (Code == kFq4) return 32u;
     else if constexpr (Code == kFq5) return 40u;
-    else return 48u;
+    else if constexpr (Code == kFq6) return 48u;
+    else if constexpr (Code == kFq5p5) return 44u;
+    else return 64u;
 }
 
 static __device__ __forceinline__ uint32_t Fq2CoarseQ2(uint32_t x, int phase) {
@@ -63,8 +67,10 @@ static __device__ __forceinline__ uint32_t Fq2CoarseQ4(uint32_t x, int phase) {
 template <int Code> struct Fq2RawTile;
 template <> struct Fq2RawTile<kFq3p5> { uint32_t cw, w1; };
 template <> struct Fq2RawTile<kFq4>   { uint32_t w0, w1; };
-template <> struct Fq2RawTile<kFq5>   { uint32_t w0, f0, f1; };
-template <> struct Fq2RawTile<kFq6>   { uint32_t w0, wf0, wf1; };
+template <> struct Fq2RawTile<kFq5>      { uint32_t w0, f0, f1; };
+template <> struct Fq2RawTile<kFq6>      { uint32_t w0, wf0, wf1; };
+template <> struct Fq2RawTile<kFq5p5>    { uint32_t cw, wf0, wf1; };
+template <> struct Fq2RawTile<kFqPlain8> { uint32_t q0, q1, q2, q3; };
 
 template <int Code>
 static __device__ __forceinline__ Fq2RawTile<Code> Fq2FetchRaw(
@@ -75,9 +81,15 @@ static __device__ __forceinline__ Fq2RawTile<Code> Fq2FetchRaw(
         return {tile[r], tile[16 + r]};
     } else if constexpr (Code == kFq5) {
         return {tile[r], tile[16 + r], (r < 8) ? tile[32 + r] : 0u};
-    } else {
+    } else if constexpr (Code == kFq6) {
         const uint2 wf = reinterpret_cast<tf_ds_cgptr_t<uint2>>(tile + 16)[r];
         return {tile[r], wf.x, wf.y};
+    } else if constexpr (Code == kFq5p5) {
+        const uint2 wf = reinterpret_cast<tf_ds_cgptr_t<uint2>>(tile + 12)[r];
+        return {(r < 12) ? tile[r] : 0u, wf.x, wf.y};
+    } else {
+        const uint4 v = reinterpret_cast<tf_ds_cgptr_t<uint4>>(tile)[r];
+        return {v.x, v.y, v.z, v.w};
     }
 }
 
@@ -176,7 +188,7 @@ static __device__ __forceinline__ void Fq2UnpackTile(
             const uint32_t f7 = (fv[s] << 3) - fv[s];
             q_out[s] = ((cw << 2) + f7) ^ 0x80808080u;
         }
-    } else {
+    } else if constexpr (Code == kFq6) {
         // kFq6: Q4 + 4f (3 * cw + 4 * f), signed i8 ^ 0x80
         const uint32_t wm1 = __shfl(raw.w0, half_base | ((r + 15) & 15), 32);
         const uint32_t xs[4] = {
@@ -194,6 +206,40 @@ static __device__ __forceinline__ void Fq2UnpackTile(
             const uint32_t cw = Fq2CoarseQ4(xs[s], s);
             q_out[s] = (((cw << 1) + cw) + (fv[s] << 2)) ^ 0x80808080u;
         }
+    } else if constexpr (Code == kFq5p5) {
+        // kFq5p5: Q3 + 4f (L=24, 12 coarse words + 32 fine words; 3 * cw + 4 * f), signed i8 ^ 0x80
+        const uint32_t start0 = (static_cast<uint32_t>(r) * 24u + 366u) % 384u;
+        const uint32_t wi = start0 >> 5;
+        const uint32_t bo = start0 & 31u;
+        const uint32_t wi1 = (wi + 1u >= 12u) ? (wi - 11u) : (wi + 1u);
+        const uint32_t wi2 = (wi + 2u >= 12u) ? (wi - 10u) : (wi + 2u);
+        const uint32_t u0 = __shfl(raw.cw, half_base | static_cast<int>(wi), 32);
+        const uint32_t u1 = __shfl(raw.cw, half_base | static_cast<int>(wi1), 32);
+        const uint32_t u2 = __shfl(raw.cw, half_base | static_cast<int>(wi2), 32);
+        const uint32_t rsh = 32u - bo;
+        const uint32_t hi32 = Fq2AlignBit(u0, u1, rsh);
+        const uint32_t lo32 = Fq2AlignBit(u1, u2, rsh);
+        const uint32_t st[4] = {
+            hi32 >> 8,
+            (hi32 >> 2) & 0xFFFFFFu,
+            Fq2AlignBitC<28>(hi32, lo32) & 0xFFFFFFu,
+            Fq2AlignBitC<22>(hi32, lo32) & 0xFFFFFFu};
+        const uint32_t fv[4] = {
+            raw.wf0 & 0x0F0F0F0Fu,
+            (raw.wf0 >> 4) & 0x0F0F0F0Fu,
+            raw.wf1 & 0x0F0F0F0Fu,
+            (raw.wf1 >> 4) & 0x0F0F0F0Fu};
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const uint32_t cw = Fq2CoarseQ3(st[s], s);
+            q_out[s] = (((cw << 1) + cw) + (fv[s] << 2)) ^ 0x80808080u;
+        }
+    } else {
+        // kFqPlain8: pre-XORed signed int8 tiles [N/16, K/16, 64] u32 (0 ALU unpack)
+        q_out[0] = raw.q0;
+        q_out[1] = raw.q1;
+        q_out[2] = raw.q2;
+        q_out[3] = raw.q3;
     }
 }
 
@@ -596,7 +642,7 @@ static __device__ __forceinline__ void Fq2DotRawTile(
     Fq2UnpackTile<Code>(raw, r_in_tile, half_base, q);
     tf_ds_cgptr_t<tf_ds_u32x4_t> act_0 = act_r0 + tj;
     tf_ds_cgptr_t<tf_ds_u32x4_t> act_b = act_0;
-    constexpr int kChunk = (MConst == 16 && Code == kFq6) ? 2 : ((MConst <= 4) ? MConst : 4);
+    constexpr int kChunk = (MConst == 16 && (Code == kFq6 || Code == kFq5p5 || Code == kFqPlain8)) ? 2 : ((MConst <= 4) ? MConst : 4);
     constexpr int kKnown = (MConst == 16) ? 9 : ((MConst == 8) ? 5 : ((MConst == 4) ? 2 : 1));
 #pragma unroll
     for (int mb = 0; mb < MConst; mb += kChunk) {
@@ -1032,10 +1078,12 @@ tf_ds_fq2_pre_##NAME##_bf16(                                                    
         y, m, n, k, ldy, unit, c_shift, 0, 0u);                                                     \
 }
 
-DEFINE_FQ2_KERNELS(fq3p5, kFq3p5)
-DEFINE_FQ2_KERNELS(fq4,   kFq4)
-DEFINE_FQ2_KERNELS(fq5,   kFq5)
-DEFINE_FQ2_KERNELS(fq6,   kFq6)
+DEFINE_FQ2_KERNELS(fq3p5,  kFq3p5)
+DEFINE_FQ2_KERNELS(fq4,    kFq4)
+DEFINE_FQ2_KERNELS(fq5,    kFq5)
+DEFINE_FQ2_KERNELS(fq5p5,  kFq5p5)
+DEFINE_FQ2_KERNELS(fq6,    kFq6)
+DEFINE_FQ2_KERNELS(plain8, kFqPlain8)
 
 /* Fused wq_b forward RoPE (fq4 & fq3p5) */
 #define DEFINE_FQ2_ROPE_KERNELS(NAME, CODE)                                                         \
@@ -1060,8 +1108,11 @@ tf_ds_fq2_pre_##NAME##_bf16_rope(                                               
         y, m, n, k, ldy, unit, c_shift, 0, 0u, cos_t, sin_t, pos, rd);                              \
 }
 
-DEFINE_FQ2_ROPE_KERNELS(fq3p5, kFq3p5)
-DEFINE_FQ2_ROPE_KERNELS(fq4,   kFq4)
+DEFINE_FQ2_ROPE_KERNELS(fq3p5,  kFq3p5)
+DEFINE_FQ2_ROPE_KERNELS(fq4,    kFq4)
+DEFINE_FQ2_ROPE_KERNELS(fq5p5,  kFq5p5)
+DEFINE_FQ2_ROPE_KERNELS(fq6,    kFq6)
+DEFINE_FQ2_ROPE_KERNELS(plain8, kFqPlain8)
 
 /* Fused 4-group wo_a (fq3p5 & fq4) decode & prefill */
 #define DEFINE_FQ2_WOA_KERNELS(NAME, CODE)                                                          \
@@ -1100,8 +1151,9 @@ tf_ds_fq2_woa_pre_##NAME##_bf16(                                                
         y, rows, n_group, k, ldy, unit, c_shift, 0, wg.out_col_base);                               \
 }
 
-DEFINE_FQ2_WOA_KERNELS(fq3p5, kFq3p5)
-DEFINE_FQ2_WOA_KERNELS(fq4,   kFq4)
+DEFINE_FQ2_WOA_KERNELS(fq3p5,  kFq3p5)
+DEFINE_FQ2_WOA_KERNELS(fq4,    kFq4)
+DEFINE_FQ2_WOA_KERNELS(plain8, kFqPlain8)
 
 /* Unrotated-output LM head (rot_out=1, out_signs unused) for fq4, fq5 & fq6 -> FP32 logits */
 extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512)))
@@ -1133,6 +1185,17 @@ tf_ds_fq2_head_fq6_f32(
     float* y, int32_t n, int32_t k, int32_t rows, int64_t ldy,
     float unit, float c_shift, int32_t accumulate) {
     tf_ds_fq2_dec_body<kFq6, false, false, false>(
+        streams, s_row, out_signs, act_i8, act_scale, act_sum,
+        y, n, k, rows, ldy, unit, c_shift, accumulate, blockIdx.x, 0u);
+}
+
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512)))
+tf_ds_fq2_head_plain8_f32(
+    const uint32_t* streams, const float* s_row, const uint32_t* out_signs,
+    const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,
+    float* y, int32_t n, int32_t k, int32_t rows, int64_t ldy,
+    float unit, float c_shift, int32_t accumulate) {
+    tf_ds_fq2_dec_body<kFqPlain8, false, false, false>(
         streams, s_row, out_signs, act_i8, act_scale, act_sum,
         y, n, k, rows, ldy, unit, c_shift, accumulate, blockIdx.x, 0u);
 }
@@ -1370,8 +1433,10 @@ extern "C" __global__ void __launch_bounds__(32) tf_ds_fq2_unrot_swiglu_rot_q_b1
 template <int Code> struct Fq2WideRaw;
 template <> struct Fq2WideRaw<kFq3p5> { uint32_t cw, w1; };
 template <> struct Fq2WideRaw<kFq4>   { uint32_t w0, w1; };
-template <> struct Fq2WideRaw<kFq5>   { uint32_t w0, u0, u1, u2; };
-template <> struct Fq2WideRaw<kFq6>   { uint32_t w0, wf0, wf1; };
+template <> struct Fq2WideRaw<kFq5>      { uint32_t w0, u0, u1, u2; };
+template <> struct Fq2WideRaw<kFq6>      { uint32_t w0, wf0, wf1; };
+template <> struct Fq2WideRaw<kFq5p5>    { uint32_t cw, wf0, wf1; };
+template <> struct Fq2WideRaw<kFqPlain8> { uint32_t q0, q1, q2, q3; };
 
 template <int Code>
 static __device__ __forceinline__ Fq2WideRaw<Code> Fq2FetchWide(
@@ -1383,9 +1448,15 @@ static __device__ __forceinline__ Fq2WideRaw<Code> Fq2FetchWide(
     } else if constexpr (Code == kFq5) {
         const uint32_t g3 = 16u + static_cast<uint32_t>(r >> 1) * 3u;
         return {tile[r], tile[g3 + 0u], tile[g3 + 1u], tile[g3 + 2u]};
-    } else {
+    } else if constexpr (Code == kFq6) {
         const uint2 wf = reinterpret_cast<tf_ds_cgptr_t<uint2>>(tile + 16)[r];
         return {tile[r], wf.x, wf.y};
+    } else if constexpr (Code == kFq5p5) {
+        const uint2 wf = reinterpret_cast<tf_ds_cgptr_t<uint2>>(tile + 12)[r];
+        return {(r < 12) ? tile[r] : 0u, wf.x, wf.y};
+    } else {
+        const uint4 v = reinterpret_cast<tf_ds_cgptr_t<uint4>>(tile)[r];
+        return {v.x, v.y, v.z, v.w};
     }
 }
 
@@ -1424,9 +1495,17 @@ static __device__ __forceinline__ void Fq2UnpackWide(
             const uint32_t f7 = (fv[s] << 3) - fv[s];
             q_out[s] = ((cw << 2) + f7) ^ 0x80808080u;
         }
-    } else {
+    } else if constexpr (Code == kFq6) {
         const Fq2RawTile<kFq6> r6{raw.w0, raw.wf0, raw.wf1};
         Fq2UnpackTile<kFq6>(r6, r, half_base, q_out);
+    } else if constexpr (Code == kFq5p5) {
+        const Fq2RawTile<kFq5p5> r55{raw.cw, raw.wf0, raw.wf1};
+        Fq2UnpackTile<kFq5p5>(r55, r, half_base, q_out);
+    } else {
+        q_out[0] = raw.q0;
+        q_out[1] = raw.q1;
+        q_out[2] = raw.q2;
+        q_out[3] = raw.q3;
     }
 }
 
@@ -1795,13 +1874,15 @@ tf_ds_fq2_pre##BM_VAL##_##NAME##_bf16(                                          
         y, m, n, k, ldy, unit, c_shift, 0, 0u);                                                     \
 }
 
-DEFINE_FQ2_PRE_WIDE(fq3p5, kFq3p5, 128, 12)
-DEFINE_FQ2_PRE_WIDE(fq4,   kFq4,   128, 12)
-DEFINE_FQ2_PRE_WIDE(fq5,   kFq5,   128, 12)
-DEFINE_FQ2_PRE_WIDE(fq6,   kFq6,   128, 12)
-DEFINE_FQ2_PRE_WIDE(fq3p5, kFq3p5, 256, 4)
-DEFINE_FQ2_PRE_WIDE(fq4,   kFq4,   256, 8)
-DEFINE_FQ2_PRE_WIDE(fq5,   kFq5,   256, 4)
+DEFINE_FQ2_PRE_WIDE(fq3p5,  kFq3p5,    128, 12)
+DEFINE_FQ2_PRE_WIDE(fq4,    kFq4,      128, 12)
+DEFINE_FQ2_PRE_WIDE(fq5,    kFq5,      128, 12)
+DEFINE_FQ2_PRE_WIDE(fq5p5,  kFq5p5,    128, 12)
+DEFINE_FQ2_PRE_WIDE(fq6,    kFq6,      128, 12)
+DEFINE_FQ2_PRE_WIDE(plain8, kFqPlain8, 128, 12)
+DEFINE_FQ2_PRE_WIDE(fq3p5,  kFq3p5,    256, 4)
+DEFINE_FQ2_PRE_WIDE(fq4,    kFq4,      256, 8)
+DEFINE_FQ2_PRE_WIDE(fq5,    kFq5,      256, 4)
 
 #define DEFINE_FQ2_PRE_WIDE_ROPE(NAME, CODE, BM_VAL, MIN_WV)                                        \
 extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(MIN_WV, 16))) \
@@ -1815,10 +1896,13 @@ tf_ds_fq2_pre##BM_VAL##_##NAME##_bf16_rope(                                     
         y, m, n, k, ldy, unit, c_shift, 0, 0u, cos_t, sin_t, pos, rd);                              \
 }
 
-DEFINE_FQ2_PRE_WIDE_ROPE(fq3p5, kFq3p5, 128, 12)
-DEFINE_FQ2_PRE_WIDE_ROPE(fq4,   kFq4,   128, 12)
-DEFINE_FQ2_PRE_WIDE_ROPE(fq3p5, kFq3p5, 256, 4)
-DEFINE_FQ2_PRE_WIDE_ROPE(fq4,   kFq4,   256, 8)
+DEFINE_FQ2_PRE_WIDE_ROPE(fq3p5,  kFq3p5,    128, 12)
+DEFINE_FQ2_PRE_WIDE_ROPE(fq4,    kFq4,      128, 12)
+DEFINE_FQ2_PRE_WIDE_ROPE(fq5p5,  kFq5p5,    128, 12)
+DEFINE_FQ2_PRE_WIDE_ROPE(fq6,    kFq6,      128, 12)
+DEFINE_FQ2_PRE_WIDE_ROPE(plain8, kFqPlain8, 128, 12)
+DEFINE_FQ2_PRE_WIDE_ROPE(fq3p5,  kFq3p5,    256, 4)
+DEFINE_FQ2_PRE_WIDE_ROPE(fq4,    kFq4,      256, 8)
 
 /* Wide 4-group wo_a prefill (BM=128 / BM=256): standalone BF16 and fused wo_a -> wo_b Block-128 rot+A8 quant! */
 #define DEFINE_FQ2_WOA_WIDE(NAME, CODE, BM_VAL, MIN_WV)                                             \
@@ -1840,10 +1924,11 @@ tf_ds_fq2_woa_pre##BM_VAL##_##NAME##_bf16(                                      
         y, rows, n_group, k, ldy, unit, c_shift, 0, wg.out_col_base);                               \
 }
 
-DEFINE_FQ2_WOA_WIDE(fq3p5, kFq3p5, 128, 12)
-DEFINE_FQ2_WOA_WIDE(fq3p5, kFq3p5, 256, 4)
-DEFINE_FQ2_WOA_WIDE(fq4,   kFq4,   128, 12)
-DEFINE_FQ2_WOA_WIDE(fq4,   kFq4,   256, 8)
+DEFINE_FQ2_WOA_WIDE(fq3p5,  kFq3p5,    128, 12)
+DEFINE_FQ2_WOA_WIDE(fq3p5,  kFq3p5,    256, 4)
+DEFINE_FQ2_WOA_WIDE(fq4,    kFq4,      128, 12)
+DEFINE_FQ2_WOA_WIDE(fq4,    kFq4,      256, 8)
+DEFINE_FQ2_WOA_WIDE(plain8, kFqPlain8, 128, 12)
 
 #define DEFINE_FQ2_WOA_WIDE_ROT_Q(NAME, CODE, BM_VAL, MIN_WV)                                       \
 extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(MIN_WV, 16))) \

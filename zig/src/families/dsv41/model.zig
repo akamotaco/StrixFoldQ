@@ -533,9 +533,20 @@ pub const Model = struct {
                 std.log.err("layer {d} has an FP8 projection and the kit is missing fp8.* kernels", .{lay.idx});
                 return error.MissingKernel;
             }
-            if (lay.fitq_experts != null and m.fk == null) {
-                std.log.err("layer {d} has FITQ routed experts and the kit has no fitq.moe.* kernels", .{lay.idx});
-                return error.MissingKernel;
+            if (lay.fitq_experts) |fex| {
+                if (m.fk == null) {
+                    std.log.err("layer {d} has FITQ routed experts and the kit has no fitq.moe.* kernels", .{lay.idx});
+                    return error.MissingKernel;
+                }
+                if (fex.desc != 0) {
+                    const fk = m.fk.?;
+                    if (fk.fq2_rot_in == null or fk.fq2_rot_mid == null or fk.fq2_dec_route == null or fk.fq2_pre_route == null or
+                        fk.fq2_gateup_dec == null or fk.fq2_down_dec == null or fk.fq2_gateup_pre == null or fk.fq2_down_pre == null or fk.fq2_combine == null)
+                    {
+                        std.log.err("layer {d} has FITQ 2.0 routed experts and the kit is missing fitq2.moe.* kernels", .{lay.idx});
+                        return error.MissingKernel;
+                    }
+                }
             }
             const any_fitq_lin = lay.wq_a.fitq != null or lay.wq_b.fitq != null or lay.wkv.fitq != null or lay.wo_a[0].fitq != null or lay.wo_b.fitq != null or (lay.shared != null and (lay.shared.?.w1.fitq != null or lay.shared.?.w2.fitq != null)) or (lay.engram_wkv != null and lay.engram_wkv.?.fitq != null);
             if (any_fitq_lin and m.fql == null) {

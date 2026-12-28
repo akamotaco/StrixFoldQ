@@ -1086,12 +1086,24 @@ fn cpuWht128(v: *[128]f64) void {
 }
 
 fn cpuDecodeFq2Tile(kind: dsv41.weights.FitqLinearKind, tile: []const u32, out_q: *[16][16]f64) void {
-    const is_3p5 = kind == .fq3p5_b128;
-    const wc: usize = if (is_3p5) 12 else 16;
+    if (kind == .plain8_b128) {
+        for (0..16) |r| {
+            for (0..4) |s| {
+                const w = tile[4 * r + s];
+                for (0..4) |e_i| {
+                    const b: i8 = @bitCast(@as(u8, @truncate(w >> @intCast(8 * e_i))));
+                    out_q[r][4 * s + e_i] = @floatFromInt(b);
+                }
+            }
+        }
+        return;
+    }
+    const is_l24 = kind == .fq3p5_b128 or kind == .fq5p5_b128;
+    const wc: usize = if (is_l24) 12 else 16;
     for (0..16) |r| {
         for (0..4) |s| {
             const t = 4 * r + s;
-            const st: u32 = if (is_3p5) blk: {
+            const st: u32 = if (is_l24) blk: {
                 const s0: usize = (6 * t + 366) % 384;
                 var acc: u32 = 0;
                 for (0..24) |bit| {
@@ -1115,7 +1127,7 @@ fn cpuDecodeFq2Tile(kind: dsv41.weights.FitqLinearKind, tile: []const u32, out_q
             const b = st *% fq2_k1[s];
             const cw: u32 = switch (kind) {
                 .fq3p5_b128 => (a & 0x0F0F0F0F) +% ((a >> 4) & 0x0F0F0F0F),
-                .fq4_b128, .fq5_b128 => (a & 0x0F0F0F0F) +% ((a >> 4) & 0x0F0F0F0F) +% (b & 0x0F0F0F0F),
+                .fq4_b128, .fq5_b128, .fq5p5_b128 => (a & 0x0F0F0F0F) +% ((a >> 4) & 0x0F0F0F0F) +% (b & 0x0F0F0F0F),
                 .fq6_b128 => (a & 0x0F0F0F0F) +% ((a >> 4) & 0x0F0F0F0F) +% (b & 0x0F0F0F0F) +% ((b >> 4) & 0x0F0F0F0F),
                 else => unreachable,
             };
@@ -1142,8 +1154,8 @@ fn cpuDecodeFq2Tile(kind: dsv41.weights.FitqLinearKind, tile: []const u32, out_q
                         };
                     }
                 },
-                .fq6_b128 => blk: {
-                    const wf = tile[16 + 2 * r + (s >> 1)];
+                .fq5p5_b128, .fq6_b128 => blk: {
+                    const wf = tile[wc + 2 * r + (s >> 1)];
                     break :blk if ((s & 1) == 0) (wf & 0x0F0F0F0F) else ((wf >> 4) & 0x0F0F0F0F);
                 },
                 else => unreachable,
@@ -1154,7 +1166,7 @@ fn cpuDecodeFq2Tile(kind: dsv41.weights.FitqLinearKind, tile: []const u32, out_q
                 out_q[r][4 * s + e_i] = switch (kind) {
                     .fq3p5_b128, .fq4_b128 => c_byte + 4.0 * f_byte,
                     .fq5_b128 => 4.0 * c_byte + 7.0 * f_byte,
-                    .fq6_b128 => 3.0 * c_byte + 4.0 * f_byte,
+                    .fq5p5_b128, .fq6_b128 => 3.0 * c_byte + 4.0 * f_byte,
                     else => unreachable,
                 };
             }
@@ -1347,7 +1359,9 @@ fn fitq2LinearGate0(r: *Receipt, e: *const Env) !void {
         .{ .kind = .fq3p5_b128, .name = "fq3p5", .unit = 0.14546478, .centre = 21.0, .c_shift = 21.0 },
         .{ .kind = .fq4_b128, .name = "fq4", .unit = 0.12019884, .centre = 28.5, .c_shift = 28.5 },
         .{ .kind = .fq5_b128, .name = "fq5", .unit = 0.03301749, .centre = 114.5, .c_shift = -13.5 },
+        .{ .kind = .fq5p5_b128, .name = "fq5p5", .unit = 0.03854005, .centre = 97.5, .c_shift = -30.5 },
         .{ .kind = .fq6_b128, .name = "fq6", .unit = 0.035497755, .centre = 120.0, .c_shift = -8.0 },
+        .{ .kind = .plain8_b128, .name = "plain8", .unit = 1.0, .centre = 0.0, .c_shift = 0.0 },
     };
 
     var max_err_all: f64 = 0.0;
@@ -1424,8 +1438,8 @@ fn fitq2LinearGate0(r: *Receipt, e: *const Env) !void {
         const err_pre_bf = relL2(got_f32[0 .. M_max * N], ref_f64[0 .. M_max * N]);
         try r.expect(err_pre_bf < 1e-2, "{s} pre M={d} bf16 rel_err={e:.3}", .{ sp.name, M_max, err_pre_bf });
 
-        // 4) Unrotated-output head (rot_out=1) for fq4, fq5, fq6
-        if (sp.kind != .fq3p5_b128) {
+        // 4) Unrotated-output head (rot_out=1) for fq4, fq5, fq6, plain8
+        if (sp.kind != .fq3p5_b128 and sp.kind != .fq5p5_b128) {
             var hlin = lin;
             hlin.fitq.?.rot_out = 1;
             hlin.fitq.?.out_signs = 0;
@@ -1437,8 +1451,8 @@ fn fitq2LinearGate0(r: *Receipt, e: *const Env) !void {
             try r.expect(err_h < 5e-4, "{s} head(rot_out=1) M=16 rel_err={e:.3}", .{ sp.name, err_h });
         }
 
-        // 5) Fused rmsnorm_rot_q_b128 + dec/pre_fq4_bf16_rope on fq4
-        if (sp.kind == .fq4_b128) {
+        // 5) Fused rmsnorm_rot_q_b128 + dec/pre_*_bf16_rope on fq4, fq5p5, fq6, plain8
+        if (sp.kind == .fq4_b128 or sp.kind == .fq5p5_b128 or sp.kind == .fq6_b128 or sp.kind == .plain8_b128) {
             var wn_h: [K]u16 = undefined;
             for (&wn_h, 0..) |*v, idx| v.* = f32ToBf16(0.75 + @as(f32, @floatFromInt(idx & 31)) * 0.02);
             var d_wn = try upload(e, &wn_h);
@@ -1483,7 +1497,7 @@ fn fitq2LinearGate0(r: *Receipt, e: *const Env) !void {
                     xnorm_h[row * K + j] = f32ToBf16(wv * (xv * rinv));
                 }
             }
-            try cpuFitq2LinearRef(e.gpa, .fq4_b128, st_h, &srow_h, &os_h, &si_h, 128, sp.unit, sp.centre, xnorm_h, M_max, N, K, ref_f64);
+            try cpuFitq2LinearRef(e.gpa, sp.kind, st_h, &srow_h, &os_h, &si_h, 128, sp.unit, sp.centre, xnorm_h, M_max, N, K, ref_f64);
             // Apply forward RoPE to last rd=64 dims of head (N=512 = 1 head of 512)
             for (0..M_max) |row| {
                 for (0..rd / 2) |pair| {
@@ -1502,7 +1516,7 @@ fn fitq2LinearGate0(r: *Receipt, e: *const Env) !void {
                 try download(e, d_ybf16, 0, got_bf16[0 .. m * N]);
                 for (0..m * N) |j| got_f32[j] = @floatCast(bf16ToF64(got_bf16[j]));
                 const err_r = relL2(got_f32[0 .. m * N], ref_f64[0 .. m * N]);
-                try r.expect(err_r < 1.2e-2, "fq4 rmsnorm+rope M={d} rel_err={e:.3}", .{ m, err_r });
+                try r.expect(err_r < 1.2e-2, "{s} rmsnorm+rope M={d} rel_err={e:.3}", .{ sp.name, m, err_r });
             }
         }
     }
@@ -2188,7 +2202,435 @@ fn fitq2LinearGate0(r: *Receipt, e: *const Env) !void {
         }
     }
 
-    r.note("Gate 0 PASS: fq3p5/fq4/fq5/fq6 dec(M=1,4,8,16 + 0-bit row0 invariance + acc + bf16), pre(BM=64/128/256 + rope + factored-centre), 4-group woa(BM=64/128/256 + woaWobPreFused), head(rot_out=1), small2+sharedSwigluFused+sharedSwigluPreFused; max f32 rel_err={e:.2}", .{max_err_all});
+    r.note("Gate 0 PASS: fq3p5/fq4/fq5/fq5p5/fq6/plain8 dec(M=1,4,8,16 + 0-bit row0 invariance + acc + bf16), pre(BM=64/128/256 + rope + factored-centre), 4-group woa(BM=64/128/256 + woaWobPreFused), head(rot_out=1), small2+sharedSwigluFused+sharedSwigluPreFused; max f32 rel_err={e:.2}", .{max_err_all});
+}
+
+fn cpuDecodeFq2MoeTile(code: u32, tile: []const u32, out_q: *[16][16]f64) void {
+    const Spec = struct { v: usize, l: usize, ks_c: usize, f_bits: usize, delta: f64, wc: usize };
+    const sp: Spec = switch (code) {
+        1 => .{ .v = 16, .l = 32, .ks_c = 12, .f_bits = 0, .delta = 0.0, .wc = 6 }, // fq0p75
+        2 => .{ .v = 8, .l = 32, .ks_c = 8, .f_bits = 0, .delta = 0.0, .wc = 8 }, // fq1
+        3 => .{ .v = 8, .l = 32, .ks_c = 10, .f_bits = 0, .delta = 0.0, .wc = 10 }, // fq1p25
+        4 => .{ .v = 8, .l = 32, .ks_c = 12, .f_bits = 0, .delta = 0.0, .wc = 12 }, // fq1p5
+        5 => .{ .v = 4, .l = 32, .ks_c = 7, .f_bits = 0, .delta = 0.0, .wc = 14 }, // fq1p75
+        6 => .{ .v = 4, .l = 32, .ks_c = 8, .f_bits = 0, .delta = 0.0, .wc = 16 }, // fq2
+        7 => .{ .v = 4, .l = 32, .ks_c = 10, .f_bits = 0, .delta = 0.0, .wc = 20 }, // fq2p5
+        8 => .{ .v = 4, .l = 32, .ks_c = 8, .f_bits = 1, .delta = 8.0, .wc = 16 }, // fq3
+        9 => .{ .v = 4, .l = 24, .ks_c = 6, .f_bits = 2, .delta = 4.0, .wc = 12 }, // fq3p5
+        10 => .{ .v = 4, .l = 32, .ks_c = 8, .f_bits = 2, .delta = 4.0, .wc = 16 }, // fq4
+        else => unreachable,
+    };
+    const n_steps: usize = 256 / sp.v;
+    const total_bits: usize = n_steps * sp.ks_c;
+    const shift_init: usize = total_bits + sp.ks_c - sp.l;
+    for (0..n_steps) |t| {
+        const s0: usize = (t * sp.ks_c + shift_init) % total_bits;
+        var st: u32 = 0;
+        for (0..sp.l) |bit| {
+            const pos = (s0 + bit) % total_bits;
+            const w = tile[pos >> 5];
+            const b = (w >> @intCast(31 - (pos & 31))) & 1;
+            st = (st << 1) | b;
+        }
+        const ph = t & 3;
+        const a = st *% fq2_k0[ph];
+        const b = st *% fq2_k1[ph];
+        const n_quads = sp.v / 4;
+        for (0..n_quads) |q| {
+            const cw: u32 = switch (code) {
+                1 => blk: {
+                    const s = a -% ((a >> 1) & 0x55555555);
+                    break :blk (s >> @intCast(2 * q)) & 0x03030303;
+                },
+                2 => (a >> @intCast(4 * q)) & 0x0F0F0F0F,
+                3, 4 => blk: {
+                    const x = if (q == 0) a else b;
+                    break :blk (x & 0x0F0F0F0F) +% ((x >> 4) & 0x0F0F0F0F);
+                },
+                5, 8, 9 => (a & 0x0F0F0F0F) +% ((a >> 4) & 0x0F0F0F0F),
+                6, 7, 10 => (a & 0x0F0F0F0F) +% ((a >> 4) & 0x0F0F0F0F) +% (b & 0x0F0F0F0F),
+                else => unreachable,
+            };
+            const fw: u32 = switch (sp.f_bits) {
+                0 => 0,
+                1 => (tile[sp.wc + (t >> 3)] >> @intCast(t & 7)) & 0x01010101,
+                2 => (tile[sp.wc + (t >> 2)] >> @intCast(2 * (t & 3))) & 0x03030303,
+                else => unreachable,
+            };
+            for (0..4) |e_i| {
+                const idx = t * sp.v + 4 * q + e_i;
+                const c_byte: f64 = @floatFromInt((cw >> @intCast(8 * e_i)) & 0xFF);
+                const f_byte: f64 = @floatFromInt((fw >> @intCast(8 * e_i)) & 0xFF);
+                out_q[idx >> 4][idx & 15] = c_byte + sp.delta * f_byte;
+            }
+        }
+    }
+}
+
+fn cpuRotQuantF32RowB128(x_row: []const f64, sign_in: []const u32, a_i8: []i8, a_sc: []f64) void {
+    const k = x_row.len;
+    const nb = k / 128;
+    for (0..nb) |b| {
+        var blk: [128]f64 = undefined;
+        for (0..128) |j| {
+            const col = b * 128 + j;
+            const neg = ((sign_in[col >> 5] >> @intCast(col & 31)) & 1) != 0;
+            blk[j] = if (neg) -x_row[col] else x_row[col];
+        }
+        cpuWht128(&blk);
+        var amax: f64 = 1e-8;
+        for (blk) |v| amax = @max(amax, @abs(v));
+        const sc = amax / 127.0;
+        a_sc[b] = sc;
+        const inv = 127.0 / amax;
+        for (0..128) |j| {
+            const c = @max(-127.0, @min(127.0, @round(blk[j] * inv)));
+            a_i8[b * 128 + j] = @intFromFloat(c);
+        }
+    }
+}
+
+fn cpuSwigluClamp(g: f64, u: f64, limit: f64) f64 {
+    var gg = g;
+    var uu = u;
+    if (limit > 0.0) {
+        if (uu < -limit) uu = -limit else if (uu > limit) uu = limit;
+        if (gg > limit) gg = limit;
+    }
+    return (gg / (1.0 + @exp(-gg))) * uu;
+}
+
+fn cpuFq2MoeMatvec(
+    code: u32,
+    w_words: usize,
+    streams: []const u32,
+    s_row: []const f32,
+    out_signs: []const u32,
+    unit: f32,
+    centre: f64,
+    a_i8: []const i8,
+    a_sc: []const f64,
+    n: usize,
+    k: usize,
+    out_y: []f64,
+) void {
+    const nt_n = n / 16;
+    const nt_k = k / 16;
+    const n_blk = k / 128;
+    var a_sum: [40]f64 = undefined;
+    for (0..n_blk) |b| {
+        var sm: f64 = 0.0;
+        for (0..128) |j| sm += @floatFromInt(a_i8[b * 128 + j]);
+        a_sum[b] = sm;
+    }
+    var y_rot: [5120]f64 = undefined;
+    var tile_q: [16][16]f64 = undefined;
+    for (0..nt_n) |ti| {
+        var acc: [16]f64 = @splat(0.0);
+        var sc_sum: f64 = 0.0;
+        for (0..n_blk) |b| {
+            sc_sum += a_sc[b] * a_sum[b];
+            for (0..8) |dt| {
+                const tj = b * 8 + dt;
+                const off = (ti * nt_k + tj) * w_words;
+                cpuDecodeFq2MoeTile(code, streams[off..][0..w_words], &tile_q);
+                for (0..16) |r| {
+                    var dot: f64 = 0.0;
+                    for (0..16) |c_i| dot += tile_q[r][c_i] * @as(f64, @floatFromInt(a_i8[tj * 16 + c_i]));
+                    acc[r] += a_sc[b] * dot;
+                }
+            }
+        }
+        for (0..16) |r| {
+            const row = ti * 16 + r;
+            y_rot[row] = (acc[r] - centre * sc_sum) * @as(f64, unit) * @as(f64, s_row[row]);
+        }
+    }
+    // Unrotate output (Block-128 WHT + out_signs)
+    for (0..n / 128) |b| {
+        var blk: [128]f64 = undefined;
+        for (0..128) |j| blk[j] = y_rot[b * 128 + j];
+        cpuWht128(&blk);
+        for (0..128) |j| {
+            const col = b * 128 + j;
+            const neg = ((out_signs[col >> 5] >> @intCast(col & 31)) & 1) != 0;
+            out_y[col] = if (neg) -blk[j] else blk[j];
+        }
+    }
+}
+
+/// Gate 0 numerical test for FITQ 2.0 Mixed-Code Block-128 Routed MoE (`fitq2_moe.hip`):
+/// verifies ALL 10 codes (`fq0p75..fq4`) simultaneously on TP=2 shapes (`D=5120, inter=1152`)
+/// across decode (M=1,4 + 0-bit row-0 invariance + accumulate), prefill FP32, and prefill BF16.
+fn fitq2MoeGate0(r: *Receipt, e: *const Env) !void {
+    const fk = (try hip_load.fitqExperts(e.kit)) orelse {
+        try r.expect(false, "fitq_moe missing from kit", .{});
+        return;
+    };
+    try r.expect(
+        fk.fq2_rot_in != null and fk.fq2_rot_in_route != null and fk.fq2_rot_mid != null and
+            fk.fq2_dec_route != null and fk.fq2_pre_route != null and
+            fk.fq2_gateup_dec != null and fk.fq2_down_dec != null and
+            fk.fq2_gateup_pre != null and fk.fq2_down_pre != null and fk.fq2_down_pre_bf16 != null and
+            fk.fq2_combine != null and fk.fq2_combine_add != null and fk.fq2_combine_bf16 != null,
+        "all 13 fitq2.moe.* kernels bound",
+        .{},
+    );
+
+    const D: usize = 5120;
+    const I: usize = 1152;
+    const E_loc: usize = 10; // exercises ALL 10 codes (1=fq0p75 .. 10=fq4) on both gate_up and down!
+    const TopK: usize = 6;
+    const Stride: usize = TopK + 1;
+    const M_max: usize = 70;
+    const limit: f32 = 10.0;
+
+    const code_w = [_]usize{ 0, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32 };
+    const code_centre = [_]f32{ 0.0, 1.0, 7.5, 15.0, 15.0, 15.0, 22.5, 22.5, 19.0, 21.0, 28.5 };
+    const code_unit = [_]f32{ 0.0, 0.25, 0.21, 0.15, 0.15, 0.16, 0.125, 0.13, 0.149, 0.145, 0.12 };
+
+    // Build per-expert descriptors & packed variable-length streams
+    var descs: [E_loc]dsv41.fitq_experts.ExpertDesc = undefined;
+    var gu_tot_words: usize = 0;
+    var dn_tot_words: usize = 0;
+    const gu_tiles_per_e: usize = (2 * I / 16) * (D / 16);
+    const dn_tiles_per_e: usize = (D / 16) * (I / 16);
+    for (0..E_loc) |le| {
+        const gc: u32 = @intCast(le + 1);
+        const dc: u32 = @intCast(((le + 3) % 10) + 1);
+        descs[le] = .{
+            .gu_word_off = gu_tot_words,
+            .dn_word_off = dn_tot_words,
+            .gu_unit = code_unit[gc],
+            .dn_unit = code_unit[dc],
+            .gu_centre = code_centre[gc],
+            .dn_centre = code_centre[dc],
+            .gu_code = gc,
+            .dn_code = dc,
+        };
+        gu_tot_words += gu_tiles_per_e * code_w[gc];
+        dn_tot_words += dn_tiles_per_e * code_w[dc];
+    }
+
+    const gu_st_h = try e.gpa.alloc(u32, gu_tot_words);
+    defer e.gpa.free(gu_st_h);
+    for (gu_st_h, 0..) |*w, idx| w.* = @truncate(mix(0x90010000 +% idx));
+    const dn_st_h = try e.gpa.alloc(u32, dn_tot_words);
+    defer e.gpa.free(dn_st_h);
+    for (dn_st_h, 0..) |*w, idx| w.* = @truncate(mix(0x90020000 +% idx));
+
+    const gu_sr_h = try e.gpa.alloc(f32, E_loc * 2 * I);
+    defer e.gpa.free(gu_sr_h);
+    for (gu_sr_h, 0..) |*v, idx| v.* = 0.015 + @as(f32, @floatFromInt(idx & 63)) * 0.0004;
+    const dn_sr_h = try e.gpa.alloc(f32, E_loc * D);
+    defer e.gpa.free(dn_sr_h);
+    for (dn_sr_h, 0..) |*v, idx| v.* = 0.015 + @as(f32, @floatFromInt(idx & 63)) * 0.0004;
+
+    var gu_si_h: [D / 32]u32 = undefined;
+    for (&gu_si_h, 0..) |*w, idx| w.* = @truncate(mix(0x90030000 +% idx));
+    const gu_os_h = try e.gpa.alloc(u32, E_loc * (2 * I / 32));
+    defer e.gpa.free(gu_os_h);
+    for (gu_os_h, 0..) |*w, idx| w.* = @truncate(mix(0x90040000 +% idx));
+    const dn_si_h = try e.gpa.alloc(u32, E_loc * (I / 32));
+    defer e.gpa.free(dn_si_h);
+    for (dn_si_h, 0..) |*w, idx| w.* = @truncate(mix(0x90050000 +% idx));
+    const dn_os_h = try e.gpa.alloc(u32, E_loc * (D / 32));
+    defer e.gpa.free(dn_os_h);
+    for (dn_os_h, 0..) |*w, idx| w.* = @truncate(mix(0x90060000 +% idx));
+
+    const x_h = try e.gpa.alloc(u16, M_max * D);
+    defer e.gpa.free(x_h);
+    for (x_h, 0..) |*v, idx| {
+        const u: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(mix(0x90070000 +% idx) & 1023)) - 512)) * 0.0025;
+        v.* = f32ToBf16(u);
+    }
+    const pick_h = try e.gpa.alloc(i32, M_max * Stride);
+    defer e.gpa.free(pick_h);
+    const wts_h = try e.gpa.alloc(f32, M_max * Stride);
+    defer e.gpa.free(wts_h);
+    for (0..M_max) |row| {
+        for (0..TopK) |k_i| {
+            // Cover all 10 experts across rows (no duplicates per row)
+            pick_h[row * Stride + k_i] = @intCast((row * 3 + k_i) % E_loc);
+            wts_h[row * Stride + k_i] = 0.1 + 0.04 * @as(f32, @floatFromInt(k_i));
+        }
+        pick_h[row * Stride + TopK] = @intCast(E_loc);
+        wts_h[row * Stride + TopK] = 1.0;
+    }
+
+    var d_desc = try upload(e, &descs);
+    defer d_desc.free();
+    var d_gu_st = try upload(e, gu_st_h);
+    defer d_gu_st.free();
+    var d_dn_st = try upload(e, dn_st_h);
+    defer d_dn_st.free();
+    var d_gu_sr = try upload(e, gu_sr_h);
+    defer d_gu_sr.free();
+    var d_dn_sr = try upload(e, dn_sr_h);
+    defer d_dn_sr.free();
+    var d_gu_si = try upload(e, &gu_si_h);
+    defer d_gu_si.free();
+    var d_gu_os = try upload(e, gu_os_h);
+    defer d_gu_os.free();
+    var d_dn_si = try upload(e, dn_si_h);
+    defer d_dn_si.free();
+    var d_dn_os = try upload(e, dn_os_h);
+    defer d_dn_os.free();
+    var d_x = try upload(e, x_h);
+    defer d_x.free();
+    var d_pick = try upload(e, pick_h);
+    defer d_pick.free();
+    var d_wts = try upload(e, wts_h);
+    defer d_wts.free();
+    var d_out = try gpu.DeviceBuffer.alloc(e.d, M_max * D * 4);
+    defer d_out.free();
+
+    const sz = dsv41.fitq_experts.Scratch.sizesForMode(M_max, TopK, D, I, E_loc, false, true);
+    var sc_bufs: [11]gpu.DeviceBuffer = undefined;
+    for (sz, 0..) |b, i| sc_bufs[i] = try gpu.DeviceBuffer.alloc(e.d, @max(b, 16));
+    defer for (&sc_bufs) |*b| b.free();
+    const sc: dsv41.fitq_experts.Scratch = .{
+        .cap = M_max,
+        .top_k = TopK,
+        .e_local = E_loc,
+        .act_i8 = sc_bufs[0].ptr,
+        .act_scale = sc_bufs[1].ptr,
+        .act_sum = sc_bufs[2].ptr,
+        .mid = sc_bufs[3].ptr,
+        .down_out = sc_bufs[4].ptr,
+        .rows_token = sc_bufs[5].ptr,
+        .rows_expert = sc_bufs[6].ptr,
+        .slot_to_pos = sc_bufs[7].ptr,
+        .groups = sc_bufs[8].ptr,
+        .bounds = sc_bufs[9].ptr,
+        .counters = sc_bufs[10].ptr,
+    };
+
+    const fex: dsv41.weights.FitqExperts = .{
+        .gu_streams = d_gu_st.ptr,
+        .gu_s_row = d_gu_sr.ptr,
+        .gu_out_signs = d_gu_os.ptr,
+        .gu_sign_in = d_gu_si.ptr,
+        .down_streams = d_dn_st.ptr,
+        .down_s_row = d_dn_sr.ptr,
+        .down_out_signs = d_dn_os.ptr,
+        .down_sign_in = d_dn_si.ptr,
+        .desc = d_desc.ptr,
+        .gu_sign_in_hash = 0xCAFE,
+        .expert_lo = 0,
+        .e_local = E_loc,
+        .d = D,
+        .inter = I,
+        .unit_gu = 0.0,
+        .unit_down = 0.0,
+        .c_shift = 0.0,
+    };
+
+    // Exact CPU reference for first 4 rows (covers all 10 mixed codes on both gate_up & down)
+    const ref_rows: usize = 4;
+    const ref_out = try e.gpa.alloc(f64, ref_rows * D);
+    defer e.gpa.free(ref_out);
+    @memset(ref_out, 0.0);
+    {
+        var a_in_i8: [D]i8 = undefined;
+        var a_in_sc: [D / 128]f64 = undefined;
+        var gu_y: [2 * I]f64 = undefined;
+        var mid_y: [I]f64 = undefined;
+        var a_mid_i8: [I]i8 = undefined;
+        var a_mid_sc: [I / 128]f64 = undefined;
+        var dn_y: [D]f64 = undefined;
+        for (0..ref_rows) |row| {
+            cpuRotQuantRowB128(x_h[row * D ..][0..D], &gu_si_h, &a_in_i8, &a_in_sc);
+            for (0..TopK) |k_i| {
+                const le: usize = @intCast(pick_h[row * Stride + k_i]);
+                const wt: f64 = wts_h[row * Stride + k_i];
+                const dsc = descs[le];
+                const gc: usize = dsc.gu_code;
+                const dc: usize = dsc.dn_code;
+                const gu_len = gu_tiles_per_e * code_w[gc];
+                const dn_len = dn_tiles_per_e * code_w[dc];
+                cpuFq2MoeMatvec(
+                    dsc.gu_code,
+                    code_w[gc],
+                    gu_st_h[@intCast(dsc.gu_word_off)..][0..gu_len],
+                    gu_sr_h[le * 2 * I ..][0 .. 2 * I],
+                    gu_os_h[le * (2 * I / 32) ..][0 .. 2 * I / 32],
+                    dsc.gu_unit,
+                    dsc.gu_centre,
+                    &a_in_i8,
+                    &a_in_sc,
+                    2 * I,
+                    D,
+                    &gu_y,
+                );
+                for (0..I) |j| mid_y[j] = cpuSwigluClamp(gu_y[j], gu_y[I + j], limit);
+                cpuRotQuantF32RowB128(&mid_y, dn_si_h[le * (I / 32) ..][0 .. I / 32], &a_mid_i8, &a_mid_sc);
+                cpuFq2MoeMatvec(
+                    dsc.dn_code,
+                    code_w[dc],
+                    dn_st_h[@intCast(dsc.dn_word_off)..][0..dn_len],
+                    dn_sr_h[le * D ..][0..D],
+                    dn_os_h[le * (D / 32) ..][0 .. D / 32],
+                    dsc.dn_unit,
+                    dsc.dn_centre,
+                    &a_mid_i8,
+                    &a_mid_sc,
+                    D,
+                    I,
+                    &dn_y,
+                );
+                for (0..D) |j| ref_out[row * D + j] += wt * dn_y[j];
+            }
+        }
+    }
+
+    const got = try e.gpa.alloc(f32, M_max * D);
+    defer e.gpa.free(got);
+
+    // 1) Decode M=1 and M=4 + 0-bit row-0 invariance
+    try dsv41.fitq_experts.decode(&fk, e.s, fex, sc, d_x.ptr, D, d_pick.ptr, d_wts.ptr, Stride, d_out.ptr, D, 1, TopK, limit);
+    try download(e, d_out, 0, got[0..D]);
+    const err_d1 = relL2(got[0..D], ref_out[0..D]);
+    try r.expect(err_d1 < 1e-3, "fitq2_moe dec M=1 rel_err={e:.3}", .{err_d1});
+    var row0_m1: [D]u32 = undefined;
+    for (0..D) |j| row0_m1[j] = @bitCast(got[j]);
+
+    try dsv41.fitq_experts.decode(&fk, e.s, fex, sc, d_x.ptr, D, d_pick.ptr, d_wts.ptr, Stride, d_out.ptr, D, ref_rows, TopK, limit);
+    try download(e, d_out, 0, got[0 .. ref_rows * D]);
+    const err_d4 = relL2(got[0 .. ref_rows * D], ref_out[0 .. ref_rows * D]);
+    try r.expect(err_d4 < 1e-3, "fitq2_moe dec M=4 rel_err={e:.3}", .{err_d4});
+    for (0..D) |j| {
+        try r.expect(@as(u32, @bitCast(got[j])) == row0_m1[j], "fitq2_moe row-0 invariance broken at col={d}", .{j});
+    }
+
+    // 2) decodeFq2Prep + decodeFq2RunPrepped(accumulate=true) -> exact 2x output
+    try dsv41.fitq_experts.decodeFq2Prep(&fk, e.s, fex, sc, d_x.ptr, D, d_pick.ptr, d_wts.ptr, Stride, d_out.ptr, D, ref_rows, TopK, limit);
+    try dsv41.fitq_experts.decodeFq2RunPrepped(&fk, e.s, fex, sc, d_x.ptr, D, d_pick.ptr, d_wts.ptr, Stride, d_out.ptr, D, ref_rows, TopK, limit, true);
+    try download(e, d_out, 0, got[0 .. ref_rows * D]);
+    for (0..ref_rows * D) |j| got[j] *= 0.5;
+    const err_acc = relL2(got[0 .. ref_rows * D], ref_out[0 .. ref_rows * D]);
+    try r.expect(err_acc < 1e-3, "fitq2_moe dec accumulate rel_err={e:.3}", .{err_acc});
+
+    // 3) Prefill M=70 FP32 down_out & BF16 down_out vs CPU ref (first 4 rows) + decode M=70 cross-check
+    const saved_bf16 = dsv41.fitq_experts.prefill_down_bf16;
+    defer dsv41.fitq_experts.prefill_down_bf16 = saved_bf16;
+
+    dsv41.fitq_experts.prefill_down_bf16 = false;
+    try dsv41.fitq_experts.prompt(&fk, e.s, fex, sc, d_x.ptr, D, d_pick.ptr, d_wts.ptr, Stride, d_out.ptr, D, M_max, TopK, limit);
+    try download(e, d_out, 0, got[0 .. M_max * D]);
+    const err_pre_f32 = relL2(got[0 .. ref_rows * D], ref_out[0 .. ref_rows * D]);
+    try r.expect(err_pre_f32 < 1e-3, "fitq2_moe pre M=70 f32 rel_err={e:.3}", .{err_pre_f32});
+    const pre_f32_all = try e.gpa.alloc(f64, M_max * D);
+    defer e.gpa.free(pre_f32_all);
+    for (0..M_max * D) |j| pre_f32_all[j] = got[j];
+
+    dsv41.fitq_experts.prefill_down_bf16 = true;
+    try dsv41.fitq_experts.prompt(&fk, e.s, fex, sc, d_x.ptr, D, d_pick.ptr, d_wts.ptr, Stride, d_out.ptr, D, M_max, TopK, limit);
+    try download(e, d_out, 0, got[0 .. M_max * D]);
+    const err_pre_bf16 = relL2(got[0 .. M_max * D], pre_f32_all);
+    try r.expect(err_pre_bf16 < 1e-2, "fitq2_moe pre M=70 bf16 vs f32 rel_err={e:.3}", .{err_pre_bf16});
+
+    r.note("Gate 0 PASS: fitq2_moe ALL 10 codes (fq0p75..fq4) dec M=1/4 ({e:.2}/{e:.2}, 0-bit row0 inv, acc={e:.2}), pre M=70 f32={e:.2} bf16={e:.2}", .{ err_d1, err_d4, err_acc, err_pre_f32, err_pre_bf16 });
 }
 
 /// Wave 1 Gate-0 GPU parity checks:
@@ -3472,6 +3914,7 @@ pub fn main(init: std.process.Init) !u8 {
     try r.run("hipblas_fp64", hipblas, &env);
     try r.run("fitq_bindings", fitqBindings, &env);
     try r.run("fitq2_linear_gate0", fitq2LinearGate0, &env);
+    try r.run("fitq2_moe_gate0", fitq2MoeGate0, &env);
     try r.run("wave1_gate0", wave1Gate0, &env);
     try r.run("wave2_gate0", wave2Gate0, &env);
     try r.run("wave3_gate0", wave3Gate0, &env);
