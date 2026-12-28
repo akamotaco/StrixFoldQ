@@ -319,6 +319,20 @@ static __device__ __forceinline__ void Fq2WaveQuantBlock128(
     tf_ds_wave_rot_quant_b128(v, sign_in, col0, dst_u32_blk, dst_scale, dst_sum, lane);
 }
 
+/* Packed Block-128 rotated A8 layout inside `a.mid` (eliminates FP32 mid DRAM roundtrip & rot_mid launch). */
+struct Fq2MidA8 {
+    uint64_t i8_addr;
+    uint64_t sc_addr;
+    uint64_t sm_addr;
+};
+
+static __device__ __forceinline__ Fq2MidA8 Fq2MidA8Layout(const tf_ds_fitq2_moe_args& a) {
+    const uint64_t slots = static_cast<uint64_t>(a.rows) * a.top_k;
+    const uint64_t i8_bytes = (slots * a.inter + 255ULL) & ~255ULL;
+    const uint64_t sc_bytes = (slots * (a.inter >> 7) * 4ULL + 255ULL) & ~255ULL;
+    return {a.mid, a.mid + i8_bytes, a.mid + i8_bytes + sc_bytes};
+}
+
 template <bool Prefill>
 static __device__ __forceinline__ void Fq2RouteBlock(
     tf_ds_fitq2_moe_args a, uint32_t s_cnt[512], uint32_t s_off[512],
@@ -668,9 +682,10 @@ static __device__ __forceinline__ void Fq2DownPreBody(tf_ds_fitq2_moe_args a) {
 
     tf_ds_cgptr_t<uint32_t> row_w = tf_ds_gconst<uint32_t>(a.down_streams) + e_off +
                                     static_cast<uint64_t>(blk * 8u + dec_ti) * nt_k * w_tile;
-    tf_ds_cgptr_t<int32x4_t> act_v4 = tf_ds_gconst<int32x4_t>(a.act_i8);
-    tf_ds_cgptr_t<float> act_sc = tf_ds_gconst<float>(a.act_scale);
-    tf_ds_cgptr_t<int32_t> act_sm = tf_ds_gconst<int32_t>(a.act_sum);
+    const Fq2MidA8 ma = Fq2MidA8Layout(a);
+    tf_ds_cgptr_t<int32x4_t> act_v4 = tf_ds_gconst<int32x4_t>(ma.i8_addr);
+    tf_ds_cgptr_t<float> act_sc = tf_ds_gconst<float>(ma.sc_addr);
+    tf_ds_cgptr_t<int32_t> act_sm = tf_ds_gconst<int32_t>(ma.sm_addr);
 
     float f_acc[2][8];
     float sum_sc[2] = {0.0f, 0.0f};
@@ -836,34 +851,7 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_fq2_moe_rot_in_route_b12
     }
 }
 
-/* 2. Zero-LDS Wave32 Block-128 Mid Rotation + A8 Quantization on compacted FP32 mid [total_active, inter].
- * Grid: (max_slots, 1, 1), Block: 288 (9 waves; 1 iter for TP2 inter=1152, 2 iters for EP2 inter=2304). */
-extern "C" __global__ void __launch_bounds__(288) tf_ds_fq2_moe_rot_mid_b128(tf_ds_fitq2_moe_args a) {
-    const uint32_t total_active = tf_ds_gconst<uint32_t>(a.counters)[1];
-    const uint32_t pos = blockIdx.x;
-    if (pos >= total_active) return;
-
-    const int wave = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const uint32_t inter = a.inter;
-    const uint32_t n_blk = inter >> 7;
-    const uint32_t sig_stride = inter >> 5;
-    const int32_t le = tf_ds_gconst<int32_t>(a.rows_expert)[pos];
-    tf_ds_cgptr_t<tf_ds_f32x4_t> x_row4 = tf_ds_gconst<tf_ds_f32x4_t>(a.mid) +
-                                          static_cast<uint64_t>(pos) * (inter >> 2);
-    tf_ds_cgptr_t<uint32_t> sig = tf_ds_gconst<uint32_t>(a.down_sign_in) + static_cast<uint64_t>(le) * sig_stride;
-    tf_ds_gptr_t<uint32_t> dst_u32 = tf_ds_gmut<uint32_t>(a.act_i8) + static_cast<uint64_t>(pos) * (inter >> 2);
-    tf_ds_gptr_t<float> dst_sc = tf_ds_gmut<float>(a.act_scale) + static_cast<uint64_t>(pos) * n_blk;
-    tf_ds_gptr_t<int32_t> dst_sm = tf_ds_gmut<int32_t>(a.act_sum) + static_cast<uint64_t>(pos) * n_blk;
-    for (uint32_t b = static_cast<uint32_t>(wave); b < n_blk; b += 9u) {
-        const uint32_t col0 = b * 128u + static_cast<uint32_t>(lane) * 4u;
-        const tf_ds_f32x4_t f = x_row4[col0 >> 2];
-        float v[4] = {f[0], f[1], f[2], f[3]};
-        Fq2WaveQuantBlock128(v, sig, col0, dst_u32 + b * 32u, dst_sc + b, dst_sm + b, lane);
-    }
-}
-
-/* 3. Decode Routing & Compaction. Grid: (1, 1, 1), Block: 512. */
+/* 2. Decode Routing & Compaction. Grid: (1, 1, 1), Block: 512. */
 extern "C" __global__ void __launch_bounds__(512) tf_ds_fq2_moe_dec_route(tf_ds_fitq2_moe_args a) {
     __shared__ uint32_t s_cnt[512];
     __shared__ uint32_t s_off[512];
@@ -969,12 +957,22 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_fq2_moe_gateup_dec(tf_ds
         float vg[4], vu[4];
         UnrotateOut128Reg(s_y[0][wave], os_e, blk * 128u, lane, vg);
         UnrotateOut128Reg(s_y[1][wave], os_e, half_n + blk * 128u, lane, vu);
-        const uint64_t out_base = static_cast<uint64_t>(start + static_cast<uint32_t>(wave)) * half_n + blk * 128u;
-        reinterpret_cast<tf_ds_gptr_t<tf_ds_f32x4_t>>(tf_ds_gmut<float>(a.mid) + out_base)[lane] = tf_ds_f32x4_t{
+        float v[4] = {
             tf_ds_act_swiglu_clamp(vg[0], vu[0], a.swiglu_limit),
             tf_ds_act_swiglu_clamp(vg[1], vu[1], a.swiglu_limit),
             tf_ds_act_swiglu_clamp(vg[2], vu[2], a.swiglu_limit),
             tf_ds_act_swiglu_clamp(vg[3], vu[3], a.swiglu_limit)};
+        const uint32_t pos = start + static_cast<uint32_t>(wave);
+        const uint32_t n_mid_blk = half_n >> 7;
+        const uint32_t col0 = blk * 128u + static_cast<uint32_t>(lane) * 4u;
+        tf_ds_cgptr_t<uint32_t> sig_dn = tf_ds_gconst<uint32_t>(a.down_sign_in) +
+                                         static_cast<uint64_t>(le) * (half_n >> 5);
+        const Fq2MidA8 ma = Fq2MidA8Layout(a);
+        Fq2WaveQuantBlock128(
+            v, sig_dn, col0,
+            tf_ds_gmut<uint32_t>(ma.i8_addr) + static_cast<uint64_t>(pos) * (half_n >> 2) + blk * 32u,
+            tf_ds_gmut<float>(ma.sc_addr) + static_cast<uint64_t>(pos) * n_mid_blk + blk,
+            tf_ds_gmut<int32_t>(ma.sm_addr) + static_cast<uint64_t>(pos) * n_mid_blk + blk, lane);
     }
 }
 
@@ -1009,9 +1007,10 @@ extern "C" __global__ void __launch_bounds__(384) tf_ds_fq2_moe_down_dec(tf_ds_f
     __shared__ float s_tmp[2][kMaxGroup][128];
     __shared__ float s_ct[2][kMaxGroup];
 
-    tf_ds_cgptr_t<tf_ds_u32x4_t> act_v4 = tf_ds_gconst<tf_ds_u32x4_t>(a.act_i8);
-    tf_ds_cgptr_t<float> act_sc = tf_ds_gconst<float>(a.act_scale);
-    tf_ds_cgptr_t<int32_t> act_sm = tf_ds_gconst<int32_t>(a.act_sum);
+    const Fq2MidA8 ma = Fq2MidA8Layout(a);
+    tf_ds_cgptr_t<tf_ds_u32x4_t> act_v4 = tf_ds_gconst<tf_ds_u32x4_t>(ma.i8_addr);
+    tf_ds_cgptr_t<float> act_sc = tf_ds_gconst<float>(ma.sc_addr);
+    tf_ds_cgptr_t<int32_t> act_sm = tf_ds_gconst<int32_t>(ma.sm_addr);
     tf_ds_cgptr_t<uint32_t> e_streams = tf_ds_gconst<uint32_t>(a.down_streams) + e_off;
     const int row_local = tid & 127;
     const uint32_t ks = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(tid >> 7));
@@ -1242,7 +1241,11 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
 
     tf_ds_cgptr_t<uint32_t> os_e = tf_ds_gconst<uint32_t>(a.gu_out_signs) +
                                    static_cast<uint64_t>(le) * ((full_n + 31u) >> 5);
-    tf_ds_gptr_t<float> mid = tf_ds_gmut<float>(a.mid);
+    tf_ds_cgptr_t<uint32_t> sig_dn = tf_ds_gconst<uint32_t>(a.down_sign_in) +
+                                     static_cast<uint64_t>(le) * (half_n >> 5);
+    const Fq2MidA8 ma = Fq2MidA8Layout(a);
+    const uint32_t n_mid_blk = half_n >> 7;
+    const uint32_t col0 = blk * 128u + static_cast<uint32_t>(lane) * 4u;
 
     for (int wm_p = 0; wm_p < 2; ++wm_p) {
         if (wm_p == 1 && m_rows <= 32) break;
@@ -1270,13 +1273,17 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
                 float vg[4], vu[4];
                 UnrotateOut128Reg(sh.epi[0][wave], os_e, blk * 128u, lane, vg, sw_w);
                 UnrotateOut128Reg(sh.epi[1][wave], os_e, half_n + blk * 128u, lane, vu, sw_w);
-                const uint64_t out_base = static_cast<uint64_t>(row0 + base_m + wave) * half_n + blk * 128u;
-                const tf_ds_f32x4_t out_v = tf_ds_f32x4_t{
+                float v[4] = {
                     tf_ds_act_swiglu_clamp(vg[0], vu[0], a.swiglu_limit),
                     tf_ds_act_swiglu_clamp(vg[1], vu[1], a.swiglu_limit),
                     tf_ds_act_swiglu_clamp(vg[2], vu[2], a.swiglu_limit),
                     tf_ds_act_swiglu_clamp(vg[3], vu[3], a.swiglu_limit)};
-                reinterpret_cast<tf_ds_gptr_t<tf_ds_f32x4_t>>(mid + out_base)[lane] = out_v;
+                const uint64_t pos = static_cast<uint64_t>(row0 + base_m + wave);
+                Fq2WaveQuantBlock128(
+                    v, sig_dn, col0,
+                    tf_ds_gmut<uint32_t>(ma.i8_addr) + pos * (half_n >> 2) + blk * 32u,
+                    tf_ds_gmut<float>(ma.sc_addr) + pos * n_mid_blk + blk,
+                    tf_ds_gmut<int32_t>(ma.sm_addr) + pos * n_mid_blk + blk, lane);
             }
             if (base_m + 16 < m_rows) __syncthreads();
         }

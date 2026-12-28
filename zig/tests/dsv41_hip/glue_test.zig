@@ -1434,17 +1434,25 @@ fn fitq2LinearGate0(r: *Receipt, e: *const Env) !void {
         const err_pre_bf = relL2(got_f32[0 .. M_max * N], ref_f64[0 .. M_max * N]);
         try r.expect(err_pre_bf < 1e-2, "{s} pre M={d} bf16 rel_err={e:.3}", .{ sp.name, M_max, err_pre_bf });
 
-        // 4) Unrotated-output head (rot_out=1) for fq4, fq5, fq6, plain8
+        // 4) Unrotated-output head (rot_out=1) for fq4, fq5, fq6, plain8 (M=20 exercises DSpark Par4 >16 multi-pass!)
         if (sp.kind != .fq3p5_b128 and sp.kind != .fq5p5_b128) {
             var hlin = lin;
             hlin.fitq.?.rot_out = 1;
             hlin.fitq.?.out_signs = 0;
-            try cpuFitq2LinearRef(e.gpa, sp.kind, st_h, &srow_h, &os_h, &si_h, 1, sp.unit, sp.centre, x_h, 16, N, K, ref_f64);
-            try dsv41.fitq_linear.linear(&fql, e.s, hlin, sc, d_x.ptr, K, d_yf32.ptr, N, 16, false, false);
-            try download(e, d_yf32, 0, got_f32[0 .. 16 * N]);
-            const err_h = relL2(got_f32[0 .. 16 * N], ref_f64[0 .. 16 * N]);
+            const M_head: usize = 20;
+            try cpuFitq2LinearRef(e.gpa, sp.kind, st_h, &srow_h, &os_h, &si_h, 1, sp.unit, sp.centre, x_h, M_head, N, K, ref_f64);
+            try dsv41.fitq_linear.linear(&fql, e.s, hlin, sc, d_x.ptr, K, d_yf32.ptr, N, 1, false, false);
+            try download(e, d_yf32, 0, got_f32[0..N]);
+            var hrow0: [N]u32 = undefined;
+            for (0..N) |j| hrow0[j] = @bitCast(got_f32[j]);
+            try dsv41.fitq_linear.linear(&fql, e.s, hlin, sc, d_x.ptr, K, d_yf32.ptr, N, M_head, false, false);
+            try download(e, d_yf32, 0, got_f32[0 .. M_head * N]);
+            const err_h = relL2(got_f32[0 .. M_head * N], ref_f64[0 .. M_head * N]);
             max_err_all = @max(max_err_all, err_h);
-            try r.expect(err_h < 5e-4, "{s} head(rot_out=1) M=16 rel_err={e:.3}", .{ sp.name, err_h });
+            try r.expect(err_h < 5e-4, "{s} head(rot_out=1) M=20 rel_err={e:.3}", .{ sp.name, err_h });
+            for (0..N) |j| {
+                try r.expect(@as(u32, @bitCast(got_f32[j])) == hrow0[j], "{s} head M=20 row-0 invariance broken at col={d}", .{ sp.name, j });
+            }
         }
 
         // 5) Fused rmsnorm_rot_q_b128 + dec/pre_*_bf16_rope on fq4, fq5p5, fq6, plain8
@@ -1850,7 +1858,7 @@ fn fitq2LinearGate0(r: *Receipt, e: *const Env) !void {
         const h_ref64 = try e.gpa.alloc(f64, Mw * Nw);
         defer e.gpa.free(h_ref64);
 
-        // Compare pre128 (M=130, 260) directly against BM=64 reference across fq3p5, fq4, fq5!
+        // Compare pre128 (M=130) & pre256 (M=260) directly against BM=64 reference across fq3p5, fq4, fq5, fq5p5, fq6, plain8!
         var fql_bm64 = fql;
         fql_bm64.fq2_pre128_fq3p5_f32 = null;
         fql_bm64.fq2_pre128_fq3p5_bf16 = null;
@@ -1858,13 +1866,25 @@ fn fitq2LinearGate0(r: *Receipt, e: *const Env) !void {
         fql_bm64.fq2_pre128_fq4_bf16 = null;
         fql_bm64.fq2_pre128_fq5_f32 = null;
         fql_bm64.fq2_pre128_fq5_bf16 = null;
+        fql_bm64.fq2_pre128_fq5p5_f32 = null;
+        fql_bm64.fq2_pre128_fq5p5_bf16 = null;
+        fql_bm64.fq2_pre128_fq6_f32 = null;
+        fql_bm64.fq2_pre128_fq6_bf16 = null;
+        fql_bm64.fq2_pre128_plain8_f32 = null;
+        fql_bm64.fq2_pre128_plain8_bf16 = null;
         fql_bm64.fq2_pre128_fq3p5_bf16_rope = null;
         fql_bm64.fq2_pre128_fq4_bf16_rope = null;
+        fql_bm64.fq2_pre128_fq5p5_bf16_rope = null;
+        fql_bm64.fq2_pre128_fq6_bf16_rope = null;
+        fql_bm64.fq2_pre128_plain8_bf16_rope = null;
 
         inline for (.{
-            .{ dsv41.weights.FitqLinearKind.fq3p5_b128, @as(usize, 28), @as(f32, 0.14546478), @as(f32, 21.0) },
-            .{ dsv41.weights.FitqLinearKind.fq4_b128,   @as(usize, 32), @as(f32, 0.12019884), @as(f32, 28.5) },
-            .{ dsv41.weights.FitqLinearKind.fq5_b128,   @as(usize, 40), @as(f32, 0.03301749), @as(f32, -13.5) },
+            .{ dsv41.weights.FitqLinearKind.fq3p5_b128,  @as(usize, 28), @as(f32, 0.14546478), @as(f32, 21.0) },
+            .{ dsv41.weights.FitqLinearKind.fq4_b128,    @as(usize, 32), @as(f32, 0.12019884), @as(f32, 28.5) },
+            .{ dsv41.weights.FitqLinearKind.fq5_b128,    @as(usize, 40), @as(f32, 0.03301749), @as(f32, -13.5) },
+            .{ dsv41.weights.FitqLinearKind.fq5p5_b128,  @as(usize, 44), @as(f32, 0.03854005), @as(f32, -30.5) },
+            .{ dsv41.weights.FitqLinearKind.fq6_b128,    @as(usize, 48), @as(f32, 0.03549775), @as(f32, -8.0) },
+            .{ dsv41.weights.FitqLinearKind.plain8_b128, @as(usize, 64), @as(f32, 1.0),        @as(f32, 0.0) },
         }) |spec| {
             const kind = spec[0];
             const wpt = spec[1];
@@ -1916,8 +1936,8 @@ fn fitq2LinearGate0(r: *Receipt, e: *const Env) !void {
                 const err_p = relL2(h_wide[0 .. m * Nw], h_ref64[0 .. m * Nw]);
                 try r.expect(err_p < 5e-5, "fq2 wide pre kind={s} M={d} rel_err={e:.3}", .{ @tagName(kind), m, err_p });
             }
-            // Also verify pre128/pre256 BF16 + RoPE for fq4 & fq3p5
-            if (kind == .fq4_b128 or kind == .fq3p5_b128) {
+            // Also verify pre128/pre256 BF16 + RoPE for fq3p5, fq4, fq5p5, fq6, plain8
+            if (kind != .fq5_b128) {
                 const rd: usize = 64;
                 var cos_t: [Mw * 32]f32 = undefined;
                 var sin_t: [Mw * 32]f32 = undefined;
@@ -2299,7 +2319,7 @@ fn fitq2MoeGate0(r: *Receipt, e: *const Env) !void {
     };
     try r.expect(
         fk.rot_in_route != null and fk.down_pre_bf16 != null and fk.combine_add != null and fk.combine_bf16 != null,
-        "all 13 fitq2.moe.* kernels bound",
+        "all 12 fitq2.moe.* kernels bound",
         .{},
     );
 
@@ -3228,19 +3248,150 @@ fn fitq2OptGate0(r: *Receipt, e: *const Env) !void {
             try r.expect(diff == 0, "woaWobDec plain8->fq6 0-bit diff={d} M={d}", .{ diff, m });
         }
 
-        // 3b. Prefill (M=130)
-        const h_o = try e.gpa.alloc(u16, M_pre * 32 * 512); defer e.gpa.free(h_o);
+            // 3b. Prefill (M=130 -> BM=128 & M=260 -> BM=256!)
+        const M_pre256: usize = 260;
+        const lsz256 = dsv41.fitq_linear.Scratch.sizes(M_pre256, 16);
+        var d_ai8_2 = try gpu.DeviceBuffer.alloc(e.d, lsz256[0]); defer d_ai8_2.free();
+        var d_asc_2 = try gpu.DeviceBuffer.alloc(e.d, lsz256[1]); defer d_asc_2.free();
+        var d_asm_2 = try gpu.DeviceBuffer.alloc(e.d, lsz256[2]); defer d_asm_2.free();
+        const sc256: dsv41.fitq_linear.Scratch = .{ .cap = M_pre256, .x_rot_cap = 0, .act_i8 = d_ai8_2.ptr, .act_scale = d_asc_2.ptr, .act_sum = d_asm_2.ptr, .x_rot = 0 };
+        var h_cos2 = try e.gpa.alloc(f32, M_pre256 * (Rd / 2)); defer e.gpa.free(h_cos2);
+        var h_sin2 = try e.gpa.alloc(f32, M_pre256 * (Rd / 2)); defer e.gpa.free(h_sin2);
+        var h_pos2 = try e.gpa.alloc(i64, M_pre256); defer e.gpa.free(h_pos2);
+        for (0..M_pre256) |p| {
+            h_pos2[p] = @intCast(p);
+            for (0..Rd / 2) |j| {
+                const ang = @as(f64, @floatFromInt(p)) * 0.02 * @as(f64, @floatFromInt(j + 1));
+                h_cos2[p * (Rd / 2) + j] = @floatCast(@cos(ang));
+                h_sin2[p * (Rd / 2) + j] = @floatCast(@sin(ang));
+            }
+        }
+        var d_cos2 = try upload(e, h_cos2); defer d_cos2.free();
+        var d_sin2 = try upload(e, h_sin2); defer d_sin2.free();
+        var d_pos2 = try upload(e, h_pos2); defer d_pos2.free();
+        const h_o = try e.gpa.alloc(u16, M_pre256 * 32 * 512); defer e.gpa.free(h_o);
         for (h_o) |*v| v.* = f32ToBf16((rnd.float(f32) - 0.5) * 1.5);
         var d_o = try upload(e, h_o); defer d_o.free();
-        try r.expect(dsv41.fitq_linear.canFuseWoaWobPre(&fql, &woa_ls, wob, sc, M_pre), "canFuseWoaWobPre plain8", .{});
-        try dsv41.fitq_linear.woaWobPreFused(&fql, e.s, &woa_ls, wob, sc, d_o.ptr, 32 * 512, d_cos.ptr, d_sin.ptr, d_pos.ptr, Rd, true, false, d_u.ptr, d_out_f.ptr, Nob, M_pre);
-        try dsv41.fitq_linear.woaInvRope(&fql, e.s, &woa_ls, sc, d_o.ptr, 32 * 512, d_cos.ptr, d_sin.ptr, d_pos.ptr, Rd, d_u.ptr, Uw, M_pre);
-        try dsv41.fitq_linear.linear(&fql, e.s, wob, sc, d_u.ptr, Uw, d_out_r.ptr, Nob, M_pre, false, false);
-        try download(e, d_out_f, 0, hf);
-        try download(e, d_out_r, 0, hr);
-        var diff_pre: usize = 0;
-        for (0..M_pre * Nob) |j| if (hf[j] != hr[j]) { diff_pre += 1; };
-        try r.expect(diff_pre == 0, "woaWobPre plain8->fq6 0-bit diff={d}", .{diff_pre});
+        var d_u2 = try gpu.DeviceBuffer.alloc(e.d, M_pre256 * Uw * 2); defer d_u2.free();
+        var d_out_f2 = try gpu.DeviceBuffer.alloc(e.d, M_pre256 * Nob * 4); defer d_out_f2.free();
+        var d_out_r2 = try gpu.DeviceBuffer.alloc(e.d, M_pre256 * Nob * 4); defer d_out_r2.free();
+        const hf2 = try e.gpa.alloc(u32, M_pre256 * Nob); defer e.gpa.free(hf2);
+        const hr2 = try e.gpa.alloc(u32, M_pre256 * Nob); defer e.gpa.free(hr2);
+        for ([_]usize{ M_pre, M_pre256 }) |m_p| {
+            try r.expect(dsv41.fitq_linear.canFuseWoaWobPre(&fql, &woa_ls, wob, sc256, m_p), "canFuseWoaWobPre plain8 M={d}", .{m_p});
+            try dsv41.fitq_linear.woaWobPreFused(&fql, e.s, &woa_ls, wob, sc256, d_o.ptr, 32 * 512, d_cos2.ptr, d_sin2.ptr, d_pos2.ptr, Rd, true, false, d_u2.ptr, d_out_f2.ptr, Nob, m_p);
+            try dsv41.fitq_linear.woaInvRope(&fql, e.s, &woa_ls, sc256, d_o.ptr, 32 * 512, d_cos2.ptr, d_sin2.ptr, d_pos2.ptr, Rd, d_u2.ptr, Uw, m_p);
+            try dsv41.fitq_linear.linear(&fql, e.s, wob, sc256, d_u2.ptr, Uw, d_out_r2.ptr, Nob, m_p, false, false);
+            try download(e, d_out_f2, 0, hf2[0 .. m_p * Nob]);
+            try download(e, d_out_r2, 0, hr2[0 .. m_p * Nob]);
+            var diff_pre: usize = 0;
+            for (0..m_p * Nob) |j| if (hf2[j] != hr2[j]) { diff_pre += 1; };
+            try r.expect(diff_pre == 0, "woaWobPre plain8->fq6 0-bit diff={d} M={d}", .{ diff_pre, m_p });
+        }
+
+        // 3c. Stage 1 A3: Dual distinct-sign_in plain8 pair (rot_q2_b128 + dec_small2_plain8, wq_a+wkv shape)
+        {
+            const Kp: usize = 5120;
+            const N1p: usize = 1280;
+            const N2p: usize = 512;
+            const Mp: usize = 16;
+            const lsz_p = dsv41.fitq_linear.Scratch.sizes(Mp, Mp);
+            var d_pi8 = try gpu.DeviceBuffer.alloc(e.d, lsz_p[0]); defer d_pi8.free();
+            var d_psc = try gpu.DeviceBuffer.alloc(e.d, lsz_p[1]); defer d_psc.free();
+            var d_psm = try gpu.DeviceBuffer.alloc(e.d, lsz_p[2]); defer d_psm.free();
+            var d_pxr = try gpu.DeviceBuffer.alloc(e.d, lsz_p[3]); defer d_pxr.free();
+            const scp: dsv41.fitq_linear.Scratch = .{ .cap = Mp, .x_rot_cap = Mp, .act_i8 = d_pi8.ptr, .act_scale = d_psc.ptr, .act_sum = d_psm.ptr, .x_rot = d_pxr.ptr };
+            const h_xp = try e.gpa.alloc(u16, Mp * Kp); defer e.gpa.free(h_xp);
+            for (h_xp) |*v| v.* = f32ToBf16((rnd.float(f32) - 0.5) * 1.4);
+            var h_sp1: [Kp / 32]u32 = undefined;
+            var h_sp2: [Kp / 32]u32 = undefined;
+            for (&h_sp1) |*w| w.* = rnd.int(u32);
+            for (&h_sp2) |*w| w.* = rnd.int(u32);
+            var d_xp = try upload(e, h_xp); defer d_xp.free();
+            var d_sp1 = try upload(e, &h_sp1); defer d_sp1.free();
+            var d_sp2 = try upload(e, &h_sp2); defer d_sp2.free();
+
+            const nw1 = (N1p / 16) * (Kp / 16) * 64;
+            const nw2 = (N2p / 16) * (Kp / 16) * 64;
+            const h_st1 = try e.gpa.alloc(u32, nw1); defer e.gpa.free(h_st1);
+            const h_st2 = try e.gpa.alloc(u32, nw2); defer e.gpa.free(h_st2);
+            for (h_st1) |*w| w.* = rnd.int(u32);
+            for (h_st2) |*w| w.* = rnd.int(u32);
+            const h_sr1 = try e.gpa.alloc(f32, N1p); defer e.gpa.free(h_sr1);
+            const h_sr2 = try e.gpa.alloc(f32, N2p); defer e.gpa.free(h_sr2);
+            for (h_sr1) |*v| v.* = 0.005 + rnd.float(f32) * 0.01;
+            for (h_sr2) |*v| v.* = 0.005 + rnd.float(f32) * 0.01;
+            var h_os1: [N1p / 32]u32 = undefined;
+            var h_os2: [N2p / 32]u32 = undefined;
+            for (&h_os1) |*w| w.* = rnd.int(u32);
+            for (&h_os2) |*w| w.* = rnd.int(u32);
+            var d_st1 = try upload(e, h_st1); defer d_st1.free();
+            var d_st2 = try upload(e, h_st2); defer d_st2.free();
+            var d_sr1 = try upload(e, h_sr1); defer d_sr1.free();
+            var d_sr2 = try upload(e, h_sr2); defer d_sr2.free();
+            var d_os1 = try upload(e, &h_os1); defer d_os1.free();
+            var d_os2 = try upload(e, &h_os2); defer d_os2.free();
+            const lp1: dsv41.weights.Linear = .{ .n = N1p, .k = Kp, .fitq = .{ .kind = .plain8_b128, .streams = d_st1.ptr, .s_row = d_sr1.ptr, .out_signs = d_os1.ptr, .sign_in = d_sp1.ptr, .sign_in_hash = 0xAA01, .rot_in = 128, .rot_out = 128, .unit = 1.0, .c_shift = 0.0, .stream_bytes = nw1 * 4 } };
+            const lp2: dsv41.weights.Linear = .{ .n = N2p, .k = Kp, .fitq = .{ .kind = .plain8_b128, .streams = d_st2.ptr, .s_row = d_sr2.ptr, .out_signs = d_os2.ptr, .sign_in = d_sp2.ptr, .sign_in_hash = 0xBB02, .rot_in = 128, .rot_out = 128, .unit = 1.0, .c_shift = 0.0, .stream_bytes = nw2 * 4 } };
+
+            try r.expect(dsv41.fitq_linear.canPairRotPlain8(&fql, lp1, lp2, scp, Mp), "canPairRotPlain8 true", .{});
+            try r.expect(dsv41.fitq_linear.canFusePairSmallBf16(&fql, lp1, lp2, scp, Mp), "canFusePairSmallBf16 plain8 distinct sign_in true", .{});
+            var d_o1f = try gpu.DeviceBuffer.alloc(e.d, Mp * N1p * 2); defer d_o1f.free();
+            var d_o2f = try gpu.DeviceBuffer.alloc(e.d, Mp * N2p * 2); defer d_o2f.free();
+            var d_o1r = try gpu.DeviceBuffer.alloc(e.d, Mp * N1p * 2); defer d_o1r.free();
+            var d_o2r = try gpu.DeviceBuffer.alloc(e.d, Mp * N2p * 2); defer d_o2r.free();
+            const g1f = try e.gpa.alloc(u16, Mp * N1p); defer e.gpa.free(g1f);
+            const g2f = try e.gpa.alloc(u16, Mp * N2p); defer e.gpa.free(g2f);
+            const g1r = try e.gpa.alloc(u16, Mp * N1p); defer e.gpa.free(g1r);
+            const g2r = try e.gpa.alloc(u16, Mp * N2p); defer e.gpa.free(g2r);
+            var row0_p1: [N1p]u16 = undefined;
+            var row0_p2: [N2p]u16 = undefined;
+            for ([_]usize{ 1, 5, 16 }) |m| {
+                try dsv41.fitq_linear.pairSmallBf16(&fql, e.s, lp1, lp2, scp, d_xp.ptr, Kp, d_o1f.ptr, N1p, d_o2f.ptr, N2p, m);
+                try dsv41.fitq_linear.linear(&fql, e.s, lp1, scp, d_xp.ptr, Kp, d_o1r.ptr, N1p, m, true, false);
+                try dsv41.fitq_linear.linear(&fql, e.s, lp2, scp, d_xp.ptr, Kp, d_o2r.ptr, N2p, m, true, false);
+                try download(e, d_o1f, 0, g1f[0 .. m * N1p]);
+                try download(e, d_o2f, 0, g2f[0 .. m * N2p]);
+                try download(e, d_o1r, 0, g1r[0 .. m * N1p]);
+                try download(e, d_o2r, 0, g2r[0 .. m * N2p]);
+                if (m == 1) {
+                    @memcpy(&row0_p1, g1f[0..N1p]);
+                    @memcpy(&row0_p2, g2f[0..N2p]);
+                } else {
+                    try r.expect(std.mem.eql(u16, g1f[0..N1p], &row0_p1), "pairSmallBf16 plain8 row0 p1 inv M={d}", .{m});
+                    try r.expect(std.mem.eql(u16, g2f[0..N2p], &row0_p2), "pairSmallBf16 plain8 row0 p2 inv M={d}", .{m});
+                }
+                const f1f = try e.gpa.alloc(f32, m * N1p); defer e.gpa.free(f1f);
+                const f1r = try e.gpa.alloc(f64, m * N1p); defer e.gpa.free(f1r);
+                const f2f = try e.gpa.alloc(f32, m * N2p); defer e.gpa.free(f2f);
+                const f2r = try e.gpa.alloc(f64, m * N2p); defer e.gpa.free(f2r);
+                for (0..m * N1p) |j| { f1f[j] = @floatCast(bf16ToF64(g1f[j])); f1r[j] = bf16ToF64(g1r[j]); }
+                for (0..m * N2p) |j| { f2f[j] = @floatCast(bf16ToF64(g2f[j])); f2r[j] = bf16ToF64(g2r[j]); }
+                try r.expect(relL2(f1f, f1r) < 1e-3 and relL2(f2f, f2r) < 1e-3, "pairSmallBf16 plain8 distinct M={d}", .{m});
+            }
+            // Microbench wq_a+wkv fused vs unfused at M=5 & M=16
+            for ([_]usize{ 5, 16 }) |m| {
+                for (0..5) |_| try dsv41.fitq_linear.pairSmallBf16(&fql, e.s, lp1, lp2, scp, d_xp.ptr, Kp, d_o1f.ptr, N1p, d_o2f.ptr, N2p, m);
+                try e.s.synchronize();
+                const tf0 = nowNs();
+                for (0..40) |_| try dsv41.fitq_linear.pairSmallBf16(&fql, e.s, lp1, lp2, scp, d_xp.ptr, Kp, d_o1f.ptr, N1p, d_o2f.ptr, N2p, m);
+                try e.s.synchronize();
+                const fused_us = @as(f64, @floatFromInt(nowNs() - tf0)) / 40.0e3;
+                for (0..5) |_| {
+                    try dsv41.fitq_linear.linear(&fql, e.s, lp1, scp, d_xp.ptr, Kp, d_o1r.ptr, N1p, m, true, false);
+                    try dsv41.fitq_linear.linear(&fql, e.s, lp2, scp, d_xp.ptr, Kp, d_o2r.ptr, N2p, m, true, false);
+                }
+                try e.s.synchronize();
+                const tu0 = nowNs();
+                for (0..40) |_| {
+                    try dsv41.fitq_linear.linear(&fql, e.s, lp1, scp, d_xp.ptr, Kp, d_o1r.ptr, N1p, m, true, false);
+                    try dsv41.fitq_linear.linear(&fql, e.s, lp2, scp, d_xp.ptr, Kp, d_o2r.ptr, N2p, m, true, false);
+                }
+                try e.s.synchronize();
+                const unf_us = @as(f64, @floatFromInt(nowNs() - tu0)) / 40.0e3;
+                std.debug.print("  [bench A3] wq_a+wkv plain8 M={d:2}: fused={d:6.1}us vs unfused={d:6.1}us ({d:.2}x)\n", .{ m, fused_us, unf_us, unf_us / fused_us });
+            }
+        }
 
         // 4. aux.sparse_attn_rot_b128 (0-bit exact act_i8/scale/sum vs sparse_attn + fq2_woa_rot_q_b128_rope at M=20)
         {

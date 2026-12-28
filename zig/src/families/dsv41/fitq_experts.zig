@@ -67,10 +67,10 @@ pub const Fq2Args = extern struct {
 };
 
 /// FITQ 2.0 mixed-code Block-128 A8 + FP32 s_row routed MoE kernels (`fitq2_moe.hip`).
+/// `gateup_{dec,pre}` fuse Block-128 mid rotation + A8 quantization directly into `sc.mid`.
 pub const Kernels = struct {
     rot_in: gpu.Function,
     rot_in_route: ?gpu.Function = null,
-    rot_mid: gpu.Function,
     dec_route: gpu.Function,
     pre_route: gpu.Function,
     gateup_dec: gpu.Function,
@@ -100,17 +100,19 @@ pub const Scratch = struct {
     bounds: u64,
     counters: u64,
 
-    /// FITQ 2.0 Block-128 scratch sizes with optional BF16 prefill `down_out`.
+    /// FITQ 2.0 Block-128 scratch sizes with fused A8 `mid` (packed i8 + scale + sum) and optional BF16 prefill `down_out`.
     pub fn sizesForMode(cap: usize, top_k: usize, d: usize, inter: usize, e_local: usize, down_bf16: bool) [11]usize {
         const max_slots = cap * top_k;
         const dec_slots = @min(cap, prefill_min_rows) * top_k;
         const down_bytes: usize = if (down_bf16) @max(max_slots * d * 2, dec_slots * d * 4) else max_slots * d * 4;
-        const scale_elems: usize = @max(cap * (d / 128), max_slots * (inter / 128));
+        const scale_elems: usize = cap * (d / 128);
+        const mid_i8 = std.mem.alignForward(usize, max_slots * inter, 256);
+        const mid_sc = std.mem.alignForward(usize, max_slots * (inter / 128) * 4, 256);
         return .{
-            @max(cap * d, max_slots * inter), // act_i8
+            cap * d, // act_i8 (input only; mid A8 lives in `mid`)
             scale_elems * 4, // act_scale
             scale_elems * 4, // act_sum
-            max_slots * inter * 4, // mid
+            mid_i8 + 2 * mid_sc, // mid (packed mid_act_i8 + mid_act_scale + mid_act_sum)
             down_bytes, // down_out
             max_slots * 4, // rows_token
             max_slots * 4, // rows_expert
@@ -207,7 +209,6 @@ pub fn decodeFq2RunPrepped(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExp
     const slots: u32 = @intCast(rows * top_k);
     const comb = if (accumulate) (k.combine_add orelse return error.MissingKernel) else k.combine;
     try launchOne(k.gateup_dec, s, ex.inter / 128, slots, 512, args);
-    try launchOne(k.rot_mid, s, slots, 1, 288, args);
     try launchOne(k.down_dec, s, ex.d / 128, slots, 384, args);
     try launchOne(comb, s, ((ex.d / 4) + 255) / 256, @intCast(rows), 256, args);
 }
@@ -226,7 +227,7 @@ pub fn promptFq2Prep(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, 
     try launchOne(k.rot_in, s, @intCast(rows), 1, 256, args);
 }
 
-/// FITQ 2.0 mixed-code Block-128 prefill route + WMMA gate_up + rot_mid + WMMA down + combine (after `promptFq2Prep`).
+/// FITQ 2.0 mixed-code Block-128 prefill route + fused WMMA gate_up+rot_mid + WMMA down + combine (after `promptFq2Prep`).
 pub fn promptFq2RunPrepped(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, sc: Scratch, x: u64, ldx: usize, pick: u64, wts: u64, pick_stride: usize, out: u64, ldo: usize, rows: usize, top_k: usize, limit: f32) !void {
     if (rows == 0) return;
     if (ex.desc == 0 or rows > sc.cap or top_k > sc.top_k or ex.d != 5120 or (ex.inter != 1152 and ex.inter != 2304) or ex.e_local > 512 or (ldo & 3) != 0) return error.UnsupportedShape;
@@ -236,7 +237,6 @@ pub fn promptFq2RunPrepped(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExp
     const max_tiles: u32 = @min(slots, ex.e_local + (slots + 63) / 64);
     try launchOne(k.pre_route, s, 1, 1, 512, args);
     try launchOne(k.gateup_pre, s, ex.inter / 128, max_tiles, 512, args);
-    try launchOne(k.rot_mid, s, slots, 1, 288, args);
     try launchOne(if (use_dn_bf16) k.down_pre_bf16.? else k.down_pre, s, ex.d / 128, max_tiles, 512, args);
     try launchOne(if (use_dn_bf16) k.combine_bf16.? else k.combine, s, ((ex.d / 4) + 255) / 256, @intCast(rows), 256, args);
 }
@@ -313,12 +313,14 @@ pub fn decodeQ4(
     try launchOne(fk.combine, s, ((ex.d / 4) + 255) / 256, @intCast(rows), 256, args);
 }
 
-test "FITQ 2.0 Block-128 MoE scratch sizes cover both input and mid blocks" {
+test "FITQ 2.0 Block-128 MoE scratch sizes pack mid A8 and separate input blocks" {
     const s2 = Scratch.sizesForMode(2048, 6, 5120, 1152, 384, false);
-    try std.testing.expectEqual(@as(usize, @max(2048 * 40, 2048 * 6 * 9) * 4), s2[1]);
+    try std.testing.expectEqual(@as(usize, 2048 * 5120), s2[0]);
+    try std.testing.expectEqual(@as(usize, 2048 * 40 * 4), s2[1]);
     try std.testing.expectEqual(s2[1], s2[2]);
-    const s_dec = Scratch.sizesForMode(16, 6, 5120, 1152, 384, false);
-    try std.testing.expectEqual(@as(usize, 16 * 6 * 9 * 4), s_dec[1]);
+    const mid_i8 = std.mem.alignForward(usize, 2048 * 6 * 1152, 256);
+    const mid_sc = std.mem.alignForward(usize, 2048 * 6 * 9 * 4, 256);
+    try std.testing.expectEqual(mid_i8 + 2 * mid_sc, s2[3]);
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(ExpertDesc));
     try std.testing.expectEqual(@as(usize, 240), @sizeOf(Fq2Args));
 }

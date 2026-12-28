@@ -27,6 +27,7 @@ pub const AttnRot1024Args = extern struct {
 pub const Kernels = struct {
     // FITQ 2.0 Block-128 A8 + FP32 s_row kernels (fitq2_linear.hip)
     fq2_rot_q_b128: gpu.Function,
+    fq2_rot_q2_b128: ?gpu.Function = null,
     fq2_rmsnorm_rot_q_b128: ?gpu.Function = null,
     fq2_woa_rot_q_b128: ?gpu.Function = null,
     fq2_woa_rot_q_b128_rope: ?gpu.Function = null,
@@ -78,6 +79,7 @@ pub const Kernels = struct {
     fq2_head_plain8_f32: ?gpu.Function = null,
     fq2_dec_small2_fq4: ?gpu.Function = null,
     fq2_dec_small2_fq5: ?gpu.Function = null,
+    fq2_dec_small2_plain8: ?gpu.Function = null,
     fq2_unrot2_bf16: ?gpu.Function = null,
     fq2_unrot_swiglu_rot_q_b128: ?gpu.Function = null,
     fq2_pre128_fq3p5_f32: ?gpu.Function = null,
@@ -288,7 +290,8 @@ fn launchFq2(
     accumulate: bool,
 ) !void {
     if (rows <= 16 or fl.rot_out <= 1) {
-        if (fl.rot_out <= 1 and rows > 16) return error.UnsupportedShape;
+        // tf_ds_fq2_dec_body loops r0 = 0..rows in 16-row passes, so rot_out <= 1 (lm_head)
+        // cleanly supports DSpark Par4 head_r = 20 (or any rows <= sc.cap).
         const f = fq2DecKernel(k, fl.kind, fl.rot_out, out_bf16) orelse return error.MissingKernel;
         var a: gpu.Args = .{};
         a.add(fl.streams);
@@ -359,6 +362,62 @@ pub fn rotQuantB128(
     a.add(@as(i32, @intCast(k_dim)));
     a.add(@as(i64, @intCast(ldx)));
     try gpu.launch.launch(k.fq2_rot_q_b128, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, s, &a);
+}
+
+/// Dual-sign_in Zero-LDS Block-128 input rotation + A8 quantization for `plain8` pairs (e.g. wq_a + wkv).
+/// Reads BF16 `x` ONCE and packs two independent rotated A8+scale buffers inside `sc` (zero extra VRAM).
+/// Returns the second `Scratch` view pointing at `(act_i8_2, act_scale_2)`.
+pub fn rotQuant2B128(
+    k: *const Kernels,
+    s: gpu.Stream,
+    sign_in1: u64,
+    sign_in2: u64,
+    sc: Scratch,
+    x: u64,
+    ldx: usize,
+    rows: usize,
+    k_dim: usize,
+) !Scratch {
+    if (rows == 0) return sc;
+    if (rows > sc.cap or k_dim == 0 or k_dim > 5120 or k_dim % 128 != 0 or ldx < k_dim) {
+        return error.UnsupportedShape;
+    }
+    const f = k.fq2_rot_q2_b128 orelse return error.MissingKernel;
+    const i8_off = std.mem.alignForward(usize, rows * k_dim, 256);
+    const sc_off = std.mem.alignForward(usize, rows * (k_dim / 128) * 4, 256);
+    const act_i8_2 = sc.act_i8 + i8_off;
+    const act_scale_2 = sc.act_scale + sc_off;
+    var a: gpu.Args = .{};
+    a.add(x);
+    a.add(sign_in1);
+    a.add(sign_in2);
+    a.add(sc.act_i8);
+    a.add(sc.act_scale);
+    a.add(act_i8_2);
+    a.add(act_scale_2);
+    a.add(@as(i32, @intCast(rows)));
+    a.add(@as(i32, @intCast(k_dim)));
+    a.add(@as(i64, @intCast(ldx)));
+    try gpu.launch.launch(f, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, s, &a);
+    return .{
+        .cap = sc.cap,
+        .x_rot_cap = sc.x_rot_cap,
+        .act_i8 = act_i8_2,
+        .act_scale = act_scale_2,
+        .act_sum = sc.act_sum,
+        .x_rot = sc.x_rot,
+    };
+}
+
+/// Whether `l1` and `l2` are both `plain8_b128` linears sharing `K` that can fuse input reads via `rotQuant2B128`.
+pub fn canPairRotPlain8(k: ?*const Kernels, l1: weights.Linear, l2: weights.Linear, sc: Scratch, rows: usize) bool {
+    const fql = k orelse return false;
+    if (fql.fq2_rot_q2_b128 == null or rows == 0 or rows > sc.cap) return false;
+    const fl1 = l1.fitq orelse return false;
+    const fl2 = l2.fitq orelse return false;
+    return fl1.kind == .plain8_b128 and fl2.kind == .plain8_b128 and
+        fl1.rot_in == 128 and fl2.rot_in == 128 and
+        l1.k == l2.k and l1.k > 0 and l1.k <= 5120 and l1.k % 128 == 0;
 }
 
 /// Whether `l1` and `l2` are both FITQ 2.0 Block-128 linears sharing identical input `sign_in` & `K`.
@@ -876,21 +935,29 @@ fn fq2Small2Kernel(k: *const Kernels, kind: weights.FitqLinearKind) ?gpu.Functio
 }
 
 /// Whether two BF16-output FITQ 2.0 Block-128 linears (e.g. wq_a + wkv) can run fused high-CU BN=32 KSplit=8 decode.
+/// Supports both shared-sign_in (`fq4`/`fq5`/`plain8`) and distinct-sign_in `plain8_b128` pairs via `rot_q2_b128`.
 pub fn canFusePairSmallBf16(k: ?*const Kernels, l1: weights.Linear, l2: weights.Linear, sc: Scratch, rows: usize) bool {
     const fql = k orelse return false;
     if (rows == 0 or rows > 16 or rows > sc.cap or rows > sc.x_rot_cap) return false;
     if (fql.fq2_unrot2_bf16 == null) return false;
     const fl1 = l1.fitq orelse return false;
     const fl2 = l2.fitq orelse return false;
-    if (fl1.kind != fl2.kind or fq2Small2Kernel(fql, fl1.kind) == null) return false;
-    return fl1.rot_in == 128 and fl2.rot_in == 128 and fl1.rot_out == 128 and fl2.rot_out == 128 and
+    if (fl1.kind != fl2.kind) return false;
+    const base_ok = fl1.rot_in == 128 and fl2.rot_in == 128 and fl1.rot_out == 128 and fl2.rot_out == 128 and
         l1.k == l2.k and l1.k > 0 and l1.k <= 5120 and l1.k % 128 == 0 and
         l1.n > 0 and l2.n > 0 and l1.n % 128 == 0 and l2.n % 128 == 0 and
-        l1.n + l2.n <= 5120 and
-        fl1.sign_in_hash != 0 and fl1.sign_in_hash == fl2.sign_in_hash and fl1.c_shift == fl2.c_shift;
+        l1.n + l2.n <= 5120;
+    if (!base_ok) return false;
+    if (fl1.kind == .plain8_b128) {
+        if (fql.fq2_dec_small2_plain8 == null) return false;
+        const same_sig = fl1.sign_in_hash != 0 and fl1.sign_in_hash == fl2.sign_in_hash;
+        return same_sig or fql.fq2_rot_q2_b128 != null;
+    }
+    if (fq2Small2Kernel(fql, fl1.kind) == null) return false;
+    return fl1.sign_in_hash != 0 and fl1.sign_in_hash == fl2.sign_in_hash and fl1.c_shift == fl2.c_shift;
 }
 
-/// High-CU fused dual-output FITQ 2.0 decode (wq_a + wkv -> BF16): 1 rot_q + 1 small2 (56 WGs) + 1 Zero-LDS unrot2.
+/// High-CU fused dual-output FITQ 2.0 decode (wq_a + wkv -> BF16): 1 rot_q[2] + 1 small2 (56 WGs) + 1 Zero-LDS unrot2.
 pub fn pairSmallBf16(
     k: *const Kernels,
     s: gpu.Stream,
@@ -908,12 +975,37 @@ pub fn pairSmallBf16(
     if (rows == 0) return;
     const fl1 = l1.fitq orelse return error.NotFitqLinear;
     const fl2 = l2.fitq orelse return error.NotFitqLinear;
-    const f_dec = fq2Small2Kernel(k, fl1.kind) orelse return error.MissingKernel;
     const f_ep = k.fq2_unrot2_bf16 orelse return error.MissingKernel;
-    try rotQuantB128(k, s, fl1.sign_in, sc, x, ldx, rows, l1.k);
     const y1_rot = sc.x_rot;
     const y2_rot = sc.x_rot + @as(u64, @intCast(rows)) * @as(u64, l1.n) * 4;
-    {
+    if (fl1.kind == .plain8_b128) {
+        const f_dec = k.fq2_dec_small2_plain8 orelse return error.MissingKernel;
+        const same_sig = fl1.sign_in_hash != 0 and fl1.sign_in_hash == fl2.sign_in_hash;
+        const sc2 = if (same_sig) blk: {
+            try rotQuantB128(k, s, fl1.sign_in, sc, x, ldx, rows, l1.k);
+            break :blk sc;
+        } else try rotQuant2B128(k, s, fl1.sign_in, fl2.sign_in, sc, x, ldx, rows, l1.k);
+        var a: gpu.Args = .{};
+        a.add(fl1.streams);
+        a.add(fl1.s_row);
+        a.add(fl2.streams);
+        a.add(fl2.s_row);
+        a.add(sc.act_i8);
+        a.add(sc.act_scale);
+        a.add(sc2.act_i8);
+        a.add(sc2.act_scale);
+        a.add(y1_rot);
+        a.add(y2_rot);
+        a.add(@as(i32, @intCast(l1.n)));
+        a.add(@as(i32, @intCast(l2.n)));
+        a.add(@as(i32, @intCast(l1.k)));
+        a.add(@as(i32, @intCast(rows)));
+        a.add(fl1.unit);
+        a.add(fl2.unit);
+        try gpu.launch.launch(f_dec, .{ .grid = .{ .x = (l1.n + l2.n) / 32 }, .block = .{ .x = 256 } }, s, &a);
+    } else {
+        const f_dec = fq2Small2Kernel(k, fl1.kind) orelse return error.MissingKernel;
+        try rotQuantB128(k, s, fl1.sign_in, sc, x, ldx, rows, l1.k);
         var a: gpu.Args = .{};
         a.add(fl1.streams);
         a.add(fl1.s_row);

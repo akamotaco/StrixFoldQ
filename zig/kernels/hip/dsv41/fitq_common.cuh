@@ -233,8 +233,9 @@ static __device__ __forceinline__ uint32_t tf_ds_fq2_coarse_q4(uint32_t x, int p
 }
 
 /* Wave-local Block-128 WHT + dynamic A8 quantization (ZERO LDS, ZERO barriers).
- * Templated on pointer types to support both flat pointers and address_space(1) global pointers. */
-template <typename SignPtr, typename DstU32Ptr, typename DstScPtr, typename DstSmPtr>
+ * Templated on pointer types to support both flat pointers and address_space(1) global pointers.
+ * Set NeedSum = false for plain8 (c_shift == 0) to skip the 5-stage wave sum reduction & store. */
+template <bool NeedSum = true, typename SignPtr, typename DstU32Ptr, typename DstScPtr, typename DstSmPtr>
 static __device__ __forceinline__ void tf_ds_wave_rot_quant_b128(
     float v[4], SignPtr sign_in, uint32_t col0,
     DstU32Ptr dst_u32_blk, DstScPtr dst_scale, DstSmPtr dst_sum,
@@ -262,15 +263,20 @@ static __device__ __forceinline__ void tf_ds_wave_rot_quant_b128(
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const int q = max(-127, min(127, __float2int_rn(v[i] * inv_s)));
-        lsum += q;
+        if constexpr (NeedSum) lsum += q;
         packed |= static_cast<uint32_t>(static_cast<uint8_t>(q)) << (8 * i);
     }
     dst_u32_blk[lane] = packed;
+    if constexpr (NeedSum) {
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) lsum += __shfl_xor(lsum, off, 32);
-    if (lane == 0) {
-        *dst_scale = amax / 127.0f;
-        *dst_sum = lsum;
+        for (int off = 16; off > 0; off >>= 1) lsum += __shfl_xor(lsum, off, 32);
+        if (lane == 0) {
+            *dst_scale = amax / 127.0f;
+            *dst_sum = lsum;
+        }
+    } else {
+        (void)dst_sum;
+        if (lane == 0) *dst_scale = amax / 127.0f;
     }
 }
 

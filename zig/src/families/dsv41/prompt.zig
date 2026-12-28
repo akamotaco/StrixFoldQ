@@ -641,10 +641,10 @@ pub fn allocSharedScratchFor(e: *const Engine, a: *Arena, cap: usize, tokens: us
     // Mutually-exclusive single-stream phases share ONE ephemeral slab (0-bit exact):
     //   Phase A (Engram):    kv + eb
     //   Phase B (Attention): q + o + keys/score; keys/score is dead before sparseAttn/wo_a/wo_b/fql
-    //   Phase C (MoE):       shared(sh_g + sh_u + sh_h) + max(fitq.mid, fitq.down_out)
-    //                        (rot_mid consumes fitq.mid before down_pre writes fitq.down_out)
-    //   Tail [tail_base..]:  sh.u (aliased by fitq.act_i8) + fql.act_i8 (strictly disjoint from live phase buffers)
-    const fitq_peak_b = @max(fitq_mid_b, fitq_down_b);
+    //   Phase C (MoE):       shared(sh_g + sh_u + sh_h) + fitq.down_out
+    //                        (fitq.mid holds packed A8 mid inside dead fql.act_i8 -> strictly disjoint from down_out!)
+    //   Tail [tail_base..]:  sh.u (aliased by fitq.act_i8) + fql.act_i8 (aliased by fitq.mid during MoE)
+    const fitq_peak_b = if (has_fitq_lin and lsz[0] >= fitq_mid_b) fitq_down_b else @max(fitq_mid_b, fitq_down_b);
     const attn_pool = q_bytes + o_bytes + keys_bytes;
     const engram_pool = kv_bytes + eb_bytes;
     const moe_pool = sh_tot + fitq_peak_b;
@@ -796,7 +796,7 @@ pub fn allocSharedScratchFor(e: *const Engine, a: *Arena, cap: usize, tokens: us
     }
     sh.fitq = try allocFitqScratchReuse(e, a, cap, .{
         .act_i8 = .{ sh.u, u_bytes },
-        .mid = .{ eph + sh_tot, fitq_mid_b },
+        .mid = if (fql) |fs| .{ fs.act_i8, lsz[0] } else .{ 0, 0 },
         .down_out = .{ eph + sh_tot, fitq_down_b },
     });
     return sh;
@@ -1128,7 +1128,8 @@ pub fn mm(e: *const Engine, ch: *const Chunk, l: weights.Linear, x: u64, ldx: us
     try mmRows(e, ch, ch.n, l, x, ldx, out, out_type, os);
 }
 
-/// Pair of linears sharing the same input `x` (e.g. wq_a + wkv, shared.w1 + w3): shares Block-128 rot+quant when both are FITQ 2.0.
+/// Pair of linears sharing the same input `x` (e.g. wq_a + wkv, shared.w1 + w3):
+/// shares Block-128 rot+quant when sign_in matches, or uses dual-sign_in `rot_q2_b128` for plain8 pairs (1 read of x!).
 fn mmPair(
     e: *const Engine,
     ch: *const Chunk,
@@ -1150,6 +1151,15 @@ fn mmPair(
         try fitq_linear.linearPreRotated(fql, e.s, l1, fsc, out1, os1, ch.n, dt1 == .bf16, false);
         try fitq_linear.linearPreRotated(fql, e.s, l2, fsc, out2, os2, ch.n, dt2 == .bf16, false);
         return;
+    }
+    if (ch.fql) |fsc| {
+        if (fitq_linear.canPairRotPlain8(e.fql, l1, l2, fsc, ch.n)) {
+            const fql = e.fql.?;
+            const sc2 = try fitq_linear.rotQuant2B128(fql, e.s, l1.fitq.?.sign_in, l2.fitq.?.sign_in, fsc, x, ldx, ch.n, l1.k);
+            try fitq_linear.linearPreRotated(fql, e.s, l1, fsc, out1, os1, ch.n, dt1 == .bf16, false);
+            try fitq_linear.linearPreRotated(fql, e.s, l2, sc2, out2, os2, ch.n, dt2 == .bf16, false);
+            return;
+        }
     }
     try mm(e, ch, l1, x, ldx, out1, dt1, os1);
     try mm(e, ch, l2, x, ldx, out2, dt2, os2);
