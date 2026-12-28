@@ -36,14 +36,8 @@ typedef float tf_f32x8 __attribute__((ext_vector_type(8)));
 namespace {
 constexpr int H = 32, HD = 512, CH = 16, WIN = 128, NWAVE = 8;
 
-// E4M3 (fn) byte -> fp32, exactly (bias 7, subnormal step 2^-9, S.1111.111 NaN)
-__device__ inline float e4m3(uint32_t c) {
-    c &= 0xFFu;
-    const uint32_t e = (c >> 3) & 15u, m = c & 7u;
-    float v = e ? __uint_as_float(((e + 120u) << 23) | (m << 20)) : float(m) * 0.001953125f;
-    if ((c & 0x7Fu) == 0x7Fu) v = __uint_as_float(0x7FC00000u);
-    return (c & 0x80u) ? -v : v;
-}
+// E4M3 (fn) byte -> fp32 (shared via fitq_common.cuh).
+__device__ inline float e4m3(uint32_t c) { return tf_ds_e4m3_decode(c); }
 
 // A workgroup barrier for LDS traffic only: shared via fitq_common.cuh.
 __device__ inline void lds_sync() { tf_ds_lds_sync(); }

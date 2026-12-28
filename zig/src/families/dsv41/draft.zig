@@ -555,11 +555,7 @@ pub const Drafter = struct {
         const R = N * n;
         const d = c.hidden;
         // the streams: every row's token embedding in each stream, pre (1, 0, 0, 0)
-        if (e.w.embed_scale != 0) {
-            try e.ops.embedInitInt8Row(e.s, e.w.embed, e.w.embed_scale, dr.row(0), dr.h, dr.pre, R, d, c.hc);
-        } else {
-            try tri_basic.embedInit(t, e.w.embed, dr.row(0), dr.h, dr.pre, R, d, c.hc);
-        }
+        try prompt.embedInit(e, dr.row(0), dr.h, dr.pre, R);
         // _stages_fused
         var h = dr.h;
         var spare = dr.h_alt;

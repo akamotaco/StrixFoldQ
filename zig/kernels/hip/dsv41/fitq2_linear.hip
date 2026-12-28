@@ -19,11 +19,6 @@
 #include "abi.h"
 #include "fitq_common.cuh"
 
-static constexpr uint32_t kFq2K0[4] = {
-    0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};
-static constexpr uint32_t kFq2K1[4] = {
-    0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};
-
 enum Fq2Code : int {
     kFq3p5 = 0,
     kFq4 = 1,
@@ -43,23 +38,9 @@ static constexpr uint32_t Fq2TileWords() {
     else return 64u;
 }
 
-static __device__ __forceinline__ uint32_t Fq2CoarseQ2(uint32_t x, int phase) {
-    const uint32_t a = x * kFq2K0[phase];
-    return (a & 0x0F0F0F0Fu) + ((a >> 4) & 0x0F0F0F0Fu);
-}
-
-static __device__ __forceinline__ uint32_t Fq2CoarseQ3(uint32_t x, int phase) {
-    const uint32_t a = x * kFq2K0[phase];
-    const uint32_t b = x * kFq2K1[phase];
-    return (a & 0x0F0F0F0Fu) + ((a >> 4) & 0x0F0F0F0Fu) + (b & 0x0F0F0F0Fu);
-}
-
-static __device__ __forceinline__ uint32_t Fq2CoarseQ4(uint32_t x, int phase) {
-    const uint32_t a = x * kFq2K0[phase];
-    const uint32_t b = x * kFq2K1[phase];
-    return (a & 0x0F0F0F0Fu) + ((a >> 4) & 0x0F0F0F0Fu) +
-           (b & 0x0F0F0F0Fu) + ((b >> 4) & 0x0F0F0F0Fu);
-}
+static __device__ __forceinline__ uint32_t Fq2CoarseQ2(uint32_t x, int phase) { return tf_ds_fq2_coarse_q2(x, phase); }
+static __device__ __forceinline__ uint32_t Fq2CoarseQ3(uint32_t x, int phase) { return tf_ds_fq2_coarse_q3(x, phase); }
+static __device__ __forceinline__ uint32_t Fq2CoarseQ4(uint32_t x, int phase) { return tf_ds_fq2_coarse_q4(x, phase); }
 
 /* Raw per-lane tile payload for 2x software-pipelined loads across K blocks.
  * kFq5 uses cooperative coalesced half-wave loads (1.5 loads/lane instead of 3 stride-3 loads/lane)
@@ -94,16 +75,12 @@ static __device__ __forceinline__ Fq2RawTile<Code> Fq2FetchRaw(
 }
 
 static __device__ __forceinline__ uint32_t Fq2AlignBit(uint32_t hi, uint32_t lo, uint32_t sh) {
-    uint32_t res;
-    asm("v_alignbit_b32 %0, %1, %2, %3" : "=v"(res) : "v"(hi), "v"(lo), "v"(sh));
-    return res;
+    return tf_ds_alignbit(hi, lo, sh);
 }
 
 template <int Sh>
 static __device__ __forceinline__ uint32_t Fq2AlignBitC(uint32_t hi, uint32_t lo) {
-    uint32_t res;
-    asm("v_alignbit_b32 %0, %1, %2, %3" : "=v"(res) : "v"(hi), "v"(lo), "i"(Sh));
-    return res;
+    return tf_ds_alignbit_c<Sh>(hi, lo);
 }
 
 /* Branchless 16x16 V4 tile unpack across a 16-lane half-wave (r = 0..15, half_base = lane & 16).
@@ -249,45 +226,11 @@ static __device__ __forceinline__ void Fq2DecodeTile(
     Fq2UnpackTile<Code>(Fq2FetchRaw<Code>(tile, r), r, half_base, q_out);
 }
 
-/* Wave-local Block-128 WHT + dynamic A8 quantization (ZERO LDS, ZERO __syncthreads()!).
- * Wave32 = 32 lanes x 4 floats = 128 elements = 1 exact FITQ 2.0 A8 block. */
 static __device__ __forceinline__ void Fq2WaveRotQuantBlock128(
     float v[4], const uint32_t* __restrict__ sign_in, uint32_t col0,
     uint32_t* __restrict__ dst_u32_blk, float* __restrict__ dst_scale, int32_t* __restrict__ dst_sum,
     int lane) {
-    constexpr float kInvSqrt128 = 0.08838834764831844f;
-    const uint32_t sw = sign_in[col0 >> 5];
-    const uint32_t sb = col0 & 31u;
-    v[0] = ((sw >> (sb + 0u)) & 1u) ? -v[0] : v[0];
-    v[1] = ((sw >> (sb + 1u)) & 1u) ? -v[1] : v[1];
-    v[2] = ((sw >> (sb + 2u)) & 1u) ? -v[2] : v[2];
-    v[3] = ((sw >> (sb + 3u)) & 1u) ? -v[3] : v[3];
-    tf_ds_wht128(v);
-    float lmax = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        v[i] *= kInvSqrt128;
-        lmax = fmaxf(lmax, fabsf(v[i]));
-    }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) lmax = fmaxf(lmax, __shfl_xor(lmax, off, 32));
-    const float amax = fmaxf(lmax, 1e-8f);
-    const float inv_s = 127.0f / amax;
-    uint32_t packed = 0u;
-    int32_t lsum = 0;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int q = max(-127, min(127, __float2int_rn(v[i] * inv_s)));
-        lsum += q;
-        packed |= static_cast<uint32_t>(static_cast<uint8_t>(q)) << (8 * i);
-    }
-    dst_u32_blk[lane] = packed;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) lsum += __shfl_xor(lsum, off, 32);
-    if (lane == 0) {
-        *dst_scale = amax / 127.0f;
-        *dst_sum = lsum;
-    }
+    tf_ds_wave_rot_quant_b128(v, sign_in, col0, dst_u32_blk, dst_scale, dst_sum, lane);
 }
 
 /* ============================================================================
@@ -1948,9 +1891,6 @@ tf_ds_fq2_pre128_plain8_add_bf16(
         y, m, n, k, ldy, unit, c_shift, 0, 0u,
         nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr, add_src);
 }
-DEFINE_FQ2_PRE_WIDE(fq3p5,  kFq3p5,    256, 4)
-DEFINE_FQ2_PRE_WIDE(fq4,    kFq4,      256, 8)
-DEFINE_FQ2_PRE_WIDE(fq5,    kFq5,      256, 4)
 
 #define DEFINE_FQ2_PRE_WIDE_ROPE(NAME, CODE, BM_VAL, MIN_WV)                                        \
 extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(MIN_WV, 16))) \
@@ -1969,8 +1909,6 @@ DEFINE_FQ2_PRE_WIDE_ROPE(fq4,    kFq4,      128, 12)
 DEFINE_FQ2_PRE_WIDE_ROPE(fq5p5,  kFq5p5,    128, 12)
 DEFINE_FQ2_PRE_WIDE_ROPE(fq6,    kFq6,      128, 12)
 DEFINE_FQ2_PRE_WIDE_ROPE(plain8, kFqPlain8, 128, 12)
-DEFINE_FQ2_PRE_WIDE_ROPE(fq3p5,  kFq3p5,    256, 4)
-DEFINE_FQ2_PRE_WIDE_ROPE(fq4,    kFq4,      256, 8)
 
 /* Wide 4-group wo_a prefill (BM=128 / BM=256): standalone BF16 and fused wo_a -> wo_b Block-128 rot+A8 quant! */
 #define DEFINE_FQ2_WOA_WIDE(NAME, CODE, BM_VAL, MIN_WV)                                             \
@@ -1993,7 +1931,6 @@ tf_ds_fq2_woa_pre##BM_VAL##_##NAME##_bf16(                                      
 }
 
 DEFINE_FQ2_WOA_WIDE(fq3p5,  kFq3p5,    128, 12)
-DEFINE_FQ2_WOA_WIDE(fq3p5,  kFq3p5,    256, 4)
 DEFINE_FQ2_WOA_WIDE(fq4,    kFq4,      128, 12)
 DEFINE_FQ2_WOA_WIDE(fq4,    kFq4,      256, 8)
 DEFINE_FQ2_WOA_WIDE(plain8, kFqPlain8, 128, 12)

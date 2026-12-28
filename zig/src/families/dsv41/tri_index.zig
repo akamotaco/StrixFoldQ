@@ -350,14 +350,8 @@ pub fn prunes(n: usize, k: usize) bool {
 pub const PrunedBufs = struct { tpos: u64, cand: u64, every: u64 };
 
 /// gatherTiles: copy each selected tile (BN = 64 int64s) holding position tpos[r, j] from keys[r, 0..n) into
-/// out[r, j*64..(j+1)*64) (INT64_MIN past n or for tpos < 0). Uses native HIP aux.gather_tiles when available.
+/// out[r, j*64..(j+1)*64) (INT64_MIN past n or for tpos < 0).
 pub fn gatherTiles(t: Tri, keys: u64, ks: usize, tpos: u64, out: u64, rows: usize, n: usize, k: usize) !void {
-    if (t.aux) |ax| if (ax.gather_tiles) |f| if (rows > tri.decode_rows and tile == tri_aux.gather_tiles_bn and out % 16 == 0 and keys % 8 == 0 and tpos % 8 == 0) {
-        return t.runHipBlock("aux.gather_tiles", f, tri_aux.gatherTilesGrid(rows, k), tri_aux.gather_tiles_block, tri_aux.GatherTilesArgs{
-            .keys = keys, .tpos = tpos, .out = out, .ks = @intCast(ks),
-            .rows = @intCast(rows), .n = @intCast(n), .kk = @intCast(k),
-        });
-    };
     try t.run("_gather_tiles", .{ u(rows), u(k), 1 }, &.{
         p("KEYS", "*i64", keys), p("TPOS", "*i64", tpos), p("OUT", "*i64", out), int("n", n), int("ks", ks),
     }, &.{ ci("BN", tile), ci("KK", k), t.pdlConst() });
@@ -368,12 +362,6 @@ pub fn topkSelectPruned(t: Tri, keys: u64, ks: usize, tmax: u64, k: usize, vis: 
     // kernels.py also falls back to topk_select when keys.stride(1) != 1: every caller's keys have unit column stride
     if (!prunes(n, k)) return topkSelect(t, keys, ks, k, vis, out, top, rows, n);
     const nt = tri.cdiv(n, tile);
-    if (t.aux) |ax| if (ax.topk_pruned) |f| if (tile == tri_aux.topk_pruned_bn and k <= tri_aux.topk_pruned_max_k and keys % 8 == 0 and tmax % 8 == 0 and vis % 8 == 0 and out % 8 == 0) {
-        return t.runHipBlock("aux.topk_pruned", f, tri_aux.topkPrunedGrid(rows), tri_aux.topk_pruned_block, tri_aux.TopkPrunedArgs{
-            .keys = keys, .tmax = tmax, .vis = vis, .out = out, .ks = @intCast(ks),
-            .rows = @intCast(rows), .n = @intCast(n), .nt = @intCast(nt), .k = @intCast(k),
-        });
-    };
     try topkSelect(t, tmax, nt, k, bufs.every, bufs.tpos, top, rows, nt);
     try gatherTiles(t, keys, ks, bufs.tpos, bufs.cand, rows, n, k);
     try topkSelect(t, bufs.cand, k * tile, k, vis, out, top, rows, k * tile);
@@ -520,36 +508,6 @@ test "aux.index_rows takes the scores without a base at any row count, and leave
     try indexScore(t_kt, 0x100, k, 0x400, 0x500, 8192, 0x600, null, true, null, false, 2048, 32, 128);
     try std.testing.expectEqualStrings("aux.index_rows_kt", log.items.items[5].name);
     try std.testing.expectEqualStrings("aux.index_rows", log.items.items[6].name);
-}
-
-test "aux.topk_pruned fuses pruned selection when bound and k <= 512, falling back otherwise" {
-    var log: tri.Log = .{ .gpa = std.testing.allocator };
-    defer log.deinit();
-    const f: gpu.Function = undefined;
-    const bufs: PrunedBufs = .{ .tpos = 0x500, .cand = 0x600, .every = 0x700 };
-    const top: TopK = .{ .top = 0x800, .run = noTopK };
-    const aux_p: tri_aux.Aux = .{ .topk_pruned = f, .gather_tiles = f };
-    const t_p: Tri = .{ .log = &log, .aux = &aux_p };
-    // Pruned shape (n=65536, k=512, nt=1024 > k): single fused launch!
-    try topkSelectPruned(t_p, 0x100, 65536, 0x200, 512, 0x300, 0x400, bufs, top, 140, 65536);
-    // Decode pruned shape (rows=4, n=120000, k=512): also takes single fused launch!
-    try topkSelectPruned(t_p, 0x100, 120000, 0x200, 512, 0x300, 0x400, bufs, top, 4, 120000);
-    // k > 512 falls back to multi-kernel pipeline (topkSelect + gatherTiles + topkSelect).
-    try topkSelectPruned(t_p, 0x100, 131072, 0x200, 1024, 0x300, 0x400, bufs, top, 64, 131072);
-    // Non-pruned shape (n=16384, k=512, nt=256 <= k): direct topkSelect (_topk_finish).
-    try topkSelectPruned(t_p, 0x100, 16384, 0x200, 512, 0x300, 0x400, bufs, top, 64, 16384);
-    const it = log.items.items;
-    try std.testing.expectEqual(@as(usize, 6), it.len);
-    try std.testing.expectEqualStrings("aux.topk_pruned", it[0].name);
-    try std.testing.expectEqual(tri_aux.topkPrunedGrid(140), it[0].grid);
-    const a0 = log.hipArgs(tri_aux.TopkPrunedArgs, 0);
-    try std.testing.expect(a0.keys == 0x100 and a0.tmax == 0x200 and a0.vis == 0x300 and a0.out == 0x400 and a0.ks == 65536 and a0.rows == 140 and a0.n == 65536 and a0.nt == 1024 and a0.k == 512);
-    try std.testing.expectEqualStrings("aux.topk_pruned", it[1].name);
-    try std.testing.expectEqual(tri_aux.topkPrunedGrid(4), it[1].grid);
-    try std.testing.expectEqualStrings("_topk_sel", it[2].name);
-    try std.testing.expectEqualStrings("aux.gather_tiles", it[3].name);
-    try std.testing.expectEqualStrings("_topk_finish", it[4].name);
-    try std.testing.expectEqualStrings("_topk_finish", it[5].name);
 }
 
 test "canPruneF32 and fp32 pruned pipeline launch aux.index_rows_st and aux.topk_pruned_f32" {

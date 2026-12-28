@@ -1850,7 +1850,7 @@ fn fitq2LinearGate0(r: *Receipt, e: *const Env) !void {
         const h_ref64 = try e.gpa.alloc(f64, Mw * Nw);
         defer e.gpa.free(h_ref64);
 
-        // Compare pre128 (M=130) & pre256 (M=260) directly against BM=64 reference across fq3p5, fq4, fq5!
+        // Compare pre128 (M=130, 260) directly against BM=64 reference across fq3p5, fq4, fq5!
         var fql_bm64 = fql;
         fql_bm64.fq2_pre128_fq3p5_f32 = null;
         fql_bm64.fq2_pre128_fq3p5_bf16 = null;
@@ -1858,16 +1858,8 @@ fn fitq2LinearGate0(r: *Receipt, e: *const Env) !void {
         fql_bm64.fq2_pre128_fq4_bf16 = null;
         fql_bm64.fq2_pre128_fq5_f32 = null;
         fql_bm64.fq2_pre128_fq5_bf16 = null;
-        fql_bm64.fq2_pre256_fq3p5_f32 = null;
-        fql_bm64.fq2_pre256_fq3p5_bf16 = null;
-        fql_bm64.fq2_pre256_fq4_f32 = null;
-        fql_bm64.fq2_pre256_fq4_bf16 = null;
-        fql_bm64.fq2_pre256_fq5_f32 = null;
-        fql_bm64.fq2_pre256_fq5_bf16 = null;
         fql_bm64.fq2_pre128_fq3p5_bf16_rope = null;
         fql_bm64.fq2_pre128_fq4_bf16_rope = null;
-        fql_bm64.fq2_pre256_fq3p5_bf16_rope = null;
-        fql_bm64.fq2_pre256_fq4_bf16_rope = null;
 
         inline for (.{
             .{ dsv41.weights.FitqLinearKind.fq3p5_b128, @as(usize, 28), @as(f32, 0.14546478), @as(f32, 21.0) },
@@ -2026,7 +2018,7 @@ fn fitq2LinearGate0(r: *Receipt, e: *const Env) !void {
             try d_yw_wide.upload(0, std.mem.sliceAsBytes(init_p));
             try d_yw_ref.upload(0, std.mem.sliceAsBytes(init_p));
 
-            try dsv41.fitq_linear.sharedSwigluPreFused(&fql, e.s, pw1.l, pw3.l, pw2.l, sc_w, d_bg.ptr, d_bu.ptr, d_bh.ptr, d_xw.ptr, Kw, d_yw_wide.ptr, N2_p, m, 7.0);
+            try dsv41.fitq_linear.sharedSwigluPreFused(&fql, e.s, pw1.l, pw3.l, pw2.l, sc_w, d_bg.ptr, d_bu.ptr, d_xw.ptr, Kw, d_yw_wide.ptr, N2_p, m, 7.0);
 
             // Unfused reference (BM=64 w1, w3 -> CPU exact SwiGLU -> BM=64 w2)
             try dsv41.fitq_linear.linear(&fql_bm64, e.s, pw1.l, sc_w, d_xw.ptr, Kw, d_bg.ptr, IW_p, m, false, false);
@@ -2090,7 +2082,6 @@ fn fitq2LinearGate0(r: *Receipt, e: *const Env) !void {
 
         var fql_woa_bm64 = fql_bm64;
         fql_woa_bm64.fq2_woa_pre128_fq3p5_bf16 = null;
-        fql_woa_bm64.fq2_woa_pre256_fq3p5_bf16 = null;
         fql_woa_bm64.fq2_woa_pre128_fq4_bf16 = null;
         fql_woa_bm64.fq2_woa_pre256_fq4_bf16 = null;
         fql_woa_bm64.fq2_woa_pre128_fq3p5_rot_q_b128 = null;
@@ -2131,7 +2122,7 @@ fn fitq2LinearGate0(r: *Receipt, e: *const Env) !void {
 
             // Fused wo_a -> wo_b rot_q_b128 vs unfused BM=64 wo_a -> BF16 ch.u -> rot_q_b128 -> BM=64 wo_b
             try r.expect(dsv41.fitq_linear.canFuseWoaWobPre(&fql, &woa_ls, wob_mat.l, sc_w, m), "canFuseWoaWobPre false M={d}", .{m});
-            try dsv41.fitq_linear.woaWobPreFused(&fql, e.s, &woa_ls, wob_mat.l, sc_w, d_xo.ptr, Gw_p * Kw_p, 0, 0, 0, 0, false, d_ch_u.ptr, d_ob_f.ptr, Nob_p, m);
+            try dsv41.fitq_linear.woaWobPreFused(&fql, e.s, &woa_ls, wob_mat.l, sc_w, d_xo.ptr, Gw_p * Kw_p, 0, 0, 0, 0, false, false, d_ch_u.ptr, d_ob_f.ptr, Nob_p, m);
             try dsv41.fitq_linear.linear(&fql_woa_bm64, e.s, wob_mat.l, sc_w, d_ch_u_ref.ptr, Uw_p, d_ob_ref.ptr, Nob_p, m, false, false);
             try download(e, d_ob_f, 0, h_ob_wide[0 .. m * Nob_p]);
             try download(e, d_ob_ref, 0, h_ob_ref[0 .. m * Nob_p]);
@@ -2161,7 +2152,7 @@ fn fitq2LinearGate0(r: *Receipt, e: *const Env) !void {
         defer for (&woa_t4_sr_bufs) |*b| b.free();
         for ([_]usize{ 130, 260 }) |m| {
             try r.expect(dsv41.fitq_linear.canFuseWoaWobPre(&fql, &woa_t4_ls, wob_mat.l, sc_w, m), "canFuseWoaWobPre(t4) false M={d}", .{m});
-            try dsv41.fitq_linear.woaWobPreFused(&fql, e.s, &woa_t4_ls, wob_mat.l, sc_w, d_xo.ptr, Gw_p * Kw_p, 0, 0, 0, 0, false, d_ch_u.ptr, d_ob_f.ptr, Nob_p, m);
+            try dsv41.fitq_linear.woaWobPreFused(&fql, e.s, &woa_t4_ls, wob_mat.l, sc_w, d_xo.ptr, Gw_p * Kw_p, 0, 0, 0, 0, false, false, d_ch_u.ptr, d_ob_f.ptr, Nob_p, m);
             // Reference: unfused t4 woa -> BF16 ch.u -> fq2 rot_q_b128 -> wo_b
             try dsv41.fitq_linear.woa(&fql, e.s, &woa_t4_ls, sc_w, d_xo.ptr, Gw_p * Kw_p, d_ch_u_ref.ptr, Uw_p, m);
             try dsv41.fitq_linear.linear(&fql_woa_bm64, e.s, wob_mat.l, sc_w, d_ch_u_ref.ptr, Uw_p, d_ob_ref.ptr, Nob_p, m, false, false);
@@ -3039,7 +3030,7 @@ fn wave1Gate0(r: *Receipt, e: *const Env) !void {
         var d_wts = try upload(e, &h_wts);
         defer d_wts.free();
 
-        const fsz = dsv41.fitq_experts.Scratch.sizes(M, TopK, D, Inter, E_loc);
+        const fsz = dsv41.fitq_experts.Scratch.sizesForMode(M, TopK, D, Inter, E_loc, false, false);
         var d_fb: [11]gpu.DeviceBuffer = undefined;
         for (fsz, 0..) |sz, idx| d_fb[idx] = try gpu.DeviceBuffer.alloc(e.d, @max(sz, 256));
         defer for (&d_fb) |*b| b.free();
@@ -3347,7 +3338,7 @@ fn wave2Gate0(r: *Receipt, e: *const Env) !void {
         var d_out64 = try gpu.DeviceBuffer.alloc(e.d, M * D * 4); defer d_out64.free();
         var d_out128 = try gpu.DeviceBuffer.alloc(e.d, M * D * 4); defer d_out128.free();
 
-        const fsz = dsv41.fitq_experts.Scratch.sizesFor(M, TopK, D, Inter, E_loc, true);
+        const fsz = dsv41.fitq_experts.Scratch.sizesForMode(M, TopK, D, Inter, E_loc, true, false);
         var d_fb: [11]gpu.DeviceBuffer = undefined;
         for (fsz, 0..) |sz, idx| d_fb[idx] = try gpu.DeviceBuffer.alloc(e.d, @max(sz, 256));
         defer for (&d_fb) |*b| b.free();
@@ -3446,7 +3437,7 @@ fn wave2Gate0(r: *Receipt, e: *const Env) !void {
         var d_pick = try upload(e, h_pick); defer d_pick.free();
         var d_wts = try upload(e, h_wts); defer d_wts.free();
 
-        const fsz = dsv41.fitq_experts.Scratch.sizesFor(MaxM, TopK, D, Inter, E_loc, true);
+        const fsz = dsv41.fitq_experts.Scratch.sizesForMode(MaxM, TopK, D, Inter, E_loc, true, false);
         var d_fb: [11]gpu.DeviceBuffer = undefined;
         for (fsz, 0..) |sz, idx| d_fb[idx] = try gpu.DeviceBuffer.alloc(e.d, @max(sz, 256));
         defer for (&d_fb) |*b| b.free();
@@ -3572,28 +3563,57 @@ fn wave3Gate0(r: *Receipt, e: *const Env) !void {
 
     const ik: dsv41.tri_index.IndexK = .{ .fp4 = .{ .codes = d_k.ptr, .scales = d_ks.ptr } };
     try r.expect(dsv41.tri_index.canDecPruneF32(tri_ctx, ik, N, KK, IH, ID), "canDecPruneF32 true", .{});
-    const dummy_top: dsv41.tri_index.TopK = .{ .top = 0, .run = undefined };
-    const dummy_pbufs: dsv41.tri_index.PrunedBufs = .{ .tpos = 0, .cand = 0, .every = 0 };
 
+    const h_keys = try e.gpa.alloc(i64, R * N); defer e.gpa.free(h_keys);
     const h_oref = try e.gpa.alloc(i64, R * KK); defer e.gpa.free(h_oref);
     const h_of32 = try e.gpa.alloc(i64, R * KK); defer e.gpa.free(h_of32);
     const h_tref = try e.gpa.alloc(i64, R * NT); defer e.gpa.free(h_tref);
     const h_tf32 = try e.gpa.alloc(i64, R * NT); defer e.gpa.free(h_tf32);
+    const h_torder = try e.gpa.alloc(i64, NT); defer e.gpa.free(h_torder);
+    const h_cand_k = try e.gpa.alloc(i64, KK * 64); defer e.gpa.free(h_cand_k);
 
     // Case A: with cand mask + dead_pad=true (non-candidate_source layers)
     // Case B: without cand mask + dead_pad=false (candidate_source L20 path)
     inline for (.{ .{ true, true, "cand+dead_pad" }, .{ false, false, "cand_src_L20" } }) |cfg| {
         const cand_arg: ?dsv41.tri_index.Cand = if (cfg[0]) .{ .mask = d_cand.ptr, .stride = NBK } else null;
         try dsv41.tri_index.indexKeys(tri_ctx, d_q.ptr, ik, d_w.ptr, d_vis.ptr, N, null, cand_arg, CB, d_tm_ref.ptr, KK, d_keys.ptr, R, IH, ID);
-        try dsv41.tri_index.topkSelectPruned(tri_ctx, d_keys.ptr, N, d_tm_ref.ptr, KK, d_vis.ptr, d_out_ref.ptr, dummy_pbufs, dummy_top, R, N);
-
         try dsv41.tri_index.indexScoreTmaxF32Dec(tri_ctx, d_q.ptr, ik, d_w.ptr, d_vis.ptr, N, null, cand_arg, CB, d_tm_f32.ptr, cfg[1], d_scores.ptr, R, IH, ID);
         try dsv41.tri_index.topkSelectPrunedF32(tri_ctx, d_scores.ptr, N, d_tm_f32.ptr, KK, d_vis.ptr, d_out_f32.ptr, R, N);
 
-        try download(e, d_out_ref, 0, h_oref);
+        try download(e, d_keys, 0, h_keys);
         try download(e, d_out_f32, 0, h_of32);
         try download(e, d_tm_ref, 0, h_tref);
         try download(e, d_tm_f32, 0, h_tf32);
+        // Exact CPU reference for pruned top-k directly from i64 keys + tile maxima
+        for (0..R) |row| {
+            @memcpy(h_torder, h_tref[row * NT .. (row + 1) * NT]);
+            std.mem.sort(i64, h_torder, {}, std.sort.desc(i64));
+            for (0..KK) |tj| {
+                const tk = h_torder[tj];
+                const tpos: usize = @intCast(~@as(u32, @truncate(@as(u64, @bitCast(tk)))));
+                const bt0 = tpos & ~@as(usize, 63);
+                if (tk == std.math.minInt(i64) or bt0 >= N) {
+                    @memset(h_cand_k[tj * 64 .. (tj + 1) * 64], std.math.minInt(i64));
+                } else {
+                    const take = @min(64, N - bt0);
+                    @memcpy(h_cand_k[tj * 64 .. tj * 64 + take], h_keys[row * N + bt0 .. row * N + bt0 + take]);
+                    if (take < 64) @memset(h_cand_k[tj * 64 + take .. (tj + 1) * 64], std.math.minInt(i64));
+                }
+            }
+            std.mem.sort(i64, h_cand_k, {}, std.sort.desc(i64));
+            for (0..KK) |j| {
+                const ck = h_cand_k[j];
+                const col: i64 = if (ck == std.math.minInt(i64))
+                    std.math.maxInt(i64)
+                else
+                    @intCast(~@as(u32, @truncate(@as(u64, @bitCast(ck)))));
+                h_oref[row * KK + j] = col;
+            }
+            std.mem.sort(i64, h_oref[row * KK .. (row + 1) * KK], {}, std.sort.asc(i64));
+            for (0..KK) |j| {
+                if (h_oref[row * KK + j] >= h_vis[row]) h_oref[row * KK + j] = -1;
+            }
+        }
         try r.expect(std.mem.eql(i64, h_oref, h_of32), "dec f32+tmax {s} topk 0-bit match", .{cfg[2]});
         if (cfg[1]) {
             try r.expect(std.mem.eql(i64, h_tref, h_tf32), "dec f32+tmax {s} tmax 0-bit match", .{cfg[2]});
@@ -3818,7 +3838,7 @@ fn fitq2OptGate0(r: *Receipt, e: *const Env) !void {
         for (h_o) |*v| v.* = f32ToBf16((rnd.float(f32) - 0.5) * 1.5);
         var d_o = try upload(e, h_o); defer d_o.free();
         try r.expect(dsv41.fitq_linear.canFuseWoaWobPre(&fql, &woa_ls, wob, sc, M_pre), "canFuseWoaWobPre plain8", .{});
-        try dsv41.fitq_linear.woaWobPreFused(&fql, e.s, &woa_ls, wob, sc, d_o.ptr, 32 * 512, d_cos.ptr, d_sin.ptr, d_pos.ptr, Rd, true, d_u.ptr, d_out_f.ptr, Nob, M_pre);
+        try dsv41.fitq_linear.woaWobPreFused(&fql, e.s, &woa_ls, wob, sc, d_o.ptr, 32 * 512, d_cos.ptr, d_sin.ptr, d_pos.ptr, Rd, true, false, d_u.ptr, d_out_f.ptr, Nob, M_pre);
         try dsv41.fitq_linear.woaInvRope(&fql, e.s, &woa_ls, sc, d_o.ptr, 32 * 512, d_cos.ptr, d_sin.ptr, d_pos.ptr, Rd, d_u.ptr, Uw, M_pre);
         try dsv41.fitq_linear.linear(&fql, e.s, wob, sc, d_u.ptr, Uw, d_out_r.ptr, Nob, M_pre, false, false);
         try download(e, d_out_f, 0, hf);

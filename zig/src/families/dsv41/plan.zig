@@ -9,14 +9,10 @@ const std = @import("std");
 const Config = @import("config.zig").Config;
 const DType = @import("rank_cache.zig").DType;
 
-/// What a split means for one rank.
+/// What a split means for one rank (TP over 1 or 2 nodes).
 pub const Split = struct {
     rank: u32,
     world: u32,
-    /// The 2D split's pair (node g = 2 p + r, `world` 2 inside the pair); null: plain TP over `world`.
-    pair: ?u32 = null,
-    /// TF_DS_2D_DOWN: pair 0's blocks of the experts' down outputs (hidden / 128 of them; 20 is even).
-    down0: usize = 20,
 
     pub fn heads(s: Split, c: Config) usize {
         return c.heads / s.world;
@@ -37,56 +33,39 @@ pub const Split = struct {
     pub fn range(s: Split, per: usize) [2]usize {
         return .{ s.rank * per, (s.rank + 1) * per };
     }
-    /// The pair's part of `r` in whole 128-column blocks: the first `first` (default the larger half) are pair 0's.
-    pub fn cut(s: Split, r: [2]usize, first: ?usize) [2]usize {
-        const n = (r[1] - r[0]) / 128;
-        const mid = r[0] + (first orelse (n + 1) / 2) * 128;
-        return if (s.pair.? == 0) .{ r[0], mid } else .{ mid, r[1] };
-    }
-    /// The pair's part of `r` on a 2D split, else `r` (the plain TP slice).
-    pub fn part(s: Split, r: [2]usize, first: ?usize) [2]usize {
-        return if (s.pair != null) s.cut(r, first) else r;
-    }
 
     // -- each split tensor's ranges here (the loader's and the key list's) ------------------------------------------
 
-    /// wq_b's output columns: the rank's heads (a 2D node: its pair's half of them).
+    /// wq_b's output columns: the rank's heads.
     pub fn wqB(s: Split, c: Config) [2]usize {
-        return s.part(s.range(s.heads(c) * c.head_dim), null);
+        return s.range(s.heads(c) * c.head_dim);
     }
     /// The heads here, (first, count): wq_b's columns in heads (the sinks' slice, the attention's heads).
     pub fn headSpan(s: Split, c: Config) [2]usize {
         const q = s.wqB(c);
         return .{ q[0] / c.head_dim, (q[1] - q[0]) / c.head_dim };
     }
-    /// wo_a's groups here, (first, count) (split2d.py wo_a_groups: a 2D node holds its pair's half of the rank's).
+    /// wo_a's groups here, (first, count).
     pub fn woAGroups(s: Split, c: Config) [2]usize {
         const gl = s.groups(c);
-        return if (s.pair) |p| .{ s.rank * gl + p * (gl / 2), gl / 2 } else .{ s.rank * gl, gl };
+        return .{ s.rank * gl, gl };
     }
-    /// wo_b's output columns (null: all of them; its input rows are the rank's groups either way).
-    pub fn woBCols(s: Split, c: Config) ?[2]usize {
-        return if (s.pair != null) s.cut(.{ 0, c.hidden }, null) else null;
+    /// wo_b's output columns (null: all of them).
+    pub fn woBCols(_: Split, _: Config) ?[2]usize {
+        return null;
     }
-    /// The experts' parts: the rank's intermediate half, gate / up's columns of it here (TF_DS_2D_GU=first: whole
-    /// 128-blocks, pair 0 the larger part), down's output columns (null: all; TF_DS_2D_DOWN = down0 blocks for pair 0).
+    /// The experts' parts: the rank's intermediate half (gate/up columns, all hidden down columns).
     pub fn expertParts(s: Split, c: Config) ExpertParts {
         const half = s.range(s.inter(c));
-        return .{ .half = half, .gu = s.part(half, null), .dcols = if (s.pair != null) s.cut(.{ 0, c.hidden }, s.down0) else null };
+        return .{ .half = half, .gu = half, .dcols = null };
     }
-    /// Engram wkv's output columns (null: all; its input rows are the rank's hash columns either way).
-    pub fn engramCols(s: Split, c: Config) ?[2]usize {
-        return if (s.pair != null) s.cut(.{ 0, (c.hc + 1) * c.hidden }, null) else null;
+    /// Engram wkv's output columns (null: all of them).
+    pub fn engramCols(_: Split, _: Config) ?[2]usize {
+        return null;
     }
     /// The head's vocabulary columns here.
     pub fn headCols(s: Split, c: Config) [2]usize {
-        return s.part(s.range(s.vocab(c)), null);
-    }
-    /// The same split at pair `p` (a 2D node's partner in its column pair: the same TP2 rank, the other pair).
-    pub fn atPair(s: Split, p: u32) Split {
-        var o = s;
-        o.pair = p;
-        return o;
+        return s.range(s.vocab(c));
     }
 };
 
@@ -111,13 +90,12 @@ pub fn partKey(buf: []u8, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize, 
     return std.fmt.bufPrint(buf, "{s}|{s}|{s}|{s}", .{ prefix, cs, rs, part });
 }
 
-test "each split tensor's ranges: TP2's slices, a 2D node's pair parts of them" {
+test "each split tensor's ranges for TP2" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var why: @import("config.zig").Why = .{};
     const c = try @import("config.zig").parse(arena.allocator(), @import("config.zig").test_config, &why);
     const eq = std.testing.expectEqual;
-    // TP2 rank 1: the plain slices
     const t: Split = .{ .rank = 1, .world = 2 };
     try eq([2]usize{ 16384, 32768 }, t.wqB(c));
     try eq([2]usize{ 32, 32 }, t.headSpan(c));
@@ -126,16 +104,4 @@ test "each split tensor's ranges: TP2's slices, a 2D node's pair parts of them" 
     try eq(ExpertParts{ .half = .{ 1152, 2304 }, .gu = .{ 1152, 2304 }, .dcols = null }, t.expertParts(c));
     try eq(@as(?[2]usize, null), t.engramCols(c));
     try eq([2]usize{ 64640, 129280 }, t.headCols(c));
-    // node 3 = rank 1 of pair 1: the second part of each, pair 0 the larger one of an odd block count
-    const n3: Split = .{ .rank = 1, .world = 2, .pair = 1 };
-    try eq([2]usize{ 24576, 32768 }, n3.wqB(c));
-    try eq([2]usize{ 48, 16 }, n3.headSpan(c));
-    try eq([2]usize{ 6, 2 }, n3.woAGroups(c));
-    try eq(@as(?[2]usize, .{ 2560, 5120 }), n3.woBCols(c));
-    try eq(ExpertParts{ .half = .{ 1152, 2304 }, .gu = .{ 1792, 2304 }, .dcols = .{ 2560, 5120 } }, n3.expertParts(c));
-    try eq(@as(?[2]usize, .{ 12800, 25600 }), n3.engramCols(c));
-    try eq([2]usize{ 97024, 129280 }, n3.headCols(c));
-    // its column partner, node 1
-    try eq(ExpertParts{ .half = .{ 1152, 2304 }, .gu = .{ 1152, 1792 }, .dcols = .{ 0, 2560 } }, n3.atPair(0).expertParts(c));
-    try eq([2]usize{ 4, 2 }, n3.atPair(0).woAGroups(c));
 }

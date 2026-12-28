@@ -187,27 +187,8 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, cb) == 92, "cb");
 TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, flags) == 96, "flags");
 TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, pad0) == 100, "pad0");
 
-/* Phase 9D: Native HIP pruned-topk tile gather (aux_index.hip, tf_ds_aux_gather_tiles), replacing Triton _gather_tiles
- * (BN = 64 int64s = 512 B = 1 wave32 per tile, 8 tiles/WG, b128 loads/stores, 0-bit exact). Grid (ceil(kk/8), rows, 1),
- * block 256. */
-typedef struct {
-    uint64_t keys, tpos, out;
-    int64_t ks;
-    int32_t rows, n, kk, pad0;
-} tf_ds_aux_gather_tiles_args;
-TF_DS_ASSERT(sizeof(tf_ds_aux_gather_tiles_args) == 48, "tf_ds_aux_gather_tiles_args size");
-TF_DS_ASSERT(offsetof(tf_ds_aux_gather_tiles_args, keys) == 0, "keys");
-TF_DS_ASSERT(offsetof(tf_ds_aux_gather_tiles_args, tpos) == 8, "tpos");
-TF_DS_ASSERT(offsetof(tf_ds_aux_gather_tiles_args, out) == 16, "out");
-TF_DS_ASSERT(offsetof(tf_ds_aux_gather_tiles_args, ks) == 24, "ks");
-TF_DS_ASSERT(offsetof(tf_ds_aux_gather_tiles_args, rows) == 32, "rows");
-TF_DS_ASSERT(offsetof(tf_ds_aux_gather_tiles_args, n) == 36, "n");
-TF_DS_ASSERT(offsetof(tf_ds_aux_gather_tiles_args, kk) == 40, "kk");
-TF_DS_ASSERT(offsetof(tf_ds_aux_gather_tiles_args, pad0) == 44, "pad0");
-
-/* OPT-3: Single-kernel fused pruned top-k selection (aux.hip, tf_ds_aux_topk_pruned), replacing the 5-kernel pipeline
- * (topk_i64(tmax) -> _topk_finish(tpos) -> gather_tiles(cand) -> topk_i64(cand) -> _topk_finish(out)) with zero
- * intermediate DRAM traffic (0-bit exact, BN = 64, 1 <= k <= 512, arbitrary nt >= k). Grid (rows, 1, 1), block 1024. */
+/* OPT-3: Single-kernel fused pruned top-k selection (aux.hip, tf_ds_aux_topk_pruned_f32), replacing the 5-kernel pipeline
+ * with zero intermediate DRAM traffic (0-bit exact, BN = 64, 1 <= k <= 512, arbitrary nt >= k). Grid (rows, 1, 1), block 1024. */
 typedef struct {
     uint64_t keys, tmax, vis, out;
     int64_t ks;

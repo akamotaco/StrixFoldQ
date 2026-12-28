@@ -113,18 +113,6 @@ pub const IndexDecArgs = extern struct {
     pad0: i32 = 0,
 };
 
-/// tf_ds_aux_gather_tiles_args: pruned-topk tile gather (BN=64 int64s = 1 wave32/tile, 8 tiles/WG).
-pub const GatherTilesArgs = extern struct {
-    keys: u64,
-    tpos: u64,
-    out: u64,
-    ks: i64,
-    rows: i32,
-    n: i32,
-    kk: i32,
-    pad0: i32 = 0,
-};
-
 /// tf_ds_aux_topk_pruned_args: single-kernel fused pruned top-k selection (BN=64, 1 <= k <= 512, arbitrary nt >= k).
 pub const TopkPrunedArgs = extern struct {
     keys: u64,
@@ -309,11 +297,7 @@ pub const index_rows_wg = 8;
 pub const index_target_wgs = 240;
 pub const index_wide_target_wgs = 600;
 pub const index_wide_min_tiles = 32;
-/// aux.gather_tiles: BN=64 int64s/tile, 8 tiles (8 wave32s) per 256-thread workgroup.
-pub const gather_tiles_bn = 64;
-pub const gather_tiles_per_wg = 8;
-pub const gather_tiles_block = 256;
-/// aux.topk_pruned: fused Stage-1 tmax top-k + Stage-2 coalesced BN=64 gather/select + bitonic sort + vis mask.
+/// aux.topk_pruned_f32: fused Stage-1 tmax top-k + Stage-2 coalesced BN=64 f32 gather/select + bitonic sort + vis mask.
 pub const topk_pruned_bn = 64;
 pub const topk_pruned_max_k = 512;
 pub const topk_pruned_block = 1024;
@@ -419,13 +403,9 @@ pub const Aux = struct {
     index_pack_q_i4: ?gpu.Function = null,
     index_s1_iu4: ?gpu.Function = null,
     index_s2_finish: ?gpu.Function = null,
-    gather_tiles: ?gpu.Function = null,
-    topk_pruned: ?gpu.Function = null,
     topk_pruned_f32: ?gpu.Function = null,
-    hc_mix: ?gpu.Function = null,
     hc_mix_c: ?gpu.Function = null,
     hc_mix_dec: ?gpu.Function = null,
-    hc_finish: ?gpu.Function = null,
     hc_finish_c: ?gpu.Function = null,
     engram_gate: ?gpu.Function = null,
     gate: ?gpu.Function = null, // aux.gate_logits, ne a multiple of 64 (the router)
@@ -496,12 +476,7 @@ pub fn indexApproxS1Grid(rows: usize, nt: usize) [3]u32 {
     return .{ @intCast(groups), @intCast(best_s), 1 };
 }
 
-/// aux.gather_tiles' grid: 8 tiles per WG along x (row-coherent MALL locality), rows along y.
-pub fn gatherTilesGrid(rows: usize, kk: usize) [3]u32 {
-    return .{ @intCast((kk + gather_tiles_per_wg - 1) / gather_tiles_per_wg), @intCast(rows), 1 };
-}
-
-/// aux.topk_pruned's grid: 1 row per 1024-thread workgroup.
+/// aux.topk_pruned_f32's grid: 1 row per 1024-thread workgroup.
 pub fn topkPrunedGrid(rows: usize) [3]u32 {
     return .{ @intCast(rows), 1, 1 };
 }

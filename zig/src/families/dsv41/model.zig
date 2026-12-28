@@ -56,10 +56,6 @@ pub fn chunkCapsFor(split_min: usize, prefill_chunk: usize) [2]usize {
     return if (split_min > 0) .{ prefill_chunk / 2, prefill_chunk / 2 } else .{ prefill_chunk, 0 };
 }
 
-pub fn chunkCaps(split_min: usize) [2]usize {
-    return chunkCapsFor(split_min, chunk_rows);
-}
-
 /// The most positions one stream reaches in a pool of `pool` (Options.context; 0: the pool), at most the pool.
 pub fn contextCap(pool: usize, context: usize) error{BadPool}!usize {
     if (pool == 0) return error.BadPool;
@@ -735,7 +731,7 @@ pub const Model = struct {
         if (prompt.index_approx_mode != 0) {
             std.log.info("dsv41: rank {d} 2-stage IU4 coarse-to-fine indexer enabled (mode={d}, n_comp>=32K)", .{ o.rank, prompt.index_approx_mode });
         }
-        m.rd = try round.Round.initWithDirect(&m.eng, &m.arena, a, m.context_cap, rd_direct); // buckets to the context
+        m.rd = try round.Round.initWithDirect(&m.eng, &m.arena, m.context_cap, rd_direct); // buckets to the context
         errdefer m.rd.deinit(&m.eng);
         m.amax = try m.arena.take(round.max_rows * 4);
         if (o.graphs) {
@@ -1871,11 +1867,6 @@ pub const Model = struct {
         var name: [256]u8 = undefined;
         const path = try std.fmt.bufPrint(&name, "{s}/{d:0>3}-{d}-{d}.bin", .{ dir, m.window_k, ch.start, n });
         try std.Io.Dir.cwd().writeFile(m.io, .{ .sub_path = path, .data = bytes });
-    }
-
-    /// The prompt's logits (its last row's, the ranks' columns in rank order) after a fill's last chunk.
-    pub fn promptLogits(m: *const Model) u64 {
-        return m.ch.head_g;
     }
 
     /// Whether the loaded kit supports the requested round head mode (`argmax` / `topk64` need Phase 9B glue kernels).

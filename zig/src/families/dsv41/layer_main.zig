@@ -1073,12 +1073,13 @@ fn sampleDev(run: *Run, dev: u64, n: usize, position: usize, s: sampling.Samplin
 /// drafter around each round, its pass checked at every recorded point, its drafts and served depth against the
 /// round's window, the window's taps absorbed after it. False on the first difference.
 fn runRounds(run: *Run, eng: *const prompt.Engine, ch: *prompt.Chunk, caches: *const prompt.Caches, rings: []const u64, eh: ?*prompt.EngramHost, seq: []i32, prompt_len: usize, rounds: usize, a: std.mem.Allocator, arena: *prompt.Arena, drafts: usize, sp: dsv41.plan.Split, first_step: usize, anchor: bool) !bool {
+    _ = a;
     const fx = run.fx;
     const w_out = run.out;
     const c = eng.c;
     const vocab = vocabOf(eng);
     const R_max = round_mod.default_rows; // the recordings' round bound
-    var rd = try round_mod.Round.init(eng, arena, a, ch.max_comp);
+    var rd = try round_mod.Round.init(eng, arena, ch.max_comp);
     if (side_on) try rd.useSide(eng);
     defer rd.dropSide(eng);
     if (prefetch_on) try rd.usePrefetch(eng);
@@ -1419,7 +1420,7 @@ fn runLight(run: *Run, eng: *const prompt.Engine, ch: *prompt.Chunk, caches: *co
     const c = eng.c;
     const pts = fx.points;
     const vocab = vocabOf(eng);
-    var rd = try round_mod.Round.init(eng, arena, a, tokens);
+    var rd = try round_mod.Round.init(eng, arena, tokens);
     if (side_on) try rd.useSide(eng);
     defer rd.dropSide(eng);
     if (prefetch_on) try rd.usePrefetch(eng);
@@ -1565,7 +1566,7 @@ fn runDrafted(run: *Run, eng: *const prompt.Engine, ch: *prompt.Chunk, caches: *
     const vocab = vocabOf(eng);
     const R_max = round_mod.default_rows; // the recordings' round bound
     const most = 5; // the engine's drafts (--mtp-drafts 5)
-    var rd = try round_mod.Round.init(eng, arena, a, ch.max_comp);
+    var rd = try round_mod.Round.init(eng, arena, ch.max_comp);
     if (side_on) try rd.useSide(eng);
     defer rd.dropSide(eng);
     if (prefetch_on) try rd.usePrefetch(eng);

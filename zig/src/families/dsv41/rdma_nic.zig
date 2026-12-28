@@ -268,18 +268,6 @@ pub const Nic = struct {
         if (n.postSendList(&wr, &bad) != 0) return error.PostFailed;
     }
 
-    /// Direct zero-copy gather: WR1 (unsignaled RDMA_WRITE) moves `payload` from `mr_rx` to peer's `mr_rx`,
-    /// chained to WR2 (signaled RDMA_WRITE_WITH_IMM, inline when NIC supports >= 64B) moving the 64-byte `trailer`
-    /// from `mr_tx` to peer's `mr_rx` slot with `imm_data = immediate(q)`. RC QP PSN ordering guarantees WR1 lands before WR2.
-    pub fn postWriteDirect(n: *Nic, payload: []const u8, remote_payload: u64, trailer: []const u8, remote_trailer: u64, rkey: u32, q: u64) Error!void {
-        var sge_data: vabi.Sge = undefined;
-        var sge_tr: vabi.Sge = undefined;
-        var wr_tr: vabi.SendWr = undefined;
-        var wr_data = n.initWriteDirectWrs(payload, remote_payload, trailer, remote_trailer, rkey, q, &sge_data, &sge_tr, &wr_tr);
-        var bad: ?*vabi.SendWr = null;
-        if (n.postSendList(&wr_data, &bad) != 0) return error.PostFailed;
-    }
-
     pub fn poll(n: *Nic, cq: *vabi.Cq, wc: []vabi.Wc) c_int {
         return n.ctx.ops.poll_cq(cq, @intCast(wc.len), wc.ptr);
     }

@@ -29,22 +29,7 @@ pub fn hcPre(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, norm
             .eps = eps, .hc_eps = hc_eps, .rows = @intCast(rows), .iters = @intCast(iters), .flags = 0,
         });
     };
-    const mix_hip = if (t.aux) |ax| if (ax.hc_mix) |f| if (d == tri_aux.hc_d and hc_blocks == tri_aux.hc_nb and (h | fn_w) % 16 == 0) f else null else null else null;
-    if (mix_hip) |f| {
-        try t.runHip("aux.hc_mix_pf", f, tri_aux.hcGrid(rows), tri_aux.HcMixArgs{
-            .x = h, .xo = h, .g = h, .post = part, .comb = part, .@"fn" = fn_w, .part = part,
-            .rs = 0, .rows = @intCast(rows), .world = 1, .flags = 0,
-        });
-    } else {
-        try t.run("_hc_partial", .{ u(rows), hc_blocks, 1 }, &.{ p("X", "*bf16", h), p("FN", "*fp32", fn_w), p("PART", "*fp32", part) }, &.{ ci("WIDE", 4 * d), ci("NB", hc_blocks), ci("SUB", 128) });
-    }
-    if (t.aux) |ax| if (ax.hc_finish) |f| if (d == tri_aux.hc_d and hc_blocks == tri_aux.hc_nb and iters >= 1 and (h | norm_w | out) % 16 == 0) {
-        return t.runHipBlock("aux.hc_finish", f, .{ u(rows), 1, 1 }, tri_aux.hc_finish_block, tri_aux.HcFinishArgs{
-            .x = h, .part = part, .base = base, .scale = scale, .pre_in = pre_in, .nw = norm_w,
-            .out = out, .pre_out = pre_out, .post = post, .comb = comb,
-            .eps = eps, .hc_eps = hc_eps, .rows = @intCast(rows), .iters = @intCast(iters), .flags = 0,
-        });
-    };
+    try t.run("_hc_partial", .{ u(rows), hc_blocks, 1 }, &.{ p("X", "*bf16", h), p("FN", "*fp32", fn_w), p("PART", "*fp32", part) }, &.{ ci("WIDE", 4 * d), ci("NB", hc_blocks), ci("SUB", 128) });
     try t.run("_hc_finish", .{ u(rows), 1, 1 }, &.{
         p("X", "*bf16", h),          p("PART", "*fp32", part),       p("BASE", "*fp32", base), p("SCALE", "*fp32", scale),
         p("PRE_IN", "*fp32", pre_in), p("NW", "*bf16", norm_w),      p("OUT", "*bf16", out),   p("PRE_OUT", "*fp32", pre_out),

@@ -160,15 +160,6 @@ pub const Scratch = struct {
     bounds: u64,
     counters: u64,
 
-    pub fn sizes(cap: usize, top_k: usize, d: usize, inter: usize, e_local: usize) [11]usize {
-        return sizesFor(cap, top_k, d, inter, e_local, false);
-    }
-
-    /// Scratch sizes with optional BF16 prefill `down_out` (preserves >= prefill_min_rows FP32 headroom for decode).
-    pub fn sizesFor(cap: usize, top_k: usize, d: usize, inter: usize, e_local: usize, down_bf16: bool) [11]usize {
-        return sizesForMode(cap, top_k, d, inter, e_local, down_bf16, false);
-    }
-
     /// Scratch sizes with optional BF16 prefill `down_out` and FITQ 2.0 Block-128 `act_scale`/`act_sum` headroom.
     pub fn sizesForMode(cap: usize, top_k: usize, d: usize, inter: usize, e_local: usize, down_bf16: bool, fq2_b128: bool) [11]usize {
         const max_slots = cap * top_k;

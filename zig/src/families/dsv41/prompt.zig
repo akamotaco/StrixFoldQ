@@ -356,10 +356,6 @@ pub const Chunk = struct {
         return initWithDirect(e, a, cap, tokens, null, null);
     }
 
-    pub fn initWithShared(e: *const Engine, a: *Arena, cap: usize, tokens: usize, shared: ?SharedScratch) !Chunk {
-        return initWithDirect(e, a, cap, tokens, shared, null);
-    }
-
     pub fn initWithDirect(e: *const Engine, a: *Arena, cap: usize, tokens: usize, shared: ?SharedScratch, direct: ?Direct) !Chunk {
         return initWithDirectSlot(e, a, cap, tokens, shared, direct, 0);
     }
@@ -368,7 +364,6 @@ pub const Chunk = struct {
         const c = e.c;
         const d = c.hidden;
         const hc = c.hc;
-        const l0 = e.w.layers[0];
         const sh = if (shared) |s| s else try allocSharedScratchFor(e, a, cap, tokens, false);
         var ch: Chunk = undefined;
         ch.spans = &.{};
@@ -501,7 +496,6 @@ pub const Chunk = struct {
         ch.head_l = sh.head_l;
         ch.head_g = sh.head_g;
         ch.taps = sh.taps;
-        _ = l0;
         try fill(e, ch.neg, 0xff, cap * 8);
         return ch;
     }
@@ -791,8 +785,8 @@ pub fn allocSharedScratchFor(e: *const Engine, a: *Arena, cap: usize, tokens: us
             try e.s.synchronize();
         }
         if (tri_index.prunes(max_comp, c.index_topk)) {
-            const fused_pruned = e.t.aux != null and e.t.aux.?.topk_pruned != null and c.index_topk <= tri_aux.topk_pruned_max_k;
-            // Fused aux.topk_pruned / aux.topk_pruned_f32 never touch tpos or cand (-130 MiB VRAM).
+            const fused_pruned = e.t.aux != null and e.t.aux.?.topk_pruned_f32 != null and c.index_topk <= tri_aux.topk_pruned_max_k;
+            // Fused aux.topk_pruned_f32 never touches tpos or cand (-130 MiB VRAM).
             sh.pbufs = .{
                 .tpos = if (fused_pruned) 0 else try a.take(pruned_rows * c.index_topk * 8),
                 .cand = if (fused_pruned) 0 else try a.take(pruned_rows * c.index_topk * tri_index.tile * 8),
@@ -824,11 +818,6 @@ const FitqReuse = struct {
     mid: [2]u64 = .{ 0, 0 },
     down_out: [2]u64 = .{ 0, 0 },
 };
-
-/// Allocates one FITQ routed-expert scratch sized for `cap` rows (or null if no layer has FITQ experts).
-pub fn allocFitqScratch(e: *const Engine, a: *Arena, cap: usize) !?fitq_experts.Scratch {
-    return allocFitqScratchReuse(e, a, cap, .{});
-}
 
 fn allocFitqScratchReuse(e: *const Engine, a: *Arena, cap: usize, reuse: FitqReuse) !?fitq_experts.Scratch {
     var has_fitq = false;
@@ -1052,6 +1041,15 @@ pub const Caches = struct {
 pub const Shared = struct { kv_layer: ?usize = null, kk: ?usize = null, pool: bool = false };
 
 /// The chunk's rows: token ids at positions start .., their streams h [n, hc, D] (every stream the token's embedding
+/// Expands token embeddings into `hc` streams and initializes `pre = (1, 0, 0, 0)` (INT8 row-scaled or BF16).
+pub fn embedInit(e: *const Engine, ids: u64, h: u64, pre: u64, rows: usize) !void {
+    if (e.w.embed_scale != 0) {
+        try e.ops.embedInitInt8Row(e.s, e.w.embed, e.w.embed_scale, ids, h, pre, rows, e.c.hidden, e.c.hc);
+    } else {
+        try tri_basic.embedInit(e.t, e.w.embed, ids, h, pre, rows, e.c.hidden, e.c.hc);
+    }
+}
+
 /// row) and pre [n, hc] = (1, 0, 0, 0): embed_init, the bytes of forward()'s embedding rows expanded over the streams.
 pub fn begin(e: *const Engine, ch: *Chunk, ids: []const i64, start: usize, host_pos: []i64) !void {
     const n = ids.len;
@@ -1063,11 +1061,7 @@ pub fn begin(e: *const Engine, ch: *Chunk, ids: []const i64, start: usize, host_
     try upload(e, ch.ids, ids.ptr, n * 8);
     ch.pos = ch.pos0;
     try upload(e, ch.pos, host_pos.ptr, n * 8);
-    if (e.w.embed_scale != 0) {
-        try e.ops.embedInitInt8Row(e.s, e.w.embed, e.w.embed_scale, ch.ids, ch.h, ch.pre, n, e.c.hidden, e.c.hc);
-    } else {
-        try tri_basic.embedInit(e.t, e.w.embed, ch.ids, ch.h, ch.pre, n, e.c.hidden, e.c.hc);
-    }
+    try embedInit(e, ch.ids, ch.h, ch.pre, n);
 }
 
 /// merge_image_embeddings on the chunk: each span row's embedding (in every one of the hc streams) replaced by its
@@ -1355,7 +1349,7 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     if (fql_woa_wob_fused) {
         const fql = e.fql orelse return error.NoFitqLinearKernels;
         const fsc = ch.fql orelse return error.NoFitqLinearScratch;
-        try fitq_linear.woaWobPreFusedOpt(fql, e.s, lay.wo_a[0..groups], lay.wo_b, fsc, ch.o, hl * hd, rope.cos, rope.sin, ch.pos, rd, fused_woa_rope, fuse_attn_rot1024, ch.u, ch.attnOut(e), c.hidden, n);
+        try fitq_linear.woaWobPreFused(fql, e.s, lay.wo_a[0..groups], lay.wo_b, fsc, ch.o, hl * hd, rope.cos, rope.sin, ch.pos, rd, fused_woa_rope, fuse_attn_rot1024, ch.u, ch.attnOut(e), c.hidden, n);
     } else {
         var col: usize = 0;
         if (fuse_attn_rot1024) {
@@ -1535,7 +1529,7 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
     const rb = if (raw_rb < n) @max(@as(usize, 16), raw_rb & ~@as(usize, 7)) else @max(@as(usize, 16), raw_rb);
     if (rb * n_comp_end > elem_cap) return error.ChunkTooLong;
     const torch_topk: tri_index.TopK = .{ .top = ch.ktop, .ctx = @ptrCast(@constCast(e)), .run = torchTopk };
-    const uses_fused_pruned = f32_pruned or (e.t.aux != null and e.t.aux.?.topk_pruned != null and kk <= tri_aux.topk_pruned_max_k);
+    const uses_fused_pruned = f32_pruned;
     if (keyed and tri_index.prunes(n_comp_end, kk) and !uses_fused_pruned and (rb > pruned_rows or ch.pbufs.cand == 0)) return error.ChunkTooLong;
     // the candidate source and the layers after it: fp32 scores, the pool (_candidates at the source, apply_candidates
     // after it), topk_indices and -1 past vis. While every block of the scores fits in the pool (cand_blocks of them)
@@ -1768,7 +1762,7 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
         if (fq2_shared_split) {
             try fitq_linear.sharedSwigluPreW2Finish(e.fql.?, e.s, sh.w1, sh.w2, ch.fql.?, ch.sh_g, ch.sh_u, ch.moeOut(e), d, n, true);
         } else if (shared_pre_rotated) {
-            try fitq_linear.sharedSwigluPreFusedOpt(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, ch.fql.?, ch.sh_g, ch.sh_u, ch.sh_h, ch.x, d, ch.moeOut(e), d, n, c.swiglu_limit, true);
+            try fitq_linear.sharedSwigluPreFusedOpt(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, ch.fql.?, ch.sh_g, ch.sh_u, ch.x, d, ch.moeOut(e), d, n, c.swiglu_limit, true);
         } else {
             try sharedExpert(e, ch, sh, ch.x, n, .{ .g = ch.sh_g, .u = ch.sh_u, .h = ch.sh_h }, ch.moeOut(e), n <= 20);
         }
@@ -1801,7 +1795,7 @@ pub fn sharedExpert(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x
     } else if (!window and n > 16 and b.g != 0 and b.u != 0) {
         if (ch.fql) |fsc| {
             if (fitq_linear.canFuseSharedSwigluPre(e.fql, sh.w1, sh.w3, sh.w2, fsc, n)) {
-                return fitq_linear.sharedSwigluPreFused(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, fsc, b.g, b.u, b.h, x, d, out, d, n, e.c.swiglu_limit);
+                return fitq_linear.sharedSwigluPreFused(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, fsc, b.g, b.u, x, d, out, d, n, e.c.swiglu_limit);
             }
         }
     }

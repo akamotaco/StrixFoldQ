@@ -163,16 +163,6 @@ pub fn hcPre2(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, nor
 
 /// hc_mix_pf: a prompt chunk's mixes' partial dots of h, or of the post written to h_out if `posted`; returns the src.
 pub fn hcMixPf(t: Tri, h: u64, fn_w: u64, part: u64, posted: ?Posted, post: u64, comb: u64, rows: usize, d: usize) !u64 {
-    if (t.aux) |x| if (x.hc_mix) |f| if (d == tri_aux.hc_d and hc_blocks == tri_aux.hc_nb and (if (posted) |ps| ps.world <= 2 else true)) {
-        // aux.hc_mix_pf: the same posted streams and PART slots (_hc_finish reads them unchanged)
-        var a: tri_aux.HcMixArgs = .{ .x = h, .xo = h, .g = h, .post = part, .comb = part, .@"fn" = fn_w, .part = part, .rs = 0, .rows = @intCast(rows), .world = 1, .flags = 0 };
-        if (posted) |ps| {
-            std.debug.assert(ps.h_out != h);
-            a = .{ .x = h, .xo = ps.h_out, .g = ps.gathered, .post = post, .comb = comb, .@"fn" = fn_w, .part = part, .rs = @intCast(rows * d), .rows = @intCast(rows), .world = @intCast(ps.world), .flags = 1 };
-        }
-        try t.runHip("aux.hc_mix_pf", f, tri_aux.hcGrid(rows), a);
-        return if (posted) |ps| ps.h_out else h;
-    };
     const rb = @max(1, @min(hc_pf_rb, rows));
     const grid: [3]u32 = .{ tri.cdiv(rows, rb) * hc_blocks, 1, 1 };
     const consts = [_]aot.Const{ ci("WIDE", 4 * d), ci("D", d), ci("NB", hc_blocks), ci("SUB", 128), ci("MB", 8), ci("RB", rb) };
@@ -212,14 +202,6 @@ pub fn hcPrePf(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, no
         return src;
     };
     const src = try hcMixPf(t, h, fn_w, part, posted, post, comb, rows, d);
-    if (t.aux) |ax| if (ax.hc_finish) |f| if (d == tri_aux.hc_d and hc_blocks == tri_aux.hc_nb and iters >= 1 and (src | norm_w | out) % 16 == 0) {
-        try t.runHipBlock("aux.hc_finish", f, .{ u(rows), 1, 1 }, tri_aux.hc_finish_block, tri_aux.HcFinishArgs{
-            .x = src, .part = part, .base = base, .scale = scale, .pre_in = pre_in, .nw = norm_w,
-            .out = out, .pre_out = pre_out, .post = post, .comb = comb,
-            .eps = eps, .hc_eps = hc_eps, .rows = @intCast(rows), .iters = @intCast(iters), .flags = 0,
-        });
-        return src;
-    };
     try t.run("_hc_finish", .{ u(rows), 1, 1 }, &finishArgs(src, part, base, scale, pre_in, norm_w, out, pre_out, post, comb, eps, hc_eps), &.{ ci("D", d), ci("NB", hc_blocks), ci("ITERS", iters), ci("BLOCK", 1024) });
     return src;
 }
@@ -369,40 +351,11 @@ test "hc_pre2 and hc_pre_pf launch in kernels.py's order, each kernel on the str
     try expectLog(&log, &.{ "_hc_mix_pf", "_hc_finish" }, &(posted ++ [_]Wire{.{ 1, "X", ps.h_out }}));
 }
 
-test "aux.hc_mix_pf takes hc_mix_pf at every row count; Triton keeps another width or world" {
-    var log: tri.Log = .{ .gpa = std.testing.allocator };
-    defer log.deinit();
-    const f: gpu.Function = undefined; // a logging Tri launches nothing
-    const aux: tri_aux.Aux = .{ .hc_mix = f };
-    const t: Tri = .{ .log = &log, .aux = &aux };
-    const h = stand(1);
-    const part = stand(2);
-    const ps: Posted = .{ .gathered = stand(3), .world = 2, .h_out = stand(4) };
-    try std.testing.expectEqual(ps.h_out, try hcMixPf(t, h, stand(5), part, ps, stand(6), stand(7), 2048, 5120));
-    try std.testing.expectEqual(h, try hcMixPf(t, h, stand(5), part, null, stand(6), stand(7), 8, 5120));
-    try std.testing.expectEqual(ps.h_out, try hcMixPf(t, h, stand(5), part, ps, stand(6), stand(7), 64, 5120));
-    try std.testing.expectEqual(h, try hcMixPf(t, h, stand(5), part, null, stand(6), stand(7), 8, 2560));
-    const ps4: Posted = .{ .gathered = stand(3), .world = 4, .h_out = stand(4) };
-    try std.testing.expectEqual(ps4.h_out, try hcMixPf(t, h, stand(5), part, ps4, stand(6), stand(7), 64, 5120));
-    const it = log.items.items;
-    try std.testing.expectEqualStrings("aux.hc_mix_pf", it[0].name);
-    try std.testing.expectEqual(tri_aux.hcGrid(2048), it[0].grid);
-    const a = log.hipArgs(tri_aux.HcMixArgs, 0);
-    try std.testing.expect(a.flags == 1 and a.xo == ps.h_out and a.g == ps.gathered and a.rs == 2048 * 5120 and a.world == 2 and a.post == stand(6) and a.comb == stand(7) and a.@"fn" == stand(5) and a.part == part);
-    try std.testing.expectEqualStrings("aux.hc_mix_pf", it[1].name);
-    const b = log.hipArgs(tri_aux.HcMixArgs, 1);
-    try std.testing.expect(b.flags == 0 and b.rows == 8 and b.world == 1);
-    try std.testing.expectEqualStrings("aux.hc_mix_pf", it[2].name);
-    try std.testing.expectEqual(tri_aux.hcGrid(64), it[2].grid);
-    try std.testing.expectEqualStrings("_hc_mix_pf", it[3].name);
-    try std.testing.expectEqualStrings("_hc_mix_pf", it[4].name);
-}
-
-test "aux.hc_mix_dec and aux.hc_finish dispatch cleanly and fall back on out-of-range shapes" {
+test "aux.hc_mix_dec and aux.hc_mix_pf_c/hc_finish_c dispatch cleanly and fall back on out-of-range shapes" {
     var log: tri.Log = .{ .gpa = std.testing.allocator };
     defer log.deinit();
     const f: gpu.Function = undefined;
-    const aux: tri_aux.Aux = .{ .hc_mix = f, .hc_mix_dec = f, .hc_finish = f };
+    const aux: tri_aux.Aux = .{ .hc_mix_c = f, .hc_mix_dec = f, .hc_finish_c = f };
     const t: Tri = .{ .log = &log, .aux = &aux };
     const h = stand(1);
     const part = stand(2);
@@ -410,17 +363,21 @@ test "aux.hc_mix_dec and aux.hc_finish dispatch cleanly and fall back on out-of-
     // mixPart decode R=16 -> aux.hc_mix_dec; R=17 -> _hc_mix_part
     try mixPart(t, h, ps, stand(6), stand(7), stand(5), part, 16, 5120);
     try mixPart(t, h, null, stand(6), stand(7), stand(5), part, 17, 5120);
-    // hcPrePf -> aux.hc_mix_pf + aux.hc_finish
+    // hcPrePf -> aux.hc_mix_pf_c + aux.hc_finish_c; wrong width -> Triton fallback
     try std.testing.expectEqual(ps.h_out, try hcPrePf(t, h, stand(5), stand(6), stand(7), stand(8), stand(9), 1e-20, 1e-6, 20, stand(10), stand(11), stand(12), stand(13), part, ps, 1024, 5120));
+    try std.testing.expectEqual(h, try hcPrePf(t, h, stand(5), stand(6), stand(7), stand(8), stand(9), 1e-20, 1e-6, 20, stand(10), stand(11), stand(12), stand(13), part, null, 8, 2560));
     const it = log.items.items;
     try std.testing.expectEqualStrings("aux.hc_mix_dec", it[0].name);
     try std.testing.expectEqual([3]u32{ tri_aux.hc_nb, 1, 1 }, it[0].grid);
     try std.testing.expectEqual(@as(u32, tri_aux.hc_dec_block), it[0].block);
     try std.testing.expectEqualStrings("_hc_mix_part", it[1].name);
-    try std.testing.expectEqualStrings("aux.hc_mix_pf", it[2].name);
-    try std.testing.expectEqualStrings("aux.hc_finish", it[3].name);
+    try std.testing.expectEqualStrings("aux.hc_mix_pf_c", it[2].name);
+    try std.testing.expectEqual(tri_aux.hcGrid(1024), it[2].grid);
+    try std.testing.expectEqualStrings("aux.hc_finish_c", it[3].name);
     try std.testing.expectEqual([3]u32{ 1024, 1, 1 }, it[3].grid);
     try std.testing.expectEqual(@as(u32, tri_aux.hc_finish_block), it[3].block);
+    try std.testing.expectEqualStrings("_hc_mix_pf", it[4].name);
+    try std.testing.expectEqualStrings("_hc_finish", it[5].name);
 }
 
 test "TF_DS_HC_INLINE: values 0 and 1 only, unset off" {

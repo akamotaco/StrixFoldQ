@@ -93,10 +93,6 @@ pub const Blas = struct {
         try check(b.api.hipblasGemmEx(b.handle, .t, .n, @intCast(n), @intCast(rows), @intCast(k), &one, @ptrFromInt(w), r_16bf, @intCast(k), @ptrFromInt(x), r_16bf, @intCast(ldx), &beta, @ptrFromInt(out), c_type, @intCast(ldo), compute_32f, gemm_default), "hipblasGemmEx");
     }
 
-    pub fn gemmBf16(b: *const Blas, w: u64, x: u64, ldx: usize, out: u64, ldo: usize, rows: usize, k: usize, n: usize, accumulate: bool) Error!void {
-        return b.gemmBf16Out(w, x, ldx, out, ldo, rows, k, n, accumulate, false);
-    }
-
     /// Row-major Gram / cross-Gram product: out [ka, kb] fp32 (ldc = kb) = (accumulate ? out : 0) + A^T @ B,
     /// where A is bf16 [rows, ka] (stride lda) and B is bf16 [rows, kb] (stride ldb).
     pub fn gramBf16(b: *const Blas, a: u64, lda: usize, b_mat: u64, ldb: usize, out: u64, rows: usize, ka: usize, kb: usize, accumulate: bool) Error!void {

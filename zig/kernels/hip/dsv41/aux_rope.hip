@@ -56,7 +56,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_rope_heads(tf_ds_aux
 
 namespace {
 __device__ __forceinline__ float bf16_round_f32(float f) {
-    return __uint_as_float(bf16_rne(f) << 16);
+    return tf_ds_bf16_round_f32(f);
 }
 
 // Exact match to tri_kernels.py _e4m3_code_pos (f >= 0, clamped <= 448).
@@ -70,13 +70,9 @@ __device__ __forceinline__ uint32_t e4m3_code_pos(float f) {
     return nor >= 0x7Fu ? 0x7Eu : nor;
 }
 
-// Exact match to tri_kernels.py _e4m3_decode.
+// Exact match to tri_kernels.py _e4m3_decode (shared via fitq_common.cuh).
 __device__ __forceinline__ float e4m3_decode(uint32_t c) {
-    c &= 0xFFu;
-    const uint32_t e = (c >> 3) & 15u, m = c & 7u;
-    float v = e ? __uint_as_float(((e + 120u) << 23) | (m << 20)) : static_cast<float>(m) * 0.001953125f;
-    if ((c & 0x7Fu) == 0x7Fu) v = __uint_as_float(0x7FC00000u);
-    return (c & 0x80u) ? -v : v;
+    return tf_ds_e4m3_decode(c);
 }
 
 // Exact match to tri_kernels.py _e4m3_rt (preserves -0.0 sign bit).

@@ -251,12 +251,11 @@ pub const Round = struct {
 
     pub const DirectBufs = struct { ga: u64 = 0, gm: u64 = 0, ekg: u64 = 0, head_meta: u64 = 0 };
 
-    pub fn init(e: *const Engine, a: *prompt.Arena, gpa: std.mem.Allocator, context_cap: usize) !Round {
-        return initWithDirect(e, a, gpa, context_cap, .{});
+    pub fn init(e: *const Engine, a: *prompt.Arena, context_cap: usize) !Round {
+        return initWithDirect(e, a, context_cap, .{});
     }
 
-    pub fn initWithDirect(e: *const Engine, a: *prompt.Arena, gpa: std.mem.Allocator, context_cap: usize, direct: DirectBufs) !Round {
-        _ = gpa;
+    pub fn initWithDirect(e: *const Engine, a: *prompt.Arena, context_cap: usize, direct: DirectBufs) !Round {
         const c = e.c;
         const w = e.w;
         const R = e.round_rows;
@@ -325,7 +324,7 @@ pub const Round = struct {
         rd.cidx = try a.take(R * c.index_topk * 8);
         rd.ktop = try a.take(R * c.index_topk * 8);
         rd.tmax = try a.take(R * (nb_max / tri_index.tile + 1) * 8);
-        const fused_pruned = e.t.aux != null and e.t.aux.?.topk_pruned != null and c.index_topk <= tri_aux.topk_pruned_max_k;
+        const fused_pruned = e.t.aux != null and e.t.aux.?.topk_pruned_f32 != null and c.index_topk <= tri_aux.topk_pruned_max_k;
         rd.pbufs = .{
             .tpos = if (fused_pruned) 0 else try a.take(R * c.index_topk * 8),
             .cand = if (fused_pruned) 0 else try a.take(R * c.index_topk * tri_index.tile * 8),
@@ -1160,11 +1159,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     const d = c.hidden;
     if (li == 0) {
         try rd.mark(e, .start);
-        if (w.embed_scale != 0) {
-            try e.ops.embedInitInt8Row(e.s, w.embed, w.embed_scale, rd.ids, cy.h, cy.pre, R, d, c.hc);
-        } else {
-            try tri_basic.embedInit(t, w.embed, rd.ids, cy.h, cy.pre, R, d, c.hc);
-        }
+        try prompt.embedInit(e, rd.ids, cy.h, cy.pre, R);
         try rd.mark(e, .embed);
     }
     var sh = cy.sh;
