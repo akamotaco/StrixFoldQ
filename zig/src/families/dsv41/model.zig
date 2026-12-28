@@ -523,30 +523,19 @@ pub const Model = struct {
                 std.log.err("layer {d} has an FP8 projection and the kit is missing fp8.* kernels", .{lay.idx});
                 return error.MissingKernel;
             }
-            if (lay.fitq_experts) |fex| {
-                if (m.fk == null) {
-                    std.log.err("layer {d} has FITQ routed experts and the kit has no fitq.moe.* kernels", .{lay.idx});
-                    return error.MissingKernel;
-                }
-                if (fex.desc != 0) {
-                    const fk = m.fk.?;
-                    if (fk.fq2_rot_in == null or fk.fq2_rot_mid == null or fk.fq2_dec_route == null or fk.fq2_pre_route == null or
-                        fk.fq2_gateup_dec == null or fk.fq2_down_dec == null or fk.fq2_gateup_pre == null or fk.fq2_down_pre == null or fk.fq2_combine == null)
-                    {
-                        std.log.err("layer {d} has FITQ 2.0 routed experts and the kit is missing fitq2.moe.* kernels", .{lay.idx});
-                        return error.MissingKernel;
-                    }
-                }
+            if (lay.fitq_experts != null and m.fk == null) {
+                std.log.err("layer {d} has FITQ 2.0 routed experts and the kit has no fitq2.moe.* kernels", .{lay.idx});
+                return error.MissingKernel;
             }
             const any_fitq_lin = lay.wq_a.fitq != null or lay.wq_b.fitq != null or lay.wkv.fitq != null or lay.wo_a[0].fitq != null or lay.wo_b.fitq != null or (lay.shared != null and (lay.shared.?.w1.fitq != null or lay.shared.?.w2.fitq != null)) or (lay.engram_wkv != null and lay.engram_wkv.?.fitq != null);
             if (any_fitq_lin and m.fql == null) {
-                std.log.err("layer {d} has a FITQ linear projection and the kit has no fitq.lin.* kernels", .{lay.idx});
+                std.log.err("layer {d} has a FITQ 2.0 linear projection and the kit has no fitq2.lin.* kernels", .{lay.idx});
                 return error.MissingKernel;
             }
             if (lay.q4_experts != null) {
                 const ok = m.dk != null and m.dk.?.fp8_moe_q4_gateup != null and m.dk.?.fp8_moe_q4_down != null and m.fk != null;
                 if (!ok) {
-                    std.log.err("layer {d} has Q4 routed experts and the kit is missing fp8.moe_q4_* / fitq.moe.* kernels", .{lay.idx});
+                    std.log.err("layer {d} has Q4 routed experts and the kit is missing fp8.moe_q4_* / fitq2.moe.* kernels", .{lay.idx});
                     return error.MissingKernel;
                 }
             }
@@ -633,18 +622,14 @@ pub const Model = struct {
             m.coll.direct_engram_base != 0 and m.coll.direct_engram_bytes >= engram_direct_need;
         var all_engram_fused_add = use_direct_engram;
         if (all_engram_fused_add) {
-            const has_fp8_add = m.dk != null and
-                m.dk.?.fp8_gemm_wmma_128_add_bf16 != null and m.dk.?.fp8_gemm_wmma_64_add_bf16 != null;
-            const has_fq2_add = m.fql != null and
-                m.fql.?.fq2_rot_q_b128 != null and m.fql.?.fq2_pre128_plain8_add_bf16 != null;
+            const has_fq2_add = m.fql != null and m.fql.?.fq2_pre128_plain8_add_bf16 != null;
             for (m.w.layers) |lay| if (lay.engram_wkv) |ew| {
-                const fp8_ok = has_fp8_add and ew.dense != 0 and ew.fp8_scales != 0 and ew.k % 32 == 0 and ew.dense % 16 == 0 and ew.n % 2 == 0;
                 const fq2_ok = has_fq2_add and if (ew.fitq) |fl|
                     (fl.kind == .plain8_b128 and fl.rot_in == 128 and fl.rot_out == 128 and
                         ew.k > 0 and ew.k <= 5120 and ew.k % 128 == 0 and (ew.n / 2) > 0 and (ew.n / 2) % 128 == 0)
                 else
                     false;
-                if (!fp8_ok and !fq2_ok) {
+                if (!fq2_ok) {
                     all_engram_fused_add = false;
                     break;
                 }

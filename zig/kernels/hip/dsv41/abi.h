@@ -96,10 +96,9 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_attn_args, pad0) == 140, "pad0");
 TF_DS_ASSERT(offsetof(tf_ds_aux_attn_args, scale) == 144, "scale");
 TF_DS_ASSERT(offsetof(tf_ds_aux_attn_args, pad1) == 148, "pad1");
 
-/* Pack D1: Fused one-pass prefill sparse attention + inverse RoPE + FITQ t4 rot_in=1024 A8 quant
- * (aux_attn.hip, tf_ds_aux_sparse_attn_h32_d512_rot1024). Eliminates ch.o BF16 DRAM write+read and
- * fitq_rot_q_1024_rope_bf16 launch (0-bit exact to aux.sparse_attn + fitq_rot_q_1024_rope_bf16).
- * Grid (rows, 1, 1), block 256. */
+/* Pack D1 (FITQ 2.0): Fused one-pass prefill sparse attention + inverse RoPE + Block-128 A8 quant
+ * (aux_attn.hip, tf_ds_aux_sparse_attn_h32_d512_rot_b128). Eliminates ch.o BF16 DRAM write+read and
+ * fq2_woa_rot_q_b128_rope launch (0-bit exact). Grid (rows, 1, 1), block 256. */
 typedef struct {
     uint64_t q, wsrc, wlo, comp, csc, idx, pos, sink, rbase, cbase;
     uint64_t cos_t, sin_t, sign_in, act_i8, act_scale, act_sum;
@@ -205,9 +204,9 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_topk_pruned_args, n) == 44, "n");
 TF_DS_ASSERT(offsetof(tf_ds_aux_topk_pruned_args, nt) == 48, "nt");
 TF_DS_ASSERT(offsetof(tf_ds_aux_topk_pruned_args, k) == 52, "k");
 
-/* Phase 8B: Fused FITQ attention split-merge + inverse RoPE + rot_in=1024 A8 quant (fitq_linear.hip).
- * Eliminates _sparse_attn_merge + aux_rope_heads(inv) + rot_q_1024 and two rd.o VRAM round-trips per layer.
- * Grid (rows, groups, 1), block 512. */
+/* Fused FITQ 2.0 attention split-merge + inverse RoPE + Block-128 A8 quant (fitq2_linear.hip).
+ * Eliminates _sparse_attn_merge + aux_rope_heads(inv) + fq2_woa_rot_q_b128 and two rd.o VRAM round-trips per layer.
+ * Grid (rows, groups, 1), block 256. */
 typedef struct {
     uint64_t pm, pl, po, sink, cos_t, sin_t, pos, sign_in, act_i8, act_scale, act_sum;
     int32_t rows, groups, splits, rd;
@@ -563,86 +562,6 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_args, n_rows) == 56, "n_rows");
 TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_args, n_cols) == 60, "n_cols");
 TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_args, seg0) == 64, "seg0");
 TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_args, rank) == 68, "rank");
-
-/* FITQ EP=2 routed MoE (fitq_moe.hip, t3 specialized for gfx1151 wave32).
- * Every fitq.moe.* kernel takes this single 240-byte by-value struct. */
-typedef struct {
-    uint64_t gu_streams;
-    uint64_t gu_s_row;
-    uint64_t gu_out_signs;
-    uint64_t gu_sign_in;
-    uint64_t down_streams;
-    uint64_t down_s_row;
-    uint64_t down_out_signs;
-    uint64_t down_sign_in;
-    uint64_t x;
-    uint64_t pick;
-    uint64_t wts;
-    uint64_t out;
-    uint64_t act_i8;
-    uint64_t act_scale;
-    uint64_t act_sum;
-    uint64_t mid;
-    uint64_t down_out;
-    uint64_t rows_token;
-    uint64_t rows_expert;
-    uint64_t slot_to_pos;
-    uint64_t groups;
-    uint64_t bounds;
-    uint64_t counters;
-    uint32_t rows;
-    uint32_t top_k;
-    uint32_t pick_stride;
-    uint32_t expert_lo;
-    uint32_t e_local;
-    uint32_t d;
-    uint32_t inter;
-    uint32_t ldx;
-    uint32_t ldo;
-    uint32_t max_group;
-    float unit_gu;
-    float unit_down;
-    float c_shift;
-    float swiglu_limit;
-} tf_ds_fitq_moe_args;
-TF_DS_ASSERT(sizeof(tf_ds_fitq_moe_args) == 240, "tf_ds_fitq_moe_args size");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, gu_streams) == 0, "gu_streams");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, gu_s_row) == 8, "gu_s_row");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, gu_out_signs) == 16, "gu_out_signs");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, gu_sign_in) == 24, "gu_sign_in");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, down_streams) == 32, "down_streams");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, down_s_row) == 40, "down_s_row");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, down_out_signs) == 48, "down_out_signs");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, down_sign_in) == 56, "down_sign_in");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, x) == 64, "x");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, pick) == 72, "pick");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, wts) == 80, "wts");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, out) == 88, "out");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, act_i8) == 96, "act_i8");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, act_scale) == 104, "act_scale");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, act_sum) == 112, "act_sum");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, mid) == 120, "mid");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, down_out) == 128, "down_out");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, rows_token) == 136, "rows_token");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, rows_expert) == 144, "rows_expert");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, slot_to_pos) == 152, "slot_to_pos");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, groups) == 160, "groups");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, bounds) == 168, "bounds");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, counters) == 176, "counters");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, rows) == 184, "rows");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, top_k) == 188, "top_k");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, pick_stride) == 192, "pick_stride");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, expert_lo) == 196, "expert_lo");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, e_local) == 200, "e_local");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, d) == 204, "d");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, inter) == 208, "inter");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, ldx) == 212, "ldx");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, ldo) == 216, "ldo");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, max_group) == 220, "max_group");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, unit_gu) == 224, "unit_gu");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, unit_down) == 228, "unit_down");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, c_shift) == 232, "c_shift");
-TF_DS_ASSERT(offsetof(tf_ds_fitq_moe_args, swiglu_limit) == 236, "swiglu_limit");
 
 /* FITQ 2.0 Mixed-Code routed MoE per-expert descriptor (fitq2_moe.hip, 40 B).
  * Canonical code IDs: 1=fq0p75, 2=fq1, 3=fq1p25, 4=fq1p5, 5=fq1p75, 6=fq2, 7=fq2p5, 8=fq3, 9=fq3p5, 10=fq4. */

@@ -117,12 +117,12 @@ fn structs(r: *Receipt, e: *const Env) !void {
     r.note("by-value structs from abi.h (one definition for hipcc and Zig): {d} and {d} bytes, every byte as sent (NaN payload, negative denormal, padding byte, 1424-byte kernarg)", .{ want.len, wantb.len });
 }
 
-const EchoFitqMoe = gpu.Kernel("abi.echo_fitq_moe", extern struct { a: abi_h.tf_ds_fitq_moe_args, out: u64 });
+const EchoFitqMoe = gpu.Kernel("abi.echo_fitq_moe", extern struct { a: abi_h.tf_ds_fitq2_moe_args, out: u64 });
 const EchoPrefetch = gpu.Kernel("abi.echo_prefetch", extern struct { a: abi_h.tf_ds_prefetch, delay_ns: i64, wave_ns: i64, out: u64 });
 
-/// FITQ MoE (240-byte struct) and glue.l2_prefetch (264-byte struct + two i64s) by-value kernargs.
+/// FITQ 2.0 MoE (240-byte struct) and glue.l2_prefetch (264-byte struct + two i64s) by-value kernargs.
 fn fitqStructs(r: *Receipt, e: *const Env) !void {
-    var fm: abi_h.tf_ds_fitq_moe_args = undefined;
+    var fm: abi_h.tf_ds_fitq2_moe_args = undefined;
     const fmb = std.mem.asBytes(&fm);
     for (fmb, 0..) |*b, i| b.* = @truncate(mix(1000 + i));
     var pf: EchoPrefetch.Params = undefined;
@@ -133,9 +133,9 @@ fn fitqStructs(r: *Receipt, e: *const Env) !void {
     try e.out.fill8(0, null);
     try kfm.launch(e.s, .{ .grid = .{ .x = 1 }, .block = .{ .x = 256 } }, .{ .a = fm, .out = e.out.ptr });
     try e.s.synchronize();
-    var got_fm: [@sizeOf(abi_h.tf_ds_fitq_moe_args)]u8 = undefined;
+    var got_fm: [@sizeOf(abi_h.tf_ds_fitq2_moe_args)]u8 = undefined;
     try e.out.download(0, &got_fm);
-    for (fmb, got_fm, 0..) |w, x, i| try r.expect(w == x, "tf_ds_fitq_moe_args byte {d}: sent {x}, device read {x}", .{ i, w, x });
+    for (fmb, got_fm, 0..) |w, x, i| try r.expect(w == x, "tf_ds_fitq2_moe_args byte {d}: sent {x}, device read {x}", .{ i, w, x });
     const kpf = try EchoPrefetch.bind(e.kit, &.{});
     try e.out.fill8(0, null);
     pf.out = e.out.ptr;
@@ -144,7 +144,7 @@ fn fitqStructs(r: *Receipt, e: *const Env) !void {
     var got_pf: [280]u8 = undefined;
     try e.out.download(0, &got_pf);
     for (pfb, got_pf, 0..) |w, x, i| try r.expect(w == x, "tf_ds_prefetch list byte {d}: sent {x}, device read {x}", .{ i, w, x });
-    r.note("FITQ/prefetch by-value arguments (abi.h): tf_ds_fitq_moe_args {d} B, glue.l2_prefetch list {d} B, every byte as sent", .{ fmb.len, pfb.len });
+    r.note("FITQ 2.0/prefetch by-value arguments (abi.h): tf_ds_fitq2_moe_args {d} B, glue.l2_prefetch list {d} B, every byte as sent", .{ fmb.len, pfb.len });
 }
 
 fn params(r: *Receipt, e: *const Env) !void {

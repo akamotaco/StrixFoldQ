@@ -25,7 +25,7 @@ StrixFold's userspace in a rootless Podman container on Fedora instead, see [FED
   ([BOSGAME-M5.md](BOSGAME-M5.md)).
 - **Internet on both boxes,** for packages and for the standalone ~440 GiB FITQ model file (`AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw`, downloaded on `node1`).
 - **Free disk space:** about 700 GB on `node1` (440 GiB `model.fitq` + 100 GiB `rank1` cache + 64 GiB `sf-disk`) and 360 GB on `node0` (100 GiB `rank0` cache + 185 GiB Engram + 64 GiB `sf-disk`).
-- **Time:** about 30 minutes per box for OS/ROCm/USB4 setup, plus model download and FITQ rank-cache conversion (`prepare_fitq_inputs.cpp`).
+- **Time:** about 30 minutes per box for OS/ROCm/USB4 setup, plus model download and FITQ 2.0 rank-cache conversion (`build_fitq2_cache.py`).
 
 ## 2a. AMD Ryzen AI Halo
 
@@ -298,7 +298,7 @@ This repository is **FITQ-only** and uses the standalone FITQ 1.0 (`t3`, 3.0 bpw
 
 Follow [DEEPSEEK-1214.md](DEEPSEEK-1214.md) step-by-step to:
 1. Download and verify `AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw`.
-2. Convert `model.fitq` into TP2 `rank0`/`rank1` caches and `engram_fitq.json` with `tools/dsv41-hip/prepare_fitq_inputs.cpp`.
+2. Convert FITQ 2.0 `model.fitq` into TP2 `rank0`/`rank1` caches and `engram_fitq.json` with `tools/dsv41-hip/build_fitq2_cache.py`.
 3. Generate `dsv41_token_map.json` (`tools/dsv41-zig/inputs/make_token_map.py`) and prepare the 524K/1M RoPE tables in `ds-kit`.
 4. Extract Vision weights (`tools/dsv41-hip/extract_fitq_vision.py`) if using `MODALITIES=text_image`.
 5. Sync `rank0` to `node0` and deploy both nodes with `tools/dsv41-hip/deploy_rank0.sh`.

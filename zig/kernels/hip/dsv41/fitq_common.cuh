@@ -1,5 +1,5 @@
-/* Shared gfx1151 (wave32) device primitives for FITQ, FP8, and dense HIP kernels.
- * Included by fitq_linear.hip, fitq_moe.hip, dense.hip, and fp8.hip.
+/* Shared gfx1151 (wave32) device primitives for FITQ 2.0, FP8, and dense HIP kernels.
+ * Included by fitq2_linear.hip, fitq2_moe.hip, dense.hip, fp8.hip, and aux*.hip.
  * Tracked as a build input in zig/build/hip_dsv41.zig. */
 #ifndef TF_DS_HIP_FITQ_COMMON_CUH
 #define TF_DS_HIP_FITQ_COMMON_CUH
@@ -155,28 +155,6 @@ static __device__ __forceinline__ bool tf_ds_tile_swizzle(
     tile_m = first_m + (rem % gm);
     tile_n = rem / gm;
     return tile_m < num_m && tile_n < num_n;
-}
-
-/* Stage 2 of 1024-point Hadamard (8-point radix-2 butterfly across 128-stride LDS + 1/sqrt(1024) scale). */
-static __device__ __forceinline__ void tf_ds_wht1024_stage2(
-    const float* s_x, uint32_t base, float o[8]) {
-    const float p0 = s_x[base + 0u],   p1 = s_x[base + 128u];
-    const float p2 = s_x[base + 256u], p3 = s_x[base + 384u];
-    const float p4 = s_x[base + 512u], p5 = s_x[base + 640u];
-    const float p6 = s_x[base + 768u], p7 = s_x[base + 896u];
-    const float a0 = p0 + p1, a1 = p0 - p1, a2 = p2 + p3, a3 = p2 - p3;
-    const float a4 = p4 + p5, a5 = p4 - p5, a6 = p6 + p7, a7 = p6 - p7;
-    const float b0 = a0 + a2, b2 = a0 - a2, b1 = a1 + a3, b3 = a1 - a3;
-    const float b4 = a4 + a6, b6 = a4 - a6, b5 = a5 + a7, b7 = a5 - a7;
-    constexpr float kInvSqrt1024 = 0.03125f;
-    o[0] = (b0 + b4) * kInvSqrt1024;
-    o[1] = (b1 + b5) * kInvSqrt1024;
-    o[2] = (b2 + b6) * kInvSqrt1024;
-    o[3] = (b3 + b7) * kInvSqrt1024;
-    o[4] = (b0 - b4) * kInvSqrt1024;
-    o[5] = (b1 - b5) * kInvSqrt1024;
-    o[6] = (b2 - b6) * kInvSqrt1024;
-    o[7] = (b3 - b7) * kInvSqrt1024;
 }
 
 static __device__ __forceinline__ float tf_ds_wave_sum(float v) {

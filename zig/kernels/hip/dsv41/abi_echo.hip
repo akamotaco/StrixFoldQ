@@ -14,8 +14,8 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_abi_echo_big(const tf_ds
     for (uint32_t i = threadIdx.x; i < sizeof(a); i += blockDim.x) out[i] = p[i];
 }
 
-// FITQ and prefetch by-value structs (abi.h): fitq.moe.*'s 240-byte arguments and glue.l2_prefetch's 264-byte ranges.
-extern "C" __global__ void __launch_bounds__(256) tf_ds_abi_echo_fitq_moe(const tf_ds_fitq_moe_args a, uint8_t* out) {
+// FITQ 2.0 and prefetch by-value structs (abi.h): fitq2.moe.*'s 240-byte arguments and glue.l2_prefetch's 264-byte ranges.
+extern "C" __global__ void __launch_bounds__(256) tf_ds_abi_echo_fitq_moe(const tf_ds_fitq2_moe_args a, uint8_t* out) {
     const uint8_t* p = reinterpret_cast<const uint8_t*>(&a);
     for (uint32_t i = threadIdx.x; i < sizeof(a); i += blockDim.x) out[i] = p[i];
 }

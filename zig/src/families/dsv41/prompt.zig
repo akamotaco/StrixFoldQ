@@ -641,7 +641,7 @@ pub fn allocSharedScratchFor(e: *const Engine, a: *Arena, cap: usize, tokens: us
     var fitq_down_b: usize = 0;
     for (e.w.layers) |lay| {
         const fex = lay.fitq_experts orelse continue;
-        const fsz = fitq_experts.Scratch.sizesForMode(cap, c.top_k, fex.d, fex.inter, fex.e_local, fitq_experts.prefill_down_bf16, fex.desc != 0);
+        const fsz = fitq_experts.Scratch.sizesForMode(cap, c.top_k, fex.d, fex.inter, fex.e_local, fitq_experts.prefill_down_bf16);
         fitq_mid_b = align256(fsz[3]);
         fitq_down_b = align256(fsz[4]);
         break;
@@ -830,7 +830,7 @@ fn allocFitqScratchReuse(e: *const Engine, a: *Arena, cap: usize, reuse: FitqReu
         }
     }
     if (!has_fitq) return null;
-    const fsz = fitq_experts.Scratch.sizesForMode(cap, e.c.top_k, fex_proto.d, fex_proto.inter, fex_proto.e_local, fitq_experts.prefill_down_bf16, fex_proto.desc != 0);
+    const fsz = fitq_experts.Scratch.sizesForMode(cap, e.c.top_k, fex_proto.d, fex_proto.inter, fex_proto.e_local, fitq_experts.prefill_down_bf16);
     var fsc: fitq_experts.Scratch = .{
         .cap = cap,
         .top_k = e.c.top_k,
@@ -915,13 +915,13 @@ pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights
         if (l.fitq) |fl| {
             const fql = e.fql orelse return error.NoFitqLinearKernels;
             const fsc = ch.fql orelse return error.NoFitqLinearScratch;
-            if (fl.kind.isB128() and fl.rot_in == 128 and fl.sign_in_hash != 0 and
+            if (fl.rot_in == 128 and fl.sign_in_hash != 0 and
                 xs[i] == last_x and ldxs[i] == last_ldx and l.k == last_k and fl.sign_in_hash == last_hash)
             {
                 try fitq_linear.linearPreRotated(fql, e.s, l, fsc, outs[i], ldos[i], m, types[i] == .bf16, false);
             } else {
                 try fitq_linear.linear(fql, e.s, l, fsc, xs[i], ldxs[i], outs[i], ldos[i], m, types[i] == .bf16, false);
-                if (fl.kind.isB128() and fl.rot_in == 128 and fl.sign_in_hash != 0) {
+                if (fl.rot_in == 128 and fl.sign_in_hash != 0) {
                     last_x = xs[i];
                     last_ldx = ldxs[i];
                     last_k = l.k;
@@ -1287,11 +1287,9 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     }
     const groups = lay.groups;
     const fused_woa_rope = e.hin_tap == null and lay.wo_a[0].fitq != null and groups <= 4 and fitq_linear.canFuseWoaInvRope(e.fql, lay.wo_a[0..groups], hd, rd);
-    const woa_is_b128 = lay.wo_a[0].fitq != null and lay.wo_a[0].fitq.?.kind.isB128() and lay.wo_a[0].fitq.?.rot_in == 128;
-    const woa_is_t4 = lay.wo_a[0].fitq != null and lay.wo_a[0].fitq.?.kind == .t4 and lay.wo_a[0].fitq.?.rot_in == 1024;
+    const woa_is_b128 = lay.wo_a[0].fitq != null and lay.wo_a[0].fitq.?.rot_in == 128;
     const fuse_attn_rot1024 = fused_woa_rope and groups == 4 and ch.fql != null and
-        ((woa_is_t4 and tri_attn.canFuseAttnRot1024(e.t, n, hl, hd, c.window, n_idx, one_split, rd)) or
-            (woa_is_b128 and tri_attn.canFuseAttnRotB128(e.t, n, hl, hd, c.window, n_idx, one_split, rd)));
+        woa_is_b128 and tri_attn.canFuseAttnRotB128(e.t, n, hl, hd, c.window, n_idx, one_split, rd);
     try tri_attn.sparseAttn(e.t, .{
         .q = ch.q,
         .out = ch.o,
@@ -1319,7 +1317,6 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
             .act_scale = ch.fql.?.act_scale,
             .act_sum = ch.fql.?.act_sum,
             .rd = rd,
-            .b128 = woa_is_b128,
         } else null,
     });
     if (!fused_woa_rope) {
@@ -1712,11 +1709,10 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     const fex = lay.fitq_experts orelse return error.MissingExperts;
     const fk = e.fk orelse return error.NoFitqKernels;
     const fsc = ch.fitq orelse return error.NoFitqScratch;
-    var shared_pre_rotated = false;
     var fq2_shared_split = false;
     if (n < fitq_experts.prefill_min_rows) {
         try fitq_experts.decode(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
-    } else if (fex.desc != 0) {
+    } else {
         if (lay.shared) |sh| {
             if (e.hin_tap == null and ch.sh_g != 0 and ch.sh_u != 0 and n > 20 and fex.gu_sign_in_hash != 0 and
                 sh.w1.fitq != null and sh.w1.fitq.?.sign_in_hash == fex.gu_sign_in_hash)
@@ -1737,32 +1733,12 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
             }
         }
         if (!fq2_shared_split) {
-            try fitq_experts.promptFq2(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
+            try fitq_experts.prompt(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
         }
-    } else {
-        var sh_b128: ?fitq_experts.SharedB128Out = null;
-        if (lay.shared) |sh| {
-            if (e.hin_tap == null and ch.sh_g != 0 and ch.sh_u != 0 and n > 20) {
-                if (ch.fql) |fql_sc| {
-                    if (fitq_linear.canFuseSharedSwigluPre(e.fql, sh.w1, sh.w3, sh.w2, fql_sc, n) and fk.rot_quant_in_dual != null) {
-                        sh_b128 = .{
-                            .sign_in = sh.w1.fitq.?.sign_in,
-                            .act_i8 = fql_sc.act_i8,
-                            .act_scale = fql_sc.act_scale,
-                            .act_sum = fql_sc.act_sum,
-                        };
-                        shared_pre_rotated = true;
-                    }
-                }
-            }
-        }
-        try fitq_experts.promptWithSharedB128(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit, sh_b128);
     }
     if (lay.shared) |sh| {
         if (fq2_shared_split) {
             try fitq_linear.sharedSwigluPreW2Finish(e.fql.?, e.s, sh.w1, sh.w2, ch.fql.?, ch.sh_g, ch.sh_u, ch.moeOut(e), d, n, true);
-        } else if (shared_pre_rotated) {
-            try fitq_linear.sharedSwigluPreFusedOpt(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, ch.fql.?, ch.sh_g, ch.sh_u, ch.x, d, ch.moeOut(e), d, n, c.swiglu_limit, true);
         } else {
             try sharedExpert(e, ch, sh, ch.x, n, .{ .g = ch.sh_g, .u = ch.sh_u, .h = ch.sh_h }, ch.moeOut(e), n <= 20);
         }
@@ -1780,12 +1756,6 @@ pub fn sharedExpert(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x
     const iw: usize = sh.w1.n;
     const dk = e.dk orelse return error.NoDenseKernels;
     const has_fused_sh = sh.w1.fp8_scales != 0 and sh.w3.fp8_scales != 0 and dk.fp8_shared_swiglu_wmma_ks8 != null;
-    const g128 = ((n + 127) / 128) * ((iw + 127) / 128);
-    const has_fused_pre = gpu.backend == .hip and !window and n > 128 and g128 >= 32 and
-        sh.w1.dense != 0 and sh.w3.dense != 0 and sh.w1.fp8_scales != 0 and sh.w3.fp8_scales != 0 and
-        dk.fp8_shared_swiglu_pre_128 != null and
-        sh.w1.k == d and sh.w3.k == d and sh.w1.n == sh.w3.n and d % 32 == 0 and
-        sh.w1.dense % 16 == 0 and sh.w3.dense % 16 == 0 and x % 16 == 0;
     if (window and n <= 16) {
         if (ch.fql) |fsc| {
             if (fitq_linear.canFuseSharedSwiglu(e.fql, sh.w1, sh.w3, sh.w2, fsc, n)) {
@@ -1801,8 +1771,6 @@ pub fn sharedExpert(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x
     }
     if (window and n <= 20 and sh.w1.dense != 0 and sh.w3.dense != 0 and has_fused_sh) {
         try dense.sharedSwiglu(dk, e.s, sh.w1, sh.w3, x, d, b.h, iw, n, e.c.swiglu_limit);
-    } else if (has_fused_pre) {
-        try dense.sharedSwigluPre(dk, e.s, sh.w1, sh.w3, x, d, b.h, iw, n, e.c.swiglu_limit);
     } else {
         if (n <= 128) {
             try grouped(e, ch, n, &.{ sh.w1, sh.w3 }, &.{ x, x }, &.{ d, d }, &.{ b.g, b.u }, &.{ iw, iw }, &.{ .f32, .f32 });
@@ -2222,7 +2190,7 @@ pub fn engramGate(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, gath
 /// whole exchange.
 fn canSplitEngramLinear(ew: weights.Linear) bool {
     if (ew.dense != 0) return true;
-    if (ew.fitq) |fl| return fl.kind.isB128() and fl.rot_in == 128 and fl.rot_out == 128 and (ew.n / 2) % 128 == 0;
+    if (ew.fitq) |fl| return fl.rot_in == 128 and fl.rot_out == 128 and (ew.n / 2) % 128 == 0;
     return false;
 }
 
@@ -2265,10 +2233,7 @@ pub fn engramSum(e: *const Engine, ch: *const Chunk, li: usize) !void {
     var other = ch.ekg + (1 - r) * per * 4;
     if (engramPeer(e, li)) |pl| {
         const peer_x = engramRowsAt(e, ch, ew.k, 1 - r);
-        // Fused FP8 or FITQ 2.0 plain8 peer GEMM + rank-sum -> BF16: skips ekg_other (100-200 MiB/rank) + glue.add2_bf16 (0-bit exact).
-        if (dense.canGemmAddBf16(e.dk, pl, peer_x, pl.k, en / 2, ch.n)) {
-            return dense.gemmAddBf16(e.dk.?, e.s, pl, peer_x, pl.k, ch.ek, out, en / 2, ch.n);
-        }
+        // Fused FITQ 2.0 plain8 peer GEMM + rank-sum -> BF16: skips ekg_other (100-200 MiB/rank) + glue.add2_bf16 (0-bit exact).
         if (ch.fql) |fsc| if (fitq_linear.canGemmAddBf16(e.fql, pl, fsc, ch.n)) {
             return fitq_linear.gemmAddBf16(e.fql.?, e.s, pl, fsc, peer_x, pl.k, ch.ek, out, en / 2, ch.n);
         };
@@ -2358,7 +2323,7 @@ pub fn engramSwapInterleaved(e: *Engine) !void {
         const ew = e.w.layers[li].engram_wkv orelse continue;
         if (ew.k != 3 * blk_k) return error.EngramShape;
         if (ew.fitq) |fl| {
-            if (!fl.kind.isB128() or fl.rot_in != 128 or blk_k % 128 != 0) return error.BadSetting;
+            if (fl.rot_in != 128 or blk_k % 128 != 0) return error.BadSetting;
             const w_words: usize = fl.kind.tileWords();
             const k_tiles: usize = ew.k / 16;
             const blk_tiles: usize = blk_k / 16;
@@ -2510,7 +2475,7 @@ fn colHalf(l: weights.Linear, half: usize) weights.Linear {
     const hn = l.n / 2;
     var p = l;
     if (l.fitq) |fl| {
-        std.debug.assert(fl.kind.isB128() and fl.rot_out == 128 and hn % 128 == 0);
+        std.debug.assert(fl.rot_out == 128 and hn % 128 == 0);
         const half_bytes = fl.stream_bytes / 2;
         var nfl = fl;
         nfl.streams = fl.streams + half * half_bytes;

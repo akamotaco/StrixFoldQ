@@ -392,7 +392,6 @@ pub const Which = struct {
 /// The bound kernels (null: that launch stays Triton, or the GEMM hipBLAS).
 pub const Aux = struct {
     attn: ?gpu.Function = null,
-    attn_rot1024: ?gpu.Function = null,
     attn_rot_b128: ?gpu.Function = null,
     index: ?gpu.Function = null,
     index_kt: ?gpu.Function = null,

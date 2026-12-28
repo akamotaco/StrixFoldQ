@@ -1,5 +1,5 @@
-//! One rank's weights on the GPU in the served FITQ/FP8/BF16 layouts: native FITQ t4/plain8 linears, FITQ t3 EP=2
-//! routed experts, Q4_0 DSpark routed experts, and FP8/BF16 dense projections. Every device tensor is listed by name.
+//! One rank's weights on the GPU in the served FITQ 2.0 / FP8 / BF16 layouts: native FITQ 2.0 Block-128 linears,
+//! FITQ 2.0 mixed-code routed experts, Q4_0 DSpark routed experts, and FP8/BF16 dense projections. Every device tensor is listed by name.
 const std = @import("std");
 const gpu = @import("gpu");
 const Config = @import("config.zig").Config;
@@ -12,8 +12,6 @@ const dio = @import("core").direct_io;
 const span_piece = 64 << 20;
 
 pub const FitqLinearKind = enum(u8) {
-    t4 = 0,
-    plain8 = 1,
     fq3p5_b128 = 2,
     fq4_b128 = 3,
     fq5_b128 = 4,
@@ -21,32 +19,24 @@ pub const FitqLinearKind = enum(u8) {
     fq5p5_b128 = 6,
     plain8_b128 = 7,
 
-    pub fn isB128(self: FitqLinearKind) bool {
-        return switch (self) {
-            .fq3p5_b128, .fq4_b128, .fq5_b128, .fq5p5_b128, .fq6_b128, .plain8_b128 => true,
-            else => false,
-        };
-    }
-
     pub fn tileWords(self: FitqLinearKind) u32 {
         return switch (self) {
             .fq3p5_b128 => 28,
-            .t4, .fq4_b128 => 32,
+            .fq4_b128 => 32,
             .fq5_b128 => 40,
             .fq5p5_b128 => 44,
             .fq6_b128 => 48,
             .plain8_b128 => 64,
-            .plain8 => 0,
         };
     }
 };
 
-/// A native FITQ linear projection (`t4`, `plain8`, or FITQ 2.0 Block-128 `fq{3p5,4,5,6}_b128`).
+/// A native FITQ 2.0 Block-128 linear projection (`fq{3p5,4,5,5p5,6}_b128`, `plain8_b128`).
 pub const FitqLinear = struct {
     kind: FitqLinearKind,
-    streams: u64, // packed u32 tiles or plain8 pre-XORed signed int8 [N, K]
-    s_row: u64, // fp16 [N] for t4/plain8; fp32 [N] for fq*_b128
-    out_signs: u64, // u32[(N+31)/32] when rot_out > 1; 0 for plain8 or rot_out <= 1
+    streams: u64, // packed u32 tiles or plain8_b128 pre-XORed signed int8 tiles
+    s_row: u64, // fp32 [N]
+    out_signs: u64, // u32[(N+31)/32] when rot_out > 1; 0 when rot_out <= 1
     sign_in: u64, // u32[(K+31)/32]
     sign_in_hash: u64 = 0, // 64-bit Wyhash over sign_in bytes (enables safe shared rot_q_b128!)
     rot_in: u32,
@@ -57,7 +47,7 @@ pub const FitqLinear = struct {
 };
 
 /// A linear projection:
-/// - `fitq`: native FITQ `t4` or `plain8` projection (checkpoint part "fitq_meta_i32"); fitq_linear.zig runs it.
+/// - `fitq`: native FITQ 2.0 Block-128 projection (checkpoint part "fitq_meta_i32"); fitq_linear.zig runs it.
 /// - `dense != 0` with `fp8_scales != 0`: FP8 E4M3fn [N, K] + UE8M0 block-32 scales [N, K/32]; dense.zig (fp8.hip) runs it.
 /// - `dense != 0` with `fp8_scales == 0`: BF16 dense weight [N, K]; dense.zig (dense.hip) runs it.
 pub const Linear = struct { k: u32, n: u32, dense: u64 = 0, fp8_scales: u64 = 0, fitq: ?FitqLinear = null };
@@ -65,8 +55,7 @@ pub const Linear = struct { k: u32, n: u32, dense: u64 = 0, fp8_scales: u64 = 0,
 /// A block's shared expert (run standalone beside the routed experts).
 pub const SharedFfn = struct { w1: Linear, w3: Linear, w2: Linear };
 
-/// A layer's routed FITQ experts: either FITQ 1.0 `t3` (`desc == 0`, fitq_moe.hip)
-/// or FITQ 2.0 mixed-code Block-128 A8 (`desc != 0`, fitq2_moe.hip).
+/// A layer's FITQ 2.0 mixed-code Block-128 A8 routed experts (`fitq2_moe.hip`).
 pub const FitqExperts = struct {
     gu_streams: u64,
     gu_s_row: u64,
@@ -76,15 +65,12 @@ pub const FitqExperts = struct {
     down_s_row: u64,
     down_out_signs: u64,
     down_sign_in: u64,
-    desc: u64 = 0, // FITQ 2.0 tf_ds_fq2_expert_desc[e_local] (0 for legacy FITQ 1.0 t3)
+    desc: u64, // FITQ 2.0 tf_ds_fq2_expert_desc[e_local]
     gu_sign_in_hash: u64 = 0, // 64-bit Wyhash over gu_sign_in bytes (shared WHT128 detection)
     expert_lo: u32,
     e_local: u32,
     d: u32,
     inter: u32,
-    unit_gu: f32,
-    unit_down: f32,
-    c_shift: f32,
 };
 
 /// A layer's TP=2 block-32 INT4 (Q4_0) routed experts (DSpark; fp8.hip / fitq_experts.zig).
@@ -406,51 +392,6 @@ const Loader = struct {
             .e_local = e_local,
             .d = d,
             .inter = inter,
-            .unit_gu = 0.0,
-            .unit_down = 0.0,
-            .c_shift = 0.0,
-        };
-    }
-
-    /// Loads a layer's EP=2 FITQ t3 routed experts from the rank cache.
-    fn fitqExperts(L: *Loader, p: []const u8) !FitqExperts {
-        var kb: [256]u8 = undefined;
-        var nb: [256]u8 = undefined;
-        const mi_bytes = try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq.meta_i32|None", .{p}));
-        if (mi_bytes.len != 16) return error.UnexpectedTensor;
-        const expert_lo: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[0..4], .little));
-        const e_local: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[4..8], .little));
-        const d: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[8..12], .little));
-        const inter: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[12..16], .little));
-        const mf_bytes = try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq.meta_f32|None", .{p}));
-        if (mf_bytes.len != 12) return error.UnexpectedTensor;
-        const unit_gu: f32 = @bitCast(std.mem.readInt(u32, mf_bytes[0..4], .little));
-        const unit_down: f32 = @bitCast(std.mem.readInt(u32, mf_bytes[4..8], .little));
-        const c_shift: f32 = @bitCast(std.mem.readInt(u32, mf_bytes[8..12], .little));
-        const gu_sign_in = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq.gu_sign_in", .{p}), try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq.gu_sign_in|None", .{p})));
-        const gu_s_row = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq.gu_s_row", .{p}), try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq.gu_s_row|None", .{p})));
-        const gu_out_signs = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq.gu_out_signs", .{p}), try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq.gu_out_signs|None", .{p})));
-        const gu_streams = try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq.gu_streams", .{p}), try std.fmt.bufPrint(&kb, "{s}.ffn.fitq.gu_streams|None", .{p}));
-        const down_sign_in = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq.down_sign_in", .{p}), try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq.down_sign_in|None", .{p})));
-        const down_s_row = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq.down_s_row", .{p}), try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq.down_s_row|None", .{p})));
-        const down_out_signs = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq.down_out_signs", .{p}), try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq.down_out_signs|None", .{p})));
-        const down_streams = try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq.down_streams", .{p}), try std.fmt.bufPrint(&kb, "{s}.ffn.fitq.down_streams|None", .{p}));
-        return .{
-            .gu_streams = gu_streams,
-            .gu_s_row = gu_s_row,
-            .gu_out_signs = gu_out_signs,
-            .gu_sign_in = gu_sign_in,
-            .down_streams = down_streams,
-            .down_s_row = down_s_row,
-            .down_out_signs = down_out_signs,
-            .down_sign_in = down_sign_in,
-            .expert_lo = expert_lo,
-            .e_local = e_local,
-            .d = d,
-            .inter = inter,
-            .unit_gu = unit_gu,
-            .unit_down = unit_down,
-            .c_shift = c_shift,
         };
     }
 
@@ -533,8 +474,6 @@ const Loader = struct {
 
     fn parseFitqKind(raw: i32) !FitqLinearKind {
         return switch (raw) {
-            0 => .t4,
-            1 => .plain8,
             2 => .fq3p5_b128,
             3 => .fq4_b128,
             4 => .fq5_b128,
@@ -634,15 +573,13 @@ const Loader = struct {
             try L.upload(st_name, if (ov) |o| try L.readOverride(o, st_key) else try L.entry(st_key));
         const sr_key = try plan.partKey(&kb, prefix, cols, rows, "fitq_s_row");
         const sr_bytes = if (ov) |o| try L.readOverride(o, sr_key) else try L.entry(sr_key);
-        const want_sr: usize = @as(usize, n) * (if (kind.isB128()) @as(usize, 4) else 2);
-        if (sr_bytes.len != want_sr) return error.BadSize;
+        if (sr_bytes.len != @as(usize, n) * 4) return error.BadSize;
         const s_row = try L.upload(try std.fmt.bufPrint(&nb, "{s}.fitq_s_row", .{prefix}), sr_bytes);
         const si_key = try plan.partKey(&kb, prefix, cols, rows, "fitq_sign_in");
         const si_bytes = if (ov) |o| try L.readOverride(o, si_key) else try L.entry(si_key);
         const sign_in_hash = std.hash.Wyhash.hash(0, si_bytes);
         const sign_in = try L.upload(try std.fmt.bufPrint(&nb, "{s}.fitq_sign_in", .{prefix}), si_bytes);
-        const need_out_signs = kind != .plain8 and rot_out > 1;
-        const out_signs: u64 = if (need_out_signs) blk: {
+        const out_signs: u64 = if (rot_out > 1) blk: {
             const os_key = try plan.partKey(&kb, prefix, cols, rows, "fitq_out_signs");
             break :blk try L.upload(try std.fmt.bufPrint(&nb, "{s}.fitq_out_signs", .{prefix}), if (ov) |o| try L.readOverride(o, os_key) else try L.entry(os_key));
         } else 0;
@@ -721,13 +658,10 @@ const Loader = struct {
         const xp = s.expertParts(c);
         var kb2: [256]u8 = undefined;
         const has_fitq2 = L.has(try std.fmt.bufPrint(&kb2, "{s}.ffn.fitq2.meta_i32|None", .{p}));
-        const has_fitq = L.has(try std.fmt.bufPrint(&kb2, "{s}.ffn.fitq.meta_i32|None", .{p}));
         const has_q4_exp = L.has(try std.fmt.bufPrint(&kb2, "{s}.ffn.q4.meta_i32|None", .{p}));
         lay.n_experts = @intCast(n_experts);
         if (has_fitq2) {
             lay.fitq_experts = try L.fitq2Experts(p);
-        } else if (has_fitq) {
-            lay.fitq_experts = try L.fitqExperts(p);
         } else if (has_q4_exp) {
             lay.q4_experts = try L.q4Experts(p);
         } else {
@@ -820,11 +754,9 @@ pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config
     return w;
 }
 
-test "FitqLinearKind metadata covers fq5p5_b128 and plain8_b128" {
-    try std.testing.expect(!FitqLinearKind.t4.isB128());
-    try std.testing.expect(!FitqLinearKind.plain8.isB128());
-    try std.testing.expect(FitqLinearKind.fq5p5_b128.isB128());
-    try std.testing.expect(FitqLinearKind.plain8_b128.isB128());
+test "FitqLinearKind metadata covers Block-128 kinds and rejects legacy 1.0 kinds" {
+    try std.testing.expectError(error.UnexpectedTensor, Loader.parseFitqKind(0));
+    try std.testing.expectError(error.UnexpectedTensor, Loader.parseFitqKind(1));
     try std.testing.expectEqual(@as(u32, 44), FitqLinearKind.fq5p5_b128.tileWords());
     try std.testing.expectEqual(@as(u32, 64), FitqLinearKind.plain8_b128.tileWords());
     try std.testing.expectEqual(FitqLinearKind.fq5p5_b128, try Loader.parseFitqKind(6));

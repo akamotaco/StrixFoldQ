@@ -259,7 +259,7 @@ class Walk(unittest.TestCase):
             for x in (node1, node0):
                 x.sizes.update({**CHECKPOINT, **SHARDS})
         elif t == "Inputs":
-            self.assertIn(BUILT[0], node1.files, "prepare_fitq_inputs before the build")
+            self.assertIn(BUILT[0], node1.files, "build_fitq2_cache before the build")
             for x, caches in ((node1, CACHES), (node0, CACHES[:1])):
                 x.files[f"{BUNDLE}/inputs_manifest.json"] = MANIFEST
                 x.files.update({f: "x" for f in caches})
@@ -504,9 +504,9 @@ class Wrong(unittest.TestCase):
         copy = {f"{ENGRAM}/.model-00047-of-00048.safetensors.Ab12Cd": 99 * G}
         self.one("Disk space", "ok", "about 427 GB", lambda b: (nothing(b), b.sizes.update(copy), b.files.update({f: "x" for f in copy}), setattr(b, "space", 450 * G)), n=1)
         unmade = lambda b: (fresh(b), [b.files.pop(p) for p in [p for p in b.files if p.startswith(BUNDLE + "/")]])  # noqa: E731
-        self.one("Inputs", "todo", "Wait until it has ended", lambda b: (unmade(b), b.files.update({f"{BUNDLE}/PREPARING.json": "{}", "/proc/8/cmdline": "/tmp/prepare_fitq_inputs\0x\0"})))
-        self.one("Inputs", "todo", "Wait until it has ended", lambda b: (unmade(b), b.files.update({"/proc/8/cmdline": "prepare_fitq_inputs\0x\0"})))
-        self.one("Inputs", "todo", "not made yet", lambda b: (unmade(b), b.files.update({"/proc/8/cmdline": "vim\0tools/dsv41-hip/prepare_fitq_inputs.cpp\0"})))
+        self.one("Inputs", "todo", "Wait until it has ended", lambda b: (unmade(b), b.files.update({f"{BUNDLE}/PREPARING.json": "{}", "/proc/8/cmdline": "python3\0tools/dsv41-hip/build_fitq2_cache.py\0"})))
+        self.one("Inputs", "todo", "Wait until it has ended", lambda b: (unmade(b), b.files.update({"/proc/8/cmdline": "build_fitq2_cache\0x\0"})))
+        self.one("Inputs", "todo", "not made yet", lambda b: (unmade(b), b.files.update({"/proc/8/cmdline": "vim\0tools/dsv41-hip/build_fitq2_cache.py\0"})))
         for cmd in ("/home/pat/venvs/tfp-inputs/bin/python\0/home/pat/venvs/tfp-inputs/bin/hf\0download\0", "rsync\0--server\0"):
             self.one("Checkpoint", "todo", "under way", lambda b: (fresh(b), [b.sizes.pop(p) for p in CHECKPOINT], b.files.update({"/proc/8/cmdline": cmd, f"{MODEL}/.model-1.safetensors.Ab12Cd": "x"})), n=2 if "hf" in cmd else 1)
         self.one("Checkpoint", "wait", "rsync", lambda b: (fresh(b), [b.sizes.pop(p) for p in CHECKPOINT], b.files.update({"/proc/8/cmdline": "rsync\0--daemon\0"})), n=1)  # some other rsync
@@ -641,7 +641,7 @@ class AsTheDocsSay(unittest.TestCase):
         start, m5, lib, conf = (self.text(p) for p in ("docs/GETTING-STARTED.md", "docs/BOSGAME-M5.md", "tools/dsv41-hip/serve_lib.sh", "tools/dsv41-hip/serve.conf"))
         for word, where in ((doctor.KERNEL, m5), (doctor.KERNEL_KEY, m5), (doctor.ROCM, m5), (str(doctor.GTT), m5), (doctor.ZIG, start), (doctor.TRITON, start), (doctor.LOCK, start),
                             ("debs.ryai.dev", m5), ("MASTER_IP=10.40.0.1", conf), ("TP_STRIPE=10.40.1.1", conf), ("PEAK_GIB=101", conf), ("SERVE_PORT=18080", conf),
-                            ("fitq-1214", conf), ("ENGRAM_DIR='$BUNDLE/engram'", conf), ("prepare_fitq_inputs.cpp", start), ("~/tfp/tri/kit/gfx1151", start)):
+                            ("fitq-1214", conf), ("ENGRAM_DIR='$BUNDLE/engram'", conf), ("build_fitq2_cache.py", start), ("~/tfp/tri/kit/gfx1151", start)):
             self.assertIn(word, where, word)
         self.assertEqual(set(re.search(r"pgrep -x -d, '([^']+)'", lib).group(1).split("|")), set(doctor.ENGINES + doctor.OTHERS))
         self.assertIn('r.get("status") != "pass"', lib)
@@ -651,7 +651,7 @@ class AsTheDocsSay(unittest.TestCase):
         self.assertIn("tfp/arch/receipts/", self.text("tools/dsv41-hip/run_gpu_tests.sh"))
         self.assertIn('"all_passed"', self.text("tools/dsv41-hip/run_gpu_tests.sh"))
         self.assertIn("sudo apt install git rsync wget curl python3-venv", start)
-        self.assertTrue(os.path.exists(os.path.join(REPO, "tools/dsv41-hip/prepare_fitq_inputs.cpp")))
+        self.assertTrue(os.path.exists(os.path.join(REPO, "tools/dsv41-hip/build_fitq2_cache.py")))
 
     def test_every_section_it_names_is_there(self):
         with open(doctor.__file__) as f:

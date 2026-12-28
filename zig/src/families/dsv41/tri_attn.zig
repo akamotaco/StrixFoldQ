@@ -26,7 +26,7 @@ pub const Comp = union(enum) { none, bf16: u64, fp4: struct { codes: u64, scales
 /// A split call's partials (rows <= decode_rows; Python allocates them): pm, pl fp32 [R * H * 8], po fp32 [R * H * 8 * HD].
 pub const Parts = struct { pm: u64, pl: u64, po: u64 };
 
-/// Pack D1: fused prefill sparse attention -> inv-RoPE + FITQ rot_in=1024 or Block-128 A8 quant output descriptor.
+/// Pack D1: fused prefill sparse attention -> inv-RoPE + FITQ 2.0 Block-128 A8 quant output descriptor.
 pub const Rot1024Out = struct {
     cos_t: u64,
     sin_t: u64,
@@ -35,19 +35,7 @@ pub const Rot1024Out = struct {
     act_scale: u64,
     act_sum: u64,
     rd: usize,
-    b128: bool = false,
 };
-
-/// Whether `sparseAttn` will dispatch `aux.sparse_attn_rot1024` for the given prefill attention shape.
-pub fn canFuseAttnRot1024(t: Tri, rows: usize, h: usize, hd: usize, window: usize, n_idx: usize, one_split: bool, rd: usize) bool {
-    const ax = t.aux orelse return false;
-    if (ax.attn_rot1024 == null) return false;
-    const final = rows > tri.decode_rows or one_split;
-    if (!final) return false;
-    const padded_idx = if (n_idx > 0) (n_idx + 15) / 16 * 16 else 0;
-    return h == tri_aux.attn_heads and hd == tri_aux.attn_hd and window == tri_aux.attn_window and
-        padded_idx <= tri_aux.attn_max_idx and rd > 0 and rd <= 512 and (rd & 7) == 0;
-}
 
 /// Whether `sparseAttn` will dispatch `aux.sparse_attn_rot_b128` for the given prefill attention shape (FITQ 2.0).
 pub fn canFuseAttnRotB128(t: Tri, rows: usize, h: usize, hd: usize, window: usize, n_idx: usize, one_split: bool, rd: usize) bool {
@@ -133,11 +121,10 @@ pub fn sparseAttn(t: Tri, a: Attn) !void {
     // switch "attn_pf" (on in the served build): a split's window keys into L2 before its PDL wait
     const wpf = a.ring and !final;
     const hip = if (t.aux) |x| x.attn else null;
-    if (final) if (a.rot1024) |rot| if (t.aux) |x| if (if (rot.b128) x.attn_rot_b128 else x.attn_rot1024) |f| if (a.h == tri_aux.attn_heads and a.hd == tri_aux.attn_hd and a.window == tri_aux.attn_window and n_idx <= tri_aux.attn_max_idx and rot.rd > 0 and rot.rd <= 512 and (rot.rd & 7) == 0) {
+    if (final) if (a.rot1024) |rot| if (t.aux) |x| if (x.attn_rot_b128) |f| if (a.h == tri_aux.attn_heads and a.hd == tri_aux.attn_hd and a.window == tri_aux.attn_window and n_idx <= tri_aux.attn_max_idx and rot.rd > 0 and rot.rd <= 512 and (rot.rd & 7) == 0) {
         const flags = @as(i32, @intFromBool(a.ring)) | @as(i32, @intFromBool(has)) << 1 | @as(i32, @intFromBool(pack)) << 2 |
             @as(i32, 1) << 3 | @as(i32, @intFromBool(based)) << 4;
-        const name = if (rot.b128) "aux.sparse_attn_rot_b128" else "aux.sparse_attn_rot1024";
-        return t.runHip(name, f, .{ u(a.rows), 1, 1 }, tri_aux.AttnRot1024Args{
+        return t.runHip("aux.sparse_attn_rot_b128", f, .{ u(a.rows), 1, 1 }, tri_aux.AttnRot1024Args{
             .q = a.q, .wsrc = a.wsrc, .wlo = a.wlo, .comp = codes, .csc = csc, .idx = if (has) a.idx else a.pos, .pos = a.pos,
             .sink = a.sink, .rbase = rbase, .cbase = cbase,
             .cos_t = rot.cos_t, .sin_t = rot.sin_t, .sign_in = rot.sign_in,

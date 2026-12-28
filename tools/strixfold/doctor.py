@@ -687,13 +687,13 @@ class Doctor:
             self.say("Inputs", "ok", "Inputs", f"there: BUNDLE_SHA256 is {sha}" if not node0 else "there")
         elif node0:
             self.say("Inputs", "wait", "Inputs", "not here yet", "Copy node0's part here from node1, with the step's rsync.", f"{START}, step 5, Inputs")
-        elif self.at_work("prepare_fitq_inputs"):
+        elif self.at_work("build_fitq2_cache.py", "build_fitq2_cache"):
             self.say("Inputs", "todo", "Inputs", "being made now", "Wait until it has ended. Don't start it again and don't touch its folder.", f"{START}, step 5, Inputs")
         elif any(self.b.size(os.path.join(b, x)) is not None for x in ("PREPARING.json", "FAILED.json")):
             self.say("Inputs", "bad", "Inputs", "a preparation that stopped or failed left its folder half made", "Show your user the folder, and FAILED.json if it holds one (the error). Only with their yes, remove that "
                      "folder and prepare again.", f"{START}, step 5, Inputs")
         else:
-            self.say("Inputs", "todo", "Inputs", "not made yet", "Run prepare_fitq_inputs on node1, then rsync rank0 to node0.", f"{START}, step 5, Inputs")
+            self.say("Inputs", "todo", "Inputs", "not made yet", "Run build_fitq2_cache.py on node1, then rsync rank0 to node0.", f"{START}, step 5, Inputs")
         if not node0:
             self.check_of_inputs(sha)
 
