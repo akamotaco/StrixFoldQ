@@ -340,10 +340,6 @@ pub fn nsPerTickQ32(hz: u64) u64 {
 pub fn ops(kit: *const gpu.Kit, wall_clock_hz: u64) !ops_mod.Ops {
     const p = params;
     return .{
-        .pointwise = undefined,
-        .movement = undefined,
-        .family = undefined,
-        .kit_owned = true,
         .to_f32 = try bind(kit, "glue.bf16_to_f32", p.Convert),
         .f16_to_f32 = try bind(kit, "glue.f16_to_f32", p.Convert),
         .add2_bf16 = try bind(kit, "glue.add2_bf16", p.Add2Bf16),
@@ -372,8 +368,6 @@ pub fn ops(kit: *const gpu.Kit, wall_clock_hz: u64) !ops_mod.Ops {
 pub fn exact(kit: *const gpu.Kit) !exact_mod.Exact {
     const p = params;
     return .{
-        .module = undefined,
-        .kit_owned = true,
         .k_rms_norm = try bind(kit, "aux.rms_norm", p.RmsNorm),
         .k_compress2 = try bind(kit, "aux.compress2", p.Compress2),
         .k_rope = try bind(kit, "aux.rope", p.Rope),
@@ -546,14 +540,13 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     fake_driver.api.hipModuleLaunchKernel = accept;
     var n: usize = 0x1000;
     const o: ops_mod.Ops = .{
-        .pointwise = undefined, .movement = undefined, .family = undefined, .kit_owned = true,
         .to_f32 = fake(&n), .f16_to_f32 = fake(&n), .add2_bf16 = fake(&n), .topk_i64 = fake(&n), .topk_indices = fake(&n),
         .scatter = fake(&n), .cand_fast = fake(&n), .iota_vis = fake(&n), .l2_prefetch = fake(&n), .block_max = fake(&n),
         .pool_pick = fake(&n), .apply_pool = fake(&n), .strided = fake(&n), .gather = fake(&n),
         .copy16 = fake(&n), .argmax_rows = fake(&n), .head_argmax_local = fake(&n), .head_topk64_local = fake(&n), .dspark_conf = fake(&n), .embed_init_int8row = fake(&n), .gpu_clock = fake(&n), .clock_ns_q32 = 1,
     };
     const x: exact_mod.Exact = .{
-        .module = undefined, .kit_owned = true, .k_rms_norm = fake(&n), .k_compress2 = fake(&n), .k_rope = fake(&n),
+        .k_rms_norm = fake(&n), .k_compress2 = fake(&n), .k_rope = fake(&n),
         .k_bf16_scale = fake(&n), .k_hc_mean4 = fake(&n),
     };
     const s: gpu.Stream = .{ .d = &fake_driver, .handle = @ptrFromInt(0x20) };

@@ -16,9 +16,6 @@ fn blocks(count: usize, threads: usize) u32 {
 pub const Prefetch = extern struct { ptr: [16]u64 = @splat(0), bytes: [16]u64 = @splat(0), n: c_int = 0 };
 
 pub const Ops = struct {
-    pointwise: gpu.Module,
-    movement: gpu.Module,
-    family: gpu.Module,
     to_f32: gpu.Function,
     f16_to_f32: gpu.Function,
     add2_bf16: gpu.Function,
@@ -27,7 +24,7 @@ pub const Ops = struct {
     scatter: gpu.Function,
     cand_fast: gpu.Function,
     iota_vis: gpu.Function,
-    l2_prefetch: ?gpu.Function, // NVIDIA's L2 prefetch (CUDA builds)
+    l2_prefetch: ?gpu.Function,
     block_max: gpu.Function,
     pool_pick: gpu.Function,
     apply_pool: gpu.Function,
@@ -40,50 +37,10 @@ pub const Ops = struct {
     dspark_conf: ?gpu.Function = null,
     embed_init_int8row: ?gpu.Function = null,
     gpu_clock: ?gpu.Function, // profiles only
-    /// HIP: nanoseconds a tick of the device's constant wall clock in 32.32 fixed point, glue.clock's last parameter
-    /// (CUDA's %globaltimer counts nanoseconds itself).
+    /// Nanoseconds a tick of the device's constant wall clock in 32.32 fixed point (glue.clock's last parameter).
     clock_ns_q32: u64 = 0,
-    /// The functions are the AMD kit's (hip_load.zig): unload leaves its modules alone.
-    kit_owned: bool = false,
-
-    /// The three images (cuda.kernels.torch_pointwise, torch_movement and dsv41_ops, or the fatbins' bytes).
-    pub fn load(d: *const gpu.Driver, pointwise: []const u8, movement: []const u8, family: []const u8) !Ops {
-        var pw = try gpu.Module.load(d, pointwise);
-        errdefer pw.unload();
-        var mv = try gpu.Module.load(d, movement);
-        errdefer mv.unload();
-        var fm = try gpu.Module.load(d, family);
-        errdefer fm.unload();
-        return .{
-            .pointwise = pw,
-            .movement = mv,
-            .family = fm,
-            .to_f32 = try pw.function("tf_bf16_to_f32_kernel"),
-            .f16_to_f32 = try fm.function("tf_ds_f16_to_f32_kernel"),
-            .add2_bf16 = try fm.function("tf_ds_add2_bf16_kernel"),
-            .topk_i64 = try fm.function("tf_ds_topk_i64_kernel"),
-            .topk_indices = try fm.function("tf_ds_topk_indices_kernel"),
-            .scatter = try fm.function("tf_ds_scatter_rows_kernel"),
-            .cand_fast = try fm.function("tf_ds_cand_fast_kernel"),
-            .iota_vis = try fm.function("tf_ds_iota_vis_kernel"),
-            .l2_prefetch = try fm.function("tf_ds_l2_prefetch_kernel"),
-            .block_max = try fm.function("tf_ds_block_max_kernel"),
-            .pool_pick = try fm.function("tf_ds_pool_pick_kernel"),
-            .apply_pool = try fm.function("tf_ds_apply_pool_kernel"),
-            .strided = try mv.function("tf_strided_copy_kernel"),
-            .gather = try mv.function("tf_gather_rows_kernel"),
-            .copy16 = try fm.function("tf_ds_copy_rows16_kernel"),
-            .argmax_rows = try fm.function("tf_ds_argmax_rows_kernel"),
-            .gpu_clock = try fm.function("tf_ds_clock_kernel"),
-        };
-    }
 
     pub fn unload(o: *Ops) void {
-        if (!o.kit_owned) {
-            o.pointwise.unload();
-            o.movement.unload();
-            o.family.unload();
-        }
         o.* = undefined;
     }
 
@@ -193,8 +150,7 @@ pub const Ops = struct {
         a.add(pf);
         a.add(delay_ns);
         a.add(wave_ns);
-        const shape: gpu.launch.Config = if (gpu.backend == .hip) .{ .grid = .{ .x = 40 }, .block = .{ .x = 256 } } else .{ .grid = .{ .x = 1 }, .block = .{ .x = 128 } };
-        try gpu.launch.launch(o.l2_prefetch orelse return error.NoL2Prefetch, shape, s, &a);
+        try gpu.launch.launch(o.l2_prefetch orelse return error.NoL2Prefetch, .{ .grid = .{ .x = 40 }, .block = .{ .x = 256 } }, s, &a);
     }
 
     /// The indexer's selection of every scanned key (its top-k takes all nb): out [rows, nb] int64 = j where j <
@@ -387,7 +343,7 @@ pub const Ops = struct {
         a.add(tag);
         a.add(@as(u32, @intFromBool(reset)));
         a.add(cap);
-        if (gpu.backend == .hip) a.add(o.clock_ns_q32);
+        a.add(o.clock_ns_q32);
         try go(o.gpu_clock orelse return error.NoClockKernel, s, 1, 32, &a);
     }
 

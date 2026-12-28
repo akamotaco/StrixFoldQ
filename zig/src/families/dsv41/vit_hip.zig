@@ -517,9 +517,8 @@ pub const Tower = struct {
         try linearAdd(k, s, w.mid, b.w2, 0, w.x, w.tmp, n, dim, inter);
     }
 
-    /// The span's rows bf16 [span tokens, 5120] into `out`: the delimiters around encode's `rows` (`scratch` unused).
-    pub fn spanRows(tw: *Tower, g: picture.Grid, rows: u64, out: u64, scratch: u64) !void {
-        _ = scratch;
+    /// The span's rows bf16 [span tokens, 5120] into `out`: the delimiters around encode's `rows`.
+    pub fn spanRows(tw: *Tower, g: picture.Grid, rows: u64, out: u64) !void {
         try span(tw.k, tw.stream, rows, tw.image_start, tw.image_newline, tw.image_end, out, g.n_llm_w, g.n_llm_h);
     }
 };

@@ -67,9 +67,6 @@ const draft_mod = dsv41.draft;
 const sampling = dsv41.sampling;
 
 /// Backend-only types, comptime-gated: a HIP build holds no NCCL, no 2D split and no verbs; a CUDA build no AMD kit.
-const Nccl = if (gpu.backend == .cuda) dsv41.comm.Comm else void;
-const HipKit = if (gpu.backend == .hip) *gpu.Kit else void;
-
 const usage = "usage: tf-dsv41-layer MODEL_DIR CACHE_DIR RANK WORLD MASTER_IP PORT REC_DIR [--layers N] [--chunks C] [--check-from F] [--rounds K] [--drafts B] [--engram DIR --token-map FILE] [--dump DIR] [--anchor 0|1] [--keep-going 0|1] [--replay-gather 0|1] [--no-replay-cut 0|1] [--hip-kit DIR] [--kit-dir DIR] [--hc-inline 0|1]\n";
 const chunk_rows = 2048;
 const cache_tokens = 4096; // the compressed caches' positions at least (the recorded prompt's)
@@ -502,7 +499,6 @@ pub fn main(init: std.process.Init) !u8 {
     var engram_dir: ?[]const u8 = null;
     var token_map: ?[]const u8 = null;
     var dump: ?[]const u8 = null;
-    var rdma_devices: ?[]const u8 = null; // 2D: the decode-size exchanges over RDMA rings (ring2d.zig) on these devices
     var anchor = false;
     var keep_going = false;
     var replay_gather = false;
@@ -556,8 +552,6 @@ pub fn main(init: std.process.Init) !u8 {
             token_map = val;
         } else if (std.mem.eql(u8, key, "--dump")) {
             dump = val;
-        } else if (std.mem.eql(u8, key, "--rdma")) {
-            rdma_devices = val;
         } else if (std.mem.eql(u8, key, "--anchor")) {
             anchor = !std.mem.eql(u8, val, "0");
         } else if (std.mem.eql(u8, key, "--keep-going")) {
@@ -623,14 +617,11 @@ pub fn main(init: std.process.Init) !u8 {
 
     // HIP: the AMD kit before the weights (a refused kit fails in seconds): every kernel this configuration reaches
     // resolved and checked against its metadata
-    var kit: HipKit = undefined;
-    if (gpu.backend == .hip) {
-        const caps = try ctx.caps();
-        kit = try gpu.Kit.open(gpa, io, &driver, hip_kit orelse return error.NoHipKit, caps.archName(), .{ .drafts = budgets.len > 0, .engram = cfg.engram_layers.slice().len > 0 });
-    }
-    defer if (gpu.backend == .hip) kit.deinit();
+    const caps = try ctx.caps();
+    const kit = try gpu.Kit.open(gpa, io, &driver, hip_kit orelse return error.NoHipKit, caps.archName(), .{ .drafts = budgets.len > 0, .engram = cfg.engram_layers.slice().len > 0 });
+    defer kit.deinit();
     // HIP: which Triton launches take w-tri's kernels (TF_DS_AUX, as the server reads it: the A/B of the two paths)
-    const aux_which: dsv41.tri_aux.Which = if (gpu.backend == .hip) try dsv41.tri_aux.Which.fromEnv() else .triton;
+    const aux_which = try dsv41.tri_aux.Which.fromEnv();
     var aux_name: [32]u8 = undefined;
     var aux: dsv41.tri_aux.Aux = .{};
     // the rounds' mixes without the side work (TF_DS_HC_INLINE or --hc-inline, as the server: Round.useSide refuses it)
@@ -656,14 +647,9 @@ pub fn main(init: std.process.Init) !u8 {
     var replay: Replay = .{};
     var fan: ?dsv41.fan.Fan = null;
     defer if (fan) |*f| f.close();
-    var nccl: Nccl = undefined;
     var coll_: coll.Coll = undefined;
     if (replay_gather) {
         coll_ = replay.coll_(rank, world);
-    } else if (gpu.backend == .cuda) {
-        fan = try dsv41.fan.Fan.open(io, ip, port, rank, world);
-        nccl = try fan.?.comm(rank, world);
-        coll_ = nccl.coll(); // the engine's collectives (coll.zig) over this NCCL communicator
     } else {
         fan = try dsv41.fan.Fan.open(io, ip, port, rank, world);
         var plan: [256]u8 = undefined;
@@ -677,33 +663,18 @@ pub fn main(init: std.process.Init) !u8 {
         };
         coll_ = try dsv41.tcp_coll.open(gpa, io, &ctx, kit, &fan.?, &id);
     }
-    defer if (gpu.backend == .cuda and !replay_gather) nccl.deinit();
-    defer if (gpu.backend == .hip and !replay_gather) coll_.close(); // (before the links: defers run in reverse)
+    defer if (!replay_gather) coll_.close(); // (before the links: defers run in reverse)
 
-    // kernels: CUDA the recording's Triton set and torch-op images; HIP the AMD kit's (every one resolved and checked)
-    var set: gpu.aot.Set = undefined;
-    var ops: dsv41.ops.Ops = undefined;
-    var ex: dsv41.exact.Exact = undefined;
-    var dk: ?dsv41.dense.Kernels = null;
-    var fk: ?dsv41.fitq_experts.Kernels = null;
-    var fql: ?dsv41.fitq_linear.Kernels = null;
-    if (gpu.backend == .cuda) {
-        set = try gpu.aot.Set.load(gpa, io, &driver, ctx.device, try std.fs.path.join(a, &.{ rec, "aot" }));
-        if (!gpu.kernels.available) return error.NoKernelImages;
-        ops = try dsv41.ops.Ops.load(&driver, gpu.kernels.torch_pointwise, gpu.kernels.torch_movement, gpu.kernels.dsv41_ops);
-        ex = try dsv41.exact.Exact.load(&driver, gpu.kernels.dsv41_torch);
-    } else {
-        const caps = try ctx.caps();
-        set = try gpu.aot.Set.fromKit(gpa, kit);
-        ops = try dsv41.hip_load.ops(kit, caps.wall_clock_hz);
-        ex = try dsv41.hip_load.exact(kit);
-        aux = try dsv41.hip_load.aux(kit, aux_which);
-        dk = try dsv41.hip_load.dense(kit);
-        fk = try dsv41.hip_load.fitqExperts(kit);
-        fql = try dsv41.hip_load.fitqLinear(kit);
-        try w_out.print("{{\"rank\": {d}, \"aux\": \"{s}\"}}\n", .{ rank, aux_which.name(&aux_name) });
-        try w_out.flush();
-    }
+    // kernels from the AMD kit (every one resolved and checked)
+    var set = try gpu.aot.Set.fromKit(gpa, kit);
+    var ops = try dsv41.hip_load.ops(kit, caps.wall_clock_hz);
+    var ex = try dsv41.hip_load.exact(kit);
+    aux = try dsv41.hip_load.aux(kit, aux_which);
+    const dk = try dsv41.hip_load.dense(kit);
+    const fk = try dsv41.hip_load.fitqExperts(kit);
+    const fql = try dsv41.hip_load.fitqLinear(kit);
+    try w_out.print("{{\"rank\": {d}, \"aux\": \"{s}\"}}\n", .{ rank, aux_which.name(&aux_name) });
+    try w_out.flush();
     defer {
         ex.unload();
         ops.unload();
@@ -754,22 +725,9 @@ pub fn main(init: std.process.Init) !u8 {
     defer arena.deinit();
     var blas_ws_ptr: u64 = undefined;
     // HIP: host bytes reach the device through a pinned staging ring (prompt.upload)
-    var staging: ?gpu.Staging = if (gpu.backend == .hip) try gpu.Staging.init(&driver, 4 << 20) else null;
-    defer if (staging) |*x| x.deinit();
-    var eng: prompt.Engine = .{ .d = &driver, .s = stream, .t = .{ .set = &set, .stream = stream, .aux = if (gpu.backend == .hip) &aux else null }, .blas = undefined, .comm = &coll_, .ops = &ops, .exact = &ex, .c = &cfg, .w = &w, .world = sp.world, .plain = rope, .compressed = rope_c, .staging = if (staging) |*x| x else null, .dk = if (dk) |*k| k else null, .fk = if (fk) |*k| k else null, .fql = if (fql) |*k| k else null };
-    // TP2 with --rdma: the decode gathers over the RDMA ring (the served lane's), their bytes checked as NCCL's were
-    var tp2_mod: ?gpu.Module = null;
-    defer if (tp2_mod) |*mm| mm.unload();
-    var tp2_ring: ?*prompt.Ring = null;
-    defer if (gpu.features.verbs_rdma) if (tp2_ring) |r| r.destroy(gpa);
-    if (gpu.features.verbs_rdma and rdma_devices != null) {
-        tp2_mod = try gpu.Module.load(&driver, gpu.kernels.dsv41_rdma);
-        var devices: std.ArrayList([]const u8) = .empty;
-        var dit = std.mem.splitScalar(u8, rdma_devices.?, ',');
-        while (dit.next()) |dv| try devices.append(a, dv);
-        tp2_ring = try dsv41.model.Model.openRing(gpa, &driver, try dsv41.rdma.Kernels.load(tp2_mod.?), devices.items, rank, &coll_, stream);
-        eng.ring = tp2_ring;
-    }
+    var staging = try gpu.Staging.init(&driver, 4 << 20);
+    defer staging.deinit();
+    var eng: prompt.Engine = .{ .d = &driver, .s = stream, .t = .{ .set = &set, .stream = stream, .aux = &aux }, .blas = undefined, .comm = &coll_, .ops = &ops, .exact = &ex, .c = &cfg, .w = &w, .world = sp.world, .plain = rope, .compressed = rope_c, .staging = &staging, .dk = if (dk) |*k| k else null, .fk = if (fk) |*k| k else null, .fql = if (fql) |*k| k else null };
     var ch = try prompt.Chunk.init(&eng, &arena, chunk_rows, tokens);
     // a drafting recording's pool: MultiDecoder's slots (each stream's window rings and positional stores)
     const slots: usize = if (budgets.len > 0) draft_mod.default_streams else 1;

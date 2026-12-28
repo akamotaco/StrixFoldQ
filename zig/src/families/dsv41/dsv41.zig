@@ -1,4 +1,4 @@
-//! DeepSeek-V4.1-Flash on CUDA in Zig, tensor parallel over two GB10s: the served Python family's kernels, host first.
+//! DeepSeek-V4.1-Flash (Pure FITQ 2.0) on AMD HIP (gfx1151) in Zig, TP2/EP2 over Dual-Rail USB4 RDMA.
 
 pub const Config = @import("config.zig").Config;
 pub const native = @import("native.zig");
@@ -6,9 +6,6 @@ pub const rank_cache = @import("rank_cache.zig");
 pub const plan = @import("plan.zig");
 pub const engram = @import("engram.zig");
 pub const picture = @import("picture.zig");
-pub const cublaslt = @import("cublaslt.zig");
-pub const fmha = @import("fmha.zig");
-pub const vit = @import("vit.zig");
 pub const vit_hip = @import("vit_hip.zig");
 pub const vision = @import("vision.zig");
 pub const pil = @import("pil.zig");
@@ -19,10 +16,8 @@ pub const engram_aio = @import("engram_aio.zig");
 pub const engram_cache = @import("engram_cache.zig");
 pub const link = @import("link.zig");
 pub const disk = @import("disk.zig");
-pub const comm = @import("comm.zig");
 pub const tri = @import("tri.zig");
 pub const tri_basic = @import("tri_basic.zig");
-pub const cublas = @import("cublas.zig");
 pub const tri_norm = @import("tri_norm.zig");
 pub const tri_index = @import("tri_index.zig");
 pub const tri_attn = @import("tri_attn.zig");
@@ -32,8 +27,6 @@ pub const tri_hc = @import("tri_hc.zig");
 pub const ops = @import("ops.zig");
 pub const prompt = @import("prompt.zig");
 pub const exact = @import("exact.zig");
-pub const rdma_seq = @import("rdma_seq.zig");
-pub const rdma = @import("rdma.zig");
 pub const text = @import("text.zig");
 pub const round = @import("round.zig");
 pub const markov_tokens = @import("markov_tokens.zig");
@@ -53,11 +46,9 @@ pub const dense = @import("dense.zig");
 pub const fitq_experts = @import("fitq_experts.zig");
 pub const fitq_linear = @import("fitq_linear.zig");
 pub const hin_tap = @import("hin_tap.zig");
-/// HIP builds only: the helpers from the AMD kit (a CUDA build never references it).
 pub const hip_load = @import("hip_load.zig");
 
 test {
-    // every declaration of every file, so functions no test calls are still compiled
     const refAll = @import("std").testing.refAllDecls;
     refAll(@import("config.zig"));
     refAll(native);
@@ -70,11 +61,9 @@ test {
     refAll(engram_aio);
     refAll(engram_cache);
     refAll(link);
-    refAll(comm);
     refAll(tri);
     refAll(tri_basic);
     refAll(tri_aux);
-    refAll(cublas);
     refAll(tri_norm);
     refAll(tri_index);
     refAll(tri_attn);
@@ -83,8 +72,6 @@ test {
     refAll(ops);
     refAll(prompt);
     refAll(exact);
-    refAll(rdma_seq);
-    refAll(rdma);
     refAll(text);
     refAll(round);
     refAll(markov_tokens);

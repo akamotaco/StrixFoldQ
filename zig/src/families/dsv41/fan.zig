@@ -41,11 +41,6 @@ pub const Fan = struct {
             l.* = null;
         }
     }
-
-    /// NCCL over every link (CUDA builds; comm.zig Comm.fromFan): rank 0 makes the id and sends it to each follower.
-    pub fn comm(f: *const Fan, rank: u32, world: u32) !@import("comm.zig").Comm {
-        return @import("comm.zig").Comm.fromFan(f, rank, world);
-    }
 };
 
 test "the split of each world" {

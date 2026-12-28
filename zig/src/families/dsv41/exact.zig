@@ -26,31 +26,13 @@ pub fn rmsLanes(d: usize, rows: usize) usize {
 }
 
 pub const Exact = struct {
-    module: gpu.Module,
     k_rms_norm: gpu.Function,
     k_compress2: gpu.Function,
     k_rope: gpu.Function,
     k_bf16_scale: gpu.Function,
     k_hc_mean4: gpu.Function,
-    /// The functions are the AMD kit's (hip_load.zig): unload leaves its module alone.
-    kit_owned: bool = false,
-
-    /// cuda.kernels.dsv41_torch (or the fatbin's bytes).
-    pub fn load(d: *const gpu.Driver, image: []const u8) !Exact {
-        var m = try gpu.Module.load(d, image);
-        errdefer m.unload();
-        return .{
-            .module = m,
-            .k_rms_norm = try m.function("tf_ds_rms_norm_kernel"),
-            .k_compress2 = try m.function("tf_ds_compress2_kernel"),
-            .k_rope = try m.function("tf_ds_rope_kernel"),
-            .k_bf16_scale = try m.function("tf_ds_bf16_scale_kernel"),
-            .k_hc_mean4 = try m.function("tf_ds_hc_mean4_kernel"),
-        };
-    }
 
     pub fn unload(x: *Exact) void {
-        if (!x.kit_owned) x.module.unload();
         x.* = undefined;
     }
 

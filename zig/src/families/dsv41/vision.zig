@@ -6,11 +6,8 @@ const std = @import("std");
 const gpu = @import("gpu");
 const lanes = @import("lanes");
 const picture = @import("picture.zig");
-const hip = gpu.backend == .hip;
-/// The backend's tower: torch's kernels on CUDA (vit.zig), engineLab's declared arithmetic on HIP (vit_hip.zig).
-const vit = if (hip) @import("vit_hip.zig") else @import("vit.zig");
-const fmha = if (hip) struct {} else @import("fmha.zig");
-const hip_load = if (hip) @import("hip_load.zig") else struct {};
+const vit = @import("vit_hip.zig");
+const hip_load = @import("hip_load.zig");
 const model = @import("model.zig");
 const pil = @import("pil.zig");
 const encoder = @import("encoder.zig");
@@ -19,53 +16,22 @@ const encoder = @import("encoder.zig");
 /// then its patches (bf16, picture.patchify's order), the patches 16-byte aligned.
 const header_bytes = 32;
 
-/// The span a picture can take at most (picture.Config.max_tokens aligner rows, a newline each row, the delimiters).
-const max_span = 4096;
-
 pub const Vision = struct {
     gpa: std.mem.Allocator,
     m: *model.Model,
     cfg: picture.Config = .{},
     tower: vit.Tower,
-    kernels: if (hip) vit.Kernels else void = if (hip) undefined else {}, // HIP: the kit's vision.* kernels
-    span: gpu.DeviceBuffer, // bf16 [max_span, 5120]: a picture's span rows
-    scratch: gpu.DeviceBuffer, // the span's types and rows (Tower.spanRows)
+    kernels: vit.Kernels = undefined, // the kit's vision.* kernels
+    span: gpu.DeviceBuffer, // bf16 [max_tokens, 5120]: a picture's span rows
     pil: ?*pil.Pil = null, // the formats picture.zig does not decode (null: no python3 with Pillow here)
-    own: ?gpu.Stream = null, // HIP: the tower's stream, apart from the model's (its encoder thread's)
+    own: ?gpu.Stream = null, // the tower's stream, apart from the model's (its encoder thread's)
 
-    /// The tower (CUDA: on `m`'s stream, its gate's kernels and cuBLAS handle, torch's cubin from the kit's vision/;
-    /// HIP: the kit's vision.* kernels), weights from `model_dir`'s index, its workspace for the largest picture.
-    pub fn open(gpa: std.mem.Allocator, io: std.Io, m: *model.Model, model_dir: []const u8, kit_dir: []const u8) !*Vision {
-        if (hip) return openHip(gpa, io, m, model_dir);
-        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const cubin_path = try std.fmt.bufPrint(&path_buf, "{s}/vision/{s}", .{ kit_dir, fmha.cubin_file });
-        const cubin = std.Io.Dir.cwd().readFileAlloc(io, cubin_path, gpa, .limited(64 << 20)) catch |err| return if (err == error.FileNotFound) error.NoVisionKit else err;
-        defer gpa.free(cubin);
+    /// Opens the HIP vision tower (`vision.*` kernels from `m.kit`, weights from `weights_dir`).
+    pub fn open(gpa: std.mem.Allocator, io: std.Io, m: *model.Model, weights_dir: []const u8) !*Vision {
         if (m.w.layers.len == 0 or m.w.layers[0].gate_b_vl == 0) return error.NoVisionKit; // (model.zig loads the bias)
         const v = try gpa.create(Vision);
         errdefer gpa.destroy(v);
-        v.* = .{ .gpa = gpa, .m = m, .tower = undefined, .span = undefined, .scratch = undefined };
-        const d = m.ctx.d;
-        v.tower = try vit.Tower.open(gpa, io, d, m.stream, model_dir, cubin, gpu.kernels.dsv41_ops, &m.ex, &m.blas, m.ch.blas_ws);
-        errdefer v.tower.close();
-        try v.tower.reserve(v.cfg.max_tokens * v.cfg.ratio * v.cfg.ratio, v.cfg.max_tokens);
-        v.span = try gpu.DeviceBuffer.alloc(d, max_span * vit.model_dim * 2);
-        errdefer v.span.free();
-        v.scratch = try gpu.DeviceBuffer.alloc(d, max_span * 8 + 4096);
-        errdefer v.scratch.free();
-        v.pil = pil.Pil.start(gpa, io) catch |err| blk: {
-            std.debug.print("{{\"vision\": \"no Pillow ({s}): images other than PNG are refused\"}}\n", .{@errorName(err)});
-            break :blk null;
-        };
-        if (v.pil) |p| std.debug.print("{{\"vision\": \"Pillow {s} decodes the formats other than PNG\"}}\n", .{p.versionText()});
-        return v;
-    }
-
-    fn openHip(gpa: std.mem.Allocator, io: std.Io, m: *model.Model, weights_dir: []const u8) !*Vision {
-        if (m.w.layers.len == 0 or m.w.layers[0].gate_b_vl == 0) return error.NoVisionKit; // (model.zig loads the bias)
-        const v = try gpa.create(Vision);
-        errdefer gpa.destroy(v);
-        v.* = .{ .gpa = gpa, .m = m, .tower = undefined, .span = undefined, .scratch = undefined };
+        v.* = .{ .gpa = gpa, .m = m, .tower = undefined, .span = undefined };
         v.kernels = (try hip_load.vision(m.kit)) orelse return error.NoVisionKernels;
         const d = m.ctx.d;
         v.own = try gpu.Stream.init(d, true);
@@ -76,8 +42,6 @@ pub const Vision = struct {
         try v.tower.reserve(cells * v.cfg.ratio * v.cfg.ratio, cells);
         v.span = try gpu.DeviceBuffer.alloc(d, v.cfg.max_tokens * vit.model_dim * 2);
         errdefer v.span.free();
-        v.scratch = try gpu.DeviceBuffer.alloc(d, 256); // (unused on HIP)
-        errdefer v.scratch.free();
         std.debug.print("{{\"vision\": \"HIP tower: {d} MiB on the device (weights and workspace for {d} patches)\"}}\n", .{ v.tower.bytes() >> 20, cells * v.cfg.ratio * v.cfg.ratio });
         v.pil = pil.Pil.start(gpa, io) catch |err| blk: {
             std.debug.print("{{\"vision\": \"no Pillow ({s}): images other than PNG are refused\"}}\n", .{@errorName(err)});
@@ -89,7 +53,6 @@ pub const Vision = struct {
 
     pub fn close(v: *Vision) void {
         if (v.pil) |p| p.stop(v.gpa);
-        v.scratch.free();
         v.span.free();
         v.tower.close();
         if (v.own) |*s| s.deinit();
@@ -126,7 +89,7 @@ pub const Vision = struct {
 
     /// The server's view: the placeholder the template renders for each image and the picture it prepares.
     pub fn hook(v: *Vision) lanes.stream.Vision {
-        return .{ .ctx = v, .placeholder = placeholder, .token = v.m.cfg.image_token.?, .prepare = prepareFn, .max_pixels = picture.max_pixels, .source_prepare = hip };
+        return .{ .ctx = v, .placeholder = placeholder, .token = v.m.cfg.image_token.?, .prepare = prepareFn, .max_pixels = picture.max_pixels, .source_prepare = true };
     }
 
     pub const placeholder = "<\u{ff5c}deepseek_image\u{ff5c}>";
@@ -153,7 +116,7 @@ pub const Vision = struct {
         const expect_len = std.math.add(usize, header_bytes, patch_bytes) catch return error.BadImagePayload;
         const llm_cells = std.math.mul(usize, g.n_llm_h, std.math.add(usize, g.n_llm_w, 1) catch return error.BadImagePayload) catch return error.BadImagePayload;
         const span_tok = std.math.add(usize, llm_cells, 2) catch return error.BadImagePayload;
-        if (payload.len != expect_len or span_tok > (if (hip) v.cfg.max_tokens else max_span)) return error.BadImagePayload;
+        if (payload.len != expect_len or span_tok > v.cfg.max_tokens) return error.BadImagePayload;
         const raw_body = payload[header_bytes..];
         var aligned_copy: ?[]u16 = null;
         defer if (aligned_copy) |buf| gpa.free(buf);
@@ -176,16 +139,15 @@ pub const Vision = struct {
             }
         };
         var paced: Paced = if (pace) |p| .{ .v = v, .pace = p } else undefined;
-        const probe: ?vit.Probe = if (hip and pace != null) .{ .ctx = &paced, .f = Paced.after } else null;
+        const probe: ?vit.Probe = if (pace != null) .{ .ctx = &paced, .f = Paced.after } else null;
         const at = try v.tower.encode(g, patches, probe);
-        try v.tower.spanRows(g, at, v.span.ptr, v.scratch.ptr);
+        try v.tower.spanRows(g, at, v.span.ptr);
         const t = g.spanTokens();
         const bytes = t * vit.model_dim * 2;
         try v.tower.stream.synchronize();
         const from = out.items.len;
         try out.resize(gpa, from + bytes);
-        const d = v.m.ctx.d;
-        if (hip) try gpu.copyD2H(d, out.items[from..], v.span.ptr) else try d.check(d.api.cuMemcpyDtoH_v2(out.items[from..].ptr, v.span.ptr, bytes), "cuMemcpyDtoH");
+        try gpu.copyD2H(v.m.ctx.d, out.items[from..], v.span.ptr);
         return t;
     }
 };

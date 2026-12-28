@@ -9,10 +9,7 @@ pub const GiB: u64 = 1 << 30;
 pub const Family = struct { model_type: []const u8, title: []const u8, formats: []const []const u8 };
 
 const titles = [_]struct { model_type: []const u8, title: []const u8 }{
-    .{ .model_type = "nemotron_h", .title = "Nemotron 3.5 Lightning" },
-    .{ .model_type = "qwen4_exp", .title = "Qwen3.8 Flash Next" },
-    .{ .model_type = "glm5_next", .title = "GLM-5.3-Flash" },
-    .{ .model_type = "qwen3_5", .title = "Qwen3.5-2B" },
+    .{ .model_type = "deepseek_v41", .title = "DeepSeek-V4.1-Flash" },
 };
 
 /// The family that serves `model_type` from the engine registry, or null when Zig cannot serve it (the 0.6 line may).
@@ -158,8 +155,7 @@ fn readSmall(a: Allocator, io: std.Io, path: []const u8) ?[]u8 {
 }
 
 test "family detection matches the registry and refuses unknown types" {
-    try std.testing.expectEqualStrings("Nemotron 3.5 Lightning", family("nemotron_h").?.title);
-    try std.testing.expectEqualStrings("Qwen3.8 Flash Next", family("qwen4_exp").?.title);
+    try std.testing.expectEqualStrings("DeepSeek-V4.1-Flash", family("deepseek_v41").?.title);
     try std.testing.expect(family("gemma4") == null);
     try std.testing.expect(family("unknown") == null);
 }

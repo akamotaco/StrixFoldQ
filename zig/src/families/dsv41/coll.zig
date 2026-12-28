@@ -306,7 +306,7 @@ pub const Identity = struct {
 /// the transport's own (a refused handshake is Mismatch); the identity is the caller's and outlives the call only.
 /// What a device-side transport binds its kernels from (tcp_proxy's coll.stage / coll.collect): the HIP build's AMD
 /// kit; CUDA builds have none. The kit outlives the Coll (model.deinit closes the collective first).
-pub const Kit = if (gpu.backend == .hip) gpu.Kit else void;
+pub const Kit = gpu.Kit;
 pub const Open = *const fn (gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: ?*const Kit, fan: *const Fan, id: *const Identity) anyerror!Coll;
 
 test "a collective counts bytes by element type, passes its site, and refuses an exchange it lacks" {

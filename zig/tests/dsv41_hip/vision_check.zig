@@ -198,7 +198,7 @@ pub fn main(init: std.process.Init) !u8 {
         const patches = std.mem.bytesAsSlice(u16, patches_bytes);
         var p: Probed = .{ .a = a, .io = io, .d = &d, .s = s, .case = &c };
         const rows_at = try tower.encode(c.grid, patches, .{ .ctx = &p, .f = Probed.probe });
-        try tower.spanRows(c.grid, rows_at, span.ptr, 0);
+        try tower.spanRows(c.grid, rows_at, span.ptr);
         try s.synchronize();
         const t = c.grid.spanTokens();
         const got_span = try a.alloc(u8, t * vit.model_dim * 2);
@@ -213,7 +213,7 @@ pub fn main(init: std.process.Init) !u8 {
         for (&ms) |*m| {
             const t0 = nowNs();
             const at = try tower.encode(c.grid, patches, null);
-            try tower.spanRows(c.grid, at, span.ptr, 0);
+            try tower.spanRows(c.grid, at, span.ptr);
             try s.synchronize();
             m.* = (nowNs() - t0) / std.time.ns_per_ms;
             try gpu.copyD2H(&d, again, span.ptr);
@@ -376,7 +376,7 @@ fn runBench(a: std.mem.Allocator, io: std.Io, kit_dir: []const u8, weights: []co
             for (&sc_ms) |*m| {
                 const t0 = nowNs();
                 const at = try tower.encode(pic.grid, pic.patches, null);
-                try tower.spanRows(pic.grid, at, span.ptr, 0);
+                try tower.spanRows(pic.grid, at, span.ptr);
                 try s.synchronize();
                 m.* = @as(f64, @floatFromInt(nowNs() - t0)) / 1e6;
             }
@@ -390,7 +390,7 @@ fn runBench(a: std.mem.Allocator, io: std.Io, kit_dir: []const u8, weights: []co
             for (&wm_ms, 0..) |*m, r| {
                 const t0 = nowNs();
                 const at = try tower.encode(pic.grid, pic.patches, null);
-                try tower.spanRows(pic.grid, at, span.ptr, 0);
+                try tower.spanRows(pic.grid, at, span.ptr);
                 try s.synchronize();
                 m.* = @as(f64, @floatFromInt(nowNs() - t0)) / 1e6;
                 try gpu.copyD2H(&d, if (r == 0) wmma_out else wmma_out2, span.ptr);
@@ -440,7 +440,7 @@ fn runBench(a: std.mem.Allocator, io: std.Io, kit_dir: []const u8, weights: []co
             for (&w8_ms, 0..) |*m, r| {
                 const t0 = nowNs();
                 const at = try tower.encode(pic.grid, pic.patches, null);
-                try tower.spanRows(pic.grid, at, span.ptr, 0);
+                try tower.spanRows(pic.grid, at, span.ptr);
                 try s.synchronize();
                 m.* = @as(f64, @floatFromInt(nowNs() - t0)) / 1e6;
                 try gpu.copyD2H(&d, if (r == 0) w8_out else w8_out2, span.ptr);

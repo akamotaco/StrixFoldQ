@@ -201,8 +201,6 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []
         .port = port,
         .engram_dir = getenv("TF_DS_ENGRAM"),
         .token_map = getenv("TF_DS_TOKEN_MAP"),
-        // the verbs ring is CUDA's; on HIP TF_RDMA_DEVICES names rdma_proxy's devices, which reads it itself
-        .rdma_devices = if (gpu.features.verbs_rdma) nonEmpty(getenv("TF_RDMA_DEVICES")) else null,
         .graphs = if (getenv("TF_DS_GRAPHS")) |v| !std.mem.eql(u8, v, "0") else false,
         .side = if (getenv("TF_DS_HC_SIDE")) |v| !std.mem.eql(u8, v, "0") else false,
         .prefetch = if (getenv("TF_DS_L2_PREFETCH")) |v| !std.mem.eql(u8, v, "0") else false,
@@ -217,8 +215,8 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []
         .streams = if (getenv("TF_DS_STREAMS")) |v| std.fmt.parseInt(usize, v, 10) catch return error.BadStreams else model.max_streams_default,
         .modalities = mods,
         .image_rows = image_rows,
-        .hip_kit = getenv("TF_DS_HIP_KIT") orelse if (gpu.backend == .hip) kernels else null, // HIP: the host's kit
-        .open_coll = if (gpu.backend == .hip) @import("tcp_coll.zig").open else null,
+        .hip_kit = getenv("TF_DS_HIP_KIT") orelse kernels,
+        .open_coll = @import("tcp_coll.zig").open,
         .disk = @import("disk.zig").wanted(world), // TF_DS_PROMPT_DISK_*: kept prompt states on disk (disk.zig)
     });
     errdefer st.m.close();
@@ -240,14 +238,14 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []
     // the tower, nothing of it is opened, and the server refuses image parts (Loaded.vision null)
     st.vision = null;
     if (st.m.cfg.vision and mods == .text) std.log.info("config.json declares a vision tower; not opened (text capability)", .{});
-    if (gpu.features.vision and st.m.cfg.vision and mods == .text_image) {
-        const weights_dir = if (gpu.backend == .hip) (getenv("TF_DS_VISION_DIR") orelse dir) else dir;
-        st.vision = try vision_mod.Vision.open(gpa, io, st.m, weights_dir, getenv("TF_DS_KIT").?);
+    if (st.m.cfg.vision and mods == .text_image) {
+        const weights_dir = getenv("TF_DS_VISION_DIR") orelse dir;
+        st.vision = try vision_mod.Vision.open(gpa, io, st.m, weights_dir);
     }
-    errdefer if (gpu.features.vision) if (st.vision) |v| v.close();
+    errdefer if (st.vision) |v| v.close();
     st.lanes.vision = st.vision;
     st.encoder = null;
-    if (gpu.features.vision and gpu.backend == .hip) if (st.vision) |v| {
+    if (st.vision) |v| {
         const enc = try gpa.create(encoder_mod.Encoder);
         enc.* = .init(gpa, io, v.encoderTower(), st.m.image_rows);
         enc.options = .{
@@ -260,7 +258,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []
             return err;
         };
         st.encoder = enc;
-    };
+    }
     errdefer if (st.encoder) |enc| stopEncoder(gpa, enc);
     st.lanes.encoder = st.encoder;
     var hook: ?lanes.stream.Vision = if (gpu.features.vision) (if (st.vision) |v| v.hook() else null) else null;

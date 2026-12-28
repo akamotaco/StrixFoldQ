@@ -319,7 +319,7 @@ pub const Drafter = struct {
         dr.pl_ = try a.take(R * hl * tri_attn.attn_splits * 4);
         dr.po_ = try a.take(R * hl * tri_attn.attn_splits * hd * 4);
         dr.u = try a.take(R * b0.groups * b0.wo_a[0].n * 2);
-        dr.pa = if (gpu.backend == .hip) 0 else try a.take(R * d * 4);
+        dr.pa = 0;
         dr.ga = if (direct.ga != 0) direct.ga else try a.take(e.world * R * d * 4);
         const ne: usize = c.draft_experts;
         const use_aux_gate = if (e.t.aux) |ax| ax.gate != null and d == 5120 and ne % 64 == 0 else false;
@@ -334,7 +334,7 @@ pub const Drafter = struct {
         }
         dr.pick = try a.take(R * dr.slots_moe * 4);
         dr.mw = try a.take(R * dr.slots_moe * 4);
-        dr.pm = if (gpu.backend == .hip) 0 else try a.take(R * d * 4);
+        dr.pm = 0;
         dr.gm = if (direct.gm != 0) direct.gm else try a.take(e.world * R * d * 4);
         const fex = b0.q4_experts orelse return notPorted(@src());
         const sz = fitq_experts.Scratch.q4Sizes(R, dr.topk, d, fex.inter, fex.e_local);

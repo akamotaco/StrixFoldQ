@@ -47,7 +47,7 @@ test "models lists serve-able checkpoints and skips families Zig cannot serve" {
     try w.createDirPath(io, try std.fs.path.join(a, &.{ root, "models--Org--Flash/snapshots/rev1" }));
     try w.createDirPath(io, try std.fs.path.join(a, &.{ root, "models--Org--Flash/refs" }));
     try w.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ root, "models--Org--Flash/refs/main" }), .data = "rev1" });
-    try w.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ root, "models--Org--Flash/snapshots/rev1/config.json" }), .data = "{\"model_type\": \"qwen4_exp\", \"quantization\": {\"bits\": 6, \"group_size\": 32}}" });
+    try w.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ root, "models--Org--Flash/snapshots/rev1/config.json" }), .data = "{\"model_type\": \"deepseek_v41\", \"quantization\": {\"bits\": 6, \"group_size\": 32}}" });
     try w.createDirPath(io, try std.fs.path.join(a, &.{ root, "models--Org--Draft/snapshots/rev2" }));
     try w.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ root, "models--Org--Draft/snapshots/rev2/config.json" }), .data = "{\"model_type\": \"gemma4\"}" });
 
@@ -55,7 +55,7 @@ test "models lists serve-able checkpoints and skips families Zig cannot serve" {
     const code = try run(a, io, &out.writer, null, root);
     try std.testing.expectEqual(@as(u8, 0), code);
     const listed = out.written();
-    try std.testing.expect(std.mem.indexOf(u8, listed, "Org/Flash: Qwen3.8 Flash Next (qwen4_exp)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed, "Org/Flash: DeepSeek-V4.1-Flash (deepseek_v41)") != null);
     try std.testing.expect(std.mem.indexOf(u8, listed, "Org/Draft") == null);
 }
 

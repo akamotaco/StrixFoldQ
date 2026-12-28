@@ -24,25 +24,16 @@ const hin_tap = @import("hin_tap.zig");
 const ops_mod = @import("ops.zig");
 const exact = @import("exact.zig");
 const blas = @import("blas.zig");
-const comm_mod = @import("comm.zig");
 const coll = @import("coll.zig");
 const fan_mod = @import("fan.zig");
-/// HIP builds: kernel sets from the AMD kit (CUDA builds never reference it).
 const hip_load = @import("hip_load.zig");
 const tri_aux = @import("tri_aux.zig");
 const tri_hc = @import("tri_hc.zig");
 const link = @import("link.zig");
-const rdma = @import("rdma.zig");
 
-/// What a served request may carry (ADAPTER.md D13): text, or text with images when the vision tower is opened. The
-/// checkpoint's config.json is never changed: a text model keeps its vision_config and simply never opens the tower.
+/// What a served request may carry: text, or text with images when the vision tower is opened.
 pub const Modalities = enum { text, text_image };
-/// CUDA keeps serving images when the checkpoint has a tower; HIP serves text unless asked (TF_DS_MODALITIES).
-pub const default_modalities: Modalities = if (gpu.backend == .cuda and gpu.features.vision) .text_image else .text;
-
-/// Backend-specific state (NCCL on CUDA; AMD kit handle on HIP).
-const Nccl = if (gpu.backend == .cuda) comm_mod.Comm else void;
-const HipKit = if (gpu.backend == .hip) *gpu.Kit else void;
+pub const default_modalities: Modalities = .text;
 
 /// The served prompt chunk (TF_DS_PREFILL_CHUNK): a prompt runs in chunks that start at its multiples.
 pub const chunk_rows = 2048;
@@ -120,9 +111,7 @@ pub const Options = struct {
     // one stream's most positions (--context; 0: the pool): the RoPE rows, chunk keys and context buckets
     context: usize = 0,
     drafts: bool = true, // load the DSpark drafter
-    rdma_devices: ?[]const u8 = null, // the decode gathers over RDMA on these devices (comma separated), else NCCL: TP2's
-    // ring (rdma.zig), or at world 4 the 2D split's decode-size exchanges over its rings (ring2d.zig)
-    graphs: bool = false, // the rounds' stretches as CUDA graphs (round.Graphs)
+    graphs: bool = false, // the rounds' stretches as HIP graphs (round.Graphs)
     side: bool = false, // the mixes' side work on a stream of its own (round.Round.useSide)
     prefetch: bool = false, // the paced L2 prefetch (round.Round.usePrefetch)
     engram_aio: bool = false, // a round's Engram reads by Linux AIO on O_DIRECT (else the reader pool)
@@ -160,18 +149,15 @@ pub const Model = struct {
     ix: rank_cache.Index,
     w: weights.Weights,
     fan: fan_mod.Fan,
-    nccl: Nccl, // CUDA: the communicator behind `coll`
     coll: coll.Coll, // the TP collectives the engine calls
     coll_timer: coll.Timer, // TF_DS_COLL_TIME on rank 0: coll.timer points here (off: coll.timer null, this unused)
     staging: gpu.Staging, // host bytes to the device (prompt.upload)
-    kit: HipKit, // HIP: the AMD kit every kernel comes from
-    aux_which: tri_aux.Which = tri_aux.Which.triton, // HIP: TF_DS_AUX, which Triton launches take w-tri's HIP kernels
+    kit: *gpu.Kit, // AMD kit every kernel comes from
+    aux_which: tri_aux.Which = tri_aux.Which.triton, // TF_DS_AUX
     aux: tri_aux.Aux = .{}, // their kernels (Engine.t.aux)
-    dk: ?dense.Kernels = null, // HIP: dense.hip's kernels, when the kit has them (Engine.dk)
-    fk: ?fitq_experts.Kernels = null, // HIP: fitq_moe.hip's kernels, when the kit has them (Engine.fk)
-    fql: ?fitq_linear.Kernels = null, // HIP: fitq_linear.hip's kernels, when the kit has them (Engine.fql)
-    rdma_mod: ?gpu.Module = null, // the RDMA kernels (TP2's ring or world 4's rings)
-    ring: ?*prompt.Ring = null,
+    dk: ?dense.Kernels = null, // dense.hip & fp8.hip kernels (Engine.dk)
+    fk: ?fitq_experts.Kernels = null, // fitq2_moe.hip kernels (Engine.fk)
+    fql: ?fitq_linear.Kernels = null, // fitq2_linear.hip kernels (Engine.fql)
     set: gpu.aot.Set,
     ops: ops_mod.Ops,
     ex: exact.Exact,
@@ -266,9 +252,6 @@ pub const Model = struct {
     /// collectives and sets up every buffer. Needs `ctx` current on this thread.
     pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, o: Options) !*Model {
         if (o.world != 2) return error.BadWorld; // FITQ TP2/EP2 only
-        if (o.rdma_devices != null and !gpu.features.verbs_rdma) return error.NoVerbsRdma;
-        if (o.prefetch and gpu.backend != .hip and !gpu.features.l2_prefetch) return error.NoL2Prefetch;
-        if (o.modalities == .text_image and !gpu.features.vision) return error.VisionUnsupported;
         if (o.image_rows < image_rows_min or o.image_rows > image_rows_max) return error.BadImageTokens;
         const m = try gpa.create(Model);
         errdefer gpa.destroy(m);
@@ -321,8 +304,6 @@ pub const Model = struct {
         m.paio = null;
         m.engram_cache = null;
         m.eh = null;
-        m.rdma_mod = null;
-        m.ring = null;
         m.graphs = null;
         m.pgraphs = null;
         m.ch2 = null;
@@ -388,12 +369,10 @@ pub const Model = struct {
         // HIP: the AMD kit first (ADAPTER.md 7.4: every code object checked against its manifest, every kernel this
         // configuration reaches resolved), so a refused kit fails before the weights load, and its manifest's hash is
         // there for the peers' handshake
-        if (gpu.backend == .hip) {
-            const caps = try ctx.caps();
-            m.kit = try gpu.Kit.open(gpa, io, d, o.hip_kit orelse try std.fs.path.join(a, &.{ o.kit_dir, "hip" }), caps.archName(), .{ .drafts = o.drafts, .engram = c.engram_layers.slice().len > 0, .graphs = o.graphs, .vision = o.modalities == .text_image and o.rank == 0 });
-            m.aux_which = try tri_aux.Which.fromEnv();
-        }
-        errdefer if (gpu.backend == .hip) m.kit.deinit();
+        const dev_caps = try ctx.caps();
+        m.kit = try gpu.Kit.open(gpa, io, d, o.hip_kit orelse try std.fs.path.join(a, &.{ o.kit_dir, "hip" }), dev_caps.archName(), .{ .drafts = o.drafts, .engram = c.engram_layers.slice().len > 0, .graphs = o.graphs, .vision = o.modalities == .text_image and o.rank == 0 });
+        m.aux_which = try tri_aux.Which.fromEnv();
+        errdefer m.kit.deinit();
 
         // the weights (and the DSpark blocks) from the lane's rank cache
         m.cache_dir = try std.Io.Dir.cwd().openDir(io, o.cache_dir, .{ .iterate = true });
@@ -424,7 +403,7 @@ pub const Model = struct {
         m.w = try weights.load(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io, .override = ov_cache } }, c.*, sp, o.drafts);
         errdefer m.w.deinit();
         if (o.drafts and m.w.dspark == null) return error.NoDrafter;
-        if (gpu.backend == .hip) {
+        {
             const w_gib = @as(f64, @floatFromInt(m.w.bytes)) / @as(f64, 1 << 30);
             if (hostMemInfo(io)) |hm| {
                 const nc_gib = @as(f64, @floatFromInt(hm.nonCma())) / @as(f64, 1 << 30);
@@ -440,19 +419,14 @@ pub const Model = struct {
             }
         }
 
-        // the ranks' links (rank 0 listens: rank 1 retries its connect while rank 0 loads), then the collectives: a
-        // transport handed in (HIP: w-link's host-staged TCP, after the peers' handshake on coll.Identity), else NCCL
-        // over the links
+        // the ranks' links (rank 0 listens: rank 1 retries its connect while rank 0 loads), then the collectives
         m.fan = try fan_mod.Fan.open(io, o.master, o.port, o.rank, o.world);
         errdefer m.fan.close();
         if (o.open_coll) |open_coll| {
             var plan: [512]u8 = undefined;
             const id = try m.identity(o, &plan);
             m.plan_text = try a.dupe(u8, id.plan);
-            m.coll = try open_coll(gpa, io, ctx, if (gpu.backend == .hip) m.kit else null, &m.fan, &id);
-        } else if (gpu.backend == .cuda) {
-            m.nccl = try comm_mod.Comm.fromFan(&m.fan, o.rank, o.world);
-            m.coll = m.nccl.coll();
+            m.coll = try open_coll(gpa, io, ctx, m.kit, &m.fan, &id);
         } else return error.NoCollective;
         errdefer m.coll.close();
         if (o.graphs and !m.coll.capturable) return error.GraphsNeedCapturableCollective;
@@ -464,41 +438,18 @@ pub const Model = struct {
                 m.coll.timer = &m.coll_timer;
             }
         }
-        // TP2: the decode gathers' RDMA ring (both ranks connect before either returns)
-        if (gpu.features.verbs_rdma and o.rdma_devices != null) {
-            const list = o.rdma_devices.?;
-            if (!gpu.kernels.available) return error.NoKernelImages;
-            m.rdma_mod = try gpu.Module.load(d, gpu.kernels.dsv41_rdma);
-            var devices: std.ArrayList([]const u8) = .empty;
-            var it = std.mem.splitScalar(u8, list, ',');
-            while (it.next()) |dev| try devices.append(a, dev);
-            m.ring = try openRing(gpa, d, try rdma.Kernels.load(m.rdma_mod.?), devices.items, o.rank, &m.coll, m.stream);
-        }
-        errdefer if (gpu.features.verbs_rdma) if (m.ring) |r| r.destroy(gpa);
-        errdefer if (m.rdma_mod) |*x| x.unload();
 
-        if (gpu.backend == .cuda) {
-            // kernels: the recorded Triton set and the torch-op images
-            m.set = try gpu.aot.Set.load(gpa, io, d, ctx.device, o.aot_dir orelse try std.fs.path.join(a, &.{ o.kit_dir, "aot" }));
-            errdefer m.set.deinit();
-            if (!gpu.kernels.available) return error.NoKernelImages;
-            m.ops = try ops_mod.Ops.load(d, gpu.kernels.torch_pointwise, gpu.kernels.torch_movement, gpu.kernels.dsv41_ops);
-            errdefer m.ops.unload();
-            m.ex = try exact.Exact.load(d, gpu.kernels.dsv41_torch);
-        } else {
-            // from the kit opened above: the Triton variants and the helpers, never resolved mid-request
-            const caps = try ctx.caps();
-            m.set = try gpu.aot.Set.fromKit(gpa, m.kit);
-            errdefer m.set.deinit();
-            m.ops = try hip_load.ops(m.kit, caps.wall_clock_hz);
-            m.ex = try hip_load.exact(m.kit);
-            m.aux = try hip_load.aux(m.kit, m.aux_which);
-            var nb: [32]u8 = undefined;
-            std.log.info("dsv41: w-tri's HIP kernels in place of Triton: {s} (TF_DS_AUX)", .{m.aux_which.name(&nb)});
-            m.dk = try hip_load.dense(m.kit);
-            m.fk = try hip_load.fitqExperts(m.kit);
-            m.fql = try hip_load.fitqLinear(m.kit);
-        }
+        // from the kit opened above: the Triton variants and the helpers, never resolved mid-request
+        m.set = try gpu.aot.Set.fromKit(gpa, m.kit);
+        errdefer m.set.deinit();
+        m.ops = try hip_load.ops(m.kit, dev_caps.wall_clock_hz);
+        m.ex = try hip_load.exact(m.kit);
+        m.aux = try hip_load.aux(m.kit, m.aux_which);
+        var nb: [32]u8 = undefined;
+        std.log.info("dsv41: w-tri's HIP kernels in place of Triton: {s} (TF_DS_AUX)", .{m.aux_which.name(&nb)});
+        m.dk = try hip_load.dense(m.kit);
+        m.fk = try hip_load.fitqExperts(m.kit);
+        m.fql = try hip_load.fitqLinear(m.kit);
         errdefer m.unloadKernels();
         // the paced L2 prefetch needs its kernel: CUDA's tf_ds_l2_prefetch_kernel, on HIP the kit's glue.l2_prefetch
         // (a touch into the 32 MB memory-side cache); a kit without it refuses TF_DS_L2_PREFETCH here
@@ -591,7 +542,7 @@ pub const Model = struct {
 
         m.arena = try prompt.Arena.init(d, o.arena_bytes);
         errdefer m.arena.deinit();
-        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .fk = if (m.fk) |*k| k else null, .fql = if (m.fql) |*k| k else null };
+        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = &m.aux }, .blas = undefined, .comm = &m.coll, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .fk = if (m.fk) |*k| k else null, .fql = if (m.fql) |*k| k else null };
         m.eng.round_rows = o.round_rows;
         // split prefill: two halves in the space of one whole chunk (TP2 only; an Engram layer past the replay cut would
         // need fillSplit's Engram steps after it)
@@ -694,7 +645,7 @@ pub const Model = struct {
             @max(sp.world * o.round_rows * rd_en_max * 4, sp.world * o.round_rows * 512),
             sp.world * dr_rows_max * c.hidden * 4,
         );
-        const can_dec_direct = gpu.backend == .hip and sp.world == 2 and m.decode_direct and
+        const can_dec_direct = sp.world == 2 and m.decode_direct and
             m.coll.direct_bufs[0] != 0 and m.coll.direct_bufs[1] != 0 and
             m.coll.direct_bufs[2] != 0 and m.coll.direct_bufs[3] != 0 and
             m.coll.direct_buf_bytes >= dec_direct_need;
@@ -727,15 +678,13 @@ pub const Model = struct {
         if (o.side) try m.rd.useSide(&m.eng);
         if (o.prefetch) try m.rd.usePrefetch(&m.eng);
         if (o.drafts) {
-            if (gpu.backend == .hip) {
-                if (hostMemInfo(io)) |hm| {
-                    if (hm.nonCma() < 4 * (@as(u64, 1) << 30)) {
-                        const nc_gib = @as(f64, @floatFromInt(hm.nonCma())) / @as(f64, 1 << 30);
-                        const a_gib = @as(f64, @floatFromInt(hm.available)) / @as(f64, 1 << 30);
-                        const c_gib = @as(f64, @floatFromInt(hm.cma_free)) / @as(f64, 1 << 30);
-                        std.log.err("dsv41: rank {d} aborting before DSpark init to prevent kernel OOM: NonCmaAvail {d:.2} GiB < 4.0 GiB floor (MemAvailable {d:.2} GiB, CmaFree {d:.2} GiB)", .{ o.rank, nc_gib, a_gib, c_gib });
-                        return error.OutOfDeviceMemory;
-                    }
+            if (hostMemInfo(io)) |hm| {
+                if (hm.nonCma() < 4 * (@as(u64, 1) << 30)) {
+                    const nc_gib = @as(f64, @floatFromInt(hm.nonCma())) / @as(f64, 1 << 30);
+                    const a_gib = @as(f64, @floatFromInt(hm.available)) / @as(f64, 1 << 30);
+                    const c_gib = @as(f64, @floatFromInt(hm.cma_free)) / @as(f64, 1 << 30);
+                    std.log.err("dsv41: rank {d} aborting before DSpark init to prevent kernel OOM: NonCmaAvail {d:.2} GiB < 4.0 GiB floor (MemAvailable {d:.2} GiB, CmaFree {d:.2} GiB)", .{ o.rank, nc_gib, a_gib, c_gib });
+                    return error.OutOfDeviceMemory;
                 }
             }
             m.dpool = try draft.Pool.init(&m.eng, &m.arena, m.streams);
@@ -748,7 +697,7 @@ pub const Model = struct {
         errdefer if (m.pgraphs) |*g| g.deinit();
         try m.stream.synchronize();
         try ctx.synchronize(); // the setup's legacy-stream copies too
-        if (gpu.backend == .hip) {
+        {
             const used_gib = @as(f64, @floatFromInt(m.arena.used)) / @as(f64, 1 << 30);
             const res_gib = @as(f64, @floatFromInt(m.arena.reserved)) / @as(f64, 1 << 30);
             if (hostMemInfo(io)) |hm| {
@@ -788,12 +737,10 @@ pub const Model = struct {
         errdefer if (m.paio) |x| x.deinit();
 
         // a vision checkpoint's image routing bias (without it a prompt with images is refused; text runs as ever)
-        if (gpu.features.vision and c.vision and o.modalities == .text_image) {
+        if (c.vision and o.modalities == .text_image) {
             const path = o.vision_bias orelse try std.fs.path.join(a, &.{ o.kit_dir, "vision", "gate_bias_vl.safetensors" });
-            // HIP: both ranks need it (a rank without it would refuse the spans its peer routes): none starts without
-            m.loadVisionBias(path) catch |err| if (gpu.backend == .hip or o.vision_bias != null or err != error.FileNotFound) return if (err == error.FileNotFound) error.NoVisionKit else err;
-            // HIP: a request's image rows at most (Options.image_rows), at open: an image prompt allocates nothing
-            if (gpu.backend == .hip) m.img_buf = try gpu.DeviceBuffer.alloc(m.ctx.d, m.image_rows * c.hidden * 2);
+            m.loadVisionBias(path) catch |err| return if (err == error.FileNotFound) error.NoVisionKit else err;
+            m.img_buf = try gpu.DeviceBuffer.alloc(m.ctx.d, m.image_rows * c.hidden * 2);
         }
         errdefer if (m.img_buf) |*b| b.free();
 
@@ -815,7 +762,7 @@ pub const Model = struct {
             const engram_mlock = if (std.c.getenv("TF_DS_ENGRAM_MLOCK")) |v|
                 !std.mem.eql(u8, std.mem.span(v), "0")
             else
-                gpu.backend == .hip;
+                true;
             var l1_cache_pct: u8 = 80;
             if (std.c.getenv("TF_DS_ENGRAM_L1_CACHE_PCT")) |v| {
                 const s = std.mem.trim(u8, std.mem.span(v), " \t\r\n");
@@ -864,7 +811,7 @@ pub const Model = struct {
                     }
                 }
             }
-            if (gpu.backend == .hip and (pin_scales or cache_bytes > 0)) {
+            if (pin_scales or cache_bytes > 0) {
                 if (hostMemInfo(io)) |hm| {
                     var res_gib: f64 = 6.0;
                     if (std.c.getenv("TENSORFOLD_MEMORY_RESERVE_GIB")) |rv| {
@@ -984,18 +931,13 @@ pub const Model = struct {
         m.arena.deinit();
         m.rope_buf.free();
         m.unloadKernels();
-        if (gpu.features.verbs_rdma) if (m.ring) |r| {
-            r.stop();
-            r.destroy(m.gpa);
-        };
-        if (m.rdma_mod) |*x| x.unload();
         m.coll.close();
         m.fan.close();
         m.w.deinit();
         m.cache_file.close(m.io);
         m.ix.deinit();
         m.cache_dir.close(m.io);
-        if (gpu.backend == .hip) m.kit.deinit();
+        m.kit.deinit();
         m.staging.deinit();
         m.stream.deinit();
         m.host.deinit();
@@ -1013,19 +955,16 @@ pub const Model = struct {
     /// This rank's side of the peers' handshake (coll.Identity): the kit, the modalities, and the settings that decide
     /// which collectives it issues and their sizes, as text in `buf`.
     fn identity(m: *const Model, o: Options, buf: []u8) !coll.Identity {
-        var id: coll.Identity = .{ .rank = o.rank, .world = o.world, .kit_abi = 0, .kit_sha256 = @splat('0'), .modalities = @intFromEnum(o.modalities), .plan = "" };
-        if (gpu.backend == .hip) {
-            id.kit_abi = gpu.kit.abi_version;
-            id.kit_sha256 = m.kit.manifest_sha256;
-        }
-        // (not the rank caches: each rank's file name carries its own content key, rank{r}of{w}-<key>.bin, so no part
-        // of it is common to the ranks; the inputs' one bundle is checked per box against its pinned manifest hash,
-        // serve.conf BUNDLE_SHA256)
+        var id: coll.Identity = .{
+            .rank = o.rank,
+            .world = o.world,
+            .kit_abi = gpu.kit.abi_version,
+            .kit_sha256 = m.kit.manifest_sha256,
+            .modalities = @intFromEnum(o.modalities),
+            .plan = "",
+        };
         var nb: [32]u8 = undefined;
-        // and the served launch's identity (serve_lib.sh hands both ranks the same values; "-" off a served launch): the
-        // deployed commit, the inputs bundle's manifest hash (the checkpoint's config, tokenizer and chat template, the
-        // rank caches) and serve.conf's hash, each a 16-hex prefix; the KV caches' formats; strict mode
-        const strict = if (gpu.backend == .hip) m.kit.strict else false;
+        const strict = m.kit.strict;
         var ob: [128]u8 = undefined;
         id.plan = try planText(buf, .{
             .drafts = o.drafts,
@@ -1158,29 +1097,6 @@ pub const Model = struct {
         const s = v orelse return "-";
         const end = @min(16, std.mem.indexOfScalar(u8, s, ' ') orelse s.len);
         return if (end == 0) "-" else s[0..end];
-    }
-
-    /// TP2's RDMA ring for the decode gathers: created on both ranks, the queue-pair infos exchanged over NCCL,
-    /// connected, and started once both are (an all-gather as the barrier).
-    pub fn openRing(gpa: std.mem.Allocator, d: *const gpu.Driver, k: rdma.Kernels, devices: []const []const u8, rank: u32, comm: *const coll.Coll, stream: gpu.Stream) !*rdma.Ring {
-        if (comm.world != 2) return error.NotTwoRanks;
-        const r = try rdma.Ring.create(gpa, d, k, devices, rank, 2, .{ .max_bytes = ring_bytes, .gid_index = try rdma.servedGidIndex() });
-        errdefer r.destroy(gpa);
-        const per = @sizeOf(rdma.Info);
-        const mine = [2]rdma.Info{ r.info(0), r.info(1) };
-        var dev = try gpu.DeviceBuffer.alloc(d, 3 * 2 * per);
-        defer dev.free();
-        try dev.upload(0, std.mem.sliceAsBytes(&mine));
-        try comm.allGather(.at(.ring_setup, 0), dev.ptr, dev.ptr + 2 * per, 2 * per, .u8, stream);
-        try stream.synchronize();
-        var all: [2][2]rdma.Info = undefined;
-        try dev.download(2 * per, std.mem.sliceAsBytes(&all));
-        try r.connect(&.{ all[0][rank], all[1][rank] });
-        // every queue pair ready on both ranks before either sends
-        try comm.allGather(.at(.ring_setup, 1), dev.ptr, dev.ptr + 2 * per, 1, .u8, stream);
-        try stream.synchronize();
-        try r.start();
-        return r;
     }
 
     /// The link to the other rank (rank 0's to rank 1, rank 1's to rank 0).
@@ -1350,33 +1266,23 @@ pub const Model = struct {
         }
     }
 
-    /// A request's image rows at most (HIP: what its open reserved, Options.image_rows; CUDA grows its buffer instead).
+    /// A request's image rows at most (Options.image_rows, pre-allocated at open).
     pub fn imageRowsCap(m: *const Model) ?usize {
-        return if (gpu.backend == .hip) m.image_rows else null;
+        return m.image_rows;
     }
 
     /// Prepares `img_buf` for `total_bytes` of image rows and synchronizes `m.stream` once before incremental writes.
     pub fn prepareImages(m: *Model, total_bytes: usize) !void {
         if (total_bytes == 0) return;
-        if (m.img_buf == null or m.img_buf.?.len < total_bytes) {
-            if (m.imageRowsCap() != null) return error.TooManyImageRows; // HIP never reallocates (both ranks alike)
-            if (m.img_buf) |*b| b.free();
-            m.img_buf = null;
-            m.img_buf = try gpu.DeviceBuffer.alloc(m.ctx.d, total_bytes);
-        }
+        if (m.img_buf == null or m.img_buf.?.len < total_bytes) return error.TooManyImageRows;
         try m.stream.synchronize();
     }
 
     /// Uploads a contiguous slice of image rows at byte offset `off` into `img_buf` (after `prepareImages`).
-    /// On HIP uses the non-blocking `m.staging` ring on `m.stream` so H2D overlaps with the off-thread encoder.
+    /// Uses the non-blocking `m.staging` ring on `m.stream` so H2D overlaps with the off-thread encoder.
     pub fn putImagesSlice(m: *Model, off: usize, bytes: []const u8) !void {
         if (bytes.len == 0) return;
-        const dst = m.img_buf.?.ptr + off;
-        if (gpu.backend == .hip) {
-            try m.staging.upload(m.stream, dst, bytes);
-            return;
-        }
-        try gpu.copyH2D(m.ctx.d, dst, bytes);
+        try m.staging.upload(m.stream, m.img_buf.?.ptr + off, bytes);
     }
 
     /// The filling prompt's image spans (absolute positions, in order) and their rows bf16 [tokens, hidden] from the

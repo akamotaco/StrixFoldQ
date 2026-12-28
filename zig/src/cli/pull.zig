@@ -241,7 +241,7 @@ fn download(a: Allocator, io: std.Io, client: *std.http.Client, out: *std.Io.Wri
     }
     try file.setLength(io, total);
     file.sync(io) catch {};
-    try std.Io.Dir.renameAbsolute(partial_path, final_path, io);
+    try std.Io.Dir.rename(std.Io.Dir.cwd(), partial_path, std.Io.Dir.cwd(), final_path, io);
     try out.print("  {s}: {d:.2} MiB\n", .{ e.path, @as(f64, @floatFromInt(total)) / (1 << 20) });
     return final_name;
 }
@@ -309,7 +309,7 @@ const FakeHub = struct {
         };
     }
 
-    const config_body = "{\"model_type\": \"qwen4_exp\", \"quantization\": {\"bits\": 6, \"group_size\": 32}, \"max_position_embeddings\": 262144}";
+    const config_body = "{\"model_type\": \"deepseek_v41\", \"quantization\": {\"bits\": 6, \"group_size\": 32}, \"max_position_embeddings\": 262144}";
     var weights_body_storage: [5000]u8 = @splat(0xA5);
     const weights_body: []const u8 = &weights_body_storage;
 

@@ -34,13 +34,9 @@ const dense = @import("dense.zig");
 const fitq_experts = @import("fitq_experts.zig");
 const fitq_linear = @import("fitq_linear.zig");
 const hin_tap = @import("hin_tap.zig");
-const rdma = @import("rdma.zig");
 
 /// Output dtype for grouped linear calls.
 pub const DType = enum { bf16, f32 };
-
-/// The verbs RDMA ring (rdma.zig) exists in CUDA builds only (gpu.features).
-pub const Ring = if (gpu.features.verbs_rdma) rdma.Ring else opaque {};
 
 /// The indexer's [rows, n_comp] keys a row block holds at most (model.py: rb * n_comp <= 2^26 / 4 past 16 rows).
 const key_elems: usize = 1 << 24;
@@ -130,28 +126,23 @@ pub const Engine = struct {
     plain: Rope,
     compressed: Rope,
     round_rows: usize = 16, // a concurrent round's rows at most (TF_DS_ROUND_ROWS; round.max_rows at most)
-    ring: ?*Ring = null, // TP2 on CUDA: the decode-size all-gathers over the RDMA ring, else NCCL
-    staging: ?*gpu.Staging = null, // host bytes to the device (upload); required on HIP, where pageable copies are not staged
+    staging: ?*gpu.Staging = null, // host bytes to the device (upload); pinned staging ring on HIP
     dk: ?*const dense.Kernels = null, // dense.hip & fp8.hip kernels
-    fk: ?*const fitq_experts.Kernels = null, // fitq_moe.hip's kernels (FITQ t3 routed experts)
-    fql: ?*const fitq_linear.Kernels = null, // fitq_linear.hip's kernels (FITQ t4 attention & plain8 head)
+    fk: ?*const fitq_experts.Kernels = null, // fitq2_moe.hip kernels
+    fql: ?*const fitq_linear.Kernels = null, // fitq2_linear.hip kernels
     hin_tap: ?*hin_tap.Tap = null, // TF_DS_CAPTURE_HIN_DIR: offline H_in Gram capture (null in serving)
     // engramHalves' rows exchange (engramPeerLoad), by Engram layer: the peer rank's projection of this rank's column
     // half (colHalf of its linear); null: the fp32 projections exchange
     engram_peer: [2]?weights.Linear = .{ null, null },
 
-    /// A decode-size all-gather of `count` fp32 a rank into `dst`, rank after rank, at `site`: the RDMA ring when the
-    /// engine has one and the slice fits a slot (whole float4s), else the Coll. The same bytes either way.
+    /// A decode-size all-gather of `count` fp32 a rank into `dst`, rank after rank, at `site`.
     pub fn gatherF32(e: *const Engine, src: u64, dst: u64, count: usize, site: coll.Site) !void {
-        if (gpu.features.verbs_rdma) if (e.ring) |r| if (count % 4 == 0 and count * 4 <= r.s.max_bytes) return r.gather(e.s, src, @intCast(count / 4), dst);
         return e.comm.allGather(site, src, dst, count, .f32, e.s);
     }
 
-    /// Where this rank's part of an all-gather of `bytes` a rank into `recv` is written: on HIP the rank's own block of
-    /// `recv` (send = recv + rank * bytes, an in-place gather: tcp_host and tcp_proxy skip the copy of the own block),
-    /// else `buf`.
-    pub fn sendOf(e: *const Engine, buf: u64, recv: u64, bytes: usize) u64 {
-        if (gpu.backend != .hip) return buf;
+    /// Where this rank's part of an all-gather of `bytes` a rank into `recv` is written: the rank's own block of
+    /// `recv` (`send = recv + rank * bytes`, in-place gather).
+    pub fn sendOf(e: *const Engine, _: u64, recv: u64, bytes: usize) u64 {
         return recv + @as(u64, e.comm.rank) * bytes;
     }
 
@@ -393,7 +384,7 @@ pub const Chunk = struct {
         ch.wlo = try a.take(8);
         ch.o = sh.o;
         ch.u = sh.u;
-        ch.pa = if (gpu.backend == .hip) 0 else try a.take(cap * d * 4);
+        ch.pa = 0;
         if (direct) |dg| {
             if (dg.ga != 0 and dg.gm != 0) {
                 ch.ga = dg.ga;
@@ -472,7 +463,7 @@ pub const Chunk = struct {
             const en = ew.n;
             ch.eb = sh.eb;
             // On TP2 HIP, engramHalves uses ch.ek strictly for this rank's ew.n/2 column half; non-halves HIP uses ch.ekg in place.
-            ch.ek = if (sh.ek[slot] != 0) sh.ek[slot] else if (engramHalves(e)) try a.take(cap * (ew.n / 2) * 4) else if (gpu.backend == .hip) 0 else try a.take(cap * ew.n * 4);
+            ch.ek = if (sh.ek[slot] != 0) sh.ek[slot] else if (engramHalves(e)) try a.take(cap * (ew.n / 2) * 4) else 0;
             if (direct) |dg| if (engramHalves(e) and dg.ekg_p0 != 0 and dg.ekg_p1 != 0) {
                 ch.ekg_p0 = dg.ekg_p0;
                 ch.ekg_p1 = dg.ekg_p1;
@@ -699,10 +690,8 @@ pub fn allocSharedScratchFor(e: *const Engine, a: *Arena, cap: usize, tokens: us
         0
     else if (engramHalves(e))
         align256(cap * (ew_n_max / 2) * 4)
-    else if (gpu.backend == .hip)
-        0
     else
-        align256(cap * ew_n_max * 4);
+        0;
     const enc_bytes = (if (split) @as(usize, 2) else @as(usize, 1)) * ek_one_b;
     const taps_bytes = align256(@max(c.dspark_taps.slice().len, 1) * cap * d * 2);
 
@@ -802,7 +791,7 @@ pub fn allocSharedScratchFor(e: *const Engine, a: *Arena, cap: usize, tokens: us
     {
         const l = e.w.head;
         sh.head_x = try a.take(d * 2);
-        sh.head_l = if (gpu.backend == .hip) 0 else try a.take(l.n * 4);
+        sh.head_l = 0;
         sh.head_g = try a.take(e.world * l.n * 4);
     }
     sh.fitq = try allocFitqScratchReuse(e, a, cap, .{
@@ -2195,7 +2184,7 @@ fn canSplitEngramLinear(ew: weights.Linear) bool {
 }
 
 pub fn engramHalves(e: *const Engine) bool {
-    if (gpu.backend != .hip or e.world != 2) return false;
+    if (e.world != 2) return false;
     for (e.c.engram_layers.slice()) |li| {
         if (e.w.layers[li].engram_wkv) |ew| {
             if (!canSplitEngramLinear(ew)) return false;

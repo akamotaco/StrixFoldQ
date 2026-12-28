@@ -67,7 +67,7 @@ pub fn main(init: std.process.Init) !u8 {
         .master = try dsv41.link.parseIp(args[5]),
         .port = try std.fmt.parseInt(u16, args[6], 10),
         .kit_dir = args[7],
-        .open_coll = if (gpu.backend == .hip) dsv41.tcp_coll.open else null,
+        .open_coll = dsv41.tcp_coll.open,
     };
     var requests_file: ?[]const u8 = null;
     var parallel: ?usize = null; // default: every stream of the pool
@@ -115,8 +115,6 @@ pub fn main(init: std.process.Init) !u8 {
             serial = !std.mem.eql(u8, val, "0");
         } else if (std.mem.eql(u8, key, "--fix-k")) {
             fix_k = try std.fmt.parseInt(usize, val, 10);
-        } else if (std.mem.eql(u8, key, "--rdma")) {
-            o.rdma_devices = val;
         } else if (std.mem.eql(u8, key, "--profile")) {
             profile = !std.mem.eql(u8, val, "0");
             phases = std.mem.eql(u8, val, "2");
@@ -129,7 +127,7 @@ pub fn main(init: std.process.Init) !u8 {
         } else if (std.mem.eql(u8, key, "--modalities")) {
             o.modalities = std.meta.stringToEnum(dsv41.model.Modalities, val) orelse return error.BadArgument;
         } else if (std.mem.eql(u8, key, "--image-tokens")) {
-            o.image_rows = try dsv41.model.imageRowsFrom(val, gpu.backend == .hip);
+            o.image_rows = try dsv41.model.imageRowsFrom(val, true);
         } else if (std.mem.eql(u8, key, "--hip-kit")) {
             o.hip_kit = val;
         } else if (std.mem.eql(u8, key, "--logits-sha")) {
@@ -154,8 +152,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer if (o.rank != 0 and rank1_leaving) rank1Exit(rank1_code);
 
     const dev_ord: c_int = blk: {
-        const key: [:0]const u8 = if (gpu.backend == .hip) "TF_HIP_DEVICE" else "TF_CUDA_DEVICE";
-        const raw = std.c.getenv(key) orelse break :blk 0;
+        const raw = std.c.getenv("TF_HIP_DEVICE") orelse break :blk 0;
         const s = std.mem.trim(u8, std.mem.span(raw), " \t");
         if (s.len == 0) break :blk 0;
         break :blk std.fmt.parseInt(c_int, s, 10) catch return error.BadArgument;

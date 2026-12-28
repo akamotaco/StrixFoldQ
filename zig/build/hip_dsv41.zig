@@ -1,6 +1,5 @@
-//! The HIP half of the root build for the dsv41 port (tools/dsv41-hip/ADAPTER.md section 9): the `gpu` module for HIP
-//! and CUDA, host tests and GPU tests. Nothing in a HIP module's graph imports zig/src/cuda; the CUDA targets in cuda.zig
-//! are untouched. Options (the gfx1151 receipt's names): -Dhip-arch, -Dhipcc, -Dhip-include, -Dhip-device-lib.
+//! The HIP build for DeepSeek-V4.1-Flash (Pure FITQ 2.0 on AMD gfx1151): host tests, GPU tests,
+//! AMD kernel kit, and `native-hip` serving binaries. Options: -Dhip-arch, -Dhipcc, -Dhip-include, -Dhip-device-lib.
 
 const std = @import("std");
 
@@ -137,19 +136,6 @@ fn buildKitFromObjects(
     return run.addOutputDirectoryArg(b.fmt("{s}-kit", .{kit}));
 }
 
-/// The `gpu` module of a CUDA build over the untouched CUDA runtime, host-only (no kernel images, no nvcc): the same
-/// recipe as zig/build/cuda.zig's runtime() with no images.
-pub fn cudaGpuModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
-    const kernel_options = b.addOptions();
-    kernel_options.addOption(bool, "with_kernels", false);
-    const cuda = b.createModule(.{ .root_source_file = b.path("zig/src/cuda/root.zig"), .target = target, .optimize = optimize, .link_libc = true });
-    cuda.addOptions("kernel_options", kernel_options);
-    cuda.addImport("stagger", b.createModule(.{ .root_source_file = b.path("zig/src/core/stagger.zig"), .target = target, .optimize = optimize }));
-    const m = b.createModule(.{ .root_source_file = b.path("zig/src/gpu/cuda_facade.zig"), .target = target, .optimize = optimize, .link_libc = true });
-    m.addImport("cuda", cuda);
-    return m;
-}
-
 /// One .hip file as a raw code object for `o.arch`.
 pub fn codeObject(b: *std.Build, o: Options, src: []const u8, name: []const u8, version: std.Build.LazyPath) std.Build.LazyPath {
     const run = b.addSystemCommand(&.{ o.hipcc, b.fmt("--offload-arch={s}", .{o.arch}) });
@@ -262,8 +248,8 @@ fn hipEnginesWith(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
 }
 
 /// Steps: test-dsv41-hip-host (no GPU work), dsv41-cpu (CPU tools), dsv41-hip-gpu-test (builds the GPU test programs
-/// and the test kit; run them with tools/dsv41-hip/run_gpu_tests.sh, which takes the GPU lock).
-pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, build_options: *std.Build.Step.Options) void {
+/// and the test kit; run them with tools/dsv41-hip/run_gpu_tests.sh, which takes the GPU lock), and native-hip.
+pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, build_options: *std.Build.Step.Options, test_step: *std.Build.Step) void {
     const o = options(b);
     const triton_kit = b.option([]const u8, "hip-triton-kit", "w-tri's AOT Triton kit (aot.json, hsaco/) folded into the installed dsv41 kit");
     const host = b.graph.host;
@@ -300,9 +286,8 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     const hip_lanes = lanesModule(b, target, optimize);
     const eng = hipEnginesWith(b, target, optimize, o, hip_gpu, hip_lanes);
 
-    const host_test = b.step("test-dsv41-hip-host", "dsv41 HIP backend, gpu facades, kit and ABI tooling: host tests incl. a metadata cross-check against llvm-readelf (no GPU work)");
+    const host_test = b.step("test-dsv41-hip-host", "dsv41 HIP backend, gpu facade, kit and ABI tooling: host tests incl. a metadata cross-check against llvm-readelf (no GPU work)");
     host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = hip_gpu_host })).step);
-    host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cudaGpuModule(b, host, .Debug) })).step);
     const smoke_object = codeObject(b, o, "zig/kernels/hip/dsv41/smoke.hip", "smoke.hsaco", version);
     const echo_object = codeObject(b, o, "zig/kernels/hip/dsv41/abi_echo.hip", "abi_echo.hsaco", version);
     const xfiles = b.addWriteFiles();
@@ -478,4 +463,52 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
         .imports = &.{ .{ .name = "gpu", .module = rs_gpu }, .{ .name = "dsv41", .module = rs_family }, .{ .name = "smoke_kernels", .module = smoke_kernels } },
     }) });
     gpu_test.dependOn(&b.addInstallArtifact(coll_check, .{ .dest_dir = .{ .override = install_test } }).step);
+
+    // Host-side unit tests for server, engine_api, lanes, core, cli, and golden HTTP parity
+    const host_template = b.createModule(.{ .root_source_file = b.path("zig/src/core/template/template.zig"), .target = host, .optimize = .Debug, .link_libc = true });
+    const host_server = b.createModule(.{
+        .root_source_file = b.path("zig/src/server/root.zig"),
+        .target = host,
+        .optimize = .Debug,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "engine_api", .module = host_eng.api }, .{ .name = "tokenizer", .module = host_eng.tokenizer }, .{ .name = "template", .module = host_template } },
+    });
+    const host_cli = b.createModule(.{
+        .root_source_file = b.path("zig/src/cli/tests.zig"),
+        .target = host,
+        .optimize = .Debug,
+        .link_libc = true,
+        .imports = &.{.{ .name = "native_engines", .module = host_eng.engines }},
+    });
+    test_step.dependOn(host_test);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host_server })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host_eng.api })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host_lanes_for(host_eng) })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host_eng.tokenizer })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host_template })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host_cli })).step);
+    const fake_serve = b.addExecutable(.{ .name = "fake_serve", .root_module = b.createModule(.{
+        .root_source_file = b.path("zig/tests/server/fake_serve.zig"),
+        .target = host,
+        .optimize = .Debug,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "server", .module = host_server }, .{ .name = "engine_api", .module = host_eng.api }, .{ .name = "tokenizer", .module = host_eng.tokenizer }, .{ .name = "template", .module = host_template } },
+    }) });
+    const golden_check = b.addExecutable(.{ .name = "golden_check", .root_module = b.createModule(.{
+        .root_source_file = b.path("zig/tests/server/golden_check.zig"),
+        .target = host,
+        .optimize = .Debug,
+        .link_libc = true,
+    }) });
+    const golden_run = b.addRunArtifact(golden_check);
+    golden_run.addArtifactArg(fake_serve);
+    golden_run.addFileArg(b.path("zig/tests/server/golden/cases.json"));
+    golden_run.addDirectoryArg(b.path("zig/tests/server/golden"));
+    golden_run.addDirectoryArg(b.path("zig/tests/server/fixtures"));
+    golden_run.setCwd(b.path("."));
+    b.step("test-golden", "Frozen server parity goldens checked by driving fake_serve").dependOn(&golden_run.step);
+}
+
+fn host_lanes_for(e: Engines) *std.Build.Module {
+    return e.lanes;
 }

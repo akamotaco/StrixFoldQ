@@ -57,17 +57,17 @@ test "info prints family, format, context, weights and floor for a cached checkp
     try w.createDirPath(io, try std.fs.path.join(a, &.{ root, "models--Org--Flash/snapshots/rev1" }));
     try w.createDirPath(io, try std.fs.path.join(a, &.{ root, "models--Org--Flash/refs" }));
     try w.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ root, "models--Org--Flash/refs/main" }), .data = "rev1" });
-    try w.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ root, "models--Org--Flash/snapshots/rev1/config.json" }), .data = "{\"model_type\": \"qwen4_exp\", \"quantization\": {\"bits\": 6, \"group_size\": 32}, \"max_position_embeddings\": 65536}" });
+    try w.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ root, "models--Org--Flash/snapshots/rev1/config.json" }), .data = "{\"model_type\": \"deepseek_v41\", \"quantization\": {\"bits\": 6, \"group_size\": 32}, \"max_position_embeddings\": 65536}" });
     var weights: [8192]u8 = undefined;
     @memset(&weights, 'x');
     try w.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ root, "models--Org--Flash/snapshots/rev1/weights.safetensors" }), .data = &weights });
 
     var out: std.Io.Writer.Allocating = .init(a);
     try std.testing.expectEqual(@as(u8, 0), try run(a, io, &out.writer, null, root, "Org/Flash"));
-    try std.testing.expect(has(out.written(), "family: Qwen3.8 Flash Next (qwen4_exp)"));
+    try std.testing.expect(has(out.written(), "family: DeepSeek-V4.1-Flash (deepseek_v41)"));
     try std.testing.expect(has(out.written(), "format: 6-bit, group 32"));
     try std.testing.expect(has(out.written(), "context: 65536"));
-    try std.testing.expect(has(out.written(), "weights: 0.00 GiB (8300 bytes)"));
+    try std.testing.expect(has(out.written(), "weights: 0.00 GiB (8303 bytes)"));
     try std.testing.expect(has(out.written(), "memory floor: 2.00 GiB"));
 
     var refused: std.Io.Writer.Allocating = .init(a);
