@@ -17,6 +17,7 @@ pub const FitqLinearKind = enum(u8) {
     fq6_b128 = 5,
     fq5p5_b128 = 6,
     plain8_b128 = 7,
+    plain4_b128 = 8,
 
     pub fn tileWords(self: FitqLinearKind) u32 {
         return switch (self) {
@@ -26,6 +27,7 @@ pub const FitqLinearKind = enum(u8) {
             .fq5p5_b128 => 44,
             .fq6_b128 => 48,
             .plain8_b128 => 64,
+            .plain4_b128 => 32,
         };
     }
 };
@@ -105,7 +107,7 @@ pub const Layer = struct {
     engram_qk: u64 = 0, // q_weight * k_weight [hc, d] f32
 };
 
-pub const DSpark = struct { blocks: []Layer, main_proj: Linear, main_norm: u64, norm: u64, markov_embed: u64, markov_head: u64, conf: u64 };
+pub const DSpark = struct { blocks: []Layer, main_proj: Linear, main_norm: u64, norm: u64, markov_embed: u64, markov_head: u64, conf: u64, draft_head: ?Linear = null };
 
 /// A device tensor by the Python engine's dotted name.
 pub const Named = struct { name: []u8, ptr: u64, len: usize };

@@ -176,13 +176,13 @@ pub const Rule = struct {
     }
 
     /// Python `_head_depth`: the next round's head drafts for a stream (0 when forced, 1 with a copy ahead).
-    /// With `node_probabilities` enabled, cap lone streams at `granted + draft_slack` just like `budgets()` so
-    /// low-acceptance prose shrinks DSpark steps (activating `draft.zig` head/Markov compaction, 0-bit exact).
+    /// With `node_probabilities` enabled, shrink lone streams only when `granted <= 1` (low-acceptance prose)
+    /// so high-hit code bursts (`granted >= 2`) never cap a 5-hit run while prose still activates compaction.
     pub fn headDepth(r: *Rule, who: *const Who, budget: ?i64, probe: Probe) !i64 {
         const d: i64 = if (who.finished) 0 else if (budget) |b| b else if (r.node_probabilities) blk: {
             const cap: i64 = @min(@as(i64, r.most_drafts), @max(0, who.draft_room - 1));
             const granted: i64 = if (who.granted) |g| g else r.most_drafts;
-            break :blk @min(cap, granted + r.k.draft_slack);
+            break :blk if (granted <= 1) @min(cap, granted + r.k.draft_slack) else cap;
         } else try r.depth(who.*);
         if (who.forced) return 0;
         if (d != 0 and probe.copy(probe.ptr, who)) return 1;

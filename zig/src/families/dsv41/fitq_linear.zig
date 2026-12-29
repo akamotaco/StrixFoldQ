@@ -79,6 +79,9 @@ pub const Kernels = struct {
     fq2_head_fq6_f32: ?gpu.Function = null,
     fq2_head_plain8_f32: ?gpu.Function = null,
     fq2_head_plain8_m32_f32: ?gpu.Function = null,
+    fq2_head_plain4_f32: ?gpu.Function = null,
+    fq2_head_plain4_m32_f32: ?gpu.Function = null,
+    fq2_pack_plain8_to_plain4: ?gpu.Function = null,
     fq2_dec_small2_fq4: ?gpu.Function = null,
     fq2_dec_small2_fq5: ?gpu.Function = null,
     fq2_dec_small2_plain8: ?gpu.Function = null,
@@ -146,6 +149,7 @@ fn fq2DecKernel(k: *const Kernels, kind: weights.FitqLinearKind, rot_out: u32, o
             .fq5_b128 => k.fq2_head_fq5_f32,
             .fq6_b128 => k.fq2_head_fq6_f32,
             .plain8_b128 => k.fq2_head_plain8_f32,
+            .plain4_b128 => k.fq2_head_plain4_f32,
             else => null,
         };
     }
@@ -156,6 +160,7 @@ fn fq2DecKernel(k: *const Kernels, kind: weights.FitqLinearKind, rot_out: u32, o
         .fq5p5_b128 => if (out_bf16) k.fq2_dec_fq5p5_bf16 else k.fq2_dec_fq5p5_f32,
         .fq6_b128 => if (out_bf16) k.fq2_dec_fq6_bf16 else k.fq2_dec_fq6_f32,
         .plain8_b128 => if (out_bf16) k.fq2_dec_plain8_bf16 else k.fq2_dec_plain8_f32,
+        .plain4_b128 => null,
     };
 }
 
@@ -167,6 +172,7 @@ fn fq2PreKernel(k: *const Kernels, kind: weights.FitqLinearKind, out_bf16: bool)
         .fq5p5_b128 => if (out_bf16) k.fq2_pre_fq5p5_bf16 else k.fq2_pre_fq5p5_f32,
         .fq6_b128 => if (out_bf16) k.fq2_pre_fq6_bf16 else k.fq2_pre_fq6_f32,
         .plain8_b128 => if (out_bf16) k.fq2_pre_plain8_bf16 else k.fq2_pre_plain8_f32,
+        .plain4_b128 => null,
     };
 }
 
@@ -178,6 +184,7 @@ fn fq2Pre128Kernel(k: *const Kernels, kind: weights.FitqLinearKind, out_bf16: bo
         .fq5p5_b128 => if (out_bf16) k.fq2_pre128_fq5p5_bf16 else k.fq2_pre128_fq5p5_f32,
         .fq6_b128 => if (out_bf16) k.fq2_pre128_fq6_bf16 else k.fq2_pre128_fq6_f32,
         .plain8_b128 => if (out_bf16) k.fq2_pre128_plain8_bf16 else k.fq2_pre128_plain8_f32,
+        .plain4_b128 => null,
     };
 }
 
@@ -298,6 +305,29 @@ pub fn gemmAddBf16(
     try gpu.launch.launch(f, .{ .grid = .{ .x = blocks }, .block = .{ .x = 512 } }, s, &a);
 }
 
+/// On-the-fly startup quantizer: converts a `plain8_b128` LM head to a draft-only `plain4_b128` head (2x less bandwidth).
+pub fn packPlain8ToPlain4(
+    k: *const Kernels,
+    s: gpu.Stream,
+    src_streams: u64,
+    src_s_row: u64,
+    dst_streams: u64,
+    dst_s_row: u64,
+    n: usize,
+    k_dim: usize,
+) !void {
+    if (n == 0 or k_dim == 0 or n % 16 != 0 or k_dim % 128 != 0) return error.UnsupportedShape;
+    const f = k.fq2_pack_plain8_to_plain4 orelse return error.MissingKernel;
+    var a: gpu.Args = .{};
+    a.add(src_streams);
+    a.add(src_s_row);
+    a.add(dst_streams);
+    a.add(dst_s_row);
+    a.add(@as(i32, @intCast(n)));
+    a.add(@as(i32, @intCast(k_dim)));
+    try gpu.launch.launch(f, .{ .grid = .{ .x = @intCast(n / 16) }, .block = .{ .x = 512 } }, s, &a);
+}
+
 fn launchFq2(
     k: *const Kernels,
     s: gpu.Stream,
@@ -311,10 +341,14 @@ fn launchFq2(
     accumulate: bool,
 ) !void {
     if (rows <= 16 or fl.rot_out <= 1) {
-        // Stage 6: 1-pass up-to-32-row plain8 LM head (grid N/64, reads 331 MB weights ONCE for rows=9..32,
-        // 0-bit exact to head_plain8_f32). Cuts Par4 drafter head_r=20 latency in half (~-1.5 ms/pass).
-        const use_head_m32 = rows > 8 and fl.rot_out <= 1 and fl.kind == .plain8_b128 and !out_bf16 and k.fq2_head_plain8_m32_f32 != null;
-        const f = if (use_head_m32) k.fq2_head_plain8_m32_f32.? else (fq2DecKernel(k, fl.kind, fl.rot_out, out_bf16) orelse return error.MissingKernel);
+        // 1-pass up-to-32-row LM head (grid N/64, reads weights ONCE for rows=9..32) for both plain8 and plain4.
+        const head_m32_fn: ?gpu.Function = if (rows > 8 and fl.rot_out <= 1 and !out_bf16) switch (fl.kind) {
+            .plain8_b128 => k.fq2_head_plain8_m32_f32,
+            .plain4_b128 => k.fq2_head_plain4_m32_f32,
+            else => null,
+        } else null;
+        const use_head_m32 = head_m32_fn != null;
+        const f = head_m32_fn orelse (fq2DecKernel(k, fl.kind, fl.rot_out, out_bf16) orelse return error.MissingKernel);
         var a: gpu.Args = .{};
         a.add(fl.streams);
         a.add(fl.s_row);

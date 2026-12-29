@@ -643,12 +643,13 @@ pub const Drafter = struct {
         if (compact) {
             try e.ops.copyRows(e.s, dr.xc, n * d * 2, dr.x, steps * d * 2, steps * d * 2, N);
         }
-        if (ch.fql != null and head_r <= ch.fql.?.cap and fitq_linear.canFuseRmsnormRot256(e.fql, e.w.head, d)) {
-            try fitq_linear.rmsnormRot256(e.fql.?, e.s, e.w.head, ch.fql.?, head_src, d, dr.ds.norm, dr.xn, d, c.eps, head_r);
-            try fitq_linear.linearPreRotated(e.fql.?, e.s, e.w.head, ch.fql.?, dr.local, e.w.head.n, head_r, false, false);
+        const head_w = dr.ds.draft_head orelse e.w.head;
+        if (ch.fql != null and head_r <= ch.fql.?.cap and fitq_linear.canFuseRmsnormRot256(e.fql, head_w, d)) {
+            try fitq_linear.rmsnormRot256(e.fql.?, e.s, head_w, ch.fql.?, head_src, d, dr.ds.norm, dr.xn, d, c.eps, head_r);
+            try fitq_linear.linearPreRotated(e.fql.?, e.s, head_w, ch.fql.?, dr.local, head_w.n, head_r, false, false);
         } else {
             try tri_basic.rmsnorm(t, head_src, d, dr.ds.norm, dr.xn, d, c.eps, head_r, d);
-            try prompt.grouped(e, ch, head_r, &.{e.w.head}, &.{dr.xn}, &.{d}, &.{dr.local}, &.{e.w.head.n}, &.{.f32});
+            try prompt.grouped(e, ch, head_r, &.{head_w}, &.{dr.xn}, &.{d}, &.{dr.local}, &.{head_w.n}, &.{.f32});
         }
         try Probe.check(probe, .local, S, dr.local);
         // the Markov loop: out [N, steps + 1], each stream's last token first.

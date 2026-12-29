@@ -673,6 +673,41 @@ pub const Model = struct {
                     return error.OutOfDeviceMemory;
                 }
             }
+            // On-the-fly draft-only plain4_b128 LM head (157.8 MiB vs 315.6 MiB, 19.37 dB SQNR, 2x less draft head BW;
+            // target w.head stays untouched plain8 -> 100% 0-bit exact target output). Set TF_DS_DRAFT_HEAD_PLAIN4=0 to disable.
+            const want_p4 = if (std.c.getenv("TF_DS_DRAFT_HEAD_PLAIN4")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+            if (want_p4) if (m.w.head.fitq) |hfl| if (m.fql) |*fql| {
+                if (hfl.kind == .plain8_b128 and hfl.rot_in == 128 and hfl.rot_out <= 1 and
+                    fql.fq2_head_plain4_f32 != null and fql.fq2_pack_plain8_to_plain4 != null)
+                {
+                    const n_h: usize = m.w.head.n;
+                    const k_h: usize = m.w.head.k;
+                    const p4_bytes: usize = (n_h / 16) * (k_h / 16) * 32 * 4;
+                    const p4_streams = try m.arena.take(p4_bytes);
+                    const p4_srow = try m.arena.take(n_h * 4);
+                    try fitq_linear.packPlain8ToPlain4(fql, m.stream, hfl.streams, hfl.s_row, p4_streams, p4_srow, n_h, k_h);
+                    m.w.dspark.?.draft_head = .{
+                        .k = m.w.head.k,
+                        .n = m.w.head.n,
+                        .fitq = .{
+                            .kind = .plain4_b128,
+                            .streams = p4_streams,
+                            .s_row = p4_srow,
+                            .out_signs = 0,
+                            .sign_in = hfl.sign_in,
+                            .sign_in_hash = hfl.sign_in_hash,
+                            .rot_in = hfl.rot_in,
+                            .rot_out = 1,
+                            .unit = hfl.unit,
+                            .c_shift = 7.5,
+                            .stream_bytes = p4_bytes,
+                        },
+                    };
+                    std.log.info("dsv41: rank {d} built draft-only plain4 LM head ({d}x{d}, {d:.1} MiB; target head untouched plain8)", .{
+                        o.rank, n_h, k_h, @as(f64, @floatFromInt(p4_bytes + n_h * 4)) / (1 << 20),
+                    });
+                }
+            };
             m.dpool = try draft.Pool.init(&m.eng, &m.arena, m.streams);
             m.dr = try draft.Drafter.initMaxWithDirect(&m.eng, &m.arena, sp, m.streams, dr_direct);
             if (o.graphs) {
