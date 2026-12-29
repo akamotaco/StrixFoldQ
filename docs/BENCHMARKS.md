@@ -1,10 +1,41 @@
 # Benchmarks & Interconnect Scaling (2 × AMD Strix Halo)
 
-Verified measurements on **2 × Beelink GTR9 Pro** (AMD Ryzen AI Max+ 395 / Radeon 8060S `gfx1151`, 128 GB LPDDR5X each, SMU H2H, ROCm 10.1 / HIP 7.16, Linux 7.0 with `kho=off`, Zig 0.17.0), DeepSeek-V4.1-Flash-1214 FITQ-3.0bpw (`Unbound v2` sidecar, 0.0% speed overhead).
+Verified measurements on **2 × Beelink GTR9 Pro** (AMD Ryzen AI Max+ 395 / Radeon 8060S `gfx1151`, 128 GB LPDDR5X each, SMU H2H, ROCm 10.1 / HIP 7.16, Linux 7.0 with `kho=off`, Zig 0.17.0).
 
 ---
 
-## 0. Latest 120W Balanced Suite — FITQ 1.5 Pro Unbound + Engram `mlock` & L1-80% Cache (`31f5ba8916bd`)
+## 00. Pure FITQ 2.0 (`3.25 bpw`) Production Suite (`feat/dsv41-fitq2`, `146ecefd7` / `cd1d20ba1`)
+
+Measured on **`2 × Beelink GTR9 Pro`** (80G USB4-over-RDMA, `524K ctx / 1M pool / 4 streams`, `GRAPHS=1`, `L2_PREFETCH=1`, `PREFILL_CHUNK=8192`, `MOE_PREFILL_BF16=1`, `INDEX_APPROX=3`, `DECODE_DIRECT=1`, `PROMPT_CACHE_GIB=1.0`, `PROMPT_DISK_GIB=64`, `ENGRAM_PIN_SCALES=1` + `384/512 MiB` row cache, Vision `text_image` ON, **100% Native HIP `202` kernels / `0` active Triton / `0` active FP8 / `0` VGPR or scratch spills**):
+
+### Core Throughput, Latency & Memory Footprint
+
+| Workload / Metric | Measured Result | Conditions / Notes |
+| --- | ---: | --- |
+| **Cold Prefill (`9K` / `19.4K` / `48.2K`, 120W)** | **`2,318.7`** / **`2,353.0`** / **`2,380.2 tok/s`** | `cached=0`, `PREFILL_CHUNK=8192`, `INDEX_APPROX=3` |
+| **Cold Prefill (`19.4K` / `48.2K`, 140W boost)** | **`2,456.1`** / **`2,503.5 tok/s`** | `thermal_ctl.sh boost-140w` |
+| **1-Stream Decode (DSpark MTP `fq2`+`fq4`, 120W)** | **`71.8 – 72.8 tok/s`** (general) · **`86.7 tok/s`** (code) | `temperature=0`, 0-bit verified |
+| **4-Stream Parallel Decode (`Par4`, 120W)** | **`83.3 tok/s`** aggregate (`4.608 s`) | 4 concurrent streams (`384 tok`), `0` Triton / `0` FP8 |
+| **Warm Prefix Cache Hit (`14.4K`, `85.3%` cached)** | **`1.24 s`** TTFT | `1.0 GiB` RAM + `64 GiB` NVMe (`sf-disk`) |
+| **Weights Loaded / Node (`rank0` & `rank1`)** | **`108.09 GiB`** | `int8row` embed + Pure FITQ 2.0 `3.25 bpw` main + `fq2`/`fq4` MTP |
+| **Post-Init `NonCmaAvail` (`node0` / `node1`)** | **`5.9–6.0 GiB`** / **`5.3 GiB`** | Vision (`636 MiB`), `1M` KV pool, Engram (`384/512 MiB`), `0` warnings |
+| **Unbound v2 Sidecar (`5.03 GiB`/node)** | **`0 MiB`** extra VRAM · `568/568` entries | In-place patch at load time, `0` warnings |
+
+### Internal FITQ 2.0 Track 4-A → 4-B+ Optimization Progression (`rocprofv3` + Production `GRAPHS=1`)
+
+| Stage | Commit | Active Triton | Active FP8 | 9K Cold Prefill | 1S Decode (P1 / P2) | Par4 (`384 tok`) | Weights / Node |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `opt3d` | `be5125a0a` | >0 | 7 kernels | `2,303.8 tok/s` | `70.8 tok/s` | `82.1 tok/s` | `108.25 GiB` |
+| `opt4a3` *(Track 4-A)* | `9228874e0` | **0** | 7 kernels | `2,332.5 tok/s` | `74.2 / 75.5 tok/s` | `82.4 tok/s` (`4.663 s`) | `108.25 GiB` |
+| `opt4b` *(Track 4-B)* | `05afe375a` | **0** | **0** | `2,332.8 tok/s` | `71.7 / 73.5 tok/s` | `80.5 tok/s` (`4.771 s`) | `108.09 GiB` |
+| **`opt4b2` *(Track 4-B+)*** | `146ecefd7` | **0** | **0** | **`2,318.7 tok/s`** | **`71.8 / 72.8 tok/s`** | **`83.3 tok/s` (`4.608 s`)** | **`108.09 GiB`** |
+| **Cleanup (`fp8.hip` removed)** | `cd1d20ba1` | **0** | **0** | Verified (Unbound 2-node) | Verified | Verified (`0` warnings) | **`108.09 GiB`** |
+
+> Full Track 1–4-B+ engineering and `rocprofv3` kernel launch details are documented in [`docs/FITQ2-ENGINEERING-REPORT.md`](FITQ2-ENGINEERING-REPORT.md).
+
+---
+
+## 0. Archived: 120W Balanced Suite — Legacy FITQ 1.5 Pro (`31f5ba8916bd`, `fitq-1.5` branch)
 
 Measured on **`deploy 31f5ba8916bd` / `kit a9b8c9517604`** (80G USB4-over-RDMA + `amd_iommu=off`, `wide --fitq15-unbound` `524K ctx / 2M pool / 4 streams`, **120W Balanced quiet mode**, `PREFILL_CHUNK=8192` `2×4096` split-zip, `COLL_SLOT_KIB=4352` + `COLL_DIRECT_KIB=163840`, `DECODE_DIRECT=1`, `MOE_PREFILL_BF16=1`, `INDEX_APPROX=3`, **`ENGRAM_MLOCK=1`** [`1,533.7 / 1,789.7 MiB` locked on `node0`/`node1`], **`ENGRAM_L1_CACHE_PCT=80`** [`R0=512 MiB (L0=409.6/L1=102.4)`, `R1=768 MiB (L0=614.4/L1=153.6)`], early decode `engramAhead` before `setGlue`+`Stretch 0`, `temperature=0`, `THINKING=0`):
 
