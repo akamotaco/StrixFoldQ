@@ -183,9 +183,8 @@ __device__ inline void bitonic_sort_u32_fast(uint32_t* arr, int k) {
     for (int size = 64; size <= p; size <<= 1) {
         for (int stride = size >> 1; stride >= 32; stride >>= 1) {
             if (tid < (p >> 1)) {
-                const int blk = tid / stride;
-                const int off = tid % stride;
-                const int i = blk * (stride << 1) + off;
+                const int mask = stride - 1;
+                const int i = ((tid & ~mask) << 1) | (tid & mask);
                 const int j = i + stride;
                 const bool up = (i & size) == 0;
                 const uint32_t a = arr[i], b = arr[j];

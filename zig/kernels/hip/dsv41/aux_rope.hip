@@ -339,19 +339,22 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_rmsnorm_rope_fp4_sto
 
     uint32_t sb;
     float sc;
+    float te, to;
     if (a.flags & 2) {
         const float f = __fdiv_rn(fmaxf(amax, 6.0f * 0.001953125f), 6.0f);
         sb = e4m3_code_pos(f);
         sc = e4m3_decode(sb);
+        te = fminf(fmaxf(__fdiv_rn(xe, sc), -6.0f), 6.0f);
+        to = fminf(fmaxf(__fdiv_rn(xo, sc), -6.0f), 6.0f);
     } else {
         const float f = __fdiv_rn(fmaxf(amax, 6.0f * 0x1p-126f), 6.0f);
         const uint32_t bits = __float_as_uint(f);
         sb = ((bits >> 23) & 0xFFu) + ((bits & 0x7FFFFFu) != 0u ? 1u : 0u);
         sc = __uint_as_float(sb << 23);
+        const float rcp = pow2_rcp(sc);
+        te = fminf(fmaxf(xe * rcp, -6.0f), 6.0f);
+        to = fminf(fmaxf(xo * rcp, -6.0f), 6.0f);
     }
-
-    const float te = fminf(fmaxf(__fdiv_rn(xe, sc), -6.0f), 6.0f);
-    const float to = fminf(fmaxf(__fdiv_rn(xo, sc), -6.0f), 6.0f);
     const uint32_t ie = e2m1_round(te);
     const uint32_t io = e2m1_round(to);
     const uint8_t ce = static_cast<uint8_t>(ie | ((te < 0.0f && ie > 0u) ? 8u : 0u));
