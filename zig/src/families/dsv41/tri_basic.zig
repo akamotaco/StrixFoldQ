@@ -16,7 +16,7 @@ pub const hc_blocks = 40;
 /// hc_pre: h [R, 4, D] bf16 -> out [R, D] = RMSNorm(sum_j pre_in[j] h_j); pre_out / post / comb from h's own mixes.
 pub fn hcPre(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, norm_w: u64, eps: f32, hc_eps: f32, iters: usize, out: u64, pre_out: u64, post: u64, comb: u64, part: u64, rows: usize, d: usize) !void {
     if (t.aux) |ax| if (ax.hc_mix_c != null and ax.hc_finish_c != null and d == tri_aux.hc_d and hc_blocks == tri_aux.hc_nb and iters >= 1 and (h | fn_w | norm_w | out) % 16 == 0 and out != h) {
-        try t.runHipBlock("aux.hc_mix_pf_c", ax.hc_mix_c.?, tri_aux.hcGrid(rows), tri_aux.hc_mix_pf_block, tri_aux.HcMixCArgs{
+        try t.runHip("aux.hc_mix_pf_c", ax.hc_mix_c.?, tri_aux.hcGrid(rows), tri_aux.HcMixCArgs{
             .x = h, .xo = h, .g = h, .post = part, .comb = part, .@"fn" = fn_w, .part = part,
             .pre_in = pre_in, .c_out = out, .rs = 0, .rows = @intCast(rows), .world = 1, .flags = 0,
         });

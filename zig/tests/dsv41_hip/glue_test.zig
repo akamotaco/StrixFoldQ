@@ -4728,7 +4728,7 @@ fn wave4cPrefillGate0(r: *Receipt, e: *const Env) !void {
         defer e.gpa.free(cout_got);
 
         for ([_]i32{ 0, 1 }) |posted_fl| {
-            try tri_ctx.runHipBlock("aux.hc_mix_pf_c", ax.hc_mix_c.?, dsv41.tri_aux.hcGrid(R), dsv41.tri_aux.hc_mix_pf_block, dsv41.tri_aux.HcMixCArgs{
+            try tri_ctx.runHip("aux.hc_mix_pf_c", ax.hc_mix_c.?, dsv41.tri_aux.hcGrid(R), dsv41.tri_aux.HcMixCArgs{
                 .x = d_x.ptr, .xo = d_xo.ptr, .g = d_g.ptr, .post = d_post.ptr, .comb = d_comb.ptr,
                 .@"fn" = d_fn.ptr, .part = d_part.ptr, .pre_in = d_pre.ptr, .c_out = d_cout.ptr,
                 .rs = @intCast(R * D), .rows = @intCast(R), .world = if (posted_fl != 0) 2 else 1, .flags = posted_fl,
@@ -4943,7 +4943,7 @@ fn wave4cPrefillGate0(r: *Receipt, e: *const Env) !void {
         try r.expect(std.mem.eql(i64, tmax_kt, tmax_st), "index_rows_st tmax 0-bit mismatch vs index_rows_kt", .{});
     }
 
-    r.note("Wave 4C Prefill Gate-0 PASS: hc_mix_pf_c(192T/6w 0-bit), dense.gemm_wmma(128/64 f32/bf16 dbl-buf XOR), gate32 bf16_scale(0-bit), index_rows_st(32KiB XOR 8w 0-bit)!", .{});
+    r.note("Wave 4C Prefill Gate-0 PASS: hc_mix_pf_c(256T 0-bit), dense.gemm_wmma(128/64 f32/bf16 dbl-buf XOR), gate32 bf16_scale(0-bit), index_rows_st(32KiB XOR 0-bit)!", .{});
 }
 
 pub fn main(init: std.process.Init) !u8 {

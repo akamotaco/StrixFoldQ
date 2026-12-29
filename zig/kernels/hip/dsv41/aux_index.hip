@@ -186,56 +186,6 @@ __device__ inline void stage_quarter(const Quarter& cur, __bf16 kc[2][NT][KPAD],
         }
     }
 }
-// XOR-swizzled 16-bf16 fragment load from exact 256B LDS row (16 x 16B chunks, c_swz = c ^ (r & 7)): 0 bank conflicts!
-__device__ inline tf_bf16x16 frag_swz(const __bf16* row_ptr, int r, int ks) {
-    const int sw = r & 7;
-    const tf_u32x4* chunks = reinterpret_cast<const tf_u32x4*>(row_ptr);
-    const tf_u32x4 lo = chunks[(2 * ks) ^ sw];
-    const tf_u32x4 hi = chunks[(2 * ks + 1) ^ sw];
-    uint32_t w[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
-    tf_bf16x16 v;
-    __builtin_memcpy(&v, w, 32);
-    return v;
-}
-
-// XOR-swizzled FP4 quarter decoder into exact 32,768 B double-buffered LDS kc[2][NT][ID] (4 WGs/WGP!).
-__device__ inline void stage_quarter_swz(const Quarter& cur, __bf16 kc[2][NT][ID], int b, int sk, int sq) {
-    const bool upper = sq >= 2;
-    tf_u32x4* row_chunks = reinterpret_cast<tf_u32x4*>(&kc[b][sk][0]);
-    const int sw = sk & 7;
-    const int c0 = sq * 4;
-    const int e = (int)cur.scale;
-    if (__builtin_expect(e >= 2 && e <= 252, 1)) {
-        const Fp4Lut lut = make_fp4_lut(cur.scale);
-        uint32_t w0, w1, w2, w3;
-        fp4x4_lut(upper ? cur.c0.x >> 4 : cur.c0.x, lut, w0, w1);
-        fp4x4_lut(upper ? cur.c0.y >> 4 : cur.c0.y, lut, w2, w3);
-        row_chunks[(c0 + 0) ^ sw] = tf_u32x4{w0, w1, w2, w3};
-        fp4x4_lut(upper ? cur.c0.z >> 4 : cur.c0.z, lut, w0, w1);
-        fp4x4_lut(upper ? cur.c0.w >> 4 : cur.c0.w, lut, w2, w3);
-        row_chunks[(c0 + 1) ^ sw] = tf_u32x4{w0, w1, w2, w3};
-        fp4x4_lut(upper ? cur.c1.x >> 4 : cur.c1.x, lut, w0, w1);
-        fp4x4_lut(upper ? cur.c1.y >> 4 : cur.c1.y, lut, w2, w3);
-        row_chunks[(c0 + 2) ^ sw] = tf_u32x4{w0, w1, w2, w3};
-        fp4x4_lut(upper ? cur.c1.z >> 4 : cur.c1.z, lut, w0, w1);
-        fp4x4_lut(upper ? cur.c1.w >> 4 : cur.c1.w, lut, w2, w3);
-        row_chunks[(c0 + 3) ^ sw] = tf_u32x4{w0, w1, w2, w3};
-    } else {
-        const float sc = __uint_as_float(cur.scale << 23);
-#pragma nounroll
-        for (int u = 0; u < 4; ++u) {
-            const uint32_t word0 = (u < 2) ? (u == 0 ? cur.c0.x : cur.c0.z) : (u == 2 ? cur.c1.x : cur.c1.z);
-            const uint32_t word1 = (u < 2) ? (u == 0 ? cur.c0.y : cur.c0.w) : (u == 2 ? cur.c1.y : cur.c1.w);
-            const uint32_t a0 = word0 & 0xFFu, a1 = (word0 >> 8) & 0xFFu, a2 = (word0 >> 16) & 0xFFu, a3 = (word0 >> 24) & 0xFFu;
-            const uint32_t b0 = word1 & 0xFFu, b1 = (word1 >> 8) & 0xFFu, b2 = (word1 >> 16) & 0xFFu, b3 = (word1 >> 24) & 0xFFu;
-            const uint32_t r0 = bf16_exact(e2m1(upper ? a0 >> 4 : a0 & 15u) * sc) | (bf16_exact(e2m1(upper ? a1 >> 4 : a1 & 15u) * sc) << 16);
-            const uint32_t r1 = bf16_exact(e2m1(upper ? a2 >> 4 : a2 & 15u) * sc) | (bf16_exact(e2m1(upper ? a3 >> 4 : a3 & 15u) * sc) << 16);
-            const uint32_t r2 = bf16_exact(e2m1(upper ? b0 >> 4 : b0 & 15u) * sc) | (bf16_exact(e2m1(upper ? b1 >> 4 : b1 & 15u) * sc) << 16);
-            const uint32_t r3 = bf16_exact(e2m1(upper ? b2 >> 4 : b2 & 15u) * sc) | (bf16_exact(e2m1(upper ? b3 >> 4 : b3 & 15u) * sc) << 16);
-            row_chunks[(c0 + u) ^ sw] = tf_u32x4{r0, r1, r2, r3};
-        }
-    }
-}
 }  // namespace
 
 // 8 rows x 64 keys per step: 8 waves (row w = wave w), 32 lanes (l16: 16 keys, hi: heads 2 i + hi).
@@ -522,19 +472,33 @@ __device__ __forceinline__ void index_rows_body(tf_ds_aux_index_args a) {
 
 // Long-context fp32-scores + int64-tmax specialization (aux.index_rows_st): writes 4B fp32 scores (halving ch.keys DRAM
 // writes and doubling row-block size rb with zero extra VRAM) while producing 0-bit identical int64 tmax[rows, nt]
-// for aux.topk_pruned_f32. Wave 4C: exact 32,768 B XOR-swizzled LDS (4 WGs/WGP) + packed bf16 head weights wvp[2][4]
-// (-8 VGPRs, 0-bit exact) + hoisted vmax + int32 lim -> <=192 VGPRs (8 waves/SIMD, +33% occupancy, 0 spills!).
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
+// for aux.topk_pruned_f32. Wave-uniform SGPR base pointers, fast interior full-tile branch, and DPP/swizzle max16_i64
+// keep VGPRs at 203 (0 spills, 6 waves/SIMD).
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6)))
 void tf_ds_aux_index_rows_st_h32_d128(tf_ds_aux_index_args a) {
-    __shared__ __attribute__((aligned(32))) __bf16 kc[2][NT][ID];
+    __shared__ __attribute__((aligned(32))) __bf16 kc[2][NT][KPAD];
     const int tid = threadIdx.x;
     const int w = __builtin_amdgcn_readfirstlane(tid >> 5);
     const int lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
-    const int r0 = blockIdx.x * RT;
-    const int row = __builtin_amdgcn_readfirstlane(r0 + w);
+    const int r0 = blockIdx.x * RT, row = r0 + w;
     const bool live = row < a.rows;
     const int n = a.n, nt = a.nt;
 
+    tf_bf16x16 qf[2][8];
+    float wv[2][8];
+    int64_t vis = 0;
+    if (live) {
+#pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            const TF_GLOBAL __bf16* q = gp<const __bf16>(a.q) + ((int64_t)row * IH + g * 16 + l16) * ID;
+#pragma unroll
+            for (int ks = 0; ks < 8; ++ks) qf[g][ks] = frag_g(q + ks * 16);
+            const TF_GLOBAL uint16_t* wr = gp<const uint16_t>(a.w) + (int64_t)row * IH + g * 16;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) wv[g][i] = __uint_as_float((uint32_t)wr[2 * i + hi] << 16);
+        }
+        vis = gp<const int64_t>(a.vis)[row];
+    }
     int64_t vmax = 0;
 #pragma unroll
     for (int i = 0; i < RT; ++i)
@@ -543,25 +507,6 @@ void tf_ds_aux_index_rows_st_h32_d128(tf_ds_aux_index_args a) {
             vmax = v > vmax ? v : vmax;
         }
     const int live_tiles = (int)((vmax + NT - 1) / NT) < nt ? (int)((vmax + NT - 1) / NT) : nt;
-
-    tf_bf16x16 qf[2][8];
-    uint32_t w_sgpr[2][8];
-    int32_t vis32 = 0;
-    if (live) {
-        const TF_GLOBAL uint32_t* wr32 = reinterpret_cast<const TF_GLOBAL uint32_t*>(
-            gp<const uint16_t>(a.w) + (int64_t)row * IH);
-#pragma unroll
-        for (int g = 0; g < 2; ++g) {
-            const TF_GLOBAL __bf16* q = gp<const __bf16>(a.q) + ((int64_t)row * IH + g * 16 + l16) * ID;
-#pragma unroll
-            for (int ks = 0; ks < 8; ++ks) qf[g][ks] = frag_g(q + ks * 16);
-#pragma unroll
-            for (int i = 0; i < 8; ++i)
-                w_sgpr[g][i] = __builtin_amdgcn_readfirstlane(wr32[g * 8 + i]);
-        }
-        const int64_t vis64 = gp<const int64_t>(a.vis)[row];
-        vis32 = __builtin_amdgcn_readfirstlane((vis64 > (int64_t)n) ? n : ((vis64 < 0) ? 0 : (int32_t)vis64));
-    }
 
     const int sk = tid >> 2, sq = tid & 3;
     auto load = [&](int kt, Quarter& qd) {
@@ -577,95 +522,70 @@ void tf_ds_aux_index_rows_st_h32_d128(tf_ds_aux_index_args a) {
         qd.c1 = cp[1];
         qd.scale = gp<const uint8_t>(a.ks)[t * (ID / 32) + sq];
     };
-    auto stage = [&](const Quarter& cur, int b) { stage_quarter_swz(cur, kc, b, sk, sq); };
+    auto stage = [&](const Quarter& cur, int b) { stage_quarter(cur, kc, b, sk, sq); };
 
     const int per = (nt + (int)gridDim.y - 1) / (int)gridDim.y, tb = (int)blockIdx.y * per;
     const int te = tb + per < nt ? tb + per : nt, le = live_tiles < te ? live_tiles : te;
     TF_GLOBAL float* out32 = gp<float>(a.out) + (int64_t)row * n;
     TF_GLOBAL int64_t* tmax_row = gp<int64_t>(a.tmax) + (int64_t)row * nt;
-    const int32_t lim = vis32;
+    const int64_t lim = vis < (int64_t)n ? vis : (int64_t)n;
 
+    Quarter nxt;
     if (tb < le) {
-        Quarter cur;
-        load(tb, cur);
-        stage(cur, 0);
+        load(tb, nxt);
+        stage(nxt, 0);
+        if (tb + 1 < le) load(tb + 1, nxt);
     }
     lds_sync();
 
     for (int kt = tb; kt < te; ++kt) {
-        const int32_t t0 = kt * NT;
+        const int64_t t0 = (int64_t)kt * NT;
         if (kt >= le) {
             if (live) {
-                TF_GLOBAL float* ob = out32 + (int64_t)t0;
+                TF_GLOBAL float* ob = out32 + t0;
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const int32_t t = t0 + j * 16 + l16;
+                    const int64_t t = t0 + j * 16 + l16;
                     if (hi == 0 && t < n) __builtin_nontemporal_store(-__builtin_inff(), ob + j * 16 + l16);
                 }
-                if (lane == 0) tmax_row[kt] = score_key(-__builtin_inff(), (int64_t)t0);
+                if (lane == 0) tmax_row[kt] = score_key(-__builtin_inff(), t0);
             }
             continue;
         }
         const int b = (kt - tb) & 1;
         if (live) {
-            TF_GLOBAL float* ob = out32 + (int64_t)t0;
+            TF_GLOBAL float* ob = out32 + t0;
             const bool full = (t0 + NT <= lim);
             uint32_t best_ord = 0u, best_invt = 0u;
             bool has_any = false;
-#pragma clang loop unroll(disable)
+#pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const int kr = j * 16 + l16;
-                const __bf16* kp = &kc[b][kr][0];
-                // Sequential g=0 then g=1 + SGPR head weights + sched_barrier caps VGPRs <=192 (8w/SIMD, 0 spills, 0-bit exact!).
+                tf_f32x8 acc0 = tf_f32x8{0, 0, 0, 0, 0, 0, 0, 0}, acc1 = acc0;
+                const __bf16* kp = &kc[b][j * 16 + l16][0];
+#pragma unroll
+                for (int ks = 0; ks < 8; ++ks) {
+                    const tf_bf16x16 kf = frag(kp + ks * 16);
+                    acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qf[0][ks], kf, acc0);
+                    acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qf[1][ks], kf, acc1);
+                }
                 float s = 0.f;
-                {
-                    tf_f32x8 acc = tf_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
-                    for (int ks = 0; ks < 8; ++ks) {
-                        const tf_bf16x16 kf = frag_swz(kp, kr, ks);
-                        __builtin_amdgcn_sched_barrier(0);
-                        acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qf[0][ks], kf, acc);
-                        __builtin_amdgcn_sched_barrier(0);
-                    }
+                for (int i = 0; i < 8; ++i) s += vmax0_f32(acc0[i]) * wv[0][i];
 #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        uint32_t wp = w_sgpr[0][i];
-                        asm volatile("" : "+s"(wp));
-                        const float wv = __uint_as_float(hi ? (wp & 0xFFFF0000u) : (wp << 16));
-                        s += vmax0_f32(acc[i]) * wv;
-                    }
-                }
-                __builtin_amdgcn_sched_barrier(0);
-                {
-                    tf_f32x8 acc = tf_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
-#pragma unroll
-                    for (int ks = 0; ks < 8; ++ks) {
-                        const tf_bf16x16 kf = frag_swz(kp, kr, ks);
-                        __builtin_amdgcn_sched_barrier(0);
-                        acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qf[1][ks], kf, acc);
-                        __builtin_amdgcn_sched_barrier(0);
-                    }
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        uint32_t wp = w_sgpr[1][i];
-                        asm volatile("" : "+s"(wp));
-                        const float wv = __uint_as_float(hi ? (wp & 0xFFFF0000u) : (wp << 16));
-                        s += vmax0_f32(acc[i]) * wv;
-                    }
-                }
+                for (int i = 0; i < 8; ++i) s += vmax0_f32(acc1[i]) * wv[1][i];
                 s += shfl_xor16_f32(s);
                 const int off = j * 16 + l16;
                 if (__builtin_expect(full, 1)) {
                     if (hi == 0) __builtin_nontemporal_store(s, ob + off);
                     const uint32_t ord = score_ord_u(s);
-                    if (!has_any || ord > best_ord) {
+                    if (j == 0 || ord > best_ord) {
                         best_ord = ord;
                         best_invt = ~((uint32_t)t0 + (uint32_t)off);
                         has_any = true;
                     }
                 } else {
-                    const int32_t t = t0 + off;
-                    if (t >= vis32) s = -__builtin_inff();
+                    const int64_t t = t0 + off;
+                    if (t >= vis) s = -__builtin_inff();
                     if (t < n) {
                         if (hi == 0) __builtin_nontemporal_store(s, ob + off);
                         const uint32_t ord = score_ord_u(s);
@@ -681,11 +601,10 @@ void tf_ds_aux_index_rows_st_h32_d128(tf_ds_aux_index_args a) {
             if (lane == 0) tmax_row[kt] = best;
         }
         if (kt + 1 < le) {
-            Quarter nxt;
-            load(kt + 1, nxt);
             stage(nxt, b ^ 1);
-            lds_sync();
+            if (kt + 2 < le) load(kt + 2, nxt);
         }
+        lds_sync();
     }
 }
 

@@ -513,9 +513,8 @@ pub const topk_pruned_max_k = 512;
 pub const topk_pruned_block = 1024;
 pub const hc_d = 5120;
 pub const hc_nb = 40;
-/// aux.hc_mix_pf_c: rows a workgroup (Wave 4C: 16 rows, block 192 -> 30,976 B LDS = 4 WGs/WGP = 6w/SIMD), and column blocks.
-pub const hc_rows_wg = 16;
-pub const hc_mix_pf_block = 192;
+/// aux.hc_mix_pf: rows a workgroup, and the column blocks of a row group.
+pub const hc_rows_wg = 32;
 pub const hc_cols = 10;
 /// aux.hc_mix_dec (decode mHC mix, rows 1..32 in 4-row tiles), aux.hc_finish (single-pass prefill mHC finish), and aux.engram_gate.
 pub const hc_dec_max_rows = 32;
@@ -768,7 +767,7 @@ test "the grids follow w-tri's launches" {
     try std.testing.expectEqual([3]u32{ 1, 128, 1 }, indexGrid(1, 128));
     try std.testing.expectEqual([3]u32{ 3, 80, 1 }, indexGrid(17, 128));
     try std.testing.expectEqual([3]u32{ 10, 1, 1 }, hcGrid(1));
-    try std.testing.expectEqual([3]u32{ 1280, 1, 1 }, hcGrid(2048));
+    try std.testing.expectEqual([3]u32{ 640, 1, 1 }, hcGrid(2048));
     // the router gate: (ceil(rows / 64), ne / 128); the indexer's weights (ne 32): ceil(rows / 32)
     try std.testing.expectEqual([3]u32{ 16, 6, 1 }, gateGrid(2048, 384));
     try std.testing.expectEqual([3]u32{ 1, 6, 1 }, gateGrid(17, 384));

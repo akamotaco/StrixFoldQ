@@ -32,11 +32,10 @@ typedef float tf_f32x4 __attribute__((ext_vector_type(4)));
 #define TF_GLOBAL __attribute__((address_space(1)))
 
 namespace {
-constexpr int D = 5120, HC = 4, WIDE = HC * D, NC = 10, KB = 512, NB = HC * NC, RB = 16;
-constexpr int RS = 4, NSTEP = RB / RS, PITCH = KB + 8; // Wave 4C: 4 rows/step -> 30,976 B LDS = 4 WGs/WGP (6w/SIMD!)
-constexpr int NQ = KB / 4;                             // column quads of a row (128)
-constexpr int PF_BLOCK = 192;                          // 6 waves = 4 streams x 4 rows x 12 mix-pairs
-constexpr int NI = (RS * NQ + PF_BLOCK - 1) / PF_BLOCK; // 3 items/thread (waves 0..3 active on k=2, zero wave divergence)
+constexpr int D = 5120, HC = 4, WIDE = HC * D, NC = 10, KB = 512, NB = HC * NC, RB = 32;
+constexpr int RS = 8, NSTEP = RB / RS, PITCH = KB + 8; // HC_ROWSTEP: a step is 8 rows x the whole 512-column chunk
+constexpr int NQ = KB / 4;                             // column quads of a row
+constexpr int NI = RS * NQ / 256;                      // a thread's (row, quad) items of a step
 constexpr int WP = 25;                                 // a column's 24 weights in wl, padded (bank spread of the stores)
 
 template <class T> __device__ inline TF_GLOBAL T* gp(uint64_t a) { return (TF_GLOBAL T*)a; }
@@ -56,21 +55,18 @@ struct Item {
 };
 }  // namespace
 
-/* Wave 4C + Pack D2: high-occupancy mHC prefill mix + register-direct fused c_out (bf16 [rows, 5120]), 0-bit exact.
- * RB=16, RS=4, block=192 (6 waves), 30,976 B LDS (< 32 KiB -> 4 WGs/WGP = 6w/SIMD, +50% occupancy vs 4w/SIMD),
- * double-buffered wl[2][4][16][25] (1 barrier per 16-col chunk, exact sequential col 0..511 FMA order), hoisted yb,
- * and register-direct c_out emission inside compute() (eliminates the entire emit_c_out LDS re-read pass). */
-extern "C" __global__ __launch_bounds__(192) void tf_ds_aux_hc_mix_pf_c_d5120(tf_ds_aux_hc_mix_c_args a) {
-    __shared__ __attribute__((aligned(16))) uint16_t xs[HC][RS][PITCH];   // 16,640 B
-    __shared__ float pc[RB][24];                                          //  1,536 B (comb[16], post[4], pre_in[4])
-    __shared__ float wl[2][HC][16][WP];                                   // 12,800 B -> 30,976 B total (< 32 KiB!)
+/* Pack D2: mHC prefill mix + fused pre-collapsed c_out (bf16 [rows, 5120]), 0-bit exact. */
+extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_hc_mix_pf_c_d5120(tf_ds_aux_hc_mix_c_args a) {
+    __shared__ __attribute__((aligned(16))) uint16_t xs[HC][RS][PITCH];   // a step's streams, bf16 (33 KB)
+    __shared__ float pc[RB][24];                                         // comb [j][s], post [s], pre_in [s]
+    __shared__ float wl[HC][64][WP];                                     // a 64-column half's weights [s][col][m] (25 KB)
 
     const int tid = threadIdx.x;
     const int r0 = (blockIdx.x / NC) * RB, c = blockIdx.x % NC, rows = a.rows;
-    const bool posted = (a.flags & 1) != 0;
-    const int nsteps = min(NSTEP, (rows - r0 + RS - 1) / RS);
+    const bool posted = a.flags & 1;
+    const int nsteps = min(NSTEP, (rows - r0 + RS - 1) / RS);   // (uniform: the steps with rows)
 
-    for (int i = tid; i < RB * 24; i += PF_BLOCK) {
+    for (int i = tid; i < RB * 24; i += 256) {
         const int rl = i / 24, e = i % 24, row = r0 + rl;
         float v = 0.f;
         if (row < rows) {
@@ -80,11 +76,10 @@ extern "C" __global__ __launch_bounds__(192) void tf_ds_aux_hc_mix_pf_c_d5120(tf
         }
         pc[rl][e] = v;
     }
-
+    // a step's input item k: k * 256 + tid is row r0 + step RS + item / NQ, quad item % NQ (a wave: 128 columns of one
+    // row); a row past the end reads the last row (never stored), so every wave issues the same loads (exact waits)
     auto load1 = [&](int step, int k, Item& it) {
-        const int item = k * PF_BLOCK + tid;
-        if (item >= RS * NQ) return;
-        const int rl = item / NQ, q = item % NQ, row = min(r0 + step * RS + rl, rows - 1);
+        const int item = k * 256 + tid, rl = item / NQ, q = item % NQ, row = min(r0 + step * RS + rl, rows - 1);
         const int col = c * KB + 4 * q;
         const TF_GLOBAL uint16_t* xr = gp<const uint16_t>(a.x) + (int64_t)row * WIDE + col;
 #pragma unroll
@@ -99,168 +94,163 @@ extern "C" __global__ __launch_bounds__(192) void tf_ds_aux_hc_mix_pf_c_d5120(tf
 #pragma unroll
         for (int k = 0; k < NI; ++k) load1(step, k, it[k]);
     };
-
-    // Compute step streams into LDS xs, write xo (when posted), and emit pre-collapsed c_out directly from registers
-    // (0-bit exact to emit_c_out; NT store for rows > 2048, cached in MALL for rows <= 2048).
-    auto compute = [&]<bool NT>(int step, const Item (&it)[NI]) {
+    // the step's streams into LDS (posted: computed, and stored to xo)
+    auto compute = [&](int step, const Item (&it)[NI]) {
 #pragma unroll
         for (int k = 0; k < NI; ++k) {
-            const int item = k * PF_BLOCK + tid;
-            if (item >= RS * NQ) continue;
-            const int rl = item / NQ, q = item % NQ, rw = step * RS + rl, row = r0 + rw;
+            const int item = k * 256 + tid, rl = item / NQ, q = item % NQ, rw = step * RS + rl, row = r0 + rw;
             if (row >= rows) continue;
-            const int col = c * KB + 4 * q;
-            const float p0 = pc[rw][20], p1 = pc[rw][21], p2 = pc[rw][22], p3 = pc[rw][23];
-            float c_acc[4];
             if (!posted) {
-                float xf[HC][4];
 #pragma unroll
-                for (int s = 0; s < HC; ++s) {
-                    *reinterpret_cast<tf_u32x2*>(&xs[s][rl][4 * q]) = it[k].x[s];
-                    xf[s][0] = lo_f(it[k].x[s].x);
-                    xf[s][1] = hi_f(it[k].x[s].x);
-                    xf[s][2] = lo_f(it[k].x[s].y);
-                    xf[s][3] = hi_f(it[k].x[s].y);
-                }
+                for (int s = 0; s < HC; ++s) *reinterpret_cast<tf_u32x2*>(&xs[s][rl][4 * q]) = it[k].x[s];
+                continue;
+            }
+            const int col = c * KB + 4 * q;
+            float y[4] = {it[k].g0.x, it[k].g0.y, it[k].g0.z, it[k].g0.w};
+            if (a.world > 1) {
+                y[0] = y[0] + it[k].g1.x;
+                y[1] = y[1] + it[k].g1.y;
+                y[2] = y[2] + it[k].g1.z;
+                y[3] = y[3] + it[k].g1.w;
+            }
+            float xv[HC][4];
+#pragma unroll
+            for (int j = 0; j < HC; ++j) {
+                xv[j][0] = lo_f(it[k].x[j].x);
+                xv[j][1] = hi_f(it[k].x[j].x);
+                xv[j][2] = lo_f(it[k].x[j].y);
+                xv[j][3] = hi_f(it[k].x[j].y);
+            }
+            TF_GLOBAL uint16_t* xo = gp<uint16_t>(a.xo) + (int64_t)row * WIDE + col;
+#pragma unroll
+            for (int s = 0; s < HC; ++s) {
+                const float c0 = pc[rw][0 * 4 + s], c1 = pc[rw][1 * 4 + s], c2 = pc[rw][2 * 4 + s], c3 = pc[rw][3 * 4 + s];
+                const float ps = pc[rw][16 + s];
+                uint32_t ob[4];
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
-                    c_acc[e] = ((p0 * xf[0][e] + p1 * xf[1][e]) + p2 * xf[2][e]) + p3 * xf[3][e];
+                    const float yb = __uint_as_float(bf16_rne(y[e]) << 16);
+                    const float v = fmaf(ps, yb, fmaf(c3, xv[3][e], fmaf(c2, xv[2][e], fmaf(c0, xv[0][e], c1 * xv[1][e]))));
+                    ob[e] = bf16_rne(v);
                 }
-            } else {
-                float y[4] = {it[k].g0.x, it[k].g0.y, it[k].g0.z, it[k].g0.w};
-                if (a.world > 1) {
-                    y[0] = y[0] + it[k].g1.x;
-                    y[1] = y[1] + it[k].g1.y;
-                    y[2] = y[2] + it[k].g1.z;
-                    y[3] = y[3] + it[k].g1.w;
-                }
-                float yb[4];
-#pragma unroll
-                for (int e = 0; e < 4; ++e) yb[e] = __uint_as_float(bf16_rne(y[e]) << 16);
-                float xv[HC][4];
-#pragma unroll
-                for (int j = 0; j < HC; ++j) {
-                    xv[j][0] = lo_f(it[k].x[j].x);
-                    xv[j][1] = hi_f(it[k].x[j].x);
-                    xv[j][2] = lo_f(it[k].x[j].y);
-                    xv[j][3] = hi_f(it[k].x[j].y);
-                }
-                TF_GLOBAL uint16_t* xo = gp<uint16_t>(a.xo) + (int64_t)row * WIDE + col;
-#pragma unroll
-                for (int s = 0; s < HC; ++s) {
-                    const float c0 = pc[rw][0 * 4 + s], c1 = pc[rw][1 * 4 + s], c2 = pc[rw][2 * 4 + s], c3 = pc[rw][3 * 4 + s];
-                    const float ps = pc[rw][16 + s];
-                    const float pw = (s == 0) ? p0 : (s == 1) ? p1 : (s == 2) ? p2 : p3;
-                    uint32_t ob[4];
-#pragma unroll
-                    for (int e = 0; e < 4; ++e) {
-                        const float v = fmaf(ps, yb[e], fmaf(c3, xv[3][e], fmaf(c2, xv[2][e], fmaf(c0, xv[0][e], c1 * xv[1][e]))));
-                        ob[e] = bf16_rne(v);
-                        const float xf_e = __uint_as_float(ob[e] << 16);
-                        if (s == 0) c_acc[e] = pw * xf_e;
-                        else c_acc[e] = c_acc[e] + pw * xf_e;
-                    }
-                    const tf_u32x2 packed = {ob[0] | (ob[1] << 16), ob[2] | (ob[3] << 16)};
-                    __builtin_nontemporal_store(packed, reinterpret_cast<TF_GLOBAL tf_u32x2*>(xo + s * D));
-                    *reinterpret_cast<tf_u32x2*>(&xs[s][rl][4 * q]) = packed;
-                }
+                const tf_u32x2 packed = {ob[0] | (ob[1] << 16), ob[2] | (ob[3] << 16)};
+                __builtin_nontemporal_store(packed, reinterpret_cast<TF_GLOBAL tf_u32x2*>(xo + s * D));
+                *reinterpret_cast<tf_u32x2*>(&xs[s][rl][4 * q]) = packed;
             }
-            const uint32_t cb0 = bf16_rne(c_acc[0]), cb1 = bf16_rne(c_acc[1]);
-            const uint32_t cb2 = bf16_rne(c_acc[2]), cb3 = bf16_rne(c_acc[3]);
-            const tf_u32x2 packed_c = {cb0 | (cb1 << 16), cb2 | (cb3 << 16)};
-            TF_GLOBAL tf_u32x2* dst_c = reinterpret_cast<TF_GLOBAL tf_u32x2*>(
-                gp<uint16_t>(a.c_out) + (int64_t)row * D + col);
-            if constexpr (NT) tf_ds_nt_store(packed_c, dst_c);
-            else *dst_c = packed_c;
         }
     };
 
-    // 192 threads = 4 streams x 4 rows x 12 mix-pairs (outputs 2*mg, 2*mg + 1; exact col 0..511 FMA order).
-    const int s = tid / 48;
-    const int rem = tid - s * 48;
-    const int rl = rem / 12;
-    const int mg = rem - rl * 12;
-    float acc[2], ss = 0.f;
+    // the mixes: thread (s, row rl, group mg) accumulates stream s's mixes 3 mg .. 3 mg + 2 (and its sum of squares) of
+    // the step's row rl over the chunk's columns in order; a wave holds one stream's 4 rows x 8 groups
+    const int s = tid >> 6, rl = (tid >> 3) & 7, mg = tid & 7;
+    float acc[3], ss = 0.f;
 
-    // Double-buffered 16-column weight chunks: 24 * 4 * 4 = 384 float4 = 2 float4/thread (100% coalesced).
-    tf_f32x4 wr2[2][2];
-    auto wload = [&](int hs, tf_f32x4 (&wr)[2]) {
+    // the weights of one 64-column half (columns 64 hs .. + 64 of every stream), wl[s][col][m]: loaded into registers a
+    // half ahead (6 x 16 bytes a thread), stored transposed when the previous half's mixes are done
+    tf_f32x4 wr2[2][6];
+    auto wload = [&](int hs, tf_f32x4 (&wr)[6]) {
 #pragma unroll
-        for (int k = 0; k < 2; ++k) {
-            const int i = tid + PF_BLOCK * k, m = i >> 4, s4 = (i >> 2) & 3, j4 = i & 3;
-            wr[k] = *reinterpret_cast<const TF_GLOBAL tf_f32x4*>(
-                gp<const float>(a.fn) + (int64_t)m * WIDE + s4 * D + c * KB + hs * 16 + 4 * j4);
+        for (int k = 0; k < 6; ++k) {
+            const int i = tid + 256 * k, m = i >> 6, s4 = (i >> 4) & 3, j4 = i & 15;
+            wr[k] = *reinterpret_cast<const TF_GLOBAL tf_f32x4*>(gp<const float>(a.fn) + (int64_t)m * WIDE + s4 * D + c * KB +
+                                                                hs * 64 + 4 * j4);
         }
     };
-    auto wstore = [&](int buf, const tf_f32x4 (&wr)[2]) {
+    auto wstore = [&](const tf_f32x4 (&wr)[6]) {
 #pragma unroll
-        for (int k = 0; k < 2; ++k) {
-            const int i = tid + PF_BLOCK * k, m = i >> 4, s4 = (i >> 2) & 3, j4 = i & 3;
-            wl[buf][s4][4 * j4 + 0][m] = wr[k].x;
-            wl[buf][s4][4 * j4 + 1][m] = wr[k].y;
-            wl[buf][s4][4 * j4 + 2][m] = wr[k].z;
-            wl[buf][s4][4 * j4 + 3][m] = wr[k].w;
+        for (int k = 0; k < 6; ++k) {
+            const int i = tid + 256 * k, m = i >> 6, s4 = (i >> 4) & 3, j4 = i & 15;
+            wl[s4][4 * j4 + 0][m] = wr[k].x;
+            wl[s4][4 * j4 + 1][m] = wr[k].y;
+            wl[s4][4 * j4 + 2][m] = wr[k].z;
+            wl[s4][4 * j4 + 3][m] = wr[k].w;
         }
     };
-    auto mix_chunk = [&](int h, int buf) {
-        const uint16_t* xr = &xs[s][rl][h * 16];
-#pragma unroll
-        for (int d8 = 0; d8 < 2; ++d8) {
+    // the mixes over the chunk's columns 64 h .. + 64 (columns in order)
+    auto mix_half = [&](int h) {
+        const uint16_t* xr = &xs[s][rl][h * 64];
+#pragma unroll 2
+        for (int d8 = 0; d8 < 8; ++d8) {
             const tf_u32x4 v = *reinterpret_cast<const tf_u32x4*>(xr + d8 * 8);
             const float xv[8] = {lo_f(v.x), hi_f(v.x), lo_f(v.y), hi_f(v.y), lo_f(v.z), hi_f(v.z), lo_f(v.w), hi_f(v.w)};
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                const float* w = &wl[buf][s][d8 * 8 + j][2 * mg];
+                const float* w = &wl[s][d8 * 8 + j][3 * mg];
                 acc[0] = fmaf(xv[j], w[0], acc[0]);
                 acc[1] = fmaf(xv[j], w[1], acc[1]);
+                acc[2] = fmaf(xv[j], w[2], acc[2]);
                 ss = fmaf(xv[j], xv[j], ss);
             }
         }
     };
 
+    // HC_PIPE: the next step's inputs one item at the even halves, the weights two halves ahead (two register sets),
+    // so a half's weights never wait on the streaming loads issued after them
     Item cur[NI];
     load(0, cur);
     wload(0, wr2[0]);
     wload(1, wr2[1]);
-    wstore(0, wr2[0]);
-    wload(2, wr2[0]);
     lds_sync();
     for (int step = 0; step < nsteps; ++step) {
-        if (rows > 2048) compute.template operator()<true>(step, cur);
-        else compute.template operator()<false>(step, cur);
-        lds_sync();
+        compute(step, cur);
         const bool more = step + 1 < nsteps;
-        acc[0] = acc[1] = 0.f;
+        acc[0] = acc[1] = acc[2] = 0.f;
         ss = 0.f;
-        // Pair-unrolled loop so wr2[0]/wr2[1] and cur[0]/cur[1]/cur[2] use compile-time constant indices (0 spills!).
-#pragma clang loop unroll(disable)
-        for (int h2 = 0; h2 < KB / 32; ++h2) {
-            const int h0 = h2 * 2;
-            const int h1 = h0 + 1;
-            // Even chunk h0: reads wl[0], writes wr2[1] -> wl[1], prefetches (h0 + 3) -> wr2[1]
-            wstore(1, wr2[1]);
-            if (more || h0 + 3 < KB / 16) wload((h0 + 3) & 31, wr2[1]);
-            if (more) {
-                if (h0 == 0) load1(step + 1, 0, cur[0]);
-                else if (h0 == 8) load1(step + 1, 1, cur[1]);
-                else if (h0 == 16) load1(step + 1, 2, cur[2]);
-            }
-            mix_chunk(h0, 0);
+#pragma unroll
+        for (int h = 0; h < KB / 64; ++h) {
+            wstore(wr2[h & 1]);
+            if (more || h < (KB / 64) - 2) wload((h + 2) & 7, wr2[h & 1]);
+            if ((h & 1) == 0 && more) load1(step + 1, h >> 1, cur[h >> 1]);
             lds_sync();
-
-            // Odd chunk h1: reads wl[1], writes wr2[0] -> wl[0], prefetches (h1 + 3) -> wr2[0]
-            if (more || h1 + 1 < KB / 16) wstore(0, wr2[0]);
-            if (more || h1 + 3 < KB / 16) wload((h1 + 3) & 31, wr2[0]);
-            mix_chunk(h1, 1);
-            if (h1 + 1 < KB / 16 || more) lds_sync();
+            mix_half(h);
+            lds_sync();
         }
         const int row = r0 + step * RS + rl;
         if (row < rows) {
             TF_GLOBAL float* pr = gp<float>(a.part) + ((int64_t)row * NB + s * NC + c) * 32;
-            pr[2 * mg + 0] = acc[0];
-            pr[2 * mg + 1] = acc[1];
+            pr[3 * mg + 0] = acc[0];
+            pr[3 * mg + 1] = acc[1];
+            pr[3 * mg + 2] = acc[2];
             if (mg == 0) pr[24] = ss;
         }
+        // Emit pre-collapsed c_out from LDS xs[0..3] after mix_half finishes: keep cached in 32 MiB MALL for
+        // rows <= 2048 (<=20 MiB), NT store above (split loops prevent LLVM from tail-merging slc away).
+        auto emit_c_out = [&]<bool NT>() {
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const int item8 = k * 256 + tid;        // 0..511 = 8 rows x 64 octets
+                const int rl8 = item8 >> 6;             // 0..7
+                const int o8 = item8 & 63;              // 0..63 (col offset o8*8)
+                const int rw8 = step * RS + rl8;
+                const int row8 = r0 + rw8;
+                if (row8 < rows) {
+                    const float p0 = pc[rw8][20], p1 = pc[rw8][21], p2 = pc[rw8][22], p3 = pc[rw8][23];
+                    const tf_u32x4 v0 = *reinterpret_cast<const tf_u32x4*>(&xs[0][rl8][o8 * 8]);
+                    const tf_u32x4 v1 = *reinterpret_cast<const tf_u32x4*>(&xs[1][rl8][o8 * 8]);
+                    const tf_u32x4 v2 = *reinterpret_cast<const tf_u32x4*>(&xs[2][rl8][o8 * 8]);
+                    const tf_u32x4 v3 = *reinterpret_cast<const tf_u32x4*>(&xs[3][rl8][o8 * 8]);
+                    const uint32_t a0[4] = {v0.x, v0.y, v0.z, v0.w};
+                    const uint32_t a1[4] = {v1.x, v1.y, v1.z, v1.w};
+                    const uint32_t a2[4] = {v2.x, v2.y, v2.z, v2.w};
+                    const uint32_t a3[4] = {v3.x, v3.y, v3.z, v3.w};
+                    uint32_t ow[4];
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        const uint32_t ol = bf16_rne(((p0 * lo_f(a0[u]) + p1 * lo_f(a1[u])) + p2 * lo_f(a2[u])) + p3 * lo_f(a3[u]));
+                        const uint32_t oh = bf16_rne(((p0 * hi_f(a0[u]) + p1 * hi_f(a1[u])) + p2 * hi_f(a2[u])) + p3 * hi_f(a3[u]));
+                        ow[u] = ol | (oh << 16);
+                    }
+                    const tf_u32x4 packed_c = tf_u32x4{ow[0], ow[1], ow[2], ow[3]};
+                    TF_GLOBAL tf_u32x4* dst_c = reinterpret_cast<TF_GLOBAL tf_u32x4*>(
+                        gp<uint16_t>(a.c_out) + (int64_t)row8 * D + c * KB + o8 * 8);
+                    if constexpr (NT) tf_ds_nt_store(packed_c, dst_c);
+                    else *dst_c = packed_c;
+                }
+            }
+        };
+        if (rows > 2048) emit_c_out.template operator()<true>();
+        else emit_c_out.template operator()<false>();
+        if (more) lds_sync();
     }
 }
 
