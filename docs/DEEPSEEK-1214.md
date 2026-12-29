@@ -1,6 +1,6 @@
 # DeepSeek-V4.1-Flash-1214 (Pure FITQ 2.0 `3.25 bpw`) Setup Guide
 
-This branch (`feat/dsv41-fitq2`) runs **DeepSeek-V4.1-Flash-1214** exclusively on **Pure FITQ 2.0 (`3.25 bpw`)** with **100% native AMD HIP kernels** (`202` kernels, `0` active Triton, `0` active FP8, `0` register spills):
+This branch (`main` / `fitq-2.0`) runs **DeepSeek-V4.1-Flash-1214** exclusively on **Pure FITQ 2.0 (`3.25 bpw`)** with **100% native AMD HIP kernels** (`223` kernels, `0` active Triton, `0` active FP8, `0` register spills):
 
 - **Base Quantized Checkpoint**: [`AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw`](https://huggingface.co/AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw) (sharded safetensors `model-00001..00055` + Engram `00064..00065`)
 - **StrixFold Companion Pack**: [`akamotaco/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw-StrixFold`](https://huggingface.co/akamotaco/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw-StrixFold)
@@ -212,7 +212,7 @@ Now launch/manage the cluster from `node1` with [`tools/dsv41-hip/llm.sh`](../to
 
 ## 7. Benchmarks & Credits
 
-- See **[`BENCHMARKS.md`](BENCHMARKS.md)** and **[`FITQ2-ENGINEERING-REPORT.md`](FITQ2-ENGINEERING-REPORT.md)** for full Pure FITQ 2.0 (`3.25 bpw`) verified throughput, latency, memory footprint, and `rocprofv3` kernel profiles.
+- See **[`BENCHMARKS.md`](BENCHMARKS.md)** for full Pure FITQ 2.0 (`3.25 bpw`) verified throughput, latency, and memory footprint results.
 - **Base model**: [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (MIT)
 - **FITQ 2.0 checkpoint**: [`AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw`](https://huggingface.co/AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw) (MIT)
 - **StrixFold Companion Pack**: [`akamotaco/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw-StrixFold`](https://huggingface.co/akamotaco/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw-StrixFold)

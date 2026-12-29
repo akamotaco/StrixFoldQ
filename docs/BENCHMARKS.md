@@ -71,8 +71,6 @@ Identical prompt suite (`bench_decode_p0` & `bench_prefill_w3`) comparing pre-Ph
 | **`opt4b2` *(Track 4-B+)*** | `146ecefd7` | **0** | **0** | **`2,318.7 tok/s`** | **`71.8 / 72.8 tok/s`** | **`83.3 tok/s` (`4.608 s`)** | **`108.09 GiB`** |
 | **Cleanup (`fp8.hip` removed)** | `cd1d20ba1` | **0** | **0** | Verified (Unbound 2-node) | Verified | Verified (`0` warnings) | **`108.09 GiB`** |
 
-> Full Track 1–4-B+ engineering and `rocprofv3` kernel launch details are documented in [`docs/FITQ2-ENGINEERING-REPORT.md`](FITQ2-ENGINEERING-REPORT.md).
-
 ---
 
 ## 0. Archived: 120W Balanced Suite — Legacy FITQ 1.5 Pro (`31f5ba8916bd`, `fitq-1.5` branch)
@@ -359,5 +357,3 @@ All three configurations run from the single `main` branch (zero code fork, iden
 > - Rear USB4 port mapping on both units: **Left port = `0-2` (`domain 0`, `usb4_rdma0/1`)**, **Right port = `1-2` (`domain 1`, `usb4_rdma5/6`)**.
 > - Tested 80 Gbps (`40G + 40G`) wiring: **Cable A (`node0 Left` ↔ `node1 Right`)**, **Cable B (`node0 Right` ↔ `node1 Left`)** *(plus optional direct 10GbE Ethernet on `enp198s0` for Option 2)*.
 > - Both crossed (`L↔R / R↔L`) and straight (`L↔L / R↔R`) wiring work identically at full 80 Gbps; for `TRANSPORT=rdma`, pair `RDMA_DEV0` and `RDMA_DEV1` on the same physical cable (check `/sys/class/infiniband/usb4_rdma*/node_desc`) and `donnerkeule` stripes automatically across all 4 rails.
-
-For deep kernel-level profiling and ablation history, see [`docs/POST-9D-OPTIMIZATION-ISSUES.md`](POST-9D-OPTIMIZATION-ISSUES.md) and [`docs/FITQ-OPTIMIZATION-REPORT.md`](FITQ-OPTIMIZATION-REPORT.md).

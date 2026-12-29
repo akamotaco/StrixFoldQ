@@ -148,7 +148,7 @@ Real repository source code context + Python coding task (`tg200`, `temperature=
 | **Free UMA RAM (`NonCmaAvail`)** | **`5.03 / 4.95 GiB`** *(init)* · **`3.38 / 3.36 GiB`** *(post-326K)* | `node0 / node1` with `1M` KV pool, W8A8 Vision (`636 MiB`), Engram (`512/768 MiB` row cache + `732.4 MiB` pinned scales), `VmSwap = 0 kB` (`node0`) / `42 MiB` (`node1`, post-`586K` cold tokens) |
 | **Kernel Execution Profile** | **`223`** native HIP kernels · **`0`** spills | **`0`** active Triton launches, **`0`** active FP8 launches, **`0`** `isa-lint`, **`0`** runtime warnings |
 
-> Full profiling logs, kernel breakdown, and detailed benchmarks: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) · [`docs/FITQ2-ENGINEERING-REPORT.md`](docs/FITQ2-ENGINEERING-REPORT.md).
+> Full profiling logs, kernel breakdown, and detailed benchmarks: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 ---
 
@@ -187,7 +187,6 @@ With ~111 GiB pinned in GPU GTT, Ubuntu's default proactive compaction and THP d
 
 - **Setup & Operations**: [`docs/GETTING-STARTED.md`](docs/GETTING-STARTED.md) · [`docs/DEEPSEEK-1214.md`](docs/DEEPSEEK-1214.md) · [`docs/SERVER-OPTIONS.md`](docs/SERVER-OPTIONS.md) · [`docs/UNCENSORED.md`](docs/UNCENSORED.md) · [`docs/VISION-STREAMING-AND-PI-AGENT.md`](docs/VISION-STREAMING-AND-PI-AGENT.md)
 - **Architecture & Benchmarks**: [`docs/ARCHITECTURE-AND-TOOLING.md`](docs/ARCHITECTURE-AND-TOOLING.md) · [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)
-- **Pure FITQ 2.0 Engineering & Audits**: [`docs/FITQ2-ENGINEERING-REPORT.md`](docs/FITQ2-ENGINEERING-REPORT.md) · [`docs/FITQ2-AUDIT-AND-OPTIMIZATION.md`](docs/FITQ2-AUDIT-AND-OPTIMIZATION.md) · [`docs/FITQ2-OPTIMIZATION-ANALYSIS.md`](docs/FITQ2-OPTIMIZATION-ANALYSIS.md)
 - **API, Hardware & Tuning**: [`docs/api.md`](docs/api.md) · [`docs/AGENTS.md`](docs/AGENTS.md) · [`docs/HARDWARE.md`](docs/HARDWARE.md) · [`docs/TUNING.md`](docs/TUNING.md)
 
 ---
