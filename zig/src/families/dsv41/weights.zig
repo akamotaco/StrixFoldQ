@@ -130,6 +130,25 @@ pub const Weights = struct {
         w.named.clearAndFree(w.gpa);
     }
 
+    /// Frees the FP16 `markov_head` device buffer after startup fills the 256-row FP16 hot cache and INT8 slice.
+    /// Returns the freed byte count (0 if absent or already freed).
+    pub fn freeMarkovHead(w: *Weights) u64 {
+        const ds = if (w.dspark) |*d| d else return 0;
+        const ptr = ds.markov_head;
+        if (ptr == 0) return 0;
+        for (w.buffers.items, 0..) |*b, i| {
+            if (b.ptr == ptr) {
+                const len = b.len;
+                var owned = w.buffers.swapRemove(i);
+                owned.free();
+                w.bytes -|= len;
+                ds.markov_head = 0;
+                return len;
+            }
+        }
+        return 0;
+    }
+
     pub fn deinit(w: *Weights) void {
         for (w.buffers.items) |*b| b.free();
         for (w.named.items) |n| w.gpa.free(n.name);
@@ -165,11 +184,18 @@ pub const Source = union(enum) {
     }
 };
 
+/// Optional loader controls (e.g. skipping unused FP32 fallback copies when native HIP kernels handle them).
+pub const LoadOptions = struct {
+    /// Upload the FP32 `idx_proj` copy alongside FP16 `idx_proj_h` (only needed for hipBLAS fallback when aux.gate32 is off).
+    idx_proj_f32: bool = true,
+};
+
 const Loader = struct {
     gpa: std.mem.Allocator,
     d: *const gpu.Driver,
     src: Source,
     w: *Weights,
+    idx_proj_f32: bool = true,
     host: std.ArrayList(u8) = .empty,
     aux: std.ArrayList(u8) = .empty,
     span_buf: ?dio.Buffer = null, // page_allocator's, so its pages go back to the system before the pool is sized
@@ -608,7 +634,7 @@ const Loader = struct {
             const name = try std.fmt.bufPrint(&nb, "{s}.attn.indexer.weights_proj.weight", .{p});
             var kb: [256]u8 = undefined;
             const f32s = try L.entry(try plan.plainKey(&kb, name, .f32));
-            lay.idx_proj = try L.upload(name, f32s);
+            if (L.idx_proj_f32) lay.idx_proj = try L.upload(name, f32s);
             // Model.__init__: idx_proj.to(float16), the stored f16 values back (the f32 copy widened them exactly)
             try L.aux.resize(L.gpa, f32s.len / 2);
             for (0..f32s.len / 4) |k| {
@@ -666,9 +692,14 @@ const Loader = struct {
 
 /// Every tensor of rank `s` on device `d`, from `src` (weights.py _load, in its order).
 pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config, s: plan.Split, dspark: bool) !Weights {
+    return loadWithOptions(gpa, d, src, c, s, dspark, .{});
+}
+
+/// Every tensor of rank `s` on device `d`, from `src`, honoring optional `LoadOptions`.
+pub fn loadWithOptions(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config, s: plan.Split, dspark: bool, opts: LoadOptions) !Weights {
     var w: Weights = .{ .gpa = gpa };
     errdefer w.deinit();
-    var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w };
+    var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w, .idx_proj_f32 = opts.idx_proj_f32 };
     defer L.deinit();
     const has_int8_embed = src.cache.index.get("embed.weight.q|None") != null and src.cache.index.get("embed.weight.scales|None") != null;
     if (has_int8_embed) {

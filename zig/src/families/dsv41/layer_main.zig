@@ -723,7 +723,6 @@ pub fn main(init: std.process.Init) !u8 {
 
     var arena = try prompt.Arena.init(&driver, 5 << 30); // (a 1M pool's caches, the candidate pool's buffers)
     defer arena.deinit();
-    var blas_ws_ptr: u64 = undefined;
     // HIP: host bytes reach the device through a pinned staging ring (prompt.upload)
     var staging = try gpu.Staging.init(&driver, 4 << 20);
     defer staging.deinit();
@@ -732,8 +731,7 @@ pub fn main(init: std.process.Init) !u8 {
     // a drafting recording's pool: MultiDecoder's slots (each stream's window rings and positional stores)
     const slots: usize = if (budgets.len > 0) draft_mod.default_streams else 1;
     const caches = try prompt.Caches.init(&eng, &arena, tokens, slots);
-    blas_ws_ptr = ch.blas_ws;
-    var blas = try dsv41.blas.Blas.open(stream, blas_ws_ptr);
+    var blas = dsv41.blas.Blas.initLazy(&driver, stream);
     defer blas.close();
     eng.blas = &blas;
     const rings = try a.alloc(u64, cfg.layers);

@@ -63,7 +63,7 @@ fn packWmmaArgs(l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows:
 }
 
 /// Prompt-chunk dense GEMM: native gfx1151 WMMA BF16->FP32/BF16 when aligned (no hipBLAS fallback on prefill).
-pub fn gemmOut(dk: ?*const Kernels, s: gpu.Stream, b: *const blas.Blas, l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows: usize, accumulate: bool, out_bf16: bool) !void {
+pub fn gemmOut(dk: ?*const Kernels, s: gpu.Stream, b: *blas.Blas, l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows: usize, accumulate: bool, out_bf16: bool) !void {
     if (l.dense == 0) return error.NotDense;
     if (rows == 0) return;
     if (l.k == 0 or l.n == 0 or ldx < l.k or ldy < l.n) return error.UnsupportedShape;
@@ -95,7 +95,7 @@ pub fn gemmOut(dk: ?*const Kernels, s: gpu.Stream, b: *const blas.Blas, l: weigh
 }
 
 /// Prompt-chunk dense GEMM with FP32 output.
-pub fn gemm(dk: ?*const Kernels, s: gpu.Stream, b: *const blas.Blas, l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows: usize, accumulate: bool) !void {
+pub fn gemm(dk: ?*const Kernels, s: gpu.Stream, b: *blas.Blas, l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows: usize, accumulate: bool) !void {
     return gemmOut(dk, s, b, l, x, ldx, y, ldy, rows, accumulate, false);
 }
 

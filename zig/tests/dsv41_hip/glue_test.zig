@@ -4796,7 +4796,7 @@ fn wave4cPrefillGate0(r: *Receipt, e: *const Env) !void {
 
     // 2. dense.gemm_wmma_{128,64}_{f32,bf16} double-buffered XOR-swizzled LDS vs dense.gemv / gemvBf16
     {
-        const fake_blas: Blas = undefined;
+        var fake_blas: Blas = undefined;
         for ([_]struct { m: usize, n: usize, k: usize }{
             .{ .m = 192, .n = 256, .k = 512 }, // hits 128x128 if g128 >= 32? Wait: g128=4 -> hits 64x64
             .{ .m = 512, .n = 1024, .k = 512 }, // g128 = 4*8 = 32 -> hits 128x128!

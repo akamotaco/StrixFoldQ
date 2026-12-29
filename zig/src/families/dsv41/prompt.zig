@@ -136,7 +136,7 @@ pub const Engine = struct {
     d: *const gpu.Driver,
     s: gpu.Stream,
     t: tri.Tri,
-    blas: *const blas.Blas,
+    blas: *blas.Blas,
     comm: *const coll.Coll, // the TP collectives: NCCL on CUDA, the host-staged transport on HIP (coll.zig)
     ops: *const ops.Ops,
     exact: *const exact.Exact,
@@ -337,7 +337,6 @@ pub const Chunk = struct {
     ekg_p1: u64 = 0, // optional direct RDMA buffer for engramHalves Phase-1 [world, cap, en/2] bf16
     ekg_other: u64 = 0, // shared ephemeral fp32 [cap, en/2] peer projection output when direct Engram RDMA is active
     kv: u64 = 0, // bf16 [cap, hc * D + D]: the ranks' sum
-    blas_ws: u64, // hipBLAS / cuBLAS workspace
     ktop: u64 = 0, // int64 [cap, index_topk]: torch's top-k values for _topk_finish
     // the DSpark taps and the head
     taps: u64 = 0, // bf16 [taps, cap, D]: each tap layer's mean of the streams (Model.forward's taps)
@@ -524,7 +523,6 @@ pub const Chunk = struct {
         ch.fql = sh.fql;
         ch.eph_dec_base = sh.eph_dec_base;
         ch.eph_dec_bytes = sh.eph_dec_bytes;
-        ch.blas_ws = sh.blas_ws;
         ch.gl = sh.gl;
         ch.head_x = sh.head_x;
         ch.head_l = sh.head_l;
@@ -543,7 +541,6 @@ pub const SharedScratch = struct {
     eph_dec_bytes: usize = 0,
     fitq: ?fitq_experts.Scratch,
     fql: ?fitq_linear.Scratch,
-    blas_ws: u64,
     x: u64,
     part: u64,
     qa: u64,
@@ -779,25 +776,39 @@ pub fn allocSharedScratchFor(e: *const Engine, a: *Arena, cap: usize, tokens: us
     const enc_bytes = ek_one_b;
     const taps_bytes = align256(@max(c.dspark_taps.slice().len, 1) * cap * d * 2);
 
+    // Strictly disjoint sub-aliasing inside `eph` / `sh.u` (0-bit exact):
+    //   - `part` (20 MiB @ 4K): live only inside attnMixes/ffnMixes while `eph` (q / sh_g) is dead -> aliases `eph`.
+    //   - `qa + qr + y` (28 MiB @ 4K): dead before `cidxp`/`sparseAttn` and before `wo_a` writes `u` (32 MiB) -> aliases `u`.
+    //   - `pm_ + pl_ + po_` (8.0 MiB): ring_mode (`n<=16`, `padded==false`) inside `sparseAttn` only -> aliases `u`.
+    const u_ptr = eph + tail_base;
+    const part_b = align256(cap * tri_basic.hc_blocks * 32 * 4);
+    const qa_b = align256(cap * l0.wq_a.n * 2);
+    const qr_b = align256(cap * l0.wq_a.n * 2);
+    const y_b = align256(cap * hd * 2);
+    const share_qay = u_bytes >= qa_b + qr_b + y_b;
+    const pm_b = align256(ring_extra * hl * tri_attn.attn_splits * 4);
+    const pl_b = pm_b;
+    const po_b = align256(ring_extra * hl * tri_attn.attn_splits * hd * 4);
+    const share_ring_parts = u_bytes >= pm_b + pl_b + po_b;
+
     var sh: SharedScratch = .{
         .h_alt = try a.take(cap * c.hc * d * 2),
         .eph_dec_base = eph_dec_base,
         .eph_dec_bytes = eph_dec_bytes,
         .fitq = null,
         .fql = fql,
-        .blas_ws = try a.take(blas.Blas.workspace_bytes),
         .x = try a.take(cap * d * 2),
-        .part = try a.take(cap * tri_basic.hc_blocks * 32 * 4),
-        .qa = try a.take(cap * l0.wq_a.n * 2),
-        .y = try a.take(cap * hd * 2),
-        .qr = try a.take(cap * l0.wq_a.n * 2),
+        .part = if (tail_base >= part_b) eph else try a.take(part_b),
+        .qa = if (share_qay) u_ptr else try a.take(qa_b),
+        .y = if (share_qay) u_ptr + qa_b + qr_b else try a.take(y_b),
+        .qr = if (share_qay) u_ptr + qa_b else try a.take(qr_b),
         .q = eph,
         .wsrc = try a.take((c.window - 1 + cap) * hd * 2),
         .o = eph + q_bytes,
-        .u = eph + tail_base,
-        .pm_ = try a.take(ring_extra * hl * tri_attn.attn_splits * 4),
-        .pl_ = try a.take(ring_extra * hl * tri_attn.attn_splits * 4),
-        .po_ = try a.take(ring_extra * hl * tri_attn.attn_splits * hd * 4),
+        .u = u_ptr,
+        .pm_ = if (share_ring_parts) u_ptr else try a.take(pm_b),
+        .pl_ = if (share_ring_parts) u_ptr + pm_b else try a.take(pl_b),
+        .po_ = if (share_ring_parts) u_ptr + pm_b + pl_b else try a.take(po_b),
         .xf = if (need_gate_fallback) try a.take(cap * d * 4) else 0,
         .gate_f = if (need_gate_fallback) try a.take(c.experts * d * 4) else 0,
         .logits = try a.take(cap * c.experts * 4),
@@ -857,18 +868,18 @@ pub fn allocSharedScratchFor(e: *const Engine, a: *Arena, cap: usize, tokens: us
         }
         const iq_b = align256(cap * ih * 2);
         sh.iq = if (o_or_keys >= iq_b) eph + q_bytes else try a.take(iq_b);
-        sh.iq4 = try a.take(cap * ih * 2);
-        sh.wl = try a.take(cap * c.index_heads * 4);
+        const need_wl = !(e.t.aux != null and e.t.aux.?.gate32 != null and d == tri_aux.gate_d and c.index_heads == tri_aux.gate32_ne);
+        sh.wl = if (need_wl) try a.take(cap * c.index_heads * 4) else 0;
         sh.iw = try a.take(cap * c.index_heads * 2);
         // sh.keys (128 MiB) aliases sh.o inside eph (keys/score is 100% dead before sparseAttn writes o).
         sh.keys = eph + q_bytes;
         sh.score = sh.keys;
         sh.score_bytes = o_or_keys;
-        sh.tmax = try a.take(((2 * ke) / tri_index.tile + cap) * 8);
-        // 3-way mutually exclusive post/indexer scratch (saves 28 MiB @ cap=4096):
-        //   - ktop (16 MiB): keyed fallback / 2-stage approx indexer only
-        //   - bmax + pidx (12 MiB): !keyed pooled candidate_source only
-        //   - cidxp (16.5 MiB): written only after indexer() returns, for sparseAttn padding
+        // Indexer-only scratch (`iq4` 32 MiB + `tmax` 4 MiB + `max(ktop, bmax+pidx)` 16 MiB = 52 MiB @ 4K) is live
+        // strictly after `mm(wqb)` finishes and strictly before `sparseAttn`/`wo_a` -> aliases `fql.act_i8` (64 MiB)!
+        // `cidxp` (16.5 MiB) is live strictly after `indexer()` and before `wo_a` writes `u` -> aliases `sh.u` (32 MiB)!
+        const iq4_b = align256(cap * ih * 2);
+        const tmax_b = align256(((2 * ke) / tri_index.tile + cap) * 8);
         const ktop_b = align256(cap * c.index_topk * 8);
         const cidxp_b = align256(cap * (c.index_topk + 16) * 8);
         const cb = c.candidate_block;
@@ -876,14 +887,27 @@ pub fn allocSharedScratchFor(e: *const Engine, a: *Arena, cap: usize, tokens: us
         const bmax_b: usize = if (pool_ms > c.candidate_blocks) align256(@max(16 * pool_ms, key_elems / cb + cap) * 4) else 0;
         const max_pidx_rows = @max(@as(usize, 16), @min(cap, key_elems / (c.candidate_blocks * cb + 1)));
         const pidx_b: usize = if (pool_ms > c.candidate_blocks) align256(max_pidx_rows * c.candidate_blocks * 8) else 0;
-        const idx_shared_b = @max(cidxp_b, @max(ktop_b, bmax_b + pidx_b));
-        const idx_shared = try a.take(idx_shared_b);
-        sh.cidxp = idx_shared;
-        sh.ktop = idx_shared;
-        if (pool_ms > c.candidate_blocks) {
-            sh.bmax = idx_shared;
-            sh.pidx = idx_shared + bmax_b;
+        const idx_tmp_b = @max(ktop_b, bmax_b + pidx_b);
+        if (fql != null and lsz[0] >= iq4_b + tmax_b + idx_tmp_b) {
+            sh.iq4 = fql.?.act_i8;
+            sh.tmax = sh.iq4 + iq4_b;
+            const idx_tmp = sh.tmax + tmax_b;
+            sh.ktop = idx_tmp;
+            if (pool_ms > c.candidate_blocks) {
+                sh.bmax = idx_tmp;
+                sh.pidx = idx_tmp + bmax_b;
+            }
+        } else {
+            sh.iq4 = try a.take(iq4_b);
+            sh.tmax = try a.take(tmax_b);
+            const idx_tmp = try a.take(idx_tmp_b);
+            sh.ktop = idx_tmp;
+            if (pool_ms > c.candidate_blocks) {
+                sh.bmax = idx_tmp;
+                sh.pidx = idx_tmp + bmax_b;
+            }
         }
+        sh.cidxp = if (u_bytes >= cidxp_b) u_ptr else try a.take(cidxp_b);
         sh.every = try a.take(cap * 8);
         {
             const ev = try std.heap.page_allocator.alloc(i64, cap);
@@ -1645,7 +1669,9 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
         // a decode-sized chunk: fused row-invariant matmul + bf16_scale (0-bit exact to rowmm2 + bf16Scale)
         try tri_norm.rowmmWts(e.t, ch.x, c.hidden, lay.idx_proj_h, idx_sc, ch.iw, n, c.hidden, ih);
     } else if (!try tri_norm.gateLogitsBf16Scale(e.t, ch.x, lay.idx_proj_h, ch.iw, idx_sc, n, c.hidden, ih)) {
+        if (ch.wl == 0) return error.MissingKernel;
         if (!try tri_norm.gateLogits(e.t, ch.x, lay.idx_proj_h, ch.wl, n, c.hidden, ih)) {
+            if (lay.idx_proj == 0) return error.MissingKernel;
             try e.ops.toF32(e.s, ch.x, ch.xf, n * c.hidden);
             try e.blas.xwT(ch.xf, lay.idx_proj, ch.wl, n, c.hidden, ih);
         }
@@ -2167,7 +2193,10 @@ fn readEngramBatch(eh: *EngramHost, j: usize, t: engram_io.Table, ids: []const i
             else
                 return error.AioUnavailable;
         }
-        ec.finish(j, t, out_w, out_s, plan);
+        // Bypass row-cache insertion on large prefill chunks (n >= 256 tokens) so streaming prompt scans
+        // still get cache hits + pinned scales + in-batch dedup without evicting hot decode Engram rows.
+        const populate_cache = eh.n_cols == 0 or ids.len < 256 * eh.n_cols;
+        ec.finishWithPopulate(j, t, out_w, out_s, plan, populate_cache);
         return;
     }
     if (eh.paio) |aio| try aioGatherOpt(aio, t, ids, out_w, out_s) else if (eh.pool) |p| try p.gather(t, ids, out_w, out_s) else return error.AioUnavailable;

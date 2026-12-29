@@ -746,7 +746,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     const dl_sh: @import("weights.zig").Linear = .{ .k = 5120, .n = 1152, .dense = 0x30000 };
     try expectPacked(dense_mod.gemv(&dk, s, dl, 0x1000, 4096, 0x2000, 5120, 6, true), .{.{ dk.gemv, p.DenseGemv }});
     try expectPacked(dense_mod.gemvBf16(&dk, s, dl, 0x1000, 4096, 0x2000, 5120, 6), .{.{ dk.gemv_bf16.?, p.DenseGemvBf16 }});
-    const fake_blas: @import("blas.zig").Blas = undefined;
+    var fake_blas: @import("blas.zig").Blas = undefined;
     try expectPacked(dense_mod.gemm(&dk, s, &fake_blas, dl, 0x1000, 4096, 0x2000, 5120, 256, false), .{.{ dk.gemm_wmma_128_f32.?, p.DenseGemmWmmaF32 }});
     try expectPacked(dense_mod.gemm(&dk, s, &fake_blas, dl_sh, 0x1000, 5120, 0x2000, 1152, 256, true), .{.{ dk.gemm_wmma_64_f32.?, p.DenseGemmWmmaF32 }});
     try expectPacked(dense_mod.gemmOut(&dk, s, &fake_blas, dl, 0x1000, 4096, 0x2000, 5120, 256, false, true), .{.{ dk.gemm_wmma_128_bf16.?, p.DenseGemmWmmaBf16 }});

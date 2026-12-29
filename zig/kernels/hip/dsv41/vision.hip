@@ -974,6 +974,7 @@ static __device__ __forceinline__ uint32_t tf_ds_v_pack_q8x4(const float v[4], f
 }
 
 // Quantize BF16 [rows, K] -> RHT-128 INT8 [rows, K] + F32 scale[rows], K positive multiple of 128 (1 block/row).
+// 1-pass register-cached path for K <= 4096 (avoids 2nd global read + 2nd RHT-128); 2-pass fallback for K > 4096.
 extern "C" __global__ void __launch_bounds__(256)
 tf_ds_vision_quant_rht128_row(const uint16_t* __restrict__ src, int8_t* __restrict__ dst, float* __restrict__ scale,
                               int32_t rows, int32_t K) {
@@ -983,6 +984,41 @@ tf_ds_vision_quant_rht128_row(const uint16_t* __restrict__ src, int8_t* __restri
     const uint16_t* xr = src + (int64_t)row * K;
     int8_t* dr = dst + (int64_t)row * K;
     __shared__ float s_max[8];
+    if (n_blk <= 32) {
+        float vc[4][4];
+        float amax = 0.0f;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const int b = wave + c * 8;
+            if (b < n_blk) {
+                tf_ds_load_bf16x4(xr + (b << 7) + lane * 4, vc[c]);
+                tf_ds_v_rht128(vc[c], b << 7, lane);
+                amax = fmaxf(amax, fmaxf(fmaxf(fabsf(vc[c][0]), fabsf(vc[c][1])), fmaxf(fabsf(vc[c][2]), fabsf(vc[c][3]))));
+            }
+        }
+        for (int d = 16; d > 0; d >>= 1) amax = fmaxf(amax, __shfl_xor(amax, d));
+        if (lane == 0) s_max[wave] = amax;
+        __syncthreads();
+        if (tid < 8) {
+            float m = s_max[tid];
+            m = fmaxf(m, __shfl_xor(m, 4));
+            m = fmaxf(m, __shfl_xor(m, 2));
+            m = fmaxf(m, __shfl_xor(m, 1));
+            s_max[tid] = m;
+        }
+        __syncthreads();
+        const float gmax = fmaxf(s_max[0], 1e-12f);
+        if (tid == 0) scale[row] = gmax * (1.0f / 127.0f);
+        const float inv_sc = 127.0f / gmax;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const int b = wave + c * 8;
+            if (b < n_blk) {
+                *reinterpret_cast<uint32_t*>(dr + (b << 7) + lane * 4) = tf_ds_v_pack_q8x4(vc[c], inv_sc);
+            }
+        }
+        return;
+    }
     float amax = 0.0f;
     for (int b = wave; b < n_blk; b += 8) {
         float v[4];
@@ -1199,21 +1235,31 @@ static __device__ __forceinline__ void tf_ds_vision_linear_w8a8_impl(
 
     const int l_hi = lane >> 4;
     const bool even_l16 = (l16 & 1) == 0;
+    const int col0 = bn + wn * 32 + l16;
+    const int col1 = col0 + 16;
+    const bool col0_ok = col0 < O;
+    const bool col1_ok = col1 < O;
+    const float sw0 = col0_ok ? sw[col0] : 0.0f;
+    const float sw1 = col1_ok ? sw[col1] : 0.0f;
+    const float bv0 = (bias && col0_ok) ? tf_ds_v_bf16_float(bias[col0]) : 0.0f;
+    const float bv1 = (bias && col1_ok) ? tf_ds_v_bf16_float(bias[col1]) : 0.0f;
+    const int cols[2] = {col0, col1};
+    const bool cols_ok[2] = {col0_ok, col1_ok};
+    const float sw_v[2] = {sw0, sw1};
+    const float bv[2] = {bv0, bv1};
 #pragma unroll
-    for (int ni = 0; ni < 2; ++ni) {
-        const int col = bn + wn * 32 + ni * 16 + l16;
-        const bool col_ok = col < O;
-        const float sw_v = col_ok ? sw[col] : 0.0f;
-        const float bv = (bias && col_ok) ? tf_ds_v_bf16_float(bias[col]) : 0.0f;
+    for (int mi = 0; mi < 4; ++mi) {
 #pragma unroll
-        for (int mi = 0; mi < 4; ++mi) {
+        for (int i = 0; i < 8; ++i) {
+            const int row = bm + wm * 64 + mi * 16 + i * 2 + l_hi;
+            const bool row_ok = row < M;
+            const float sx_v = row_ok ? sx[row] : 0.0f;
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int row = bm + wm * 64 + mi * 16 + i * 2 + l_hi;
-                const uint32_t b_me = col_ok ? (uint32_t)tf_ds_v_bf16_round((float)acc[mi][ni][i] * (((row < M) ? sx[row] : 0.0f) * sw_v) + bv) : 0u;
+            for (int ni = 0; ni < 2; ++ni) {
+                const uint32_t b_me = cols_ok[ni] ? (uint32_t)tf_ds_v_bf16_round((float)acc[mi][ni][i] * (sx_v * sw_v[ni]) + bv[ni]) : 0u;
                 const uint32_t b_nb = tf_ds_v_dpp_xor1_u32(b_me);
-                if (even_l16 && col_ok && row < M) {
-                    const int64_t idx = (int64_t)row * O + col;
+                if (even_l16 && cols_ok[ni] && row_ok) {
+                    const int64_t idx = (int64_t)row * O + cols[ni];
                     if constexpr (AddY) {
                         const uint32_t y2 = *reinterpret_cast<const uint32_t*>(y + idx);
                         const uint16_t lo = tf_ds_v_bf16_round(tf_ds_v_bf16_float((uint16_t)(y2 & 0xFFFFu)) + tf_ds_v_bf16_float((uint16_t)b_me));
@@ -1337,12 +1383,10 @@ tf_ds_vision_attention_i8qk(const int8_t* __restrict__ q_i8, const int8_t* __res
     float nsk = 0.0f;
     auto fetch = [&](int jstart) {
         const int gk = jstart + kr;
-        if (gk < N) {
-            nk = *reinterpret_cast<const uint4*>(k_i8 + (int64_t)gk * D + head_off + (kc4 << 4));
-            if (kc4 == 0) nsk = sk[(int64_t)gk * 16 + hh];
-        } else {
-            nk = make_uint4(0, 0, 0, 0);
-            nsk = 0.0f;
+        nk = (gk < N) ? *reinterpret_cast<const uint4*>(k_i8 + (int64_t)gk * D + head_off + (kc4 << 4)) : make_uint4(0, 0, 0, 0);
+        if (tid < kKB) {
+            const int gk_s = jstart + tid;
+            nsk = (gk_s < N) ? sk[(int64_t)gk_s * 16 + hh] : 0.0f;
         }
         const int g0 = jstart + r0, g1 = jstart + r1;
         nv0 = (g0 < N) ? *reinterpret_cast<const uint4*>(qkv_bf16 + (int64_t)g0 * row3 + 2LL * D + head_off + load_c0) : make_uint4(0, 0, 0, 0);
@@ -1353,7 +1397,7 @@ tf_ds_vision_attention_i8qk(const int8_t* __restrict__ q_i8, const int8_t* __res
     for (int j0 = 0; j0 < N; j0 += kKB) {
         if (j0 > 0) tf_ds_v_lds_sync();
         *reinterpret_cast<uint4*>(&sK[kr][sK_swz]) = nk;
-        if (kc4 == 0) sSK[kr] = nsk;
+        if (tid < kKB) sSK[tid] = nsk;
         {
             const uint32_t w0[4] = {nv0.x, nv0.y, nv0.z, nv0.w};
             const uint32_t w1[4] = {nv1.x, nv1.y, nv1.z, nv1.w};

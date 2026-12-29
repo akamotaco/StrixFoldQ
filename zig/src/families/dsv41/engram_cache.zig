@@ -690,12 +690,18 @@ pub const EngramCache = struct {
     /// Scatter completed miss reads from `plan` into `out_w`/`out_s` (including duplicates) and populate cache.
     /// Fuses scatter + cache insert per miss while each 128 B row is hot in L1 cache.
     pub fn finish(ec: *EngramCache, j: usize, t: engram_io.Table, out_w: []u8, out_s: []u8, plan: *const BatchPlan) void {
+        ec.finishWithPopulate(j, t, out_w, out_s, plan, true);
+    }
+
+    /// Scatter completed miss reads from `plan` into `out_w`/`out_s`, optionally skipping cache insertion
+    /// (`populate_cache == false`) so large streaming prefill scans do not evict hot decode Engram rows.
+    pub fn finishWithPopulate(ec: *EngramCache, j: usize, t: engram_io.Table, out_w: []u8, out_s: []u8, plan: *const BatchPlan, populate_cache: bool) void {
         if (plan.n_miss == 0) return;
         const rw = t.row_w;
         const rs = t.row_s;
         const copy_s = plan.need_scales;
         const lc = &ec.caches[j];
-        if (lc.sets > 0) {
+        if (populate_cache and lc.sets > 0) {
             lc.mutex.lockUncancelable(ec.io);
             defer lc.mutex.unlock(ec.io);
             for (0..plan.n_miss) |u| {
@@ -1151,5 +1157,86 @@ test "EngramCache finish with row_cache_bytes == 0 and n_miss > 4 does not OOB p
         const u: usize = @intCast(id);
         try std.testing.expectEqualSlices(u8, w0[u * row_w ..][0..row_w], gw[k * row_w ..][0..row_w]);
         try std.testing.expectEqualSlices(u8, s0[u * row_s ..][0..row_s], gs[k * row_s ..][0..row_s]);
+    }
+}
+
+test "EngramCache finishWithPopulate(false) serves exact bytes without evicting hot decode rows" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const n_rows: usize = 64;
+    const row_w: usize = 128;
+    const row_s: usize = 2;
+    const w0 = try a.alloc(u8, n_rows * row_w);
+    defer a.free(w0);
+    const s0 = try a.alloc(u8, n_rows * row_s);
+    defer a.free(s0);
+    for (w0, 0..) |*b, i| b.* = @intCast((i * 29 + 5) & 0xff);
+    for (s0, 0..) |*b, i| b.* = @intCast((i * 11 + 3) & 0xff);
+    try tmp.dir.writeFile(io, .{ .sub_path = "l1_w.bin", .data = w0 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "l1_s.bin", .data = s0 });
+
+    const dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer a.free(dir);
+    var json_buf: [512]u8 = undefined;
+    const json = try std.fmt.bufPrint(&json_buf,
+        \\{{"format":"int8row","layers":{{"1":{{"path_w":"l1_w.bin","base_w":0,"row_w":{d},"path_s":"l1_s.bin","base_s":0,"row_s":{d},"rows":{d}}}}}}}
+    , .{ row_w, row_s, n_rows });
+    try tmp.dir.writeFile(io, .{ .sub_path = "engram_fitq.json", .data = json });
+
+    var tables = try engram_io.Tables.open(a, io, dir);
+    defer tables.close();
+    var h: engram.Hasher = .{ .layers = 1, .ngram = 2, .heads = 1, .mult = @splat(@splat(1)), .map = &.{0}, .pad = 0 };
+    h.primes[0][0] = 64;
+    h.offsets[0][0] = 0;
+
+    // Tiny 2-set (4-slot) cache: scanning 16 rows with populate=true would evict hot rows 0..3.
+    const ec = try EngramCache.init(a, io, &.{1}, &tables, &h, 0, 2, 16, 32, .{
+        .row_cache_bytes = 2 * (2 * (@sizeOf(u64) + row_w + row_s) + 1),
+        .pin_scales = false,
+        .mlock = false,
+    });
+    defer ec.deinit();
+    const pool = try engram_io.Pool.init(a, io, 2);
+    defer pool.deinit(a);
+    const tab = tables.layers.get(1).?;
+
+    // Warm hot decode rows [0, 1].
+    const hot = [_]i64{ 0, 1 };
+    var hw: [hot.len * row_w]u8 = @splat(0);
+    var hs: [hot.len * row_s]u8 = @splat(0);
+    try ec.prepare(0, tab, &hot, &hw, &hs, &ec.decode_plans[0]);
+    try pool.gatherOpt(tab, ec.decode_plans[0].missIds(), ec.decode_plans[0].missW(), ec.decode_plans[0].missS());
+    ec.finish(0, tab, &hw, &hs, &ec.decode_plans[0]);
+
+    // Streaming prefill scan of 18 rows (including hot row 0 + dup 12) with populate_cache=false.
+    var scan: [18]i64 = undefined;
+    scan[0] = 0;
+    for (1..17) |i| scan[i] = @intCast(10 + i);
+    scan[17] = 12; // duplicate miss
+    var sw: [scan.len * row_w]u8 = @splat(0);
+    var ss: [scan.len * row_s]u8 = @splat(0);
+    const pp = &ec.prefill_plan;
+    try ec.prepare(0, tab, &scan, &sw, &ss, pp);
+    try std.testing.expectEqual(@as(usize, 16), pp.n_miss);
+    try pool.gatherOpt(tab, pp.missIds(), pp.missW(), pp.missS());
+    ec.finishWithPopulate(0, tab, &sw, &ss, pp, false);
+    for (scan, 0..) |id, k| {
+        const u: usize = @intCast(id);
+        try std.testing.expectEqualSlices(u8, w0[u * row_w ..][0..row_w], sw[k * row_w ..][0..row_w]);
+        try std.testing.expectEqualSlices(u8, s0[u * row_s ..][0..row_s], ss[k * row_s ..][0..row_s]);
+    }
+
+    // Both hot decode rows [0, 1] must still be 100% cache hits (0 misses).
+    @memset(&hw, 0);
+    @memset(&hs, 0);
+    try ec.prepare(0, tab, &hot, &hw, &hs, &ec.decode_plans[0]);
+    try std.testing.expectEqual(@as(usize, 0), ec.decode_plans[0].n_miss);
+    for (hot, 0..) |id, k| {
+        const u: usize = @intCast(id);
+        try std.testing.expectEqualSlices(u8, w0[u * row_w ..][0..row_w], hw[k * row_w ..][0..row_w]);
+        try std.testing.expectEqualSlices(u8, s0[u * row_s ..][0..row_s], hs[k * row_s ..][0..row_s]);
     }
 }

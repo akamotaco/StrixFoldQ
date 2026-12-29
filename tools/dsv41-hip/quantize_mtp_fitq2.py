@@ -180,6 +180,7 @@ class TfdsrkWriter:
         total = self.f.tell()
         if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
             try:
+                os.fdatasync(self.f.fileno())
                 os.posix_fadvise(self.f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
             except OSError:
                 pass

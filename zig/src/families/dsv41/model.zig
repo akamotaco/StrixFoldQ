@@ -394,7 +394,8 @@ pub const Model = struct {
                 .{ .file = ov_file.?, .index = &ov_ix.?, .io = io }
             else
                 null;
-            m.w = try weights.load(gpa, d, .{ .cache = .{ .file = cache_file, .index = &ix, .io = io, .override = ov_cache } }, c.*, sp_load, o.drafts);
+            const need_idx_proj_f32 = !(m.aux_which.idxw and c.hidden == tri_aux.gate_d and c.index_heads == tri_aux.gate32_ne);
+            m.w = try weights.loadWithOptions(gpa, d, .{ .cache = .{ .file = cache_file, .index = &ix, .io = io, .override = ov_cache } }, c.*, sp_load, o.drafts, .{ .idx_proj_f32 = need_idx_proj_f32 });
             m.w.releaseNames();
         }
         errdefer m.w.deinit();
@@ -596,7 +597,7 @@ pub const Model = struct {
             std.log.warn("dsv41: rank {d} direct RDMA buffer ({d} KiB) too small for chunk cap {d} (need TF_COLL_DIRECT_KIB>={d}); falling back to staged gathers", .{ o.rank, m.coll.direct_buf_bytes >> 10, caps[0], ga_bytes_0 >> 10 });
         }
         m.caches = try prompt.Caches.init(&m.eng, &m.arena, o.pool, m.streams);
-        m.blas = try blas.Blas.open(m.stream, m.ch.blas_ws);
+        m.blas = blas.Blas.initLazy(d, m.stream);
         errdefer m.blas.close();
         m.eng.blas = &m.blas;
         m.rings = try a.alloc(u64, c.layers);
@@ -708,6 +709,19 @@ pub const Model = struct {
         errdefer if (m.pgraphs) |*g| g.deinit();
         try m.stream.synchronize();
         try ctx.synchronize(); // the setup's legacy-stream copies too
+        // Once the 256-row FP16 Markov cache and INT8 slice are built and synchronized, free the 63.1 MiB FP16 table.
+        if (m.dr) |*dr| if (dr.mk.head_i8 != 0 and dr.mk.head_scale != 0 and dr.mk.segs == 1 and
+            dr.mk.rank_dim == tri_aux.markov_bias_rank and (dr.mk.emb | dr.mk.head_i8) % 16 == 0 and
+            m.aux.markov_bias_i8 != null)
+        {
+            const freed = m.w.freeMarkovHead();
+            dr.mk.head = 0;
+            if (freed > 0) {
+                std.log.info("dsv41: rank {d} freed FP16 markov_head ({d:.1} MiB; INT8 slice + 256-row FP16 cache active)", .{
+                    o.rank, @as(f64, @floatFromInt(freed)) / (1024.0 * 1024.0),
+                });
+            }
+        };
         {
             const used_gib = @as(f64, @floatFromInt(m.arena.used)) / @as(f64, 1 << 30);
             const res_gib = @as(f64, @floatFromInt(m.arena.reserved)) / @as(f64, 1 << 30);
