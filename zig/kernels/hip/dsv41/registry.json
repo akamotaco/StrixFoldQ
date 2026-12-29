@@ -55,6 +55,7 @@
     {"id": "glue.f16_to_f32", "symbol": "tf_ds_glue_f16_to_f32", "block": [256, 1, 1], "numerics": "exact"},
     {"id": "glue.add2_bf16", "symbol": "tf_ds_glue_add2_bf16", "block": [256, 1, 1], "numerics": "add2_bf16"},
     {"id": "glue.scatter_rows", "symbol": "tf_ds_glue_scatter_rows", "block": [256, 1, 1], "numerics": "exact"},
+    {"id": "glue.scatter_pair_f32", "symbol": "tf_ds_glue_scatter_pair_f32", "block": [256, 1, 1], "numerics": "exact"},
     {"id": "glue.gather_rows", "symbol": "tf_ds_glue_gather_rows", "block": [256, 1, 1], "numerics": "exact"},
     {"id": "glue.strided_copy", "symbol": "tf_ds_glue_strided_copy", "block": [256, 1, 1], "numerics": "exact"},
     {"id": "glue.copy_rows16", "symbol": "tf_ds_glue_copy_rows16", "block": [256, 1, 1], "numerics": "exact"},
@@ -136,6 +137,7 @@
     {"id": "aux.hc_tap", "symbol": "tf_ds_aux_hc_tap", "block": [128, 1, 1], "numerics": "exact"},
     {"id": "aux.embed_init", "symbol": "tf_ds_aux_embed_init", "block": [128, 1, 1], "numerics": "exact"},
     {"id": "aux.tri_rmsnorm", "symbol": "tf_ds_aux_tri_rmsnorm", "block": [256, 1, 1], "numerics": "hc_finish_fp32_bound"},
+    {"id": "aux.gather_compress2_rmsnorm", "symbol": "tf_ds_aux_gather_compress2_rmsnorm", "block": [256, 1, 1], "numerics": "hc_finish_fp32_bound"},
     {"id": "aux.engram_gate", "symbol": "tf_ds_aux_engram_gate_d5120", "spec": {"d": 5120}, "block": [320, 1, 1], "numerics": "engram_gate_fp32_bound"}
    ]
   },

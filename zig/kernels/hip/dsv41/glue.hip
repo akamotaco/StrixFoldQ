@@ -125,6 +125,30 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_glue_scatter_rows(const 
     }
 }
 
+// Wave 4B: fused dual-tensor row scatter (ckv -> raw_kv, cgate -> raw_score) in 1 launch, 16B-aligned uint4 copies.
+extern "C" __global__ void __launch_bounds__(256) tf_ds_glue_scatter_pair_f32(
+    const float* src1, const float* src2, const int64_t* idx,
+    float* dst1, float* dst2, int32_t elems, int32_t rows) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const int64_t dst_row = idx[r];
+    const int n4 = elems >> 2;
+    const uint4* s1 = reinterpret_cast<const uint4*>(src1 + (int64_t)r * elems);
+    const uint4* s2 = reinterpret_cast<const uint4*>(src2 + (int64_t)r * elems);
+    uint4* d1 = reinterpret_cast<uint4*>(dst1 + dst_row * elems);
+    uint4* d2 = reinterpret_cast<uint4*>(dst2 + dst_row * elems);
+    const int tid = threadIdx.x;
+    if (n4 <= 128) {
+        if (tid < n4) d1[tid] = s1[tid];
+        else if (tid < 2 * n4) d2[tid - n4] = s2[tid - n4];
+    } else {
+        for (int j = tid; j < n4; j += 256) {
+            d1[j] = s1[j];
+            d2[j] = s2[j];
+        }
+    }
+}
+
 // dst row r = src row indices[r] (`t[idx]`), a row a block; an index outside [0, source_rows) sets *invalid and leaves
 // that row as it was.
 extern "C" __global__ void __launch_bounds__(256) tf_ds_glue_gather_rows(const uint8_t* source, uint8_t* destination,

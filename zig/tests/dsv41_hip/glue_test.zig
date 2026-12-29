@@ -4560,6 +4560,106 @@ fn phase3DecodeGate0(r: *Receipt, e: *const Env) !void {
     r.note("Phase 3 Decode Gate-0 PASS: hc_mix_dec/hc_post FP16 g (0-bit), combine_*_out_f16 tk=6&3 (0-bit, clamped), dec_*_f16 & dec_m32_fq4_f16 (0-bit), sparse_attn splits=4!", .{});
 }
 
+/// Wave 4B Gate-0: fused Ratio-2 decode KV scatter_pair_f32 + gather_compress2_rmsnorm (0-bit exact to 6-launch reference).
+fn wave4bDecodeGate0(r: *Receipt, e: *const Env) !void {
+    const ax = try hip_load.aux(e.kit, .{});
+    const ex = try hip_load.exact(e.kit);
+    const tri_ctx: dsv41.tri.Tri = .{ .stream = e.s, .aux = &ax };
+    var prng = std.Random.DefaultPrng.init(0x4B4B2026);
+    const rnd = prng.random();
+
+    const HD: usize = 512;
+    const N_RAW: usize = 64;
+    const MAX_R: usize = 16;
+    const eps: f32 = 1e-6;
+
+    const raw_kv_init = try e.gpa.alloc(f32, N_RAW * HD);
+    defer e.gpa.free(raw_kv_init);
+    const raw_sc_init = try e.gpa.alloc(f32, N_RAW * HD);
+    defer e.gpa.free(raw_sc_init);
+    const ckv_h = try e.gpa.alloc(f32, MAX_R * HD);
+    defer e.gpa.free(ckv_h);
+    const cgate_h = try e.gpa.alloc(f32, MAX_R * HD);
+    defer e.gpa.free(cgate_h);
+    const w_h = try e.gpa.alloc(u16, HD);
+    defer e.gpa.free(w_h);
+    for (raw_kv_init) |*v| v.* = (rnd.float(f32) - 0.5) * 4.0;
+    for (raw_sc_init) |*v| v.* = (rnd.float(f32) - 0.5) * 6.0;
+    for (ckv_h) |*v| v.* = (rnd.float(f32) - 0.5) * 4.0;
+    for (cgate_h) |*v| v.* = (rnd.float(f32) - 0.5) * 6.0;
+    for (w_h) |*v| v.* = f32ToBf16(0.5 + rnd.float(f32) * 1.5);
+
+    var rslot_h: [MAX_R]i64 = undefined;
+    var gi_h: [2 * MAX_R]i64 = undefined;
+    for (0..MAX_R) |row| {
+        rslot_h[row] = @intCast((row * 3 + 5) % N_RAW);
+        gi_h[2 * row + 0] = rslot_h[row];
+        gi_h[2 * row + 1] = @intCast((row * 7 + 1) % N_RAW);
+    }
+
+    var d_ckv = try upload(e, ckv_h);
+    defer d_ckv.free();
+    var d_cgate = try upload(e, cgate_h);
+    defer d_cgate.free();
+    var d_w = try upload(e, w_h);
+    defer d_w.free();
+    var d_rslot = try upload(e, &rslot_h);
+    defer d_rslot.free();
+    var d_gi = try upload(e, &gi_h);
+    defer d_gi.free();
+    var d_kvg = try gpu.DeviceBuffer.alloc(e.d, 2 * MAX_R * HD * 4);
+    defer d_kvg.free();
+    var d_sg = try gpu.DeviceBuffer.alloc(e.d, 2 * MAX_R * HD * 4);
+    defer d_sg.free();
+    var d_lat2 = try gpu.DeviceBuffer.alloc(e.d, MAX_R * HD * 2);
+    defer d_lat2.free();
+    var d_lat_ref = try gpu.DeviceBuffer.alloc(e.d, MAX_R * HD * 2);
+    defer d_lat_ref.free();
+    var d_lat_fus = try gpu.DeviceBuffer.alloc(e.d, MAX_R * HD * 2);
+    defer d_lat_fus.free();
+
+    const ref_h = try e.gpa.alloc(u16, MAX_R * HD);
+    defer e.gpa.free(ref_h);
+    const fus_h = try e.gpa.alloc(u16, MAX_R * HD);
+    defer e.gpa.free(fus_h);
+
+    for ([_]usize{ 1, 5, 16 }) |rows| {
+        var d_raw_kv_a = try upload(e, raw_kv_init);
+        defer d_raw_kv_a.free();
+        var d_raw_sc_a = try upload(e, raw_sc_init);
+        defer d_raw_sc_a.free();
+        var d_raw_kv_b = try upload(e, raw_kv_init);
+        defer d_raw_kv_b.free();
+        var d_raw_sc_b = try upload(e, raw_sc_init);
+        defer d_raw_sc_b.free();
+        const z0 = [_]u32{0};
+        var d_inv = try upload(e, &z0);
+        defer d_inv.free();
+
+        // Reference 6-launch path
+        try e.o.scatterRows(e.s, d_ckv.ptr, HD * 4, d_rslot.ptr, d_raw_kv_a.ptr, HD * 4, HD * 4, rows);
+        try e.o.scatterRows(e.s, d_cgate.ptr, HD * 4, d_rslot.ptr, d_raw_sc_a.ptr, HD * 4, HD * 4, rows);
+        try e.o.gatherRows(e.s, d_raw_kv_a.ptr, N_RAW, d_gi.ptr, d_kvg.ptr, HD * 4, 2 * rows, d_inv.ptr);
+        try e.o.gatherRows(e.s, d_raw_sc_a.ptr, N_RAW, d_gi.ptr, d_sg.ptr, HD * 4, 2 * rows, d_inv.ptr);
+        try ex.compress2(e.s, d_kvg.ptr, d_sg.ptr, d_lat2.ptr, rows, HD);
+        try dsv41.tri_basic.rmsnorm(tri_ctx, d_lat2.ptr, HD, d_w.ptr, d_lat_ref.ptr, HD, eps, rows, HD);
+
+        // Fused 2-launch path
+        try e.o.scatterPairF32(e.s, d_ckv.ptr, d_cgate.ptr, d_rslot.ptr, d_raw_kv_b.ptr, d_raw_sc_b.ptr, HD, rows);
+        const ran = try dsv41.tri_basic.tryGatherCompress2Rmsnorm(tri_ctx, d_raw_kv_b.ptr, d_raw_sc_b.ptr, d_gi.ptr, d_w.ptr, d_lat_fus.ptr, d_inv.ptr, N_RAW, eps, rows, HD);
+        try r.expect(ran, "Wave 4B tryGatherCompress2Rmsnorm not launched", .{});
+
+        try download(e, d_lat_ref, 0, ref_h[0 .. rows * HD]);
+        try download(e, d_lat_fus, 0, fus_h[0 .. rows * HD]);
+        var inv_flag: [1]u32 = .{99};
+        try download(e, d_inv, 0, &inv_flag);
+        try r.expect(inv_flag[0] == 0, "Wave 4B invalid flag {d} != 0 at R={d}", .{ inv_flag[0], rows });
+        try r.expect(std.mem.eql(u16, ref_h[0 .. rows * HD], fus_h[0 .. rows * HD]), "Wave 4B Ratio-2 KV 0-bit exact mismatch at R={d}", .{rows});
+    }
+
+    r.note("Wave 4B Decode Gate-0 PASS: glue.scatter_pair_f32 + aux.gather_compress2_rmsnorm 0-bit exact at R=1/5/16!", .{});
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.arena.allocator(); // everything here lives until exit
     const io = init.io;
@@ -4614,6 +4714,7 @@ pub fn main(init: std.process.Init) !u8 {
     try r.run("kv_norm_rope_check", kvNormRopeCheck, &env);
     try r.run("phase2_decode_gate0", phase2DecodeGate0, &env);
     try r.run("phase3_decode_gate0", phase3DecodeGate0, &env);
+    try r.run("wave4b_decode_gate0", wave4bDecodeGate0, &env);
     for (crosses.items) |spec| {
         const eq = std.mem.indexOfScalar(u8, spec, '=') orelse return error.BadCross; // --cross LABEL=DIR
         const cx: Cross = .{ .e = &env, .io = io, .label = spec[0..eq], .dir = spec[eq + 1 ..] };

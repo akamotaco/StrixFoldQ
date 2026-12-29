@@ -1089,3 +1089,96 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_tri_rmsnorm(tf_ds_au
         orow[col] = static_cast<uint16_t>(bf16_rne(wf * (fl * rinv)));
     }
 }
+
+/* Wave 4B: fused Ratio-2 decode KV gather + compress2 softmax + tri_rmsnorm (0-bit exact to
+ * gatherRows(kv) + gatherRows(score) + aux.compress2 + aux.tri_rmsnorm). Grid (rows, 1, 1), block 256. */
+extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_gather_compress2_rmsnorm(
+    tf_ds_aux_gather_compress2_rmsnorm_args a) {
+    const int r = blockIdx.x;
+    if (r >= a.rows) return;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int d = a.d;
+    const TF_GLOBAL int64_t* gi = gp<const int64_t>(a.gi);
+    const int64_t p0 = gi[(int64_t)r * 2 + 0];
+    const int64_t p1 = gi[(int64_t)r * 2 + 1];
+    if (p0 < 0 || static_cast<uint64_t>(p0) >= a.n_raw || p1 < 0 || static_cast<uint64_t>(p1) >= a.n_raw) {
+        if (tid == 0) atomicExch(reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(a.invalid)), 1u);
+        return;
+    }
+
+    __shared__ float s_wsum[8];
+    const TF_GLOBAL float* kv0 = gp<const float>(a.raw_kv) + static_cast<uint64_t>(p0) * d;
+    const TF_GLOBAL float* kv1 = gp<const float>(a.raw_kv) + static_cast<uint64_t>(p1) * d;
+    const TF_GLOBAL float* sc0 = gp<const float>(a.raw_score) + static_cast<uint64_t>(p0) * d;
+    const TF_GLOBAL float* sc1 = gp<const float>(a.raw_score) + static_cast<uint64_t>(p1) * d;
+    const TF_GLOBAL uint16_t* wr = gp<const uint16_t>(a.w);
+    TF_GLOBAL uint16_t* orow = gp<uint16_t>(a.out) + (int64_t)r * d;
+
+    auto comp1 = [](float s0, float s1, float k0, float k1) -> float {
+        float m = -3.402823466e+38f;
+        m = m < s0 ? s0 : m;
+        m = m < s1 ? s1 : m;
+        const float e0 = expf(__fsub_rn(s0, m));
+        const float e1 = expf(__fsub_rn(s1, m));
+        float sum = 0.f;
+        sum = __fadd_rn(sum, e0);
+        sum = __fadd_rn(sum, e1);
+        const float w0 = __fdiv_rn(e0, sum);
+        const float w1 = __fdiv_rn(e1, sum);
+        const float y0 = __fmul_rn(k0, w0);
+        const float y1 = __fmul_rn(k1, w1);
+        float t = __fadd_rn(__fadd_rn(0.f, y0), __fadd_rn(0.f, y1));
+        t = __fadd_rn(t, 0.f);
+        t = __fadd_rn(t, 0.f);
+        return __uint_as_float(bf16_rne(t) << 16);
+    };
+
+    const int col = tid * 8;
+    float xv[8];
+    float ss = 0.0f;
+    if (col < d) {
+        const tf_f32x4 k0a = *reinterpret_cast<const TF_GLOBAL tf_f32x4*>(kv0 + col);
+        const tf_f32x4 k0b = *reinterpret_cast<const TF_GLOBAL tf_f32x4*>(kv0 + col + 4);
+        const tf_f32x4 k1a = *reinterpret_cast<const TF_GLOBAL tf_f32x4*>(kv1 + col);
+        const tf_f32x4 k1b = *reinterpret_cast<const TF_GLOBAL tf_f32x4*>(kv1 + col + 4);
+        const tf_f32x4 s0a = *reinterpret_cast<const TF_GLOBAL tf_f32x4*>(sc0 + col);
+        const tf_f32x4 s0b = *reinterpret_cast<const TF_GLOBAL tf_f32x4*>(sc0 + col + 4);
+        const tf_f32x4 s1a = *reinterpret_cast<const TF_GLOBAL tf_f32x4*>(sc1 + col);
+        const tf_f32x4 s1b = *reinterpret_cast<const TF_GLOBAL tf_f32x4*>(sc1 + col + 4);
+        xv[0] = comp1(s0a.x, s1a.x, k0a.x, k1a.x);
+        xv[1] = comp1(s0a.y, s1a.y, k0a.y, k1a.y);
+        xv[2] = comp1(s0a.z, s1a.z, k0a.z, k1a.z);
+        xv[3] = comp1(s0a.w, s1a.w, k0a.w, k1a.w);
+        xv[4] = comp1(s0b.x, s1b.x, k0b.x, k1b.x);
+        xv[5] = comp1(s0b.y, s1b.y, k0b.y, k1b.y);
+        xv[6] = comp1(s0b.z, s1b.z, k0b.z, k1b.z);
+        xv[7] = comp1(s0b.w, s1b.w, k0b.w, k1b.w);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const float fl = xv[2 * u + 0];
+            const float fh = xv[2 * u + 1];
+            ss = fmaf(fl, fl, fmaf(fh, fh, ss));
+        }
+    }
+    const float ws = wave_sum32(ss);
+    if (lane == 0) s_wsum[wave] = ws;
+    lds_sync();
+    float total_ss = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) total_ss += s_wsum[w];
+    const float rinv = 1.0f / hc_triton_sqrtf(total_ss / static_cast<float>(d) + a.eps);
+    if (col < d) {
+        const tf_u32x4 vw = *reinterpret_cast<const TF_GLOBAL tf_u32x4*>(wr + col);
+        const uint32_t uw[4] = {vw.x, vw.y, vw.z, vw.w};
+        uint32_t ow[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const uint32_t ol = bf16_rne(lo_f(uw[u]) * (xv[2 * u + 0] * rinv));
+            const uint32_t oh = bf16_rne(hi_f(uw[u]) * (xv[2 * u + 1] * rinv));
+            ow[u] = ol | (oh << 16);
+        }
+        *reinterpret_cast<TF_GLOBAL tf_u32x4*>(orow + col) = tf_u32x4{ow[0], ow[1], ow[2], ow[3]};
+    }
+}

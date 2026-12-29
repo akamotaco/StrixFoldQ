@@ -176,13 +176,13 @@ pub const Rule = struct {
     }
 
     /// Python `_head_depth`: the next round's head drafts for a stream (0 when forced, 1 with a copy ahead).
-    /// With `node_probabilities` enabled, shrink lone streams only when `granted <= 1` (low-acceptance prose)
-    /// so high-hit code bursts (`granted >= 2`) never cap a 5-hit run while prose still activates compaction.
+    /// With `node_probabilities` enabled, track `min(cap, granted + draft_slack)` so low/mid-hit prose rounds
+    /// (granted 0..2 -> depths 2..4) activate drafter row/Markov compaction without capping 5-hit code bursts.
     pub fn headDepth(r: *Rule, who: *const Who, budget: ?i64, probe: Probe) !i64 {
         const d: i64 = if (who.finished) 0 else if (budget) |b| b else if (r.node_probabilities) blk: {
             const cap: i64 = @min(@as(i64, r.most_drafts), @max(0, who.draft_room - 1));
             const granted: i64 = if (who.granted) |g| g else r.most_drafts;
-            break :blk if (granted <= 1) @min(cap, granted + r.k.draft_slack) else cap;
+            break :blk @min(cap, granted + r.k.draft_slack);
         } else try r.depth(who.*);
         if (who.forced) return 0;
         if (d != 0 and probe.copy(probe.ptr, who)) return 1;
@@ -192,10 +192,21 @@ pub const Rule = struct {
     /// Head drafts for the streams of a shared round, sized by allocation over their chain chances.
     pub fn budgets(r: *Rule, whos: []Who, probe: Probe, out: []i64) !void {
         if (r.node_probabilities) {
+            var active: i64 = 0;
+            var sum_granted: i64 = 0;
+            for (whos) |*w| {
+                if (w.finished or w.forced) continue;
+                active += 1;
+                sum_granted += if (w.granted) |g| g else r.most_drafts;
+            }
+            const room: i64 = @max(0, @as(i64, r.batch_rows) - active);
+            const full = active >= 3 and sum_granted >= room;
+            const avg_share: i64 = if (active > 0) @divTrunc(room, active) else r.most_drafts;
             for (whos, out) |*w, *o| {
                 const base_d: i64 = if (w.finished) 0 else @min(@as(i64, r.most_drafts), @max(0, w.draft_room - 1));
                 const granted: i64 = if (w.granted) |g| g else r.most_drafts;
-                const d = @min(base_d, granted + r.k.draft_slack);
+                const slack: i64 = if (full) (if (granted >= avg_share) 0 else 1) else r.k.draft_slack;
+                const d = @min(base_d, granted + slack);
                 o.* = if (w.forced) 0 else if (d != 0 and probe.copy(probe.ptr, w)) 1 else d;
             }
             return;
@@ -272,4 +283,40 @@ test "depth picks the most tokens a ms and probes deeper" {
     defer if (st) |*s| s.deinit(gpa);
     const who: Who = .{ .state = &st, .draft_room = 100, .finished = false, .forced = false };
     try std.testing.expectEqual(@as(i64, 3), try rule.depth(who));
+}
+
+test "Par4 full-batch budgets activate drafter compaction while preserving low-stream slack" {
+    const gpa = std.testing.allocator;
+    const empty: Table = .{};
+    var rule: Rule = .{ .gpa = gpa, .prior = &.{0.9}, .most_drafts = 5, .family_costs = &empty, .shared_costs = &empty, .mtp_step_ms = 0.5, .plain_guard = false, .node_probabilities = true, .batch_rows = 16 };
+    defer rule.deinit();
+    const noCopy = struct {
+        fn f(_: *anyopaque, _: *const Who) bool {
+            return false;
+        }
+    }.f;
+    var dummy: u8 = 0;
+    const probe: Probe = .{ .ptr = &dummy, .copy = noCopy };
+    var st: [4]?State = @splat(null);
+    // Par4 balanced code [3,3,3,3] -> [3,3,3,3] (steps=3 -> compact=true!)
+    var w_code = [_]Who{
+        .{ .state = &st[0], .draft_room = 100, .finished = false, .forced = false, .granted = 3 },
+        .{ .state = &st[1], .draft_room = 100, .finished = false, .forced = false, .granted = 3 },
+        .{ .state = &st[2], .draft_room = 100, .finished = false, .forced = false, .granted = 3 },
+        .{ .state = &st[3], .draft_room = 100, .finished = false, .forced = false, .granted = 3 },
+    };
+    var out: [4]i64 = undefined;
+    try rule.budgets(&w_code, probe, &out);
+    try std.testing.expectEqualSlices(i64, &.{ 3, 3, 3, 3 }, &out);
+    // Par4 mixed [5,4,2,1] -> [5,4,3,2] (low streams keep +1 slack)
+    var w_mix = [_]Who{
+        .{ .state = &st[0], .draft_room = 100, .finished = false, .forced = false, .granted = 5 },
+        .{ .state = &st[1], .draft_room = 100, .finished = false, .forced = false, .granted = 4 },
+        .{ .state = &st[2], .draft_room = 100, .finished = false, .forced = false, .granted = 2 },
+        .{ .state = &st[3], .draft_room = 100, .finished = false, .forced = false, .granted = 1 },
+    };
+    try rule.budgets(&w_mix, probe, &out);
+    try std.testing.expectEqualSlices(i64, &.{ 5, 4, 3, 2 }, &out);
+    // 1S prose granted=2 -> 4 (not jumping straight to 5)
+    try std.testing.expectEqual(@as(i64, 4), try rule.headDepth(&w_mix[2], null, probe));
 }

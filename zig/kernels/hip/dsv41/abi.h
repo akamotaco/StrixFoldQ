@@ -449,6 +449,26 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_tri_rmsnorm_args, rows) == 44, "rows");
 TF_DS_ASSERT(offsetof(tf_ds_aux_tri_rmsnorm_args, d) == 48, "d");
 TF_DS_ASSERT(offsetof(tf_ds_aux_tri_rmsnorm_args, pad0) == 52, "pad0");
 
+/* Wave 4B: fused Ratio-2 decode KV gather + compress2 softmax + tri_rmsnorm (0-bit exact). Grid (rows, 1, 1), block 256. */
+typedef struct {
+    uint64_t raw_kv, raw_score, gi, w, out, invalid;
+    uint64_t n_raw;
+    float eps;
+    int32_t rows, d, pad0;
+} tf_ds_aux_gather_compress2_rmsnorm_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_gather_compress2_rmsnorm_args) == 72, "tf_ds_aux_gather_compress2_rmsnorm_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_gather_compress2_rmsnorm_args, raw_kv) == 0, "raw_kv");
+TF_DS_ASSERT(offsetof(tf_ds_aux_gather_compress2_rmsnorm_args, raw_score) == 8, "raw_score");
+TF_DS_ASSERT(offsetof(tf_ds_aux_gather_compress2_rmsnorm_args, gi) == 16, "gi");
+TF_DS_ASSERT(offsetof(tf_ds_aux_gather_compress2_rmsnorm_args, w) == 24, "w");
+TF_DS_ASSERT(offsetof(tf_ds_aux_gather_compress2_rmsnorm_args, out) == 32, "out");
+TF_DS_ASSERT(offsetof(tf_ds_aux_gather_compress2_rmsnorm_args, invalid) == 40, "invalid");
+TF_DS_ASSERT(offsetof(tf_ds_aux_gather_compress2_rmsnorm_args, n_raw) == 48, "n_raw");
+TF_DS_ASSERT(offsetof(tf_ds_aux_gather_compress2_rmsnorm_args, eps) == 56, "eps");
+TF_DS_ASSERT(offsetof(tf_ds_aux_gather_compress2_rmsnorm_args, rows) == 60, "rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_gather_compress2_rmsnorm_args, d) == 64, "d");
+TF_DS_ASSERT(offsetof(tf_ds_aux_gather_compress2_rmsnorm_args, pad0) == 68, "pad0");
+
 /* Phase 7B: 8-wave MoE router (aux_gate.hip, tf_ds_aux_route_parts_512), replacing Triton _route_parts (kc > 0) and
  * _route (kc == 0) for ne <= 512, topk <= 16, slots <= 32. Grid (rows, 1, 1), block 256. */
 typedef struct {

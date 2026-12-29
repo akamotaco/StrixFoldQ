@@ -279,6 +279,21 @@ pub const TriRmsnormArgs = extern struct {
     pad0: i32 = 0,
 };
 
+/// tf_ds_aux_gather_compress2_rmsnorm_args: Wave 4B fused Ratio-2 KV gather + compress2 + tri_rmsnorm.
+pub const GatherCompress2RmsnormArgs = extern struct {
+    raw_kv: u64,
+    raw_score: u64,
+    gi: u64,
+    w: u64,
+    out: u64,
+    invalid: u64,
+    n_raw: u64,
+    eps: f32,
+    rows: i32,
+    d: i32,
+    pad0: i32 = 0,
+};
+
 /// tf_ds_aux_route_args: 8-wave MoE top-k router (kc > 0: chunk partials S[R, kc, ne]; kc == 0: logits L[R, ne]).
 pub const RouteArgs = extern struct {
     src: u64,
@@ -625,6 +640,7 @@ pub const Aux = struct {
     hc_tap: ?gpu.Function = null,
     embed_init: ?gpu.Function = null,
     tri_rmsnorm: ?gpu.Function = null,
+    gather_compress2_rmsnorm: ?gpu.Function = null,
     engram_gate: ?gpu.Function = null,
     gate: ?gpu.Function = null, // aux.gate_logits, ne a multiple of 64 (the router)
     gate32: ?gpu.Function = null, // aux.gate_logits, ne = 32 (the indexer's head weights)

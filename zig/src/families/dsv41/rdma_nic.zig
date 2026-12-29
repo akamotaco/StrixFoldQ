@@ -154,8 +154,12 @@ pub const Nic = struct {
         };
         errdefer _ = api.ibv_dereg_mr(mr_rx);
         const gid = try v.gid(ctx, 1, gid_index);
-        var init: vabi.QpInitAttr = .{ .send_cq = cq_send, .recv_cq = cq_recv, .cap = .{ .max_send_wr = send_depth, .max_recv_wr = recv_depth, .max_send_sge = 1, .max_recv_sge = 1, .max_inline_data = trailer_bytes }, .qp_type = vabi.qpt_rc };
+        var init: vabi.QpInitAttr = .{ .send_cq = cq_send, .recv_cq = cq_recv, .cap = .{ .max_send_wr = send_depth, .max_recv_wr = recv_depth, .max_send_sge = 1, .max_recv_sge = 1, .max_inline_data = 512 }, .qp_type = vabi.qpt_rc };
         var qp = api.ibv_create_qp(pd, &init);
+        if (qp == null) {
+            init.cap.max_inline_data = trailer_bytes;
+            qp = api.ibv_create_qp(pd, &init);
+        }
         if (qp == null) {
             init.cap.max_inline_data = 0;
             qp = api.ibv_create_qp(pd, &init);

@@ -85,10 +85,6 @@ pub const Core = struct {
                 idle_spins +%= 1;
                 // Keep the hot GPU-wait poll loop tight (~5 ns/iter): check abort, cq_send, and clock_gettime periodically.
                 if (!sleeping and (idle_spins & 63) != 0) {
-                    if (tx_acked + 1 < q and (idle_spins & 15) == 0) {
-                        const dr = k.drainSend(q - 1, 0, 0, 0, &wc_tx, &tx_acked);
-                        if (dr != 0) return dr;
-                    }
                     std.atomic.spinLoopHint();
                     continue;
                 }
@@ -96,8 +92,8 @@ pub const Core = struct {
                     tcp_proxy.deviceGaveUp(k.shared, k.rank, q, k.nslot, "waiting for its GPU to stage gather");
                     return k.fail(2);
                 }
-                // While waiting for the GPU, opportunistically drain pending TX ACKs.
-                if (tx_acked + 1 < q) {
+                // While waiting for the GPU, opportunistically drain pending TX ACKs every 256 spins (~1.3 us).
+                if (tx_acked + 1 < q and (idle_spins & 255) == 0) {
                     const dr = k.drainSend(q - 1, 0, 0, 0, &wc_tx, &tx_acked);
                     if (dr != 0) return dr;
                 }

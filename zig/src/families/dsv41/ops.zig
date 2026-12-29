@@ -22,6 +22,7 @@ pub const Ops = struct {
     topk_i64: gpu.Function,
     topk_indices: gpu.Function,
     scatter: gpu.Function,
+    scatter_pair_f32: ?gpu.Function = null,
     cand_fast: gpu.Function,
     iota_vis: gpu.Function,
     l2_prefetch: ?gpu.Function,
@@ -122,6 +123,21 @@ pub const Ops = struct {
         a.add(@as(c_longlong, @intCast(bytes)));
         a.add(@as(c_int, @intCast(rows)));
         try go(o.scatter, s, rows, 256, &a);
+    }
+
+    /// Wave 4B: fused dual-tensor f32 row scatter (`ckv -> raw_kv`, `cgate -> raw_score`) in 1 launch.
+    pub fn scatterPairF32(o: *const Ops, s: gpu.Stream, src1: u64, src2: u64, idx: u64, dst1: u64, dst2: u64, elems: usize, rows: usize) !void {
+        if (rows == 0) return;
+        const f = o.scatter_pair_f32 orelse return error.MissingKernel;
+        var a: gpu.Args = .{};
+        a.add(src1);
+        a.add(src2);
+        a.add(idx);
+        a.add(dst1);
+        a.add(dst2);
+        a.add(@as(c_int, @intCast(elems)));
+        a.add(@as(c_int, @intCast(rows)));
+        try go(f, s, rows, 256, &a);
     }
 
     /// rounds.py _candidates_fast's mask when the pool takes every block: out [rows, nb] u8 (row stride os) = the block

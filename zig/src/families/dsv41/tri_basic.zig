@@ -67,6 +67,27 @@ pub fn rmsnorm(t: Tri, x: u64, xs: usize, w: u64, out: u64, os: usize, eps: f32,
     try t.run("_rmsnorm", .{ u(rows), 1, 1 }, &.{ p("X", "*bf16", x), aot.int("xs", @intCast(xs)), p("W", "*bf16", w), p("OUT", "*bf16", out), aot.int("os_", @intCast(os)), aot.float("eps", eps) }, &.{ ci("D", d), ci("BLOCK", tri.pow2(d)), t.pdlConst() });
 }
 
+/// Wave 4B: fused Ratio-2 KV gather + compress2 softmax + tri_rmsnorm (0-bit exact). Returns true when launched.
+pub fn tryGatherCompress2Rmsnorm(t: Tri, raw_kv: u64, raw_score: u64, gi: u64, w: u64, out: u64, invalid: u64, n_raw: usize, eps: f32, rows: usize, d: usize) !bool {
+    if (rows == 0) return true;
+    const ax = t.aux orelse return false;
+    const f = ax.gather_compress2_rmsnorm orelse return false;
+    if (d == 0 or d > 2048 or (d & 7) != 0 or ((raw_kv | raw_score | w | out) & 15) != 0) return false;
+    try t.runHipBlock("aux.gather_compress2_rmsnorm", f, .{ u(rows), 1, 1 }, tri_aux.tri_rmsnorm_block, tri_aux.GatherCompress2RmsnormArgs{
+        .raw_kv = raw_kv,
+        .raw_score = raw_score,
+        .gi = gi,
+        .w = w,
+        .out = out,
+        .invalid = invalid,
+        .n_raw = @intCast(n_raw),
+        .eps = eps,
+        .rows = @intCast(rows),
+        .d = @intCast(d),
+    });
+    return true;
+}
+
 /// embed_init: the streams h [R, hc, D] (every stream the token's embedding row) and pre [R, hc] = (1, 0, 0, 0).
 pub fn embedInit(t: Tri, embed: u64, ids: u64, h: u64, pre: u64, rows: usize, d: usize, hc: usize) !void {
     if (t.aux) |ax| if (ax.embed_init) |f| if (d % 1024 == 0 and (embed | h) % 16 == 0) {

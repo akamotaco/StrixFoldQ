@@ -22,6 +22,7 @@ pub const params = struct {
     pub const TopkI64 = extern struct { keys: u64, ks: i64, n: i32, k: i32, top: u64 };
     pub const TopkIndices = extern struct { score: u64, ss: i64, n: i32, k: i32, vis: u64, out: u64 };
     pub const ScatterRows = extern struct { src: u64, src_ld: i64, idx: u64, dst: u64, dst_ld: i64, bytes: i64, rows: i32 };
+    pub const ScatterPairF32 = extern struct { src1: u64, src2: u64, idx: u64, dst1: u64, dst2: u64, elems: i32, rows: i32 };
     pub const CandFast = extern struct { score: u64, ss: i64, nb: i32, bsize: i32, vis: u64, out: u64, os: i64 };
     pub const IotaVis = extern struct { vis: u64, out: u64, nb: i32 };
     pub const BlockMax = extern struct { score: u64, ss: i64, width: i32, bsize: i32, vis: u64, out: u64, os: i64, nb: i32 };
@@ -59,6 +60,7 @@ pub const params = struct {
     pub const AuxHcCollapse = extern struct { a: tri_aux.HcCollapseArgs };
     pub const AuxEmbedInit = extern struct { a: tri_aux.EmbedInitArgs };
     pub const AuxTriRmsnorm = extern struct { a: tri_aux.TriRmsnormArgs };
+    pub const AuxGatherCompress2Rmsnorm = extern struct { a: tri_aux.GatherCompress2RmsnormArgs };
     pub const AuxEngramGate = extern struct { a: tri_aux.EngramGateArgs };
     pub const AuxGate = extern struct { a: tri_aux.GateArgs };
     pub const AuxRoute = extern struct { a: tri_aux.RouteArgs };
@@ -154,6 +156,7 @@ comptime {
     sameLayout(tri_aux.HcCollapseArgs, C.tf_ds_aux_hc_collapse_args);
     sameLayout(tri_aux.EmbedInitArgs, C.tf_ds_aux_embed_init_args);
     sameLayout(tri_aux.TriRmsnormArgs, C.tf_ds_aux_tri_rmsnorm_args);
+    sameLayout(tri_aux.GatherCompress2RmsnormArgs, C.tf_ds_aux_gather_compress2_rmsnorm_args);
     sameLayout(tri_aux.EngramGateArgs, C.tf_ds_aux_engram_gate_args);
     sameLayout(tri_aux.RouteArgs, C.tf_ds_aux_route_args);
     sameLayout(tri_aux.RowmmPartsArgs, C.tf_ds_aux_rowmm_parts_args);
@@ -383,6 +386,7 @@ pub fn ops(kit: *const gpu.Kit, wall_clock_hz: u64) !ops_mod.Ops {
         .topk_i64 = try bind(kit, "aux.topk_i64", p.TopkI64),
         .topk_indices = try bind(kit, "aux.topk_indices", p.TopkIndices),
         .scatter = try bind(kit, "glue.scatter_rows", p.ScatterRows),
+        .scatter_pair_f32 = try optional(kit, "glue.scatter_pair_f32", p.ScatterPairF32),
         .cand_fast = try bind(kit, "aux.cand_fast", p.CandFast),
         .iota_vis = try bind(kit, "aux.iota_vis", p.IotaVis),
         .l2_prefetch = try optional(kit, "glue.l2_prefetch", p.L2Prefetch), // the MALL prefetch (glue.hip)
@@ -449,6 +453,7 @@ pub fn aux(kit: *const gpu.Kit, which: tri_aux.Which) !tri_aux.Aux {
         .hc_tap = if (which.hc) try optional(kit, "aux.hc_tap", p.AuxHcCollapse) else null,
         .embed_init = if (which.hc) try optional(kit, "aux.embed_init", p.AuxEmbedInit) else null,
         .tri_rmsnorm = if (which.hc) try optional(kit, "aux.tri_rmsnorm", p.AuxTriRmsnorm) else null,
+        .gather_compress2_rmsnorm = if (which.hc) try optional(kit, "aux.gather_compress2_rmsnorm", p.AuxGatherCompress2Rmsnorm) else null,
         .engram_gate = if (which.hc) try optionalSpec(kit, "aux.engram_gate", p.AuxEngramGate, &aux_specs.engram_gate) else null,
         .gate = if (which.gate) (try gpu.Kernel("aux.gate_logits", p.AuxGate).bind(kit, &aux_specs.gate)).f else null,
         .gate32 = if (which.idxw) (try gpu.Kernel("aux.gate_logits", p.AuxGate).bind(kit, &aux_specs.gate32)).f else null,
@@ -514,6 +519,7 @@ test "the aux kernels' specs are registry.json's" {
         .{ "aux.hc_tap", &aux_specs.rope, tri_aux.hc_vec_block },
         .{ "aux.embed_init", &aux_specs.rope, tri_aux.hc_vec_block },
         .{ "aux.tri_rmsnorm", &aux_specs.rope, tri_aux.tri_rmsnorm_block },
+        .{ "aux.gather_compress2_rmsnorm", &aux_specs.rope, tri_aux.tri_rmsnorm_block },
         .{ "aux.engram_gate", &aux_specs.engram_gate, tri_aux.engram_gate_block },
         .{ "aux.gate_logits", &aux_specs.gate, 256 }, .{ "aux.gate_logits", &aux_specs.gate32, tri_aux.gate32_block },
         .{ "aux.route", &aux_specs.rope, tri_aux.route_block },
@@ -624,7 +630,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     var n: usize = 0x1000;
     const o: ops_mod.Ops = .{
         .to_f32 = fake(&n), .f16_to_f32 = fake(&n), .add2_bf16 = fake(&n), .topk_i64 = fake(&n), .topk_indices = fake(&n),
-        .scatter = fake(&n), .cand_fast = fake(&n), .iota_vis = fake(&n), .l2_prefetch = fake(&n), .block_max = fake(&n),
+        .scatter = fake(&n), .scatter_pair_f32 = fake(&n), .cand_fast = fake(&n), .iota_vis = fake(&n), .l2_prefetch = fake(&n), .block_max = fake(&n),
         .pool_pick = fake(&n), .apply_pool = fake(&n), .strided = fake(&n), .gather = fake(&n),
         .copy16 = fake(&n), .argmax_rows = fake(&n), .head_argmax_local = fake(&n), .head_topk64_local = fake(&n), .dspark_conf = fake(&n), .embed_init_int8row = fake(&n), .gpu_clock = fake(&n), .clock_ns_q32 = 1,
     };
@@ -640,6 +646,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(o.topkI64(s, 16, 4096, 2, 4096, 512, 32), .{.{ o.topk_i64, p.TopkI64 }});
     try expectPacked(o.topkIndices(s, 16, 4096, 2, 4096, 2048, 32, 48), .{.{ o.topk_indices, p.TopkIndices }});
     try expectPacked(o.scatterRows(s, 16, 1024, 32, 48, 1024, 1024, 4), .{.{ o.scatter, p.ScatterRows }});
+    try expectPacked(o.scatterPairF32(s, 16, 32, 48, 64, 80, 512, 4), .{.{ o.scatter_pair_f32.?, p.ScatterPairF32 }});
     try expectPacked(o.candFast(s, 16, 4096, 32, 128, 32, 48, 64, 2), .{.{ o.cand_fast, p.CandFast }});
     try expectPacked(o.iotaVis(s, 16, 32, 64, 2), .{.{ o.iota_vis, p.IotaVis }});
     try expectPacked(o.blockMax(s, 16, 4096, 4096, 128, 32, 48, 64, 2), .{.{ o.block_max, p.BlockMax }});
@@ -666,7 +673,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(x.hcMean4(s, 16, 32, 5120, 4, 5120), .{.{ x.k_hc_mean4, p.HcMean4 }});
 
     // w-tri's kernels for Triton launches, through the Triton wrappers that hand them over (prompt-chunk shapes)
-    const ax: tri_aux.Aux = .{ .attn = fake(&n), .attn_merge = fake(&n), .index = fake(&n), .index_kt = fake(&n), .index_st = fake(&n), .index_pooled = fake(&n), .index_dec = fake(&n), .topk_pruned_f32 = fake(&n), .topk_sel = fake(&n), .topk_finish = fake(&n), .gather_tiles = fake(&n), .score_keys = fake(&n), .hc_mix_c = fake(&n), .hc_mix_dec = fake(&n), .hc_finish_c = fake(&n), .hc_finish_dec = fake(&n), .hc_finish_dec_rot_q1 = fake(&n), .hc_finish_dec_rot_q2 = fake(&n), .hc_sinkhorn = fake(&n), .hc_post = fake(&n), .hc_collapse = fake(&n), .hc_tap = fake(&n), .embed_init = fake(&n), .tri_rmsnorm = fake(&n), .engram_gate = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .route = fake(&n), .rowmm_parts = fake(&n), .rowmm_parts_small = fake(&n), .rowmm2 = fake(&n), .rope = fake(&n), .kv_norm_rope = fake(&n), .rmsnorm_rope_fp4_store = fake(&n), .rope_fp4qd_p2 = fake(&n), .markov_race = fake(&n), .markov_bias = fake(&n), .markov_pack_i8 = fake(&n), .markov_bias_i8 = fake(&n), .markov_score = fake(&n), .markov_finish = fake(&n), .markov_pick = fake(&n) };
+    const ax: tri_aux.Aux = .{ .attn = fake(&n), .attn_merge = fake(&n), .index = fake(&n), .index_kt = fake(&n), .index_st = fake(&n), .index_pooled = fake(&n), .index_dec = fake(&n), .topk_pruned_f32 = fake(&n), .topk_sel = fake(&n), .topk_finish = fake(&n), .gather_tiles = fake(&n), .score_keys = fake(&n), .hc_mix_c = fake(&n), .hc_mix_dec = fake(&n), .hc_finish_c = fake(&n), .hc_finish_dec = fake(&n), .hc_finish_dec_rot_q1 = fake(&n), .hc_finish_dec_rot_q2 = fake(&n), .hc_sinkhorn = fake(&n), .hc_post = fake(&n), .hc_collapse = fake(&n), .hc_tap = fake(&n), .embed_init = fake(&n), .tri_rmsnorm = fake(&n), .gather_compress2_rmsnorm = fake(&n), .engram_gate = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .route = fake(&n), .rowmm_parts = fake(&n), .rowmm_parts_small = fake(&n), .rowmm2 = fake(&n), .rope = fake(&n), .kv_norm_rope = fake(&n), .rmsnorm_rope_fp4_store = fake(&n), .rope_fp4qd_p2 = fake(&n), .markov_race = fake(&n), .markov_bias = fake(&n), .markov_pack_i8 = fake(&n), .markov_bias_i8 = fake(&n), .markov_score = fake(&n), .markov_finish = fake(&n), .markov_pick = fake(&n) };
     const t: @import("tri.zig").Tri = .{ .stream = s, .aux = &ax };
     const attn = @import("tri_attn.zig");
     try expectPacked(attn.sparseAttn(t, .{ .q = 16, .out = 32, .rows = 2048, .h = 32, .hd = 512, .sink = 48, .wsrc = 64, .wsrc_rows = 2048, .wlo = 80, .ring = false, .comp = .{ .fp4 = .{ .codes = 96, .scales = 112 } }, .idx = 128, .n_idx = 512, .pos = 144, .scale = 0.044194173, .window = 128 }), .{.{ ax.attn.?, p.AuxAttn }});
@@ -692,6 +699,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(@import("tri_basic.zig").hcPre(t, 16, 32, 48, 64, 80, 96, 1e-20, 1e-6, 20, 112, 128, 144, 160, 176, 1024, 5120), .{ .{ ax.hc_mix_c.?, p.AuxHcMixC }, .{ ax.hc_finish_c.?, p.AuxHcFinish } });
     try expectPacked(@import("tri_basic.zig").hcPost(t, 16, 32, 48, 64, 80, 2, 16, 5120), .{.{ ax.hc_post.?, p.AuxHcPost }});
     try expectPacked(@import("tri_basic.zig").rmsnorm(t, 16, 1280, 32, 48, 1280, 1e-6, 4, 1280), .{.{ ax.tri_rmsnorm.?, p.AuxTriRmsnorm }});
+    try expectPacked(dropValue(@import("tri_basic.zig").tryGatherCompress2Rmsnorm(t, 16, 32, 48, 64, 80, 96, 256, 1e-6, 4, 512)), .{.{ ax.gather_compress2_rmsnorm.?, p.AuxGatherCompress2Rmsnorm }});
     try expectPacked(@import("tri_basic.zig").embedInit(t, 16, 32, 48, 64, 4, 5120, 4), .{.{ ax.embed_init.?, p.AuxEmbedInit }});
     try expectPacked(@import("tri_basic.zig").tap(t, 16, 32, 5120, 4, 5120), .{.{ ax.hc_tap.?, p.AuxHcCollapse }});
     try expectPacked(@import("tri_basic.zig").collapseNorm(t, 16, 32, 48, 64, 1e-6, 4, 5120), .{.{ ax.hc_finish_dec.?, p.AuxHcFinish }});
