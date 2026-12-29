@@ -818,6 +818,8 @@ pub const Lanes = struct {
     /// Tells rank 1 to stop, then frees the host state (the model is the caller's).
     pub fn deinit(self: *Lanes) void {
         clearPrefillProgress();
+        // Join any background Engram read-ahead thread before freeing `self.seqs` (it reads `seqs[slot].items`).
+        self.m.joinAhead();
         for (self.snaps.items) |sn| {
             sn.buf.free();
             self.gpa.destroy(sn);
@@ -2788,6 +2790,8 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
     defer gpa.free(buf);
     var seqs: [max_streams]std.ArrayList(i32) = @splat(.empty);
     defer for (&seqs) |*q| q.deinit(gpa);
+    // LIFO defer: join any background Engram read-ahead thread BEFORE `seqs` is freed on error/exit.
+    defer m.joinAhead();
     var win_ids: [max_streams]std.ArrayList(i32) = @splat(.empty);
     defer for (&win_ids) |*q| q.deinit(gpa);
     var built: Built = .{};

@@ -7,6 +7,9 @@ const Allocator = std.mem.Allocator;
 
 pub const Mem = struct { note: []const u8, covered: usize, hash: []const u8 };
 
+var mem_mu: std.Io.Mutex = .init;
+var tmp_seq: std.atomic.Value(u64) = .init(0);
+
 pub fn conversationKey(a: Allocator, msgs: []const Value) ![16]u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     if (firstRole(msgs, "system")) |m| h.update(try json.stringify(a, m, .{ .compact = true }));
@@ -27,6 +30,8 @@ pub fn hashes(a: Allocator, msgs: []const Value, mem: Mem) bool {
 pub fn loadMem(srv: *Server, a: Allocator, msgs: []const Value) ?Mem {
     const dir = srv.config.compact_memory orelse return null;
     const key = conversationKey(a, msgs) catch return null;
+    mem_mu.lockUncancelable(srv.io);
+    defer mem_mu.unlock(srv.io);
     const note = readNamed(srv, a, dir, &key, ".md") orelse return null;
     const js = readNamed(srv, a, dir, &key, ".json") orelse return .{ .note = note, .covered = 0, .hash = "" };
     const parsed = json.parse(a, js) catch return .{ .note = note, .covered = 0, .hash = "" };
@@ -46,6 +51,8 @@ pub fn storeMem(srv: *Server, a: Allocator, msgs: []const Value, covered: usize,
     const n = @min(covered, msgs.len);
     const hash = prefixHash(a, msgs[0..n]) catch return;
     const body = std.fmt.allocPrint(a, "{{\"covered\":{d},\"hash\":\"{s}\"}}", .{ n, hash }) catch return;
+    mem_mu.lockUncancelable(srv.io);
+    defer mem_mu.unlock(srv.io);
     writeNamed(srv, a, dir, &key, ".md", note);
     writeNamed(srv, a, dir, &key, ".json", body);
 }
@@ -57,12 +64,15 @@ fn readNamed(srv: *Server, a: Allocator, dir: []const u8, key: []const u8, ext: 
 }
 
 fn writeNamed(srv: *Server, a: Allocator, dir: []const u8, key: []const u8, ext: []const u8, data: []const u8) void {
+    const seq = tmp_seq.fetchAdd(1, .monotonic);
     const name = std.fmt.allocPrint(a, "{s}{s}", .{ key, ext }) catch return;
-    const tmp = std.fmt.allocPrint(a, "{s}{s}.tmp", .{ key, ext }) catch return;
+    const tmp = std.fmt.allocPrint(a, "{s}{s}.{d}.tmp", .{ key, ext, seq }) catch return;
     const path = std.fs.path.join(a, &.{ dir, name }) catch return;
     const tmp_path = std.fs.path.join(a, &.{ dir, tmp }) catch return;
     std.Io.Dir.cwd().writeFile(srv.io, .{ .sub_path = tmp_path, .data = data }) catch return;
-    std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), path, srv.io) catch return;
+    std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), path, srv.io) catch {
+        std.Io.Dir.cwd().deleteFile(srv.io, tmp_path) catch {};
+    };
 }
 
 fn prefixHash(a: Allocator, msgs: []const Value) ![]u8 {

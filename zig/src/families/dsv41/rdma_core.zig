@@ -14,6 +14,8 @@ pub const Core = struct {
     tx: []u8, // nslot * slot_bytes
     rx: []u8, // nslot * slot_bytes (+ optional direct region)
     rx_dev_base: u64 = 0, // device address of rx.ptr for direct zero-copy gathers (0: disabled)
+    direct_count: u32 = 0, // number of standard direct_bufs slots (0: none)
+    direct_bytes: u64 = 0, // byte size of each standard direct_bufs slot (regions past direct_count*direct_bytes are direct_extra)
     nslot: u32,
     slot_bytes: u64,
     nic: *nic.Nic,
@@ -38,19 +40,21 @@ pub const Core = struct {
     /// All decode/draft gathers (<= 320 KiB) stay on the non-blocking pipelined cq_send fast path.
     pub const bulk_sync_bytes: u64 = 1 << 20;
 
-    pub const DirectUse = struct { dev: u64 = 0, q: u64 = 0 };
+    pub const DirectUse = struct { lo: u64 = 0, hi: u64 = 0, q: u64 = 0 };
 
     /// Minimum `tx_acked` required before posting gather `q`:
     /// - Wait for `q - 1` when either this or the previous gather is bulk (>= bulk_sync_bytes).
-    /// - Wait for any earlier unacked gather that used the same `direct_dev` buffer (covers all 4 direct bufs even when tx_window > 4).
+    /// - Wait for any earlier unacked direct gather whose 2-rank footprint `[lo, hi)` overlaps this gather's
+    ///   (protects all 4 rotating direct buffers across variable row counts on both ranks, while allowing
+    ///   disjoint sub-slots like Markov +0/+4096 to pipeline without false stalls).
     /// - Otherwise enforce the sliding TX pipeline window (`tx_window`).
-    pub fn needTxAck(q: u64, tx_acked: u64, tx_window: u64, bytes: u64, last_tx_bytes: u64, direct_dev: u64, direct_hist: []const DirectUse) u64 {
+    pub fn needTxAck(q: u64, tx_acked: u64, tx_window: u64, bytes: u64, last_tx_bytes: u64, direct_lo: u64, direct_hi: u64, direct_hist: []const DirectUse) u64 {
         if (tx_acked + 1 >= q) return 0;
         if (bytes >= bulk_sync_bytes or last_tx_bytes >= bulk_sync_bytes) return q - 1;
         var need: u64 = if (q - 1 - tx_acked >= tx_window) q - tx_window else 0;
-        if (direct_dev != 0) {
+        if (direct_hi > direct_lo) {
             for (direct_hist) |h| {
-                if (h.dev == direct_dev and h.q > tx_acked and h.q > need) need = h.q;
+                if (h.hi > h.lo and h.lo < direct_hi and direct_lo < h.hi and h.q > tx_acked and h.q > need) need = h.q;
             }
         }
         return need;
@@ -101,8 +105,34 @@ pub const Core = struct {
             const base: usize = slot * @as(usize, @intCast(k.slot_bytes));
             // Avoid 2x vDSO clock_gettime per fast-path gather (188 calls/round); waitRecv samples lazily every 256 spins.
             const t0: u64 = 0;
-            // Ensure previous bulk TX, same direct buffer, or window-tail slot has completed TX DMA before posting.
-            const need_ack = needTxAck(q, tx_acked, tx_window, bytes, last_tx_bytes, direct_dev, &direct_hist);
+            const is_direct = direct_dev != 0;
+            var dir_off: u64 = 0;
+            var direct_lo: u64 = 0;
+            var direct_hi: u64 = 0;
+            var is_direct_extra = false;
+            if (is_direct) {
+                if (k.rx_dev_base == 0 or direct_dev < k.rx_dev_base) {
+                    std.log.warn("collectives: rank {d} proxy: gather {d} invalid direct addr 0x{x} (rx_dev_base 0x{x})", .{ k.rank, q, direct_dev, k.rx_dev_base });
+                    return k.fail(3);
+                }
+                dir_off = direct_dev - k.rx_dev_base;
+                const slot_region: u64 = @as(u64, k.nslot) * k.slot_bytes;
+                const rank_off: u64 = @as(u64, k.rank) * bytes;
+                if (dir_off < slot_region + rank_off) {
+                    std.log.warn("collectives: rank {d} proxy: gather {d} direct addr offset {d} below direct region {d} (rank {d}, bytes {d})", .{ k.rank, q, dir_off, slot_region, k.rank, bytes });
+                    return k.fail(3);
+                }
+                direct_lo = dir_off - rank_off;
+                direct_hi = direct_lo + 2 * bytes;
+                if (direct_hi > k.rx.len) {
+                    std.log.warn("collectives: rank {d} proxy: gather {d} direct range [{d}..{d}) outside direct region [{d}..{d})", .{ k.rank, q, direct_lo, direct_hi, slot_region, k.rx.len });
+                    return k.fail(3);
+                }
+                const std_end: u64 = slot_region + @as(u64, k.direct_count) * k.direct_bytes;
+                is_direct_extra = k.direct_bytes > 0 and direct_lo >= std_end;
+            }
+            // Ensure previous bulk TX, overlapping direct buffer, or window-tail slot has completed TX DMA before posting.
+            const need_ack = needTxAck(q, tx_acked, tx_window, bytes, last_tx_bytes, direct_lo, direct_hi, &direct_hist);
             if (need_ack > tx_acked) {
                 const dr = k.drainSend(q - 1, site, bytes, t0, &wc_tx, &tx_acked);
                 if (dr != 0) return dr;
@@ -114,18 +144,7 @@ pub const Core = struct {
             }
             var expect_rx_len: usize = undefined;
             var rx_tr_off: usize = 0;
-            const is_direct = direct_dev != 0;
             if (is_direct) {
-                if (k.rx_dev_base == 0 or direct_dev < k.rx_dev_base) {
-                    std.log.warn("collectives: rank {d} proxy: gather {d} invalid direct addr 0x{x} (rx_dev_base 0x{x})", .{ k.rank, q, direct_dev, k.rx_dev_base });
-                    return k.fail(3);
-                }
-                const dir_off: u64 = direct_dev - k.rx_dev_base;
-                const slot_region: u64 = @as(u64, k.nslot) * k.slot_bytes;
-                if (dir_off < slot_region or dir_off + bytes > k.rx.len) {
-                    std.log.warn("collectives: rank {d} proxy: gather {d} direct range [{d}..{d}) outside direct region [{d}..{d})", .{ k.rank, q, dir_off, dir_off + bytes, slot_region, k.rx.len });
-                    return k.fail(3);
-                }
                 const off_usize: usize = @intCast(dir_off);
                 const bytes_usize: usize = @intCast(bytes);
                 var sge_data: vabi.Sge = undefined;
@@ -158,7 +177,7 @@ pub const Core = struct {
                 rx_tr_off = base + at;
             }
             last_tx_bytes = bytes;
-            direct_hist[@intCast(q & 15)] = .{ .dev = direct_dev, .q = q };
+            direct_hist[@intCast(q & 15)] = .{ .lo = direct_lo, .hi = direct_hi, .q = q };
             // Wait for peer's RX completion first (polling ONLY cq_recv on the hot path; cq_send is
             // checked periodically for dead-peer errors), verify trailer (staged) and publish `done = q` IMMEDIATELY
             // so the GPU wakes up before batched RQ replenishment or non-blocking TX ACK draining.
@@ -174,6 +193,13 @@ pub const Core = struct {
                     });
                     return k.fail(3);
                 }
+            } else if ((bytes >= bulk_sync_bytes or is_direct_extra) and tx_acked < q) {
+                // Bulk / Engram-extra direct gathers (e.g., fillSplit shared ekg_p0/ekg_p1): ensure local NIC has
+                // finished DMA-reading the send half before waking the GPU so the next kernel on m.stream cannot
+                // overwrite it in flight. Decode/draft direct_bufs[0..3] (<= 320 KiB) stay pipelined.
+                const tx_out = k.waitSend(q, site, bytes, t0, &wc_tx, &tx_acked);
+                if (tx_out != 0) return tx_out;
+                if (k.stop.load(.acquire) != 0) return 0;
             }
             @atomicStore(u64, &k.shared.slot[slot].done, q, .release);
             _ = k.exchanged.fetchAdd(1, .monotonic);

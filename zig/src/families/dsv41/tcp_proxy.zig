@@ -388,8 +388,8 @@ pub const ProxySlab = struct {
         const rel = recv - base;
         const std_total = @as(u64, ps.direct_count) * ps.direct_bytes;
         if (rel < std_total) {
-            if (2 * @as(u64, bytes) > ps.direct_bytes) return false;
-            if (rel % ps.direct_bytes != 0) return false;
+            const within = rel % ps.direct_bytes;
+            if (within + 2 * @as(u64, bytes) > ps.direct_bytes) return false;
             return true;
         }
         if (ps.direct_extra_bytes == 0) return false;

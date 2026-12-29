@@ -455,14 +455,14 @@ pub const Encoder = struct {
         e.lock();
         defer e.unlock();
         const j = e.find(images) orelse return;
-        if (j.state == .running) {
-            j.gone = true;
-            return;
-        }
         if (j.urgent) {
             e.gate.clearRush(j);
             j.urgent = false;
             j.urgent_pic = null;
+        }
+        if (j.state == .running) {
+            j.gone = true;
+            return;
         }
         e.remove(j);
         e.free(j);
@@ -532,7 +532,7 @@ pub const Encoder = struct {
                     j.state = .paused_window;
                     j.reserved = j.live_bytes;
                     e.recharge(j);
-                    if (j.urgent) e.gate.rushDone();
+                    if (j.urgent) e.gate.rushDone(j);
                     j.urgent = false;
                     j.urgent_pic = null;
                     e.done.broadcast(e.io);
@@ -568,7 +568,7 @@ pub const Encoder = struct {
                     j.state = .paused_window;
                     j.reserved = j.live_bytes;
                     e.recharge(j);
-                    if (j.urgent) e.gate.rushDone();
+                    if (j.urgent) e.gate.rushDone(j);
                     j.urgent = false;
                     j.urgent_pic = null;
                     e.done.broadcast(e.io);
@@ -585,7 +585,7 @@ pub const Encoder = struct {
             j.err = err;
             j.reserved = j.live_bytes;
             e.recharge(j);
-            if (j.urgent) e.gate.rushDone(); // its picture ended (rows synchronized): held again before the waiter wakes
+            if (j.urgent) e.gate.rushDone(j); // its picture ended (rows synchronized): held again before the waiter wakes
             j.urgent = false;
             j.urgent_pic = null;
             e.freePayloads(j);
@@ -620,24 +620,28 @@ pub const Encoder = struct {
     }
 
     /// 1-picture CPU lookahead slot: prepares the next lazy picture on a helper thread while GPU runs the current one.
+    /// Snapshots `data` and `digest` by value before spawning so the main encoder thread may clear `p.data` on a
+    /// duplicate-image cache hit without racing on the slice header (backing bytes are freed only after `take()`).
     const Prefetch = struct {
         thread: ?std.Thread = null,
         pic_idx: usize = 0,
         e: *Encoder = undefined,
-        p: *const Pic = undefined,
+        data: []const u8 = &.{},
+        digest: ?[32]u8 = null,
         res: anyerror![]align(16) u8 = error.EncodeCancelled,
         has_res: bool = false,
 
         fn start(pf: *Prefetch, e: *Encoder, idx: usize, p: *const Pic) void {
             pf.e = e;
-            pf.p = p;
+            pf.data = p.data;
+            pf.digest = p.digest;
             pf.pic_idx = idx;
             pf.has_res = false;
             pf.thread = std.Thread.spawn(.{}, worker, .{pf}) catch null;
         }
 
         fn worker(pf: *Prefetch) void {
-            pf.res = pf.e.prepared(pf.p);
+            pf.res = pf.e.preparedData(pf.data, pf.digest);
             pf.has_res = true;
         }
 
@@ -789,10 +793,14 @@ pub const Encoder = struct {
 
     /// A picture's payload prepared from its source on this thread, its digest the one the server took for it.
     fn prepared(e: *Encoder, p: *const Pic) ![]align(16) u8 {
+        return e.preparedData(p.data, p.digest);
+    }
+
+    fn preparedData(e: *Encoder, data: []const u8, digest: ?[32]u8) ![]align(16) u8 {
         const prep = e.tower.prepare orelse return error.NoImagePrepare;
-        const payload = try prep(e.tower.ctx, e.gpa, p.data);
+        const payload = try prep(e.tower.ctx, e.gpa, data);
         errdefer e.gpa.free(payload);
-        const d = p.digest orelse return error.ImageChanged;
+        const d = digest orelse return error.ImageChanged;
         if (!std.mem.eql(u8, &lanes.image_key.imageDigest(payload), &d)) return error.ImageChanged;
         return payload;
     }

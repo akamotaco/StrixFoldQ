@@ -64,7 +64,7 @@ pub const Pil = struct {
     /// The child, its reader, and Pillow's greeting.
     fn spawn(p: *Pil) !void {
         p.child = try std.process.spawn(p.io, .{ .argv = &.{ "python3", "-I", "-c", script }, .stdin = .pipe, .stdout = .pipe, .stderr = .inherit });
-        errdefer p.child.kill(p.io);
+        errdefer p.killChild();
         p.reader = p.child.stdout.?.readerStreaming(p.io, &p.buf);
         var hello: [16]u8 = undefined;
         p.reader.interface.readSliceAll(&hello) catch return error.NoPillow;
@@ -72,10 +72,21 @@ pub const Pil = struct {
         @memcpy(&p.version, hello[3..16]);
     }
 
+    fn killChild(p: *Pil) void {
+        if (p.child.stdin != null or p.child.stdout != null) {
+            p.child.kill(p.io);
+            p.child.stdin = null;
+            p.child.stdout = null;
+        }
+    }
+
     pub fn stop(p: *Pil, gpa: Allocator) void {
-        if (p.child.stdin) |f| f.close(p.io);
-        p.child.stdin = null;
-        _ = p.child.wait(p.io) catch {};
+        if (p.child.stdin) |f| {
+            f.close(p.io);
+            p.child.stdin = null;
+            p.child.stdout = null;
+            _ = p.child.wait(p.io) catch {};
+        }
         gpa.destroy(p);
     }
 
@@ -90,11 +101,16 @@ pub const Pil = struct {
     pub fn decode(p: *Pil, a: Allocator, data: []const u8) !Decoded {
         p.mutex.lockUncancelable(p.io);
         defer p.mutex.unlock(p.io);
+        if (p.child.stdin == null) try p.spawn();
         return p.exchange(a, data) catch |err| switch (err) {
-            error.OutOfMemory, error.BadPillowReply => err,
+            error.OutOfMemory, error.BadPillowReply => {
+                // Unread body bytes remain in child stdout; kill so the next decode respawns a clean pipe.
+                p.killChild();
+                return err;
+            },
             else => {
                 std.log.warn("Pillow's child failed ({s}): starting it again", .{@errorName(err)});
-                p.child.kill(p.io);
+                p.killChild();
                 try p.spawn();
                 return p.exchange(a, data);
             },

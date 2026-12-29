@@ -59,7 +59,7 @@ test "the Info a peer reads is a plain extern struct" {
     try testing.expectEqual(@as(usize, 40), @offsetOf(nic.Info, "rx_base"));
 }
 
-test "needTxAck serializes bulk gathers and protects all 4 rotating direct buffers even when tx_window > 4" {
+test "needTxAck serializes bulk gathers and protects overlapping direct ranges across variable sizes and sub-slots" {
     var hist: [16]Core.DirectUse = @splat(.{});
     const b0: u64 = 0x1000_0000;
     const b1: u64 = 0x2000_0000;
@@ -68,25 +68,34 @@ test "needTxAck serializes bulk gathers and protects all 4 rotating direct buffe
     const small: u64 = 20_480;
     const bulk: u64 = 83_886_080; // 80 MiB (8K split-zip direct gather)
 
-    // 4 small decode direct gathers rotating across b0..b3: no wait while each buffer is distinct and < tx_window=7
-    hist[1] = .{ .dev = b0, .q = 1 };
-    try testing.expectEqual(@as(u64, 0), Core.needTxAck(2, 0, 7, small, small, b1, &hist));
-    hist[2] = .{ .dev = b1, .q = 2 };
-    try testing.expectEqual(@as(u64, 0), Core.needTxAck(3, 0, 7, small, small, b2, &hist));
-    hist[3] = .{ .dev = b2, .q = 3 };
-    try testing.expectEqual(@as(u64, 0), Core.needTxAck(4, 0, 7, small, small, b3, &hist));
-    hist[4] = .{ .dev = b3, .q = 4 };
-    // 5th gather reuses b0 while q=1 is still unacked (even though 4 < tx_window=7 and last_tx_dev was b3!): must wait for q=1
-    try testing.expectEqual(@as(u64, 1), Core.needTxAck(5, 0, 7, small, small, b0, &hist));
+    // 4 small decode direct gathers rotating across b0..b3: no wait while footprints are disjoint and < tx_window=7
+    hist[1] = .{ .lo = b0, .hi = b0 + 2 * small, .q = 1 };
+    try testing.expectEqual(@as(u64, 0), Core.needTxAck(2, 0, 7, small, small, b1, b1 + 2 * small, &hist));
+    hist[2] = .{ .lo = b1, .hi = b1 + 2 * small, .q = 2 };
+    try testing.expectEqual(@as(u64, 0), Core.needTxAck(3, 0, 7, small, small, b2, b2 + 2 * small, &hist));
+    hist[3] = .{ .lo = b2, .hi = b2 + 2 * small, .q = 3 };
+    try testing.expectEqual(@as(u64, 0), Core.needTxAck(4, 0, 7, small, small, b3, b3 + 2 * small, &hist));
+    hist[4] = .{ .lo = b3, .hi = b3 + 2 * small, .q = 4 };
+    // 5th gather reuses b0 with a DIFFERENT row count (e.g. R=6 vs R=1 on Rank 1): overlapping [lo, hi) MUST wait for q=1
+    const small6: u64 = 6 * small;
+    try testing.expectEqual(@as(u64, 1), Core.needTxAck(5, 0, 7, small6, small, b0, b0 + 2 * small6, &hist));
     // Once tx_acked >= 1, b0 is safe to reuse without waiting
-    try testing.expectEqual(@as(u64, 0), Core.needTxAck(5, 1, 7, small, small, b0, &hist));
+    try testing.expectEqual(@as(u64, 0), Core.needTxAck(5, 1, 7, small6, small, b0, b0 + 2 * small6, &hist));
+
+    // Disjoint ping-pong sub-slots inside b3 (Markov +0 vs +4096): odd step does NOT stall on even step
+    var mk_hist: [16]Core.DirectUse = @splat(.{});
+    mk_hist[1] = .{ .lo = b3, .hi = b3 + 128, .q = 1 };
+    try testing.expectEqual(@as(u64, 0), Core.needTxAck(2, 0, 7, 64, 64, b3 + 4096, b3 + 4096 + 128, &mk_hist));
+    mk_hist[2] = .{ .lo = b3 + 4096, .hi = b3 + 4096 + 128, .q = 2 };
+    // Step 3 reuses +0 -> MUST wait for step 1
+    try testing.expectEqual(@as(u64, 1), Core.needTxAck(3, 0, 7, 64, 64, b3, b3 + 128, &mk_hist));
 
     // Bulk prefill gather (>= 1 MiB) MUST wait for q - 1 even when rotating onto a distinct direct buffer
-    try testing.expectEqual(@as(u64, 4), Core.needTxAck(5, 1, 7, bulk, small, b0, &hist));
+    try testing.expectEqual(@as(u64, 4), Core.needTxAck(5, 1, 7, bulk, small, b0, b0 + 2 * bulk, &hist));
     // And a gather immediately following a bulk gather MUST also wait for the bulk gather's TX ACK
-    try testing.expectEqual(@as(u64, 5), Core.needTxAck(6, 4, 7, small, bulk, b1, &hist));
+    try testing.expectEqual(@as(u64, 5), Core.needTxAck(6, 4, 7, small, bulk, b1, b1 + 2 * small, &hist));
     // Sliding tx_window cap still applies for non-direct small gathers
-    try testing.expectEqual(@as(u64, 1), Core.needTxAck(8, 0, 7, small, small, 0, &hist));
+    try testing.expectEqual(@as(u64, 1), Core.needTxAck(8, 0, 7, small, small, 0, 0, &hist));
 }
 
 test "an idle rdma proxy sleeps instead of spinning: its CPU time stays far under the wall clock (no device)" {

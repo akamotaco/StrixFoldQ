@@ -163,12 +163,16 @@ pub const Gate = struct {
     }
 
     /// The urgent job ended (encoder thread, its mutex held, before the wake): stream idle, the gate binds all again.
-    pub fn rushDone(g: *Gate) void {
+    /// Only clears `g.rush` when it still names `who`, so a cancelled job finishing after another job became urgent
+    /// cannot clobber the newer job's rush and deadlock the encoder.
+    pub fn rushDone(g: *Gate, who: *const anyopaque) void {
         g.lock();
         defer g.unlock();
         std.debug.assert(!g.in_picture);
-        g.rush = null;
-        g.cond.broadcast(g.io);
+        if (g.rush == who) {
+            g.rush = null;
+            g.cond.broadcast(g.io);
+        }
     }
 };
 
@@ -306,11 +310,26 @@ test "a rush lets the picture in flight drain; another job gives way at begin; t
     try std.testing.expectEqual(@as(u32, 3), b.ran.load(.acquire));
     a.run(); // the urgent job runs held
     try std.testing.expectEqual(@as(u32, 2), a.ran.load(.acquire));
-    g.rushDone();
+    g.rushDone(&a.who);
     var again: Worker = .{ .gate = &g, .pictures = 1, .blocks = 1 };
     const t2 = try std.Thread.spawn(.{}, Worker.run, .{&again});
     sleepMs(20);
     try std.testing.expectEqual(@as(u32, 0), again.ran.load(.acquire)); // held again for every other job
     g.release();
     t2.join();
+}
+
+test "rushDone ignores stale job after a newer job took rush ownership" {
+    var g: Gate = .{ .io = std.testing.io };
+    g.hold();
+    var j1: u8 = 1;
+    var j2: u8 = 2;
+    g.rushFor(&j1);
+    g.clearRush(&j1);
+    try std.testing.expect(g.rush == null);
+    g.rushFor(&j2);
+    g.rushDone(&j1); // stale j1 must not wipe j2's rush
+    try std.testing.expectEqual(@as(?*const anyopaque, &j2), g.rush);
+    g.rushDone(&j2);
+    try std.testing.expect(g.rush == null);
 }
