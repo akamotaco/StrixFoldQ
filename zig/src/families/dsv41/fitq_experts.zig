@@ -76,8 +76,11 @@ pub const Kernels = struct {
     gateup_dec: gpu.Function,
     down_dec: gpu.Function,
     gateup_pre: gpu.Function,
+    gateup_pre128: ?gpu.Function = null,
     down_pre: gpu.Function,
     down_pre_bf16: ?gpu.Function = null,
+    down_pre128: ?gpu.Function = null,
+    down_pre128_bf16: ?gpu.Function = null,
     combine: gpu.Function,
     combine_add: ?gpu.Function = null,
     combine_bf16: ?gpu.Function = null,
@@ -227,17 +230,26 @@ pub fn promptFq2Prep(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, 
     try launchOne(k.rot_in, s, @intCast(rows), 1, 256, args);
 }
 
-/// FITQ 2.0 mixed-code Block-128 prefill route + fused WMMA(BM=64, 2wm×4wn) gate_up+rot_mid + WMMA(BM=64) down + combine (after `promptFq2Prep`).
+/// FITQ 2.0 mixed-code Block-128 prefill route + fused WMMA(BM=64/128, 1.0 WMMA/LDS) gate_up+rot_mid + WMMA down + combine.
 pub fn promptFq2RunPrepped(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, sc: Scratch, x: u64, ldx: usize, pick: u64, wts: u64, pick_stride: usize, out: u64, ldo: usize, rows: usize, top_k: usize, limit: f32) !void {
     if (rows == 0) return;
     if (ex.desc == 0 or rows > sc.cap or top_k > sc.top_k or ex.d != 5120 or (ex.inter != 1152 and ex.inter != 2304) or ex.e_local > 512 or (ldo & 3) != 0) return error.UnsupportedShape;
     const use_dn_bf16 = prefill_down_bf16 and k.down_pre_bf16 != null and k.combine_bf16 != null;
-    const args = makeFq2Args(ex, sc, x, ldx, pick, wts, pick_stride, out, ldo, rows, top_k, 64, limit);
+    const dn128 = if (use_dn_bf16) k.down_pre128_bf16 else k.down_pre128;
+    // Use BM=128 tiles when average tokens/expert >= 48 (rows >= 3072 at TP=2 e_local=384, top_k=6) to halve weight DRAM reads.
+    const use_bm128 = rows * top_k >= ex.e_local * 48 and k.gateup_pre128 != null and dn128 != null;
+    const tile_m: u32 = if (use_bm128) 128 else 64;
+    const args = makeFq2Args(ex, sc, x, ldx, pick, wts, pick_stride, out, ldo, rows, top_k, tile_m, limit);
     const slots: u32 = @intCast(rows * top_k);
-    const max_tiles: u32 = @min(slots, ex.e_local + (slots + 63) / 64);
+    const max_tiles: u32 = @min(slots, ex.e_local + (slots + tile_m - 1) / tile_m);
     try launchOne(k.pre_route, s, 1, 1, 512, args);
-    try launchOne(k.gateup_pre, s, ex.inter / 128, max_tiles, 512, args);
-    try launchOne(if (use_dn_bf16) k.down_pre_bf16.? else k.down_pre, s, ex.d / 128, max_tiles, 256, args);
+    if (use_bm128) {
+        try launchOne(k.gateup_pre128.?, s, ex.inter / 128, max_tiles, 512, args);
+        try launchOne(dn128.?, s, ex.d / 128, max_tiles, 512, args);
+    } else {
+        try launchOne(k.gateup_pre, s, ex.inter / 128, max_tiles, 256, args);
+        try launchOne(if (use_dn_bf16) k.down_pre_bf16.? else k.down_pre, s, ex.d / 128, max_tiles, 256, args);
+    }
     try launchOne(if (use_dn_bf16) k.combine_bf16.? else k.combine, s, ((ex.d / 4) + 255) / 256, @intCast(rows), 256, args);
 }
 

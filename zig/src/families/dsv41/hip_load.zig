@@ -207,8 +207,11 @@ pub fn fitqExperts(kit: *const gpu.Kit) !?fitq_experts.Kernels {
         .gateup_dec = try bind(kit, "fitq2.moe.gateup_dec", p2),
         .down_dec = try bind(kit, "fitq2.moe.down_dec", p2),
         .gateup_pre = try bind(kit, "fitq2.moe.gateup_pre", p2),
+        .gateup_pre128 = try optional(kit, "fitq2.moe.gateup_pre128", p2),
         .down_pre = try bind(kit, "fitq2.moe.down_pre", p2),
         .down_pre_bf16 = try optional(kit, "fitq2.moe.down_pre_bf16", p2),
+        .down_pre128 = try optional(kit, "fitq2.moe.down_pre128", p2),
+        .down_pre128_bf16 = try optional(kit, "fitq2.moe.down_pre128_bf16", p2),
         .combine = try bind(kit, "fitq2.moe.combine", p2),
         .combine_add = try optional(kit, "fitq2.moe.combine_add", p2),
         .combine_bf16 = try optional(kit, "fitq2.moe.combine_bf16", p2),
@@ -663,8 +666,9 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     // fitq2_moe.hip + Q4_0 DSpark grouped MoE
     const fk2: fitq_experts.Kernels = .{
         .rot_in = fake(&n), .rot_in_route = fake(&n), .dec_route = fake(&n), .pre_route = fake(&n),
-        .gateup_dec = fake(&n), .down_dec = fake(&n), .gateup_pre = fake(&n),
-        .down_pre = fake(&n), .down_pre_bf16 = fake(&n), .combine = fake(&n), .combine_add = fake(&n), .combine_bf16 = fake(&n),
+        .gateup_dec = fake(&n), .down_dec = fake(&n), .gateup_pre = fake(&n), .gateup_pre128 = fake(&n),
+        .down_pre = fake(&n), .down_pre_bf16 = fake(&n), .down_pre128 = fake(&n), .down_pre128_bf16 = fake(&n),
+        .combine = fake(&n), .combine_add = fake(&n), .combine_bf16 = fake(&n),
     };
     const fsc_tp2: fitq_experts.Scratch = .{
         .cap = 128, .top_k = 6, .e_local = 384, .act_i8 = 0x200000, .act_scale = 0x210000, .act_sum = 0x220000,
