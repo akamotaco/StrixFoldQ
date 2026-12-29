@@ -1,83 +1,67 @@
-# Uncensored DeepSeek-V4.1-Flash-1214 (FITQ Q-bit Overwrite — 0% Speed Loss)
+# Uncensored DeepSeek-V4.1-Flash-1214 (Pure FITQ 2.0 `3.25 bpw` Sidecar — 0% Speed Loss)
 
-StrixFold supports running [`nokeepai/DeepSeek-V4.1-Flash-1214-Unbound`](https://huggingface.co/nokeepai/DeepSeek-V4.1-Flash-1214-Unbound) directly on top of your existing [`AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw`](https://huggingface.co/AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw) rank-caches via **`TF_DS_WEIGHT_OVERRIDE`** (`WEIGHT_OVERRIDE` in `serve.conf`).
+StrixFoldQ supports running [`nokeepai/DeepSeek-V4.1-Flash-1214-Unbound`](https://huggingface.co/nokeepai/DeepSeek-V4.1-Flash-1214-Unbound) directly on top of your Pure FITQ 2.0 `3.25 bpw` (`AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw`) rank caches via **`TF_DS_WEIGHT_OVERRIDE`** (`WEIGHT_OVERRIDE` in `serve.conf`).
 
-Instead of storing an extra 206 GiB rank-cache or falling back to slow BF16 weights, [`tools/dsv41-hip/make_unbound_override.hip`](../tools/dsv41-hip/make_unbound_override.hip) re-encodes only the modified Unbound v2 tensors back into the base checkpoint's exact FITQ rotated lattice (`t3` / `t4` / `FP8 E4M3fn + UE8M0`) as a compact **`4.25 GiB`/node sidecar**.
+Instead of storing a duplicate 216 GiB cache or falling back to slower formats, [`tools/dsv41-hip/build_fitq2_unbound_sidecar.py`](../tools/dsv41-hip/build_fitq2_unbound_sidecar.py) re-quantizes only the modified Unbound v2 tensors back into each layer's **exact FITQ 2.0 Block-128 code** (`fq6` / `plain8` for `wo_b`, `fq4` for `shared_experts.w2`, exact per-expert `fq2p5..fq4` for 29×64 routed experts + `gate.bias`) using Two-Sided Kronecker LDLQ (`beta=2000`), producing a compact **`5.03 GiB`/node sidecar**.
 
 | Property | Value |
 | --- | --- |
-| **Base Checkpoint** | [`AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw`](https://huggingface.co/AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw) (untouched on disk) |
+| **Base Checkpoint** | [`AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw`](https://huggingface.co/AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw) (untouched on disk) |
+| **Pre-built Sidecar (Recommended)** | [`akamotaco/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw-StrixFold`](https://huggingface.co/akamotaco/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw-StrixFold) (`unbound_v2/rank{0,1}of2-fitq2-325-unbound.bin`) |
 | **Unbound Source** | [`nokeepai/DeepSeek-V4.1-Flash-1214-Unbound`](https://huggingface.co/nokeepai/DeepSeek-V4.1-Flash-1214-Unbound) |
-| **Sidecar Size** | **`4.25 GiB` per node** (`114` whole tensors + `1,856` sparse expert slices across 172 entries) |
-| **Decode Speed Loss** | **`0.00%`** (`code 66.55 tok/s`, `prose 36.78 tok/s`, `prefill 1,344.8 tok/s`) |
-| **Extra VRAM / GTT** | **`0 MiB`** (patches tensors in place during rank-cache upload) |
-| **Mode Switching** | Instant config toggle (`WEIGHT_OVERRIDE=...` on/off; `sf-disk` prefix caches auto-isolate by `override=<id>` + per-rank fingerprint) |
+| **Sidecar Size** | **`5.03 GiB` per node** (`568` entries: `29` `gate.bias`, `27` `wo_b`, `29` `shared_experts.w2`, and `29 × 64` sparse routed-expert patches) |
+| **Decode / Prefill Overhead** | **`0.00%`** (identical FITQ 2.0 codes, word offsets, and kernels) |
+| **Extra VRAM / GTT** | **`0 MiB`** (patches tensors in place via variable-offset byte ranges during rank-cache upload) |
+| **Mode Switching** | Instant config toggle (`WEIGHT_OVERRIDE=...` on/off; `sf-disk` prefix caches auto-isolate by `override=<id>`) |
 
 ---
 
-## How It Works
-
-1. **Exact Delta Scope**: `nokeepai/DeepSeek-V4.1-Flash-1214-Unbound` modifies a compact subset of layers (`wo_b`, `shared_experts`, selected routed experts, etc.) while keeping the rest of `DeepSeek-V4.1-Flash-1214` identical.
-2. **Rotated-Space FITQ Re-Encoding** (`make_unbound_override.hip`):
-   - Reads the base FITQ rank-cache signs (`sign_in`, `sign_out`) and applies the exact forward WHT rotation (`rot_in=1024` for `gate_up`, `rot_in=128` for `down`, `rot_out=128`).
-   - Re-quantizes each changed matrix into native FITQ `t3`/`t4` codes on the Strix Halo GPU using Sign-Damped Dual-Lagrange optimization (both ranks run in parallel in ~34 minutes total on 2 × `gfx1151`).
-   - Writes `unbound-v2-rank0.bin` and `unbound-v2-rank1.bin` (`TFDSRK01` binary sidecar format with per-entry tensor keys and `<key>|patch_ids` + `<key>|patch_data` sparse expert slices).
-3. **Zero-Overhead Runtime Patching** ([`rank_cache.zig`](../zig/src/families/dsv41/rank_cache.zig), [`weights.zig`](../zig/src/families/dsv41/weights.zig)):
-   - On startup, each rank opens `TF_DS_WEIGHT_OVERRIDE`, logs `applied 114 whole tensors + 1856 sparse slices (4.25 GiB, 172/172 entries)`, and overlays the bytes directly into the GPU buffers during rank-cache upload.
-   - Because tensor shapes, bit-widths, and kernels are 100% identical to the base FITQ model, decode latency and VRAM usage do not change by a single byte or millisecond.
-
----
-
-## Generating the Sidecars
-
-1. Download the Unbound v2 checkpoint (or point to your local copy):
+## Option 1: Download Pre-Built Sidecars (No CUDA GPU Needed)
 
 ```bash
-hf download nokeepai/DeepSeek-V4.1-Flash-1214-Unbound \
-    --local-dir ~/ai/models/DeepSeek-V4.1-Flash-1214-Unbound
-```
+hf download akamotaco/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw-StrixFold \
+    --local-dir ~/models/fitq2-325-companion \
+    --include "unbound_v2/*" "SHA256SUMS"
 
-2. Compile [`tools/dsv41-hip/make_unbound_override.hip`](../tools/dsv41-hip/make_unbound_override.hip) with `hipcc`:
-
-```bash
-/opt/rocm/bin/hipcc -O3 --offload-arch=gfx1151 -I~/ai/gufo_win/include \
-    tools/dsv41-hip/make_unbound_override.hip -o /tmp/make_unbound_override
-```
-
-3. Run on `node0` (rank 0) and `node1` (rank 1) in parallel (stops the inference server first so the GPU is free):
-
-```bash
+# Place inside $BUNDLE/sidecars/ (NEVER inside rank-cache/!):
 # On node0 (rank 0):
-/tmp/make_unbound_override \
-    --rank-cache ~/models/tf-port/fitq-1214/rank0/rank-cache/rank0of2-fitq1214.bin \
-    --overlay ~/ai/models/DeepSeek-V4.1-Flash-1214-Unbound/deepseek_v41_1214_unbound_v2.safetensors \
-    --rank 0 \
-    --out ~/models/tf-port/fitq-1214/rank0/unbound-v2-rank0.bin
+mkdir -p ~/models/tf-port/fitq2-325/sidecars
+cp ~/models/fitq2-325-companion/unbound_v2/rank0of2-fitq2-325-unbound.bin ~/models/tf-port/fitq2-325/sidecars/
 
 # On node1 (rank 1):
-/tmp/make_unbound_override \
-    --rank-cache ~/models/tf-port/fitq-1214/rank1/rank-cache/rank1of2-fitq1214.bin \
-    --overlay ~/ai/models/DeepSeek-V4.1-Flash-1214-Unbound/deepseek_v41_1214_unbound_v2.safetensors \
-    --rank 1 \
-    --out ~/models/tf-port/fitq-1214/rank1/unbound-v2-rank1.bin
+mkdir -p ~/models/tf-port/fitq2-325/sidecars
+cp ~/models/fitq2-325-companion/unbound_v2/rank1of2-fitq2-325-unbound.bin ~/models/tf-port/fitq2-325/sidecars/
 ```
+
+> **Important**: Never put extra `rank*of2-*.bin` files inside `rank$RANK/rank-cache/` (`serve_lib.sh` enforces a single cache file there). Always keep sidecars in `$BUNDLE/sidecars/`.
+
+---
+
+## Option 2: Build From Scratch (CUDA Workstation GPU)
+
+[`tools/dsv41-hip/build_fitq2_unbound_sidecar.py`](../tools/dsv41-hip/build_fitq2_unbound_sidecar.py) runs in two steps (~24 minutes on an RTX PRO 6000):
+
+1. **`extract` (on `node0` & `node1`)**: streams only the touched base slices (~4.8 GiB/rank) from Stock `rank{0,1}of2-fitq2-325.bin`.
+2. **`build` (on CUDA GPU with `fitq2`)**: applies Stage-1 & Stage-2 Unbound v2 edits with Two-Sided Kronecker LDLQ (`beta=2000`), preserving each routed expert's exact `dn_code`, `down_sign_in`, `down_out_signs`, and `dn_word_off`, and emits variable-offset byte-range patches (`down_streams|patch_offs`, `patch_lens`, `patch_data`) consumed natively by [`weights.zig`](../zig/src/families/dsv41/weights.zig).
+
+*(Because Unbound v2 only patches `layers.*` and never touches `mtp.*`, the sidecar works identically on both legacy Q4-MTP and FITQ 2.0 `fq2`-MTP repacked base caches.)*
 
 ---
 
 ## Serving Stock vs Unbound v2
 
-Add one line to your `serve.conf` on both nodes (keep `BUNDLE` pointing to the same base FITQ bundle):
+In your `serve.conf` on both nodes (keep `BUNDLE` pointing to the same base `fitq2-325` bundle):
 
 ```bash
-SERVE_NAME=dsv41-fitq-unbound
-WEIGHT_OVERRIDE='$BUNDLE/rank$RANK/unbound-v2-rank$RANK.bin'
+SERVE_NAME=dsv41-fitq2-325-unbound
+WEIGHT_OVERRIDE='$BUNDLE/sidecars/rank${RANK}of2-fitq2-325-unbound.bin'
 ```
 
-To switch back to the unmodified Stock model, set `WEIGHT_OVERRIDE=` (empty) and `SERVE_NAME=dsv41-fitq` — or switch modes interactively with [`tools/dsv41-hip/llm.sh`](../tools/dsv41-hip/llm.sh):
+Or launch directly with [`tools/dsv41-hip/llm.sh`](../tools/dsv41-hip/llm.sh):
 
 ```bash
-~/llm.sh start unbound   # Unbound v2 sidecar enabled
-~/llm.sh start stock     # Unmodified FITQ Stock model
+~/llm.sh start 524k --fitq2-unbound   # Pure FITQ 2.0 Unbound v2 sidecar enabled
+~/llm.sh start 524k --fitq2           # Unmodified Pure FITQ 2.0 Stock model
 ```
 
-Both ranks verify the sidecar at startup and include its hash in the `sf-disk` prefix cache namespace, so Stock and Unbound prefix states never collide.
+Both ranks verify `568/568` sidecar entries at startup and include its hash in the `sf-disk` prefix cache namespace, so Stock and Unbound prefix states never collide.

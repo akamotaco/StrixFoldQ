@@ -10,20 +10,20 @@
 ## 빠른 시작: 상황별 추천 조합
 
 ```bash
-# 1) 일상 코딩 · 멀티세션 표준 권장 (기본값: Mode 3 근사 인덱서 + 120W 정숙 + 새치기 ON)
-~/llm.sh start wide --unbound
+# 1) Pure FITQ 2.0 3.25bpw 표준 권장 (fq2 MTP + 1M 풀 + 1.0G RAM/64G NVMe 캐시 + Mode 3 인덱서)
+~/llm.sh start 524k --fitq2
 
-# 2) 장문 프리필 최대 속도 (140W 부스트 + Mode 3 근사 인덱서 — Beelink GTR9 Pro 전용)
-~/llm.sh start wide --unbound --thermal=on
+# 2) Pure FITQ 2.0 3.25bpw 비검열 Unbound v2 + 저소음 균형 팬 (Beelink GTR9 Pro)
+~/llm.sh start 524k --fitq2-unbound --thermal=balanced-120w
 
-# 3) 0-bit 완전 정확 검증 모드 (Exact BF16 인덱서, 패널티 OFF)
-~/llm.sh start 524k --unbound --index-approx=0 --no-penalty
+# 3) 장문 프리필 최대 속도 (140W 부스트 — Beelink GTR9 Pro 전용)
+~/llm.sh start 524k --fitq2 --thermal=boost-140w
 
-# 4) 단일/2세션 1M 초장문 컨텍스트
-~/llm.sh start 1m --unbound
+# 4) 0-bit 완전 정확 검증 모드 (Exact BF16 인덱서, 패널티 OFF)
+~/llm.sh start 524k --fitq2 --index-approx=0 --no-penalty
 
 # 5) 항상 추론(Thinking) 기본 활성 + 4096t 소프트 컷
-~/llm.sh start wide --unbound --thinking --thinking-budget=4096 --soft-cut
+~/llm.sh start 524k --fitq2-unbound --thinking --thinking-budget=4096 --soft-cut
 ```
 
 ---
@@ -39,14 +39,15 @@
 | **`1m`** | **`1,046,528`** / **`2M`** | `0.5 GiB` | `113G` / `6G` | 단일 요청 최대 **~1M 토큰** 컨텍스트 지원 (`1M` RoPE 필요) | 호스트 여유 RAM 가장 적음(`~6.3~6.8 GiB`), 1M 풀 채울 시 프리필 시간 증가 | 초대형 레포/문서 통째 분석 |
 | **`16k`** | `16K` / `16K` | — | 기본 | 텍스트 전용, 아레나 최소·빠른 스모크/개발 테스트 | 비전 비활성, 짧은 컨텍스트만 지원 | 개발·벤치·기능 확인용 |
 
-### 1.2 모델 가중치 (`--stock | --unbound | --fitq15 | --fitq15-unbound`)
+### 1.2 모델 가중치 (`--fitq2 | --fitq2-unbound | --stock | --unbound | --fitq15 | --fitq15-unbound`)
 
 | 옵션 | 모델 ID | 장점 | 단점 / 주의 |
 | --- | --- | --- | --- |
-| **`--stock`** *(기본)* | `dsv41-fitq` | 원본 DeepSeek-V4.1-Flash-1214 FITQ 1.0 (3.0 bpw) 그대로 실행 | 원본 안전 거절 정책 유지 |
-| **`--unbound`** | `dsv41-fitq-unbound` | `4.25 GiB`/노드 FITQ 1.0 Q-bit 오버라이드 적용 — **속도 손실 0.0%, 추가 VRAM 0 MiB** | Unbound v2 사이드카 파일 필요 ([`UNCENSORED.md`](UNCENSORED.md)) |
-| **`--fitq15`** (`--fitq15-stock`) | `dsv41-fitq15` | **FITQ 1.5 Pro Apex Stock (`1.0+2.0` 혼합)**: `1.64 GiB`/노드 사이드카로 AR `+5.5%` / MTP `+6.6%` + 가중치 VRAM `-461 MiB`/노드 절감. Base FITQ 1.0 무수정으로 1.0↔1.5 즉시 전환 가능 | 양 노드 `~/fitq15_sidecars/rank{0,1}of2-fitq15-pro-apex.bin` 필요 ([HF Overlay](https://huggingface.co/akamotaco/DeepSeek-V4.1-Flash-1214-FITQ15-Pro)) |
-| **`--fitq15-unbound`** *(또는 `--fitq15 --unbound`)* | `dsv41-fitq15-unbound` | **FITQ 1.5 Pro Apex Unbound v2 (`1.0+2.0` 혼합 · 비검열)**: 56개 Unbound 겹침 텐서(`wo_b` 27L `fq3p5` + `shared.w2` 29L `fq5`)를 Two-Sided Kronecker LDLQ로 재양자화 + 29L `gate.bias`·라우팅 전문가 패치 통합 — **1.5 Stock 대비 속도 손실 0.0%, 추가 VRAM 0 MiB** | 양 노드 `~/fitq15_sidecars/rank{0,1}of2-fitq15-pro-apex-unbound.bin` (`~5.46 GiB`/노드) 필요 |
+| **`--fitq2`** (`--fitq2-stock`, ★ 권장) | `dsv41-fitq2-325` | **Pure FITQ 2.0 `3.25 bpw` + `fq2` MTP**: 전 레이어 Block-128 FITQ 2.0 (`108.25 GiB`/노드, `MemAvailable 4.3~4.6 GiB`), 120W `2,380` / 140W `2,504 tok/s` 프리필, `POOL=1M` + `1.0G` RAM/`64G` NVMe 프리픽스 캐시 | `fitq2-325` 번들 + [`FITQ2-3.25bpw-StrixFold`](https://huggingface.co/akamotaco/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw-StrixFold) 컴패니언 팩 필요 |
+| **`--fitq2-unbound`** | `dsv41-fitq2-325-unbound` | **Pure FITQ 2.0 `3.25 bpw` Unbound v2**: `5.03 GiB`/노드 사이드카로 **속도 손실 0.0%, 추가 VRAM 0 MiB** 비검열 적용 | 양 노드 `$BUNDLE/sidecars/rank{0,1}of2-fitq2-325-unbound.bin` 필요 ([`UNCENSORED.md`](UNCENSORED.md)) |
+| `--stock` | `dsv41-fitq` | 레거시 FITQ 1.0 (3.0 bpw) 원본 Stock (`fitq-1.0` 브랜치 호환) | 레거시 `fitq-1214` 번들 필요 |
+| `--unbound` | `dsv41-fitq-unbound` | 레거시 FITQ 1.0 Unbound v2 (`4.25 GiB`/노드) | 레거시 `fitq-1214` 번들 + `unbound-v2-rank*.bin` 필요 |
+| `--fitq15` / `--fitq15-unbound` | `dsv41-fitq15*` | 레거시 FITQ 1.5 Pro (`1.0+2.0` 혼합, `fitq-1.5` 브랜치 호환) | [`FITQ15-Pro`](https://huggingface.co/akamotaco/DeepSeek-V4.1-Flash-1214-FITQ15-Pro) 사이드카 필요 |
 
 ---
 
@@ -75,8 +76,9 @@
 
 | 옵션 (`--thermal=...`) | 별칭 | 전력(PPT) / 팬 동작 | 장점 | 단점 / 주의 |
 | --- | --- | --- | --- | --- |
-| **`off`** *(기본)* | `--thermal-off`, `--quiet` | `120W` 고정 + BIOS 기본 팬 | 가장 정숙하고 저전력·저발열 | 지속 프리필 시 120W PPT 한계로 GPU SCLK가 `2.9 → 2.42 GHz`로 하락 |
-| **`boost-140w`** | `--thermal=on`, `--boost-140w` | 유휴 `120W` 정숙 ↔ 부하 시 `140W` + 능동 팬 | **프리필 +4.0% ~ +5.6% 가속** (120W 클럭 하락 완화) | 부하 중 소비전력(+20W/노드)·팬 소음 증가 |
+| **`off`** *(기본)* | `--thermal-off`, `--quiet` | `120W` 고정 + BIOS 기본 팬 | 가장 정숙하고 저전력·저발열 | 지속 풀부하 시 순정 팬 기울기(`+1 PWM/°C`)가 완만해 `80~84°C`까지 상승할 수 있음 |
+| **`balanced-120w`** *(★ 저소음 냉각 추천)* | `--balanced`, `--balanced-120w` | 유휴 `120W` BIOS 정숙 ↔ 부하 시 `120W` + 저소음 선형 팬 (`~2,200~2,500 RPM`) | **순정 수준의 정숙함으로 풀부하 온도 `59~69°C` 안정 유지**, 유휴 시 즉시 순정 복귀 | 140W 부스트는 미사용 |
+| **`boost-140w`** | `--thermal=on`, `--boost-140w` | 유휴 `120W` 정숙 ↔ 부하 시 `140W` + 능동 팬 | **프리필 +4.4% ~ +5.2% 가속** (`2,504 tok/s`, 120W 클럭 하락 완화) | 부하 중 소비전력(+20W/노드)·팬 소음 증가 |
 | **`summer-120w`** | `--summer` | `120W` 유지 + 고온 시 강력 팬 | 여름철 고온 환경에서 온도 안정화 | 부하 중 팬 소음 증가 |
 | **`summer-140w`** | `--summer-boost` | 부하 시 `140W` + 강력 팬 | 고온 환경에서도 최대 프리필 성능 유지 | 전력·소음 최대 |
 
@@ -160,7 +162,7 @@
 | `~/llm.sh status` | 활성 프로필(`IDX_APX`, `THINKING`, `PEN`, `CUT_IN` 등), USB4/RDMA 링크, 실가용 RAM/GTT, 온도/팬 일괄 조회 |
 | `~/llm.sh test` | 무인증 401 차단 + `/v1/models` + HTTPS 실시간 스트리밍 응답 검증 |
 | `~/llm.sh info` / `models-json` | LAN HTTP/HTTPS URL, API Key, `pi agent`용 `models.json` 출력 |
-| `~/llm.sh thermal [off\|boost-140w\|summer-120w\|summer-140w\|status]` | 서버 재시작 없이 GTR9 Pro 전력/팬 모드 실시간 전환 |
+| `~/llm.sh thermal [off\|balanced-120w\|boost-140w\|summer-120w\|summer-140w\|status]` | 서버 재시작 없이 GTR9 Pro 전력/팬 모드 실시간 전환 |
 | `~/llm.sh dashboard [start\|stop\|restart\|status]` | 2노드 실시간 웹 모니터링 대시보드(`:8899`) 제어 |
 | `~/llm.sh ip [wired\|lan\|<IP>\|status]` | `node0` 유선 단독(`10.42.0.1`) ↔ LAN IP 전환 및 TLS 인증서 자동 재발급 |
 | `~/llm.sh poweroff \| reboot [-y]` | `sf-disk` 플러시 후 양 노드 동시 안전 종료/재부팅 |

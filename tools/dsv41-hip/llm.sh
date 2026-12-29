@@ -88,6 +88,8 @@ MISTRAL5_TP_MASTER="10.42.0.1:29500"
 MISTRAL5_LOG_R1="${HOME}/warpgrid_tp2_r1.log"
 MISTRAL5_LOG_R0_REMOTE="\$HOME/warpgrid_tp2_r0.log"
 
+CONF_FITQ2_STOCK="${CONF_DIR}/fitq2-325-final-8k-bench.conf"
+CONF_FITQ2_UNBOUND="${CONF_DIR}/fitq2-325-unbound.conf"
 CONF_UNBOUND="${CONF_DIR}/fitq1214-dspark-524k-1mcache-vision-unbound.conf"
 CONF_STOCK="${CONF_DIR}/fitq1214-dspark-524k-1mcache-vision.conf"
 CONF_UNBOUND_16K="${CONF_DIR}/fitq1214-dspark-unbound.conf"
@@ -708,11 +710,45 @@ PY
 }
 
 build_profile_conf() {
-  local base_conf=$1 profile=$2 out_conf=$3
+  local base_conf=$1 profile=$2 out_conf=$3 is_fitq2=${4:-0}
   cp -f "$base_conf" "$out_conf"
   upsert_conf_key "$out_conf" "DECODE_DIRECT" "1"
   upsert_conf_key "$out_conf" "MOE_PREFILL_BF16" "1"
   upsert_conf_key "$out_conf" "INDEX_APPROX" "$DEFAULT_INDEX_APPROX"
+  if [ "$is_fitq2" = "1" ]; then
+    upsert_conf_key "$out_conf" "MAX_IMAGES" "1024"
+    upsert_conf_key "$out_conf" "MAX_IMAGE_TOKENS" "32768"
+    upsert_conf_key "$out_conf" "MEMORY_LIMIT_GB" "118"
+    upsert_conf_key "$out_conf" "MEMORY_RESERVE_GIB" "3"
+    upsert_conf_key "$out_conf" "PEAK_GIB" "110"
+    upsert_conf_key "$out_conf" "PROMPT_DISK_GIB" "64"
+    case "$profile" in
+      524k)
+        upsert_conf_key "$out_conf" "CONTEXT" "524288"
+        upsert_conf_key "$out_conf" "POOL" "1048576"
+        upsert_conf_key "$out_conf" "PROMPT_CACHE_GIB" "1.0"
+        ;;
+      wide)
+        upsert_conf_key "$out_conf" "CONTEXT" "524288"
+        upsert_conf_key "$out_conf" "POOL" "2097152"
+        upsert_conf_key "$out_conf" "PROMPT_CACHE_GIB" "0.5"
+        ;;
+      1m)
+        upsert_conf_key "$out_conf" "CONTEXT" "1046528"
+        upsert_conf_key "$out_conf" "POOL" "2097152"
+        upsert_conf_key "$out_conf" "PROMPT_CACHE_GIB" "0.5"
+        ;;
+      16k)
+        upsert_conf_key "$out_conf" "CONTEXT" "16384"
+        upsert_conf_key "$out_conf" "POOL" "16384"
+        ;;
+      *)
+        err "알 수 없는 프로필: $profile (사용 가능: 524k | 1m | wide | 16k)"
+        return 2
+        ;;
+    esac
+    return 0
+  fi
   case "$profile" in
     524k)
       upsert_conf_key "$out_conf" "CONTEXT" "524288"
@@ -1102,8 +1138,9 @@ cmd_start() {
   local penalty_window="$DEFAULT_PENALTY_WINDOW"
   local max_pixels_opt="4g"
   local max_image_pixels="$DEFAULT_MAX_IMAGE_PIXELS"
-  local max_tokens_opt="128k"
+  local max_tokens_opt=""
   local max_image_tokens="$DEFAULT_MAX_IMAGE_TOKENS"
+  local is_fitq2=0
   local conf=""
   local base_conf=""
   local model_id=""
@@ -1111,13 +1148,15 @@ cmd_start() {
   local pi_ctx=524288
   local arg
 
-  # 유연한 인자 파싱: 프로필(524k|1m|wide|16k), 가중치(--stock|--unbound|--fitq15|--fitq15-unbound), 열제어(--thermal=...), 새치기(--cut-in|--no-cut-in) 순서 무관
+  # 유연한 인자 파싱: 프로필(524k|1m|wide|16k), 가중치(--fitq2|--fitq2-unbound|--stock|--unbound|--fitq15|--fitq15-unbound), 열제어(--thermal=...), 새치기(--cut-in|--no-cut-in) 순서 무관
   for arg in "$@"; do
     case "$arg" in
+      --fitq2|--fitq2-stock|--fitq2-325|fitq2|fitq2-stock|2.0) is_fitq2=1; is_fitq15=0; is_unbound=0 ;;
+      --fitq2-unbound|--fitq2-325-unbound|fitq2-unbound|2.0-unbound) is_fitq2=1; is_fitq15=0; is_unbound=1 ;;
       --unbound|unbound|u)                             is_unbound=1 ;;
-      --stock|stock|s|orig)                            is_fitq15=0; is_unbound=0 ;;
-      --fitq15|--fitq15-pro|--fitq15-stock|fitq15|fitq15-stock|1.5) is_fitq15=1 ;;
-      --fitq15-unbound|--fitq15-pro-unbound|fitq15-unbound|1.5-unbound) is_fitq15=1; is_unbound=1 ;;
+      --stock|stock|s|orig)                            is_fitq2=0; is_fitq15=0; is_unbound=0 ;;
+      --fitq15|--fitq15-pro|--fitq15-stock|fitq15|fitq15-stock|1.5) is_fitq2=0; is_fitq15=1 ;;
+      --fitq15-unbound|--fitq15-pro-unbound|fitq15-unbound|1.5-unbound) is_fitq2=0; is_fitq15=1; is_unbound=1 ;;
       524k|default|std|current)                        profile="524k" ;;
       1m|1M|full|max)                                  profile="1m" ;;
       wide|4s|4session|multi)                          profile="wide" ;;
@@ -1153,6 +1192,7 @@ cmd_start() {
       --max-pixels-2g)              max_pixels_opt="2g" ;;
       --max-pixels-4g)              max_pixels_opt="4g" ;;
       --image-tokens=*)             max_tokens_opt="${arg#--image-tokens=}" ;;
+      --image-tokens-32k)           max_tokens_opt="32k" ;;
       --image-tokens-64k)           max_tokens_opt="64k" ;;
       --image-tokens-96k)           max_tokens_opt="96k" ;;
       --image-tokens-128k)          max_tokens_opt="128k" ;;
@@ -1177,7 +1217,11 @@ cmd_start() {
     esac
   done
 
-  if [ "$is_fitq15" = "1" ] && [ "$is_unbound" = "1" ]; then
+  if [ "$is_fitq2" = "1" ] && [ "$is_unbound" = "1" ]; then
+    variant="fitq2-unbound"
+  elif [ "$is_fitq2" = "1" ]; then
+    variant="fitq2"
+  elif [ "$is_fitq15" = "1" ] && [ "$is_unbound" = "1" ]; then
     variant="fitq15-unbound"
   elif [ "$is_fitq15" = "1" ]; then
     variant="fitq15"
@@ -1185,6 +1229,9 @@ cmd_start() {
     variant="unbound"
   else
     variant="stock"
+  fi
+  if [ -z "$max_tokens_opt" ]; then
+    max_tokens_opt=$([ "$is_fitq2" = "1" ] && echo "32k" || echo "128k")
   fi
 
   case "${prefill_chunk_opt,,}" in
@@ -1292,6 +1339,18 @@ cmd_start() {
 
   local v_label suffix sidecar_tag=""
   case "$variant" in
+    fitq2)
+      base_conf="$CONF_FITQ2_STOCK"
+      model_id="dsv41-fitq2-325"
+      v_label="Pure FITQ 2.0 (3.25bpw) Stock + fq2 MTP"
+      suffix="-fitq2"
+      ;;
+    fitq2-unbound)
+      base_conf="$CONF_FITQ2_UNBOUND"
+      model_id="dsv41-fitq2-325-unbound"
+      v_label="Pure FITQ 2.0 (3.25bpw) 비검열 Unbound v2 + fq2 MTP"
+      suffix="-fitq2-unbound"
+      ;;
     unbound)
       base_conf="$CONF_UNBOUND"
       model_id="dsv41-fitq-unbound"
@@ -1320,34 +1379,40 @@ cmd_start() {
       ;;
   esac
 
+  local conf_prefix
+  conf_prefix=$([ "$is_fitq2" = "1" ] && echo "fitq2-325" || echo "fitq1214-dspark")
   if [ "$profile" = "16k" ]; then
     local src_16k
-    src_16k=$([ "$variant" = "unbound" ] && echo "$CONF_UNBOUND_16K" || echo "$CONF_STOCK_16K")
+    if [ "$is_fitq2" = "1" ]; then
+      src_16k="$base_conf"
+    else
+      src_16k=$([ "$variant" = "unbound" ] && echo "$CONF_UNBOUND_16K" || echo "$CONF_STOCK_16K")
+    fi
     [ -f "$src_16k" ] || { err "기본 설정 파일이 없습니다: $src_16k"; return 1; }
-    conf="${CONF_DIR}/fitq1214-dspark-16k-active${suffix}.conf"
-    build_profile_conf "$src_16k" "16k" "$conf" || return 1
-    desc="${v_label} · 16K 빠른 테스트 (텍스트 전용)"
+    conf="${CONF_DIR}/${conf_prefix}-16k-active${suffix}.conf"
+    build_profile_conf "$src_16k" "16k" "$conf" "$is_fitq2" || return 1
+    desc="${v_label} · 16K 빠른 테스트"
     pi_ctx=16384
   else
     [ -f "$base_conf" ] || { err "기본 설정 파일이 없습니다: $base_conf"; return 1; }
     local img_k="$((max_image_tokens / 1024))K"
     case "$profile" in
       524k)
-        conf="${CONF_DIR}/fitq1214-dspark-524k-active${suffix}.conf"
-        build_profile_conf "$base_conf" "524k" "$conf" || return 1
-        desc="${v_label} · 524K 기본 (524K / 1M 풀 / 4동시성 / 이미지 128장·${img_k} / 캐시 0.5G)"
+        conf="${CONF_DIR}/${conf_prefix}-524k-active${suffix}.conf"
+        build_profile_conf "$base_conf" "524k" "$conf" "$is_fitq2" || return 1
+        desc="${v_label} · 524K 기본 (524K / 1M 풀 / 4동시성 / 이미지 ${img_k} / 캐시 $([ "$is_fitq2" = "1" ] && echo "1.0G+64G" || echo "0.5G"))"
         pi_ctx=524288
         ;;
       1m)
-        conf="${CONF_DIR}/fitq1214-dspark-1m-active${suffix}.conf"
-        build_profile_conf "$base_conf" "1m" "$conf" || return 1
-        desc="${v_label} · 1M 풀스펙 (1M / 2M 풀 / 4동시성 / 이미지 128장·${img_k} / 캐시 0.5G)"
+        conf="${CONF_DIR}/${conf_prefix}-1m-active${suffix}.conf"
+        build_profile_conf "$base_conf" "1m" "$conf" "$is_fitq2" || return 1
+        desc="${v_label} · 1M 풀스펙 (1M / 2M 풀 / 4동시성 / 이미지 ${img_k} / 캐시 0.5G)"
         pi_ctx=1046528
         ;;
       wide)
-        conf="${CONF_DIR}/fitq1214-dspark-wide-active${suffix}.conf"
-        build_profile_conf "$base_conf" "wide" "$conf" || return 1
-        desc="${v_label} · 넓게 4세션 (524K / 2M 풀 / 3~4명 최적화 / 이미지 128장·${img_k} / 캐시 1.0G)"
+        conf="${CONF_DIR}/${conf_prefix}-wide-active${suffix}.conf"
+        build_profile_conf "$base_conf" "wide" "$conf" "$is_fitq2" || return 1
+        desc="${v_label} · 넓게 4세션 (524K / 2M 풀 / 3~4명 최적화 / 이미지 ${img_k})"
         pi_ctx=524288
         ;;
     esac
@@ -1675,19 +1740,23 @@ menu_status_summary() {
 menu_start_deepseek() {
   echo ""
   echo "  [시작 2/3] DeepSeek-V4.1-Flash 가중치 선택:"
-  echo "    1) FITQ 1.0 원본 Stock        (dsv41-fitq)                 [기본]"
-  echo "    2) FITQ 1.0 비검열 Unbound v2 (dsv41-fitq-unbound)"
-  echo "    3) FITQ 1.5 Pro Apex Stock    (dsv41-fitq15 · 1.0+2.0 혼합 · AR/MTP/프리필 가속 + VRAM 절감)"
-  echo "    4) FITQ 1.5 Pro Apex Unbound  (dsv41-fitq15-unbound · 1.0+2.0 혼합 · 비검열 Unbound v2)"
+  echo "    1) Pure FITQ 2.0 (3.25bpw) Stock   (dsv41-fitq2-325 · fq2 MTP · 1M 풀 + 1G/64G 캐시) [기본]"
+  echo "    2) Pure FITQ 2.0 (3.25bpw) Unbound (dsv41-fitq2-325-unbound · 비검열 Unbound v2)"
+  echo "    3) FITQ 1.5 Pro Apex Stock         (dsv41-fitq15 · 1.0+2.0 혼합)"
+  echo "    4) FITQ 1.5 Pro Apex Unbound       (dsv41-fitq15-unbound · 1.0+2.0 혼합 · 비검열)"
+  echo "    5) FITQ 1.0 원본 Stock             (dsv41-fitq · 레거시)"
+  echo "    6) FITQ 1.0 비검열 Unbound v2      (dsv41-fitq-unbound · 레거시)"
   echo "    0) 돌아가기"
   local vchoice variant
-  read -r -p "  가중치 선택 [1-4, 기본 1]: " vchoice || return 0
+  read -r -p "  가중치 선택 [1-6, 기본 1]: " vchoice || return 0
   vchoice="${vchoice:-1}"
   case "$vchoice" in
-    1|s|stock)                         variant="stock" ;;
-    2|u|unbound)                       variant="unbound" ;;
+    1|2.0|fitq2|fitq2-stock)           variant="fitq2" ;;
+    2|2.0u|fitq2-unbound|2.0-unbound)  variant="fitq2-unbound" ;;
     3|1.5|fitq15|fitq15-stock)         variant="fitq15" ;;
     4|1.5u|fitq15-unbound|1.5-unbound) variant="fitq15-unbound" ;;
+    5|s|stock)                         variant="stock" ;;
+    6|u|unbound)                       variant="unbound" ;;
     0|q|c)                             return 0 ;;
     *) warn "잘못된 선택입니다: $vchoice"; return 0 ;;
   esac
@@ -1713,7 +1782,9 @@ menu_start_deepseek() {
 
   local tmode="off" cut_in_arg="on" body_arg="512"
   local th_args=("--no-thinking")
-  local img_tok_arg="128k" px_arg="4g"
+  local img_tok_arg
+  img_tok_arg=$([[ "$variant" == fitq2* ]] && echo "32k" || echo "128k")
+  local px_arg="4g"
   local idx_arg="3" chunk_arg="8192"
 
   echo ""
@@ -1729,19 +1800,21 @@ menu_start_deepseek() {
     2|custom|c)
       echo ""
       echo "  전력/팬 동적 제어 선택 (Beelink GTR9 Pro 전용 — 타 보드 선택 시 오류):"
-      echo "    1) OFF — 기본 정숙 (120W + BIOS 자동 팬)                     [기본]"
-      echo "    2) ON  — 140W 프리필 부스트 (유휴 정숙 ↔ 부하 시 140W + 능동 팬)"
-      echo "    3) ON  — 여름 냉각 120W    (유휴 정숙 ↔ 부하/고온 시 120W + 강력 팬)"
-      echo "    4) ON  — 여름 + 140W 부스트 (유휴 정숙 ↔ 부하 시 140W + 강력 팬)"
+      echo "    1) OFF           — 기본 정숙 (120W + BIOS 자동 팬)                     [기본]"
+      echo "    2) balanced-120w — 저소음 선형 팬 (유휴 정숙 ↔ 부하 시 120W ~2200-2500 RPM)"
+      echo "    3) boost-140w    — 140W 프리필 부스트 (유휴 정숙 ↔ 부하 시 140W + 능동 팬)"
+      echo "    4) summer-120w   — 여름 냉각 120W    (유휴 정숙 ↔ 부하/고온 시 120W + 강력 팬)"
+      echo "    5) summer-140w   — 여름 + 140W 부스트 (유휴 정숙 ↔ 부하 시 140W + 강력 팬)"
       echo "    0) 취소"
       local tchoice
-      read -r -p "  전력/팬 선택 [1-4, 기본 1(OFF)]: " tchoice || return 0
+      read -r -p "  전력/팬 선택 [1-5, 기본 1(OFF)]: " tchoice || return 0
       tchoice="${tchoice:-1}"
       case "$tchoice" in
         1|off|quiet)         tmode="off" ;;
-        2|on|boost)          tmode="boost-140w" ;;
-        3|summer)            tmode="summer-120w" ;;
-        4|summer-boost|max)  tmode="summer-140w" ;;
+        2|balanced)          tmode="balanced-120w" ;;
+        3|on|boost)          tmode="boost-140w" ;;
+        4|summer)            tmode="summer-120w" ;;
+        5|summer-boost|max)  tmode="summer-140w" ;;
         0|q)                 return 0 ;;
         *) warn "잘못된 선택입니다: $tchoice"; return 0 ;;
       esac

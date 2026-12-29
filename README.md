@@ -1,54 +1,53 @@
-# StrixFold (FITQ Edition)
+# StrixFoldQ — Pure FITQ 2.0 Edition (`feat/dsv41-fitq2`)
 
-**FITQ-only** DeepSeek-V4.1-Flash-1214 inference engine for **two AMD Strix Halo (`gfx1151`) boxes** connected over dual 40 Gbps USB4 — featuring Pure `TP=2` FITQ `t3`/`t4`/`plain8` HIP kernels, 0-bit lossless FP8/Q4 DSpark speculative decoding, multimodal Vision, 524K–1M context (`sf-disk`), interrupt-driven short-request cut-in, and zero-overhead Unbound v2 support.
+**Pure FITQ 2.0 (`3.25 bpw`)** DeepSeek-V4.1-Flash-1214 inference engine for **two AMD Strix Halo (`gfx1151`) boxes** connected over dual 40 Gbps USB4 — featuring native `TP=2` Block-128 Mixed-Code FITQ 2.0 (`fq0p75..fq4` routed MoE, `fq3p5..plain8` dense/attention/head) HIP kernels, **FITQ 2.0 `fq2` DSpark MTP speculative decoding** (`-1.97 GiB/node`, `-10.5% ~ -13.6%` drafter latency), multimodal Vision (`636 MiB` W8A8), `1M` KV pool + `1.0 GiB` RAM & `64 GiB` NVMe prefix cache (`sf-disk`), interrupt-driven short-request cut-in, and zero-overhead Pure FITQ 2.0 Unbound v2 sidecar support.
 
-> This repository (`akamotaco/StrixFold`) is a **FITQ-only** fork of [Shoestring-dev/StrixFold](https://github.com/Shoestring-dev/StrixFold) (originally forked from [TensorFold](https://github.com/ashhart/TensorFold)). All legacy EXL3 paths have been removed.
+> This branch (`feat/dsv41-fitq2`) is the **Pure FITQ 2.0** line of [`akamotaco/StrixFoldQ`](https://github.com/akamotaco/StrixFoldQ) (forked from [Shoestring-dev/StrixFold](https://github.com/Shoestring-dev/StrixFold) / [TensorFold](https://github.com/ashhart/TensorFold)). Legacy FITQ 1.0 (`3.0 bpw`) and FITQ 1.5 Pro (`1.0+2.0` hybrid) are preserved on branches `fitq-1.0` and `fitq-1.5`.
 
 ---
 
-## Models Used
+## Models Used (Zero FITQ 1.0 Required)
 
 | Role | Hugging Face Repository | Format & Notes |
 | --- | --- | --- |
-| **Base Model (Required)** | [`AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw`](https://huggingface.co/AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw) | Standalone `model.fitq` (**439.75 GiB**, SHA-256 `29d25450320eec702b5e39d417ff70cceb3676acf827a3e984d9eb8d7b288dc4`), quantized from `deepseek-ai/DeepSeek-V4.1-Flash-1214`. |
-| **FITQ 1.5 Pro Overlay (Optional)** | [`akamotaco/DeepSeek-V4.1-Flash-1214-FITQ15-Pro`](https://huggingface.co/akamotaco/DeepSeek-V4.1-Flash-1214-FITQ15-Pro) | Compact **3.52 GB** FITQ 2.0.1 overlay (`1.64 GiB`/node Stock via `--fitq15`) + optional **678 MiB** `unbound_v2/` delta (`5.46 GiB`/node Unbound v2 via `--fitq15-unbound` & [`merge_fitq15_unbound.py`](tools/dsv41-hip/merge_fitq15_unbound.py)): **`+5.5%` AR / `+6.6%` MTP decode**, **`2,408 tok/s` @ 64K prefill** (beats Base 1.0), **`-461 MiB`/rank weights**, 100% lossless 1.0↔1.5 switching. |
-| **Uncensored Sidecar (Optional)** | [`nokeepai/DeepSeek-V4.1-Flash-1214-Unbound`](https://huggingface.co/nokeepai/DeepSeek-V4.1-Flash-1214-Unbound) | `4.25 GiB`/node FITQ 1.0 Q-bit override via [`make_unbound_override.hip`](tools/dsv41-hip/make_unbound_override.hip): **0.0% speed loss**, **0 MiB extra VRAM**. |
-
-### Why FITQ 1.5 (1.0 + 2.0 Hybrid) Instead of Full FITQ 2.0?
-
-Re-quantizing all 560B parameters of DeepSeek-V4.1-Flash-1214 (384 routed MoE experts × 40 layers) into **Full FITQ 2.0** is Pareto-inferior on 2× AMD Strix Halo (`gfx1151`, LPDDR5X UMA):
-
-- **90/10 Storage-vs-Bandwidth Asymmetry**: Routed MoE experts (`t3`, 3.0 bpw) occupy **~90% of checkpoint storage (>200 GB)**, yet only 6/384 experts activate per token and StrixFold's native `t3` `sdot4`/`WMMA_I8` kernels already saturate LPDDR5X bandwidth. Meanwhile, the 241 dense/attention/LM-head projections represent **<10% of storage** yet dominate dense per-token decode bandwidth (`shared_experts` FP8, `head` `plain8`, `attn.{wq_b,wo_a,wo_b}` `t4`).
-- **Avoiding Full FITQ 2.0 Format Overhead on MoE & KV-Critical Layers**: Full FITQ 2.0.1 requires Block-128 dynamic A8 rescaling (`a8_block_size = 128`) and FP32 `s_row` everywhere — adding extra per-block dequant/rescaling work inside 384 routed MoE GEMMs and forfeiting StrixFold's 1-launch fused FP8 WMMA kernel on tiny KV-critical projections (`attn.wq_a`, `attn.wkv`, `engram.wkv`).
-- **Best of Both Worlds (`1.0 + 2.0` Hybrid)**: **FITQ 1.5 Pro** leaves the untouched Base FITQ 1.0 routed MoE (`t3`) and lossless FP8 KV/Engram projections intact on disk, upgrades **only the 241 highest-leverage projections** directly from original FP8/BF16 weights into FITQ 2.0.1 (including `wo_a` `rot_in=1024`, `+2.9–4.9 dB` SQNR) on a single workstation GPU (~15 min), and delivers **faster decode (`+5.5%` AR / `+6.6%` MTP), faster prefill (`2,408 tok/s` @ 64K with Pack A–D), lower VRAM (`-461 MiB/rank`), and instant lossless 1.0 ↔ 1.5 switching** (`~/llm.sh start wide --fitq15` / `--fitq15-unbound` vs `--stock` / `--unbound`) via a compact sidecar.
+| **Base Model (Required)** | [`AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw`](https://huggingface.co/AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw) | Sharded Pure FITQ 2.0 `3.25 bpw` checkpoint (`model-00001..00055` + Engram tables `00064..00065`; skip `00056..00063` when using the companion pack below, saving 27 GiB). |
+| **StrixFold Companion Pack (Required for MTP/Vision; Optional Unbound v2)** | [`akamotaco/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw-StrixFold`](https://huggingface.co/akamotaco/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw-StrixFold) | Compact **5.0 GiB** Stock pack (**`mtp_fq2/rank{0,1}of2-mtp-full-fq2.bin`** `2.05 GiB × 2` + **`vision/vision.safetensors`** `0.90 GiB` + `gate_bias_vl.safetensors`) plus optional **10.1 GiB** Pure FITQ 2.0 **`unbound_v2/rank{0,1}of2-fitq2-325-unbound.bin`** (`5.03 GiB × 2`). Lets Strix Halo-only users build from scratch without an NVIDIA GPU or legacy FITQ 1.0. |
+| **Uncensored Source (Reference)** | [`nokeepai/DeepSeek-V4.1-Flash-1214-Unbound`](https://huggingface.co/nokeepai/DeepSeek-V4.1-Flash-1214-Unbound) | Source overlay used by [`tools/dsv41-hip/build_fitq2_unbound_sidecar.py`](tools/dsv41-hip/build_fitq2_unbound_sidecar.py) (`0.00%` speed loss, `0 MiB` extra VRAM). |
 
 ```bash
-hf download AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw --local-dir ~/ai/models/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw
-cd ~/ai/models/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw && sha256sum -c model.fitq.sha256
+# 1) Download base FITQ 2.0 3.25bpw shards (skipping unused BF16 MTP & packed Vision shards 56..63)
+hf download AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw \
+    --local-dir ~/models/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw \
+    --exclude "model-00056-*" "model-00057-*" "model-00058-*" "model-00059-*" \
+              "model-00060-*" "model-00061-*" "model-00062-*" "model-00063-*"
+
+# 2) Download StrixFold Companion Pack (MTP fq2 + Vision + optional Unbound v2)
+hf download akamotaco/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw-StrixFold \
+    --local-dir ~/models/fitq2-325-companion
+(cd ~/models/fitq2-325-companion && sha256sum -c SHA256SUMS)
 ```
 
 ---
 
-## Verified Performance Summary (120W Balanced)
+## Verified Performance Summary (Pure FITQ 2.0 `3.25 bpw`)
 
-Measured on **2 × Beelink GTR9 Pro** (Ryzen AI Max+ 395 / Radeon 8060S `gfx1151`, 128 GB LPDDR5X × 2, 80G USB4-over-RDMA, ROCm 10.1 / HIP 7.16, Linux 7.0 `kho=off`, Zig 0.17.0, `wide --fitq15-unbound` `524K ctx / 2M pool / 4 streams`, **120W Balanced quiet mode**) on **`deploy 8aad439ad4dc` / `kit 6d56c3a26721`** (`PREFILL_CHUNK=8192` `2×4096` split-zip, 1-wave zero-copy direct RDMA `coll.direct_*` + pipelined `cq_send` + `IBV_SEND_INLINE` + batched `postRecv`, `DECODE_DIRECT=1`, `MOE_PREFILL_BF16=1`, `INDEX_APPROX=3`, `ENGRAM_MLOCK=1` + `ENGRAM_L1_CACHE_PCT=80` + userspace `aio_ring`, `fitq2` `kMaxPass=16` & fused `woa_dec_t4_rot_q_b128` / `rot_in_route_dual` / `combine_add` / `dspark_conf` / `fp8.gemm_wmma_128_add_bf16`, XOR-swizzled FP8 decode & MoE prefill, disjoint Arena scratch aliasing, SIMD Vision CPU `prep`):
+Measured on **2 × Beelink GTR9 Pro** (Ryzen AI Max+ 395 / Radeon 8060S `gfx1151`, 128 GB LPDDR5X × 2, 80G USB4-over-RDMA, ROCm 10.1 / HIP 7.16, Linux 7.0 `kho=off`, Zig 0.17.0, **`deploy c53018006eff`** / **`kit f83f8b78787d`**): `524K ctx / 1M pool / 4 streams`, `PROMPT_CACHE_GIB=1.0`, `PROMPT_DISK_GIB=64`, `PREFILL_CHUNK=8192`, `MOE_PREFILL_BF16=1`, `INDEX_APPROX=3`, `DECODE_DIRECT=1`, `ENGRAM_PIN_SCALES=1` + `384/512 MiB` row cache, Vision `text_image` enabled, and **FITQ 2.0 `fq2` DSpark MTP**.
 
-### Core Throughput & Latency (120W)
+### Core Throughput, Latency & Memory
 
-| Workload | Throughput / Latency | Verification |
+| Workload / Metric | Measured Result | Notes |
 | --- | ---: | --- |
-| **Pure AR Decode (`128t` Code, `draft=off`)** | **`37.47 tok/s`** *(26.7 ms/tok)* | 0-bit SHA match (`dsv41-fitq15-unbound`) |
-| **Code Decode (`128t` / `400t` LRU, MTP)** | **`64.75` / `67.59 tok/s`** | `AR==MTP` 0-bit SHA match |
-| **Prose / Korean Decode (`256t` / `200t`, MTP)** | **`53.30` / `59.61 tok/s`** | 0-bit SHA match |
-| **2-Stream Parallel (`2 × 200t`, MTP)** | **`73.41 agg` (`80.51 sum`) tok/s** | `400` tokens, 0-bit SHA match |
-| **4-Stream Parallel (`4 × 200t`, MTP)** | **`94.49 agg` (`120.19 sum`) tok/s** | `800` tokens, **`B4==B1`** 0-bit SHA match |
-| **Cold Prefill (`8K+` / `10,573t`, Zig/HIP Code)** | **`2,176.9 tok/s`** *(4.86 s TTFT)* | `cached=0`, 0-bit SHA match |
-| **Cold Prefill (`16K+` / `21,507t`, Zig/HIP Code)** | **`2,282.4 – 2,319.4 tok/s`** *(9.27–9.42 s TTFT)* | `cached=0`, 0-bit SHA match |
-| **Cold Prefill (`64K+` / `82,435t`, Zig/HIP Code)** | **`2,353.0 – 2,361.5 tok/s`** *(34.91–35.03 s TTFT)* | `cached=0`, 0-bit SHA match |
-| **Vision 32L ViT (`1680×1050` PNG, W8A8)** | **`587.4 ms`** GPU + **`26.2 ms`** SIMD `prep` | `636 MiB` on GPU; E2E **`1.39 s` cold / `0.72 s` cache-hit** |
-| **Arena VRAM, Memory & Link Health** | **`4.92 GiB used` / `5.00 GiB reserved` / rank** | **`-433 MiB/rank`** Arena (`~7.0 GiB MemAvailable`, `VmSwap = 0 kB`, RDMA `0/0` lost frames, **222/222** native HIP kernels `0` spills) |
+| **Cold Prefill (`19.4K` / `48.2K`, 120W)** | **`2,353.0`** / **`2,380.2 tok/s`** | `cached=0`, `INDEX_APPROX=3`, `PREFILL_CHUNK=8192` |
+| **Cold Prefill (`19.4K` / `48.2K`, 140W boost)** | **`2,456.1`** / **`2,503.5 tok/s`** | `+4.4% ~ +5.2%` via `thermal_ctl.sh boost-140w` |
+| **1-Stream Decode (`code` / 3-prompt avg, MTP `fq2`)** | **`86.69`** / **`62.64 tok/s`** | Acceptance **`75.18%`**, drafter **`5.05 ms/pass`** (`-10.5%` vs `Q4_0`), 8/8 0-bit `token_sha` match |
+| **4-Stream Parallel Decode (`Par4`, MTP `fq2`)** | **`~90 tok/s` agg** | Acceptance **`77.97%`**, drafter **`8.00 ms/pass`** (`-13.6%` vs `Q4_0`), 8/8 0-bit `token_sha` match |
+| **Warm Prefix Cache Hit (`14.4K`, Turn 1 → Turn 2)** | **`6.88 s → 1.24 s`** (**`5.5×`**) | `cached=12,288 / 14,414 (85.3%)` (`1.0 GiB` RAM + `64 GiB` NVMe) |
+| **Weights / Node (`rank0` & `rank1`)** | **`108.25 GiB`** (`-1.97 GiB` vs `Q4_0` MTP) | Includes `int8row` embed (`-631 MiB`), Pure FITQ 2.0 `3.25 bpw` main + `fq2` MTP |
+| **Live `MemAvailable` (`node0` / `node1`)** | **`4.3 GiB` / `4.6 GiB`** | With `POOL=1M`, `PROMPT_CACHE_GIB=1.0`, Vision (`636 MiB`), Engram (`384/512 MiB`, `0` clamp warnings) |
+| **Unbound v2 Sidecar (`5.03 GiB`/node)** | **`0.00%` speed loss · `0 MiB` extra VRAM** | `568/568` in-place patches (`patch_offs/patch_lens/patch_data`), `0` warnings |
+| **Native HIP Kernels** | **193 / 193 kernels · `0` register spills** | `0` unreviewed FP16 mixed-FMA (`isa-lint` clean) |
 
-> Full historical benchmark progressions (`2K` → `432K` scaling, FITQ 1.0 vs. 1.5 Pro ablations, `280K`/`510K` stress tests, Vision W8A8 breakdown, and TCP vs. RDMA comparisons) are archived in **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**.
+> Full historical benchmark progressions (`2K` → `510K`, FITQ 1.0 vs. 1.5 Pro, Vision W8A8 breakdown, TCP vs. RDMA) are archived in **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**.
 
 ---
 
@@ -62,20 +61,29 @@ Full copy-paste walkthroughs: [`docs/GETTING-STARTED.md`](docs/GETTING-STARTED.m
      ```bash
      sudo loginctl enable-linger "$USER"
      ```
-   - Disable proactive memory compaction, watermark boost, aggressive swap, and synchronous THP defrag on **both** boxes (`vm.compaction_proactiveness=0`, `vm.watermark_boost_factor=0`, `vm.swappiness=1`, `transparent_hugepage/defrag=never`) to prevent `kcompactd`/`kswapd` from triggering 2–5 s `amdgpu_amdkfd_restore_userptr_worker` GPU queue freezes under 110+ GiB pinned GTT ([Troubleshooting](#random-25-s-inference-freezes--rdma-proxy-exchange--after-2xxx-ms-warnings-kcompactd--kfd-userptr-eviction) / [`GETTING-STARTED.md §2c`](docs/GETTING-STARTED.md#2c-beelink-gtr9-pro-ubuntu-2604--linux-70--our-verified-production-stack)).
+   - Disable proactive memory compaction, watermark boost, aggressive swap, and synchronous THP defrag on **both** boxes (`vm.compaction_proactiveness=0`, `vm.watermark_boost_factor=0`, `vm.swappiness=1`, `transparent_hugepage/defrag=never`) to prevent `kcompactd`/`kswapd` from triggering 2–5 s KFD `userptr` GPU queue evictions ([Troubleshooting](#random-25-s-inference-freezes--rdma-proxy-exchange--after-2xxx-ms-warnings-kcompactd--kfd-userptr-eviction)).
 2. **Link the Two Boxes**:
    - Connect **2 × certified 40 Gbps USB4 cables** and configure passwordless SSH (`node0` & `node0-lan`) from `node1` ([`GETTING-STARTED.md §3`](docs/GETTING-STARTED.md#3-link-the-two-boxes)).
    - *(Optional, max speed)*: Add a direct 10GbE Ethernet cable (`10.42.0.1` ↔ `10.42.0.2`) and install [`tools/usb4-rdma/`](tools/usb4-rdma/README.md) (`./usb4_rdma_ctl.sh build && sync-node0 && install`). Validate 40G+40G & 0 lost frames with [`tools/dsv41-hip/usb4_cable_test.sh`](tools/dsv41-hip/usb4_cable_test.sh).
-3. **Clone, Build & Prepare FITQ Inputs (`node1`)**:
+3. **Clone, Build & Prepare Pure FITQ 2.0 Inputs (`node1`)**:
    ```bash
-   git clone https://github.com/akamotaco/StrixFold.git ~/ai/StrixFold && cd ~/ai/StrixFold
+   git clone -b feat/dsv41-fitq2 https://github.com/akamotaco/StrixFoldQ.git ~/ai/StrixFold && cd ~/ai/StrixFold
    # Build Triton AOT kit once (if ~/tfp/tri/kit/gfx1151 does not exist yet):
    (cd tools/dsv41-hip/tri && ~/venvs/triton/bin/python aot_build.py \
      ../../../zig/src/families/dsv41/fixtures/launches.json ~/tfp/tri/kit/gfx1151 \
      --extra ../../../zig/src/families/dsv41/fixtures/derived_launches.json --jobs 8)
    tools/dsv41-hip/zig_build.sh native-hip -Dhip-triton-kit=$HOME/tfp/tri/kit/gfx1151 -Doptimize=ReleaseFast
+
+   # Build TP=2 Pure FITQ 2.0 rank caches + Engram metadata directly (zero FITQ 1.0 needed!):
+   python3 tools/dsv41-hip/build_fitq2_cache.py \
+     --in-dir ~/models/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw \
+     --out-rank0 ~/models/tf-port/fitq2-325/rank0/rank-cache/rank0of2-fitq2-325.bin \
+     --out-rank1 ~/models/tf-port/fitq2-325/rank1/rank-cache/rank1of2-fitq2-325.bin \
+     --mtp-rank0 ~/models/fitq2-325-companion/mtp_fq2/rank0of2-mtp-full-fq2.bin \
+     --mtp-rank1 ~/models/fitq2-325-companion/mtp_fq2/rank1of2-mtp-full-fq2.bin \
+     --write-engram-json ~/models/tf-port/fitq2-325/engram/engram_fitq.json
    ```
-   Download `model.fitq`, convert to TP2 `rank0`/`rank1` caches (`prepare_fitq_inputs.cpp`), extract Vision (`extract_fitq_vision.py`), optionally build the Unbound v2 sidecar ([`docs/UNCENSORED.md`](docs/UNCENSORED.md)), sync to `node0`, and deploy (`deploy_rank0.sh`).
+   Copy `vision/*` from the companion pack into `~/models/tf-port/fitq2-325/vision/` (and `gate_bias_vl.safetensors` into `$DS_KIT/vision/`), optionally place `unbound_v2/rank{0,1}of2-fitq2-325-unbound.bin` into `$BUNDLE/sidecars/` ([`docs/UNCENSORED.md`](docs/UNCENSORED.md)), sync `rank0` to `node0`, and deploy (`deploy_rank0.sh`).
 4. **Setup API-Key Proxy (`node0`, once) & Link Helper Scripts (`node1`)**:
    - Install `strixfold-https-proxy.service` on `node0` ([`docs/DEEPSEEK-1214.md §6.1`](docs/DEEPSEEK-1214.md#61-api-key-http--https-proxy-setup-on-node0-once)).
    - Link the one-click helpers on `node1`:
@@ -86,10 +94,12 @@ Full copy-paste walkthroughs: [`docs/GETTING-STARTED.md`](docs/GETTING-STARTED.m
      ```
 5. **Run, Monitor & Power Off Safely (`node1`)**:
    ```bash
-   ~/llm.sh start wide --unbound   # Profiles: 524k | 1m | wide; Weights: --stock | --unbound (1.0) | --fitq15 | --fitq15-unbound (1.5 Pro)
-   ~/llm.sh test                   # Verify API Key + live streaming response
-   ~/llm.sh dashboard start        # Optional real-time 2-node web dashboard (:8899)
-   ~/cluster_power.sh off          # Flush sf-disk and power off both boxes safely
+   ~/llm.sh start 524k --fitq2             # Pure FITQ 2.0 3.25bpw Stock (1M pool, 1.0G RAM + 64G NVMe cache)
+   ~/llm.sh start 524k --fitq2-unbound     # Pure FITQ 2.0 3.25bpw Unbound v2 (0% overhead, 0 MiB extra VRAM)
+   ~/llm.sh thermal balanced-120w          # Optional quiet linear fan curve (GTR9 Pro: ~2200-2500 RPM)
+   ~/llm.sh test                           # Verify API Key + live streaming response
+   ~/llm.sh dashboard start                # Optional real-time 2-node web dashboard (:8899)
+   ~/cluster_power.sh off                  # Flush sf-disk and power off both boxes safely
    ```
 
 > Launch profile details, FITQ kernel architecture, and full operations tooling reference are in **[`docs/ARCHITECTURE-AND-TOOLING.md`](docs/ARCHITECTURE-AND-TOOLING.md)**.
@@ -152,21 +162,22 @@ Marginal `USB4 40Gbps` cables often silently downshift to `10.0 Gb/s × 2` (`20 
 ## Documentation & Guides
 
 - **[`docs/VISION-STREAMING-AND-PI-AGENT.md`](docs/VISION-STREAMING-AND-PI-AGENT.md)** — Multi-window `img_buf` vision streaming (`>128K` cumulative image tokens with `0 MiB` extra VRAM, 98–99% multi-turn KV cache hit) & `pi agent` settings (`compaction.reserveTokens: 49152`, `models.json`, disabling 64-image FIFO eviction — Korean).
-- **[`docs/SERVER-OPTIONS.md`](docs/SERVER-OPTIONS.md)** — Complete server startup options guide (`llm.sh` CLI flags & `serve.conf` keys, pros/cons & tradeoffs: profiles, `--index-approx`, `--thermal`, `--thinking*`, penalties, `--cut-in`, Vision limits — Korean).
-- **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)** — Full Wave 1+2 (`70K`–`510K`) & Phase 9D (`0K`–`128K` AR/MTP, TCP vs. RDMA `120W`/`140W`) benchmarks and 80G USB4 topology.
-- **[`docs/ARCHITECTURE-AND-TOOLING.md`](docs/ARCHITECTURE-AND-TOOLING.md)** — Launch profiles (`524k`/`1m`/`wide`), FITQ HIP kernel architecture (`fitq_moe`, `fp8`, `fitq_linear`, `aux`, Engram AIO), and operations tooling reference (`llm.sh`, `relay/`, `tools/monitor/`, `tools/thermal/`).
+- **[`docs/SERVER-OPTIONS.md`](docs/SERVER-OPTIONS.md)** — Complete server startup options guide (`llm.sh` CLI flags & `serve.conf` keys, pros/cons & tradeoffs: profiles, `--fitq2`, `--index-approx`, `--thermal`, `--thinking*`, penalties, `--cut-in`, Vision limits — Korean).
+- **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)** — Full historical benchmarks (`0K`–`510K` AR/MTP, TCP vs. RDMA `120W`/`140W`) and 80G USB4 topology.
+- **[`docs/ARCHITECTURE-AND-TOOLING.md`](docs/ARCHITECTURE-AND-TOOLING.md)** — Launch profiles, FITQ 2.0 HIP kernel architecture (`fitq2_moe`, `fitq2_linear`, `fp8`, `aux`, Engram AIO), and operations tooling reference (`llm.sh`, `relay/`, `tools/monitor/`, `tools/thermal/`).
 - **[`docs/POST-9D-OPTIMIZATION-ISSUES.md`](docs/POST-9D-OPTIMIZATION-ISSUES.md)** — Post-Phase 9D Wave 1 & Wave 2 (`OPT-1`–`OPT-10`) profiling, kernel ablations, 0-bit verification, and `524K` stress test log (Korean).
 - **[`docs/FITQ-OPTIMIZATION-REPORT.md`](docs/FITQ-OPTIMIZATION-REPORT.md)** — Full Phase 1–9D engineering log & profiling report (Korean, Sections 1–41).
 - **[`docs/GETTING-STARTED.md`](docs/GETTING-STARTED.md)** & **[`docs/DEEPSEEK-1214.md`](docs/DEEPSEEK-1214.md)** — End-to-end two-box setup, FITQ bundle preparation, Vision extraction, and proxy install.
-- **[`docs/UNCENSORED.md`](docs/UNCENSORED.md)** — Generating and running the zero-overhead Unbound v2 FITQ Q-bit override sidecar.
+- **[`docs/UNCENSORED.md`](docs/UNCENSORED.md)** — Downloading or generating the zero-overhead Pure FITQ 2.0 `3.25 bpw` Unbound v2 sidecar.
 - **[`docs/AGENTS.md`](docs/AGENTS.md)**, **[`docs/api.md`](docs/api.md)**, **[`docs/HARDWARE.md`](docs/HARDWARE.md)**, **[`docs/TUNING.md`](docs/TUNING.md)** — Recommended agent sampling, OpenAI/Anthropic API reference, and BIOS/ROCm tuning.
 
 ---
 
 ## Credits & License
 
-- **Base Model**: [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (MIT) · **FITQ**: [`AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw`](https://huggingface.co/AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw) / [`Morrowmake/fitq`](https://github.com/Morrowmake/fitq)
-- **Unbound Override**: [`nokeepai/DeepSeek-V4.1-Flash-1214-Unbound`](https://huggingface.co/nokeepai/DeepSeek-V4.1-Flash-1214-Unbound)
+- **Base Model**: [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (MIT) · **FITQ 2.0**: [`AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw`](https://huggingface.co/AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw) / [`Morrowmake/fitq`](https://github.com/Morrowmake/fitq)
+- **Companion Pack (MTP `fq2` + Vision + Unbound v2)**: [`akamotaco/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw-StrixFold`](https://huggingface.co/akamotaco/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw-StrixFold)
+- **Unbound Source**: [`nokeepai/DeepSeek-V4.1-Flash-1214-Unbound`](https://huggingface.co/nokeepai/DeepSeek-V4.1-Flash-1214-Unbound)
 - **USB4-over-RDMA**: [`gufo-org/donnerkeule`](https://github.com/gufo-org/donnerkeule) ([`STRIX_HALO_BOARDS.md`](https://github.com/gufo-org/donnerkeule/blob/main/docs/STRIX_HALO_BOARDS.md)), forked from [`hellas-ai/thunderbolt-ibverbs`](https://github.com/hellas-ai/thunderbolt-ibverbs)
 - **Upstream Engine**: [Shoestring-dev/StrixFold](https://github.com/Shoestring-dev/StrixFold), [ashhart/TensorFold](https://github.com/ashhart/TensorFold), [bertholomus/TensorFold](https://github.com/bertholomus/TensorFold)
 - See [LICENSE](LICENSE), [NOTICE](NOTICE), and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

@@ -722,6 +722,41 @@ def export_gate_bias_vl_safetensors(ckpt: Fitq2Checkpoint, out_path: Path, n_lay
             f.write(b)
 
 
+def write_engram_fitq_json(ckpt: Fitq2Checkpoint, out_path: Path) -> None:
+    """Write an `engram_fitq.json` pointing directly into FITQ 2.0 safetensors shards (00064/00065).
+    Works as-is or as input to `extract_engram_rank.py` for 4K-aligned half-size per-rank extraction."""
+    layers_obj: dict[str, dict] = {}
+    for layer_id in (1, 14):
+        tname = f"layers.{layer_id}.engram.embed.weight"
+        if tname not in ckpt.tensors:
+            continue
+        rec = ckpt.tensors[tname]
+        sidx = int(rec["shard"])
+        spath = ckpt.shard_files[sidx].resolve()
+        if not spath.exists():
+            raise FileNotFoundError(f"Engram shard missing: {spath}")
+        with open(spath, "rb") as f:
+            hlen = struct.unpack("<Q", f.read(8))[0]
+            hdr = json.loads(f.read(hlen))
+        data_base = 8 + hlen
+        u8_off = data_base + int(hdr[rec["parts"]["u8"]]["data_offsets"][0])
+        sc_off = data_base + int(hdr[rec["parts"]["scale"]]["data_offsets"][0])
+        rows, cols = int(rec["shape"][0]), int(rec["shape"][1])
+        layers_obj[str(layer_id)] = {
+            "path_w": str(spath),
+            "base_w": u8_off,
+            "row_w": cols,
+            "path_s": str(spath),
+            "base_s": sc_off,
+            "row_s": 2,
+            "rows": rows,
+        }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump({"format": "int8row", "layers": layers_obj}, f, indent=2)
+        f.write("\n")
+
+
 def run_self_test() -> None:
     """Verify plain8 tiling, fq3 FP64 unrotation, and 40-byte ExpertDesc layout."""
     # 1. Verify plain8 tiling matches [N/16, K/16, 16, 16] row-major signed int8
@@ -776,10 +811,22 @@ def main() -> None:
     ap.add_argument("--keep-bf16-embed", action="store_true", help="Copy lossless BF16 embed.weight from --mtp-rank* instead of int8row")
     ap.add_argument("--bf16-embed", action="store_true", help="Dequantize int8row embed.weight to BF16 (legacy; +631 MiB/node) instead of native int8row")
     ap.add_argument("--export-gate-bias-vl", type=Path, help="Optional output path for gate_bias_vl.safetensors")
+    ap.add_argument("--write-engram-json", type=Path, help="Write engram_fitq.json pointing at FITQ 2.0 table shards (00064/00065)")
     args = ap.parse_args()
 
     if args.self_test:
         run_self_test()
+        return
+
+    if args.write_engram_json and not args.out_rank0 and not args.out_rank1:
+        if not args.in_dir:
+            ap.error("--in-dir is required with --write-engram-json")
+        ckpt = Fitq2Checkpoint(args.in_dir)
+        try:
+            write_engram_fitq_json(ckpt, args.write_engram_json)
+        finally:
+            ckpt.close()
+        print(f"[build_fitq2_cache] Wrote {args.write_engram_json}", flush=True)
         return
 
     if not args.in_dir or (not args.out_rank0 and not args.out_rank1):
@@ -819,6 +866,9 @@ def main() -> None:
         if args.export_gate_bias_vl:
             export_gate_bias_vl_safetensors(ckpt, args.export_gate_bias_vl, n_layers)
             print(f"[build_fitq2_cache] Exported {args.export_gate_bias_vl}", flush=True)
+        if args.write_engram_json:
+            write_engram_fitq_json(ckpt, args.write_engram_json)
+            print(f"[build_fitq2_cache] Wrote {args.write_engram_json}", flush=True)
 
         # 2. All transformer layers (0 .. n_layers - 1)
         total_code_hist: dict[str, int] = {}

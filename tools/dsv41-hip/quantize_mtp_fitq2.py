@@ -435,17 +435,18 @@ def cmd_build(args: argparse.Namespace) -> None:
 
 
 def cmd_repack(args: argparse.Namespace) -> None:
-    """Replace `mtp.*.ffn.q4.*` in a base TFDSRK01 rank cache with `mtp.*.ffn.fitq2.*` from a sidecar (pure stdlib)."""
+    """Replace `mtp.*.ffn.q4.*` (and any matching `mtp.*` keys in `--mtp-sidecar`) in a base TFDSRK01 rank cache (pure stdlib)."""
     t0 = time.time()
     base = TfdsrkReader(Path(args.base_cache))
     sc = TfdsrkReader(Path(args.mtp_sidecar))
     out = TfdsrkWriter(Path(args.out))
+    sc_keys = set(sc.by_key.keys())
     dropped = 0
     copied = 0
     try:
         for row in base.entries:
             key = row[0]
-            if key.startswith("mtp.") and ".ffn.q4." in key:
+            if (key.startswith("mtp.") and ".ffn.q4." in key) or key in sc_keys:
                 dropped += 1
                 continue
             out.copy_from(base, key)
@@ -458,7 +459,7 @@ def cmd_repack(args: argparse.Namespace) -> None:
         sc.close()
     print(
         f"[repack] {args.out}: {total/(1<<30):.2f} GiB ({n_ent} entries: copied {copied}, "
-        f"dropped {dropped} Q4 entries, added {len(sc.entries)} FITQ2 entries) in {time.time()-t0:.1f}s",
+        f"dropped {dropped} replaced/Q4 entries, added {len(sc.entries)} FITQ2 entries) in {time.time()-t0:.1f}s",
         flush=True,
     )
 
