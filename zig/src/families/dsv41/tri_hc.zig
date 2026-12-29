@@ -116,49 +116,109 @@ fn mixPart(t: Tri, x: u64, posted: ?Posted, post: u64, comb: u64, fn_w: u64, par
 }
 
 /// _hc_finish_s (switch "hc_split" on, served): (r, 0) the Sinkhorn unless `deferred`, (r, 1) the collapse + RMSNorm.
-fn finishSplit(t: Tri, x: u64, part: u64, base: u64, scale: u64, pre_in: u64, norm_w: u64, out: u64, pre_out: u64, post: u64, comb: u64, eps: f32, hc_eps: f32, iters: usize, deferred: bool, rows: usize, d: usize) !void {
+/// Dispatches native HIP `aux.hc_finish_dec` (or fused `aux.hc_finish_dec_rot_q{1,2}` when `rot` is supplied) if bound.
+fn finishSplitRot(t: Tri, x: u64, part: u64, base: u64, scale: u64, pre_in: u64, norm_w: u64, out: u64, pre_out: u64, post: u64, comb: u64, eps: f32, hc_eps: f32, iters: usize, deferred: bool, rot: ?FinishRot, rows: usize, d: usize) !bool {
+    if (t.aux) |ax| if (d == tri_aux.hc_d and hc_blocks == tri_aux.hc_nb and iters >= 1 and (x | norm_w | out) % 16 == 0) {
+        const fin: tri_aux.HcFinishArgs = .{
+            .x = x, .part = part, .base = base, .scale = scale, .pre_in = pre_in, .nw = norm_w,
+            .out = out, .pre_out = pre_out, .post = post, .comb = comb,
+            .eps = eps, .hc_eps = hc_eps, .rows = @intCast(rows), .iters = @intCast(iters), .flags = @intFromBool(deferred),
+        };
+        const gy: u32 = if (deferred) 1 else 2;
+        if (rot) |r| switch (r) {
+            .q1 => |q| if (ax.hc_finish_dec_rot_q1) |kf| {
+                try t.runHipBlock("aux.hc_finish_dec_rot_q1", kf, .{ u(rows), gy, 1 }, tri_aux.hc_finish_dec_block, tri_aux.HcFinishRotArgs{
+                    .base = fin,
+                    .sign_in1 = q.sign_in,
+                    .act_i8_1 = q.act_i8,
+                    .act_scale_1 = q.act_scale,
+                    .act_sum_1 = q.act_sum,
+                    .rot_flags = if (q.skip_out) 1 else 0,
+                });
+                return true;
+            },
+            .q2 => |q| if (ax.hc_finish_dec_rot_q2) |kf| {
+                try t.runHipBlock("aux.hc_finish_dec_rot_q2", kf, .{ u(rows), gy, 1 }, tri_aux.hc_finish_dec_block, tri_aux.HcFinishRotArgs{
+                    .base = fin,
+                    .sign_in1 = q.sign_in1,
+                    .act_i8_1 = q.act_i8_1,
+                    .act_scale_1 = q.act_scale_1,
+                    .sign_in2 = q.sign_in2,
+                    .act_i8_2 = q.act_i8_2,
+                    .act_scale_2 = q.act_scale_2,
+                    .rot_flags = if (q.skip_out) 1 else 0,
+                });
+                return true;
+            },
+        };
+        if (ax.hc_finish_dec) |kf| {
+            try t.runHipBlock("aux.hc_finish_dec", kf, .{ u(rows), gy, 1 }, tri_aux.hc_finish_dec_block, fin);
+            return false;
+        }
+    };
     // no rotated rows (switch "hc_rot" off in the served build): S0..H3 all `out`, NROT 0, RSPLIT 1
     const o = out;
     try t.run("_hc_finish_s", .{ u(rows), if (deferred) 1 else 2, 1 }, &(finishArgs(x, part, base, scale, pre_in, norm_w, out, pre_out, post, comb, eps, hc_eps) ++ [_]aot.Arg{
         p("S0", "*bf16", o), p("H0", "*bf16", o), p("S1", "*bf16", o), p("H1", "*bf16", o),
         p("S2", "*bf16", o), p("H2", "*bf16", o), p("S3", "*bf16", o), p("H3", "*bf16", o),
     }), &.{ ci("D", d), ci("NB", hc_blocks), ci("ITERS", iters), ci("BLOCK", 1024), ci("NROT", 0), ci("RSPLIT", 1), ci("SINK", @intFromBool(!deferred)), t.pdlConst() });
+    return false;
 }
 
 /// _hc_sinkhorn: the finish's Sinkhorn half (pre_out, post, comb from the mixes' partial sums), a program a row.
 fn sinkhorn(t: Tri, part: u64, base: u64, scale: u64, pre_out: u64, post: u64, comb: u64, eps: f32, hc_eps: f32, iters: usize, rows: usize, d: usize) !void {
+    if (t.aux) |ax| if (ax.hc_sinkhorn) |f| if (d == tri_aux.hc_d and hc_blocks == tri_aux.hc_nb and iters >= 1) {
+        return t.runHipBlock("aux.hc_sinkhorn", f, .{ u(rows), 1, 1 }, tri_aux.hc_sinkhorn_block, tri_aux.HcFinishArgs{
+            .x = 0, .part = part, .base = base, .scale = scale, .pre_in = 0, .nw = 0,
+            .out = 0, .pre_out = pre_out, .post = post, .comb = comb,
+            .eps = eps, .hc_eps = hc_eps, .rows = @intCast(rows), .iters = @intCast(iters), .flags = 0,
+        });
+    };
     try t.run("_hc_sinkhorn", .{ u(rows), 1, 1 }, &.{
         p("PART", "*fp32", part), p("BASE", "*fp32", base), p("SCALE", "*fp32", scale), p("PRE_OUT", "*fp32", pre_out),
         p("POST", "*fp32", post), p("COMB", "*fp32", comb), aot.float("eps", eps),      aot.float("hc_eps", hc_eps),
     }, &.{ ci("D", d), ci("NB", hc_blocks), ci("ITERS", iters) });
 }
 
-/// hc_pre2: hc_pre's outputs for a decode window (the same bits), the last post fused in if `posted`; returns the src.
-pub fn hcPre2(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, norm_w: u64, eps: f32, hc_eps: f32, iters: usize, out: u64, pre_out: u64, post: u64, comb: u64, part: u64, posted: ?Posted, sink: ?Sink, rows: usize, d: usize) !u64 {
+/// hc_pre2 with optional fused Block-128 rotated A8 output in `aux.hc_finish_dec_rot_q{1,2}`.
+pub fn hcPre2Rot(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, norm_w: u64, eps: f32, hc_eps: f32, iters: usize, out: u64, pre_out: u64, post: u64, comb: u64, part: u64, posted: ?Posted, sink: ?Sink, rot: ?FinishRot, rows: usize, d: usize) !HcPrePfResult {
     if (posted) |ps| std.debug.assert(ps.h_out != h);
     if (sink != null and posted != null and hcDotsOn(d)) {
         // hc_dots: the post alone and the finish here, the mixes of the stored streams and the Sinkhorn on the side one
         const ps = posted.?;
-        try t.run("_hc_post_only", .{ u(rows), hc_blocks, 1 }, &.{
-            p("X", "*bf16", h),       p("XO", "*bf16", ps.h_out), p("G", "*fp32", ps.gathered), aot.int("RS", @intCast(rows * d)),
-            p("POST", "*fp32", post), p("COMB", "*fp32", comb),
-        }, &.{ ci("WIDE", 4 * d), ci("D", d), ci("KB", 4 * d / hc_blocks), ci("WORLD", ps.world), t.pdlConst() });
-        try finishSplit(t, ps.h_out, part, base, scale, pre_in, norm_w, out, pre_out, post, comb, eps, hc_eps, iters, true, rows, d);
+        if (t.aux != null and t.aux.?.hc_post != null and d % 1024 == 0 and (h | ps.h_out | ps.gathered) % 16 == 0) {
+            try t.runHipBlock("aux.hc_post", t.aux.?.hc_post.?, .{ u(rows), u(d / 1024), 1 }, tri_aux.hc_vec_block, tri_aux.HcPostArgs{
+                .g = ps.gathered, .x = h, .xo = ps.h_out, .post = post, .comb = comb,
+                .rs = @intCast(rows * d), .rows = @intCast(rows), .d = @intCast(d), .world = @intCast(ps.world),
+            });
+        } else {
+            try t.run("_hc_post_only", .{ u(rows), hc_blocks, 1 }, &.{
+                p("X", "*bf16", h),       p("XO", "*bf16", ps.h_out), p("G", "*fp32", ps.gathered), aot.int("RS", @intCast(rows * d)),
+                p("POST", "*fp32", post), p("COMB", "*fp32", comb),
+            }, &.{ ci("WIDE", 4 * d), ci("D", d), ci("KB", 4 * d / hc_blocks), ci("WORLD", ps.world), t.pdlConst() });
+        }
+        const rotated = try finishSplitRot(t, ps.h_out, part, base, scale, pre_in, norm_w, out, pre_out, post, comb, eps, hc_eps, iters, true, rot, rows, d);
         const st = try sinkTri(t, sink.?);
         try mixPart(st, ps.h_out, null, post, comb, fn_w, part, rows, d);
         try sinkhorn(st, part, base, scale, pre_out, post, comb, eps, hc_eps, iters, rows, d);
-        return ps.h_out;
+        return .{ .src = ps.h_out, .rotated = rotated };
     }
     try mixPart(t, h, posted, post, comb, fn_w, part, rows, d);
     const src = if (posted) |ps| ps.h_out else h;
     if (d % 1024 == 0) {
         // the split finish (switch "hc_split" on in the served build); with `sink` its Sinkhorn half on the side stream
         if (sink) |sk| try sinkhorn(try sinkTri(t, sk), part, base, scale, pre_out, post, comb, eps, hc_eps, iters, rows, d);
-        try finishSplit(t, src, part, base, scale, pre_in, norm_w, out, pre_out, post, comb, eps, hc_eps, iters, sink != null, rows, d);
+        const rotated = try finishSplitRot(t, src, part, base, scale, pre_in, norm_w, out, pre_out, post, comb, eps, hc_eps, iters, sink != null, rot, rows, d);
+        return .{ .src = src, .rotated = rotated };
     } else {
         try t.run("_hc_finish_u", .{ u(rows), 1, 1 }, &finishArgs(src, part, base, scale, pre_in, norm_w, out, pre_out, post, comb, eps, hc_eps), &.{ ci("D", d), ci("NB", hc_blocks), ci("ITERS", iters), ci("BLOCK", 1024), t.pdlConst() });
     }
-    return src;
+    return .{ .src = src, .rotated = false };
+}
+
+/// hc_pre2: hc_pre's outputs for a decode window (the same bits), the last post fused in if `posted`; returns the src.
+pub fn hcPre2(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, norm_w: u64, eps: f32, hc_eps: f32, iters: usize, out: u64, pre_out: u64, post: u64, comb: u64, part: u64, posted: ?Posted, sink: ?Sink, rows: usize, d: usize) !u64 {
+    return (try hcPre2Rot(t, h, fn_w, scale, base, pre_in, norm_w, eps, hc_eps, iters, out, pre_out, post, comb, part, posted, sink, null, rows, d)).src;
 }
 
 /// hc_mix_pf: a prompt chunk's mixes' partial dots of h, or of the post written to h_out if `posted`; returns the src.

@@ -74,6 +74,19 @@ pub const AttnRot1024Args = extern struct {
     pad1: i32 = 0,
 };
 
+/// tf_ds_aux_attn_merge_args: native HIP sparse attention split-merge (replaces Triton _sparse_attn_merge).
+pub const AttnMergeArgs = extern struct {
+    pm: u64,
+    pl: u64,
+    po: u64,
+    sink: u64,
+    out: u64,
+    rows: i32,
+    heads: i32,
+    hd: i32,
+    splits: i32,
+};
+
 /// tf_ds_aux_index_args. flags: 1 int64 keys, 2 (with keys) tile maxima into tmax, 4 fused candidate pool mask skip.
 pub const IndexArgs = extern struct {
     q: u64,
@@ -124,6 +137,29 @@ pub const TopkPrunedArgs = extern struct {
     n: i32,
     nt: i32,
     k: i32,
+};
+
+/// tf_ds_aux_topk_sel_args: native HIP topk_sel, topk_finish, and gather_tiles args.
+pub const TopkSelArgs = extern struct {
+    keys: u64,
+    vis: u64,
+    out: u64,
+    ks: i64,
+    rows: i32,
+    n: i32,
+    k: i32,
+    pad0: i32 = 0,
+};
+
+/// tf_ds_aux_score_keys_args: native HIP score_keys (replaces Triton _score_keys, flags bit 0 = has_tmax).
+pub const ScoreKeysArgs = extern struct {
+    score: u64,
+    out: u64,
+    tmax: u64,
+    rows: i32,
+    n: i32,
+    nt: i32,
+    flags: i32,
 };
 
 /// tf_ds_aux_index_approx_args: 2-stage IU4 coarse-to-fine indexer kernels.
@@ -194,6 +230,55 @@ pub const EngramGateArgs = extern struct {
     rows: i32,
 };
 
+/// tf_ds_aux_hc_post_args: native HIP mHC post (replaces Triton _hc_post & _hc_post_only).
+pub const HcPostArgs = extern struct {
+    g: u64,
+    x: u64,
+    xo: u64,
+    post: u64,
+    comb: u64,
+    rs: i64,
+    rows: i32,
+    d: i32,
+    world: i32,
+    flags: i32 = 0,
+};
+
+/// tf_ds_aux_hc_collapse_args: native HIP mHC collapse / tap (replaces Triton _collapse & _tap).
+pub const HcCollapseArgs = extern struct {
+    x: u64,
+    pre: u64,
+    out: u64,
+    os: i64,
+    rows: i32,
+    d: i32,
+};
+
+/// tf_ds_aux_embed_init_args: native HIP BF16 embed_init (replaces Triton _embed_init).
+pub const EmbedInitArgs = extern struct {
+    emb: u64,
+    ids: u64,
+    h: u64,
+    pre: u64,
+    rows: i32,
+    d: i32,
+    hc: i32,
+    pad0: i32 = 0,
+};
+
+/// tf_ds_aux_tri_rmsnorm_args: native HIP row RMSNorm (replaces Triton _rmsnorm).
+pub const TriRmsnormArgs = extern struct {
+    x: u64,
+    w: u64,
+    out: u64,
+    xs: i64,
+    os: i64,
+    eps: f32,
+    rows: i32,
+    d: i32,
+    pad0: i32 = 0,
+};
+
 /// tf_ds_aux_route_args: 8-wave MoE top-k router (kc > 0: chunk partials S[R, kc, ne]; kc == 0: logits L[R, ne]).
 pub const RouteArgs = extern struct {
     src: u64,
@@ -221,6 +306,19 @@ pub const RowmmPartsArgs = extern struct {
     n: i32,
     kc: i32,
     pad0: i32 = 0,
+};
+
+/// tf_ds_aux_rowmm2_args: native HIP rowmm2 / rowmm_wts (replaces Triton _rowmm2 & _rowmm2r, 0-ULP exact).
+pub const Rowmm2Args = extern struct {
+    x: u64,
+    w: u64,
+    out: u64,
+    xs: i32,
+    rows: i32,
+    k: i32,
+    n: i32,
+    scale: f32,
+    flags: i32,
 };
 
 /// tf_ds_aux_gate_args: out fp32 [rows, ne] = x bf16 [rows, 5120] . w fp16 [ne, 5120]^T. flags 0.
@@ -291,11 +389,61 @@ pub const MarkovRaceArgs = extern struct { lg: u64, tok: u64, slot: u64, cache: 
 /// tf_ds_aux_markov_bias_args: DSpark Markov bias rows for missed tokens (0-spill FP16 WMMA replacing Triton _bias).
 pub const MarkovBiasArgs = extern struct { tok: u64, slot: u64, emb: u64, head: u64, out: u64, t_stride: i64, o_row: i64, n_rows: i32, n_cols: i32, seg0: i32, rank: i32 };
 
+/// tf_ds_aux_markov_score_args: native HIP Markov greedy scoring (replaces Triton _score).
+pub const MarkovScoreArgs = extern struct {
+    lg: u64,
+    tok: u64,
+    slot: u64,
+    cache: u64,
+    stage: u64,
+    pv: u64,
+    pi: u64,
+    l_seg: i64,
+    l_row: i64,
+    t_stride: i64,
+    c_row: i64,
+    s_row: i64,
+    n_rows: i32,
+    n_cols: i32,
+    seg0: i32,
+    n_part: i32,
+};
+
+/// tf_ds_aux_markov_finish_args: native HIP Markov step finish (replaces Triton _finish).
+pub const MarkovFinishArgs = extern struct {
+    pv: u64,
+    pi: u64,
+    out: u64,
+    send_buf: u64,
+    o_stride: i64,
+    n_rows: i32,
+    n_part: i32,
+    do_send: i32,
+    pad0: i32 = 0,
+};
+
+/// tf_ds_aux_markov_pick_args: native HIP Markov multi-rank pick (replaces Triton _pick).
+pub const MarkovPickArgs = extern struct {
+    g: u64,
+    out: u64,
+    o_stride: i64,
+    n_rows: i32,
+    world: i32,
+};
+
 /// aux.markov_race's block: a row a workgroup.
 pub const markov_race_block = 1024;
 /// aux.markov_bias's block and compiled rank: 8 waves covering 256 columns per WG, rank 256.
 pub const markov_bias_block = 256;
 pub const markov_bias_rank = 256;
+pub const markov_score_block = 256;
+pub const markov_finish_block = 128;
+pub const markov_pick_block = 32;
+pub const attn_merge_block = 128;
+pub const topk_sel_block = 512;
+pub const gather_tiles_block = 64;
+pub const score_keys_block = 256;
+pub const rowmm2_block = 640;
 
 /// The kernels' compiled shapes (registry.json's specs) and limits.
 pub const attn_heads = 32;
@@ -324,6 +472,10 @@ pub const hc_cols = 10;
 pub const hc_dec_max_rows = 32;
 pub const hc_dec_block = 384;
 pub const hc_finish_block = 320;
+pub const hc_finish_dec_block = 640;
+pub const hc_sinkhorn_block = 32;
+pub const hc_vec_block = 128;
+pub const tri_rmsnorm_block = 256;
 pub const engram_gate_block = 320;
 /// aux.route (8-wave MoE router, ne <= 512, topk <= 16, slots <= 32).
 pub const route_max_ne = 512;
@@ -407,6 +559,7 @@ pub const Which = struct {
 pub const Aux = struct {
     attn: ?gpu.Function = null,
     attn_rot_b128: ?gpu.Function = null,
+    attn_merge: ?gpu.Function = null,
     index: ?gpu.Function = null,
     index_kt: ?gpu.Function = null,
     index_st: ?gpu.Function = null,
@@ -417,23 +570,40 @@ pub const Aux = struct {
     index_s1_iu4: ?gpu.Function = null,
     index_s2_finish: ?gpu.Function = null,
     topk_pruned_f32: ?gpu.Function = null,
+    topk_sel: ?gpu.Function = null,
+    topk_finish: ?gpu.Function = null,
+    gather_tiles: ?gpu.Function = null,
+    score_keys: ?gpu.Function = null,
     hc_mix_c: ?gpu.Function = null,
     hc_mix_dec: ?gpu.Function = null,
     hc_finish_c: ?gpu.Function = null,
     hc_finish_c_rot_q1: ?gpu.Function = null,
     hc_finish_c_rot_q2: ?gpu.Function = null,
+    hc_finish_dec: ?gpu.Function = null,
+    hc_finish_dec_rot_q1: ?gpu.Function = null,
+    hc_finish_dec_rot_q2: ?gpu.Function = null,
+    hc_sinkhorn: ?gpu.Function = null,
+    hc_post: ?gpu.Function = null,
+    hc_collapse: ?gpu.Function = null,
+    hc_tap: ?gpu.Function = null,
+    embed_init: ?gpu.Function = null,
+    tri_rmsnorm: ?gpu.Function = null,
     engram_gate: ?gpu.Function = null,
     gate: ?gpu.Function = null, // aux.gate_logits, ne a multiple of 64 (the router)
     gate32: ?gpu.Function = null, // aux.gate_logits, ne = 32 (the indexer's head weights)
     route: ?gpu.Function = null, // aux.route, ne <= 512 (replacing _route_parts and _route)
     rowmm_parts: ?gpu.Function = null, // aux.rowmm_parts, EWG=32, block 64 (epw=16, N > 128)
     rowmm_parts_small: ?gpu.Function = null, // aux.rowmm_parts, EWG=32, block 128 (epw=8, N <= 128)
+    rowmm2: ?gpu.Function = null, // aux.rowmm2, replacing _rowmm2 & _rowmm2r
     rope: ?gpu.Function = null,
     kv_norm_rope: ?gpu.Function = null, // fused window KV RMSNorm + RoPE + E4M3 qd + ring scatter
     rmsnorm_rope_fp4_store: ?gpu.Function = null, // fused optional RMSNorm + RoPE + FP4 cache store
     rope_fp4qd_p2: ?gpu.Function = null, // fused indexer query RoPE + FP4 pow2 quant-dequant
     markov_race: ?gpu.Function = null, // the drafter's Markov step of a sampled pass (tri_markov.raceBest; no Triton form)
     markov_bias: ?gpu.Function = null, // DSpark Markov bias rows (0-spill FP16 WMMA replacing Triton _bias)
+    markov_score: ?gpu.Function = null, // DSpark Markov greedy scoring (replacing Triton _score)
+    markov_finish: ?gpu.Function = null, // DSpark Markov step finish (replacing Triton _finish)
+    markov_pick: ?gpu.Function = null, // DSpark Markov multi-rank pick (replacing Triton _pick)
 };
 
 /// aux.index_rows' grid: groups of 8 rows by key-tile ranges (240 WGs baseline; up to 600 WGs when each split

@@ -990,16 +990,43 @@ pub fn pairSmallBf16(
     if (rows == 0) return;
     const fl1 = l1.fitq orelse return error.NotFitqLinear;
     const fl2 = l2.fitq orelse return error.NotFitqLinear;
+    const sc2 = if (fl1.kind == .plain8_b128) blk: {
+        const same_sig = fl1.sign_in_hash != 0 and fl1.sign_in_hash == fl2.sign_in_hash;
+        if (same_sig) {
+            try rotQuantB128(k, s, fl1.sign_in, sc, x, ldx, rows, l1.k);
+            break :blk sc;
+        }
+        break :blk try rotQuant2B128(k, s, fl1.sign_in, fl2.sign_in, sc, x, ldx, rows, l1.k);
+    } else blk: {
+        try rotQuantB128(k, s, fl1.sign_in, sc, x, ldx, rows, l1.k);
+        break :blk sc;
+    };
+    try pairSmallBf16PreRotated(k, s, l1, l2, sc, sc2, out1, ldo1, out2, ldo2, rows);
+}
+
+/// Same as `pairSmallBf16`, assuming `sc` (and `sc2` for distinct-sign_in `plain8`) were already populated by
+/// `aux.hc_finish_dec_rot_q2` (eliminates `rot_q2_b128` launch and BF16 `rd.x` round-trip).
+pub fn pairSmallBf16PreRotated(
+    k: *const Kernels,
+    s: gpu.Stream,
+    l1: weights.Linear,
+    l2: weights.Linear,
+    sc: Scratch,
+    sc2: Scratch,
+    out1: u64,
+    ldo1: usize,
+    out2: u64,
+    ldo2: usize,
+    rows: usize,
+) !void {
+    if (rows == 0) return;
+    const fl1 = l1.fitq orelse return error.NotFitqLinear;
+    const fl2 = l2.fitq orelse return error.NotFitqLinear;
     const f_ep = k.fq2_unrot2_bf16 orelse return error.MissingKernel;
     const y1_rot = sc.x_rot;
     const y2_rot = sc.x_rot + @as(u64, @intCast(rows)) * @as(u64, l1.n) * 4;
     if (fl1.kind == .plain8_b128) {
         const f_dec = k.fq2_dec_small2_plain8 orelse return error.MissingKernel;
-        const same_sig = fl1.sign_in_hash != 0 and fl1.sign_in_hash == fl2.sign_in_hash;
-        const sc2 = if (same_sig) blk: {
-            try rotQuantB128(k, s, fl1.sign_in, sc, x, ldx, rows, l1.k);
-            break :blk sc;
-        } else try rotQuant2B128(k, s, fl1.sign_in, fl2.sign_in, sc, x, ldx, rows, l1.k);
         var a: gpu.Args = .{};
         a.add(fl1.streams);
         a.add(fl1.s_row);
@@ -1020,7 +1047,6 @@ pub fn pairSmallBf16(
         try gpu.launch.launch(f_dec, .{ .grid = .{ .x = (l1.n + l2.n) / 32 }, .block = .{ .x = 256 } }, s, &a);
     } else {
         const f_dec = fq2Small2Kernel(k, fl1.kind) orelse return error.MissingKernel;
-        try rotQuantB128(k, s, fl1.sign_in, sc, x, ldx, rows, l1.k);
         var a: gpu.Args = .{};
         a.add(fl1.streams);
         a.add(fl1.s_row);

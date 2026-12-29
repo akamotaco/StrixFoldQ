@@ -135,6 +135,23 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_attn_rot1024_args, pad0) == 156, "pad0");
 TF_DS_ASSERT(offsetof(tf_ds_aux_attn_rot1024_args, scale) == 160, "scale");
 TF_DS_ASSERT(offsetof(tf_ds_aux_attn_rot1024_args, pad1) == 164, "pad1");
 
+/* OPT-F7: native HIP sparse attention split-merge (replaces Triton _sparse_attn_merge).
+ * Grid (rows, heads, 1), block 128 (4 dims/thread, 0 LDS, 0 barriers). */
+typedef struct {
+    uint64_t pm, pl, po, sink, out;
+    int32_t rows, heads, hd, splits;
+} tf_ds_aux_attn_merge_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_attn_merge_args) == 56, "tf_ds_aux_attn_merge_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_merge_args, pm) == 0, "pm");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_merge_args, pl) == 8, "pl");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_merge_args, po) == 16, "po");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_merge_args, sink) == 24, "sink");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_merge_args, out) == 32, "out");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_merge_args, rows) == 40, "rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_merge_args, heads) == 44, "heads");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_merge_args, hd) == 48, "hd");
+TF_DS_ASSERT(offsetof(tf_ds_aux_attn_merge_args, splits) == 52, "splits");
+
 /* w-tri: the indexer's scores of a prompt chunk (aux_index.hip, tf_ds_aux_index_rows_h32_d128). Device addresses: q
  * bf16 [rows, 32, 128]; k FP4 codes u8 [>= n, 64] with ks E8M0 scales u8 [>= n, 4]; w bf16 [rows, 32]; vis int64
  * [rows]; out fp32 [rows, n] scores or (flags bit 0) int64 keys; tmax int64 [rows, nt] (flags bit 1, with keys), nt =
@@ -203,6 +220,36 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_topk_pruned_args, rows) == 40, "rows");
 TF_DS_ASSERT(offsetof(tf_ds_aux_topk_pruned_args, n) == 44, "n");
 TF_DS_ASSERT(offsetof(tf_ds_aux_topk_pruned_args, nt) == 48, "nt");
 TF_DS_ASSERT(offsetof(tf_ds_aux_topk_pruned_args, k) == 52, "k");
+
+/* OPT-F7: native HIP topk_sel, topk_finish, and gather_tiles args (replaces Triton _topk_sel, _topk_finish, _gather_tiles). */
+typedef struct {
+    uint64_t keys, vis, out;
+    int64_t ks;
+    int32_t rows, n, k, pad0;
+} tf_ds_aux_topk_sel_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_topk_sel_args) == 48, "tf_ds_aux_topk_sel_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_topk_sel_args, keys) == 0, "keys");
+TF_DS_ASSERT(offsetof(tf_ds_aux_topk_sel_args, vis) == 8, "vis");
+TF_DS_ASSERT(offsetof(tf_ds_aux_topk_sel_args, out) == 16, "out");
+TF_DS_ASSERT(offsetof(tf_ds_aux_topk_sel_args, ks) == 24, "ks");
+TF_DS_ASSERT(offsetof(tf_ds_aux_topk_sel_args, rows) == 32, "rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_topk_sel_args, n) == 36, "n");
+TF_DS_ASSERT(offsetof(tf_ds_aux_topk_sel_args, k) == 40, "k");
+TF_DS_ASSERT(offsetof(tf_ds_aux_topk_sel_args, pad0) == 44, "pad0");
+
+/* OPT-F7: native HIP score_keys (replaces Triton _score_keys). flags bit 0: has_tmax. Grid (rows, ceil(n/256), 1), block 256. */
+typedef struct {
+    uint64_t score, out, tmax;
+    int32_t rows, n, nt, flags;
+} tf_ds_aux_score_keys_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_score_keys_args) == 40, "tf_ds_aux_score_keys_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_score_keys_args, score) == 0, "score");
+TF_DS_ASSERT(offsetof(tf_ds_aux_score_keys_args, out) == 8, "out");
+TF_DS_ASSERT(offsetof(tf_ds_aux_score_keys_args, tmax) == 16, "tmax");
+TF_DS_ASSERT(offsetof(tf_ds_aux_score_keys_args, rows) == 24, "rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_score_keys_args, n) == 28, "n");
+TF_DS_ASSERT(offsetof(tf_ds_aux_score_keys_args, nt) == 32, "nt");
+TF_DS_ASSERT(offsetof(tf_ds_aux_score_keys_args, flags) == 36, "flags");
 
 /* Fused FITQ 2.0 attention split-merge + inverse RoPE + Block-128 A8 quant (fitq2_linear.hip).
  * Eliminates _sparse_attn_merge + aux_rope_heads(inv) + fq2_woa_rot_q_b128 and two rd.o VRAM round-trips per layer.
@@ -335,6 +382,73 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_engram_gate_args, out) == 24, "out");
 TF_DS_ASSERT(offsetof(tf_ds_aux_engram_gate_args, eps) == 32, "eps");
 TF_DS_ASSERT(offsetof(tf_ds_aux_engram_gate_args, rows) == 36, "rows");
 
+/* OPT-F7: native HIP mHC post (replaces Triton _hc_post and _hc_post_only), xo may alias x.
+ * Grid (rows, d / 1024, 1), block 128 (8 cols/thread, NT streaming when rows > 128). */
+typedef struct {
+    uint64_t g, x, xo, post, comb;
+    int64_t rs;
+    int32_t rows, d, world, flags;
+} tf_ds_aux_hc_post_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_hc_post_args) == 64, "tf_ds_aux_hc_post_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_post_args, g) == 0, "g");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_post_args, x) == 8, "x");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_post_args, xo) == 16, "xo");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_post_args, post) == 24, "post");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_post_args, comb) == 32, "comb");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_post_args, rs) == 40, "rs");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_post_args, rows) == 48, "rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_post_args, d) == 52, "d");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_post_args, world) == 56, "world");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_post_args, flags) == 60, "flags");
+
+/* OPT-F7: native HIP mHC collapse / tap (replaces Triton _collapse and _tap).
+ * Grid (rows, d / 1024, 1), block 128 (8 cols/thread). */
+typedef struct {
+    uint64_t x, pre, out;
+    int64_t os;
+    int32_t rows, d;
+} tf_ds_aux_hc_collapse_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_hc_collapse_args) == 40, "tf_ds_aux_hc_collapse_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_collapse_args, x) == 0, "x");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_collapse_args, pre) == 8, "pre");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_collapse_args, out) == 16, "out");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_collapse_args, os) == 24, "os");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_collapse_args, rows) == 32, "rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_collapse_args, d) == 36, "d");
+
+/* OPT-F7: native HIP BF16 embed_init (replaces Triton _embed_init). Grid (rows, d / 1024, 1), block 128. */
+typedef struct {
+    uint64_t emb, ids, h, pre;
+    int32_t rows, d, hc, pad0;
+} tf_ds_aux_embed_init_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_embed_init_args) == 48, "tf_ds_aux_embed_init_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_embed_init_args, emb) == 0, "emb");
+TF_DS_ASSERT(offsetof(tf_ds_aux_embed_init_args, ids) == 8, "ids");
+TF_DS_ASSERT(offsetof(tf_ds_aux_embed_init_args, h) == 16, "h");
+TF_DS_ASSERT(offsetof(tf_ds_aux_embed_init_args, pre) == 24, "pre");
+TF_DS_ASSERT(offsetof(tf_ds_aux_embed_init_args, rows) == 32, "rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_embed_init_args, d) == 36, "d");
+TF_DS_ASSERT(offsetof(tf_ds_aux_embed_init_args, hc) == 40, "hc");
+TF_DS_ASSERT(offsetof(tf_ds_aux_embed_init_args, pad0) == 44, "pad0");
+
+/* OPT-F7: native HIP row RMSNorm (replaces Triton _rmsnorm). Grid (rows, 1, 1), block 256. */
+typedef struct {
+    uint64_t x, w, out;
+    int64_t xs, os;
+    float eps;
+    int32_t rows, d, pad0;
+} tf_ds_aux_tri_rmsnorm_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_tri_rmsnorm_args) == 56, "tf_ds_aux_tri_rmsnorm_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_tri_rmsnorm_args, x) == 0, "x");
+TF_DS_ASSERT(offsetof(tf_ds_aux_tri_rmsnorm_args, w) == 8, "w");
+TF_DS_ASSERT(offsetof(tf_ds_aux_tri_rmsnorm_args, out) == 16, "out");
+TF_DS_ASSERT(offsetof(tf_ds_aux_tri_rmsnorm_args, xs) == 24, "xs");
+TF_DS_ASSERT(offsetof(tf_ds_aux_tri_rmsnorm_args, os) == 32, "os");
+TF_DS_ASSERT(offsetof(tf_ds_aux_tri_rmsnorm_args, eps) == 40, "eps");
+TF_DS_ASSERT(offsetof(tf_ds_aux_tri_rmsnorm_args, rows) == 44, "rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_tri_rmsnorm_args, d) == 48, "d");
+TF_DS_ASSERT(offsetof(tf_ds_aux_tri_rmsnorm_args, pad0) == 52, "pad0");
+
 /* Phase 7B: 8-wave MoE router (aux_gate.hip, tf_ds_aux_route_parts_512), replacing Triton _route_parts (kc > 0) and
  * _route (kc == 0) for ne <= 512, topk <= 16, slots <= 32. Grid (rows, 1, 1), block 256. */
 typedef struct {
@@ -374,6 +488,25 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_rowmm_parts_args, k) == 32, "k");
 TF_DS_ASSERT(offsetof(tf_ds_aux_rowmm_parts_args, n) == 36, "n");
 TF_DS_ASSERT(offsetof(tf_ds_aux_rowmm_parts_args, kc) == 40, "kc");
 TF_DS_ASSERT(offsetof(tf_ds_aux_rowmm_parts_args, pad0) == 44, "pad0");
+
+/* OPT-F7: native HIP rowmm2 / rowmm_wts (replaces Triton _rowmm2 & _rowmm2r, 0-ULP exact).
+ * flags bit 0: WTS (bf16 scaled output), else fp32 output. Grid (n, 1, 1), block 640. */
+typedef struct {
+    uint64_t x, w, out;
+    int32_t xs, rows, k, n;
+    float scale;
+    int32_t flags;
+} tf_ds_aux_rowmm2_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_rowmm2_args) == 48, "tf_ds_aux_rowmm2_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rowmm2_args, x) == 0, "x");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rowmm2_args, w) == 8, "w");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rowmm2_args, out) == 16, "out");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rowmm2_args, xs) == 24, "xs");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rowmm2_args, rows) == 28, "rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rowmm2_args, k) == 32, "k");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rowmm2_args, n) == 36, "n");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rowmm2_args, scale) == 40, "scale");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rowmm2_args, flags) == 44, "flags");
 
 /* w-link: tcp_proxy's mapped coherent slab header (coll.hip; tcp_proxy.zig Shared/Slot). One slot per gather in flight:
  * ready/done/consumed are generations (the gather's sequence number), bytes and site describe the gather for the host
@@ -581,6 +714,60 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_args, n_rows) == 56, "n_rows");
 TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_args, n_cols) == 60, "n_cols");
 TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_args, seg0) == 64, "seg0");
 TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_args, rank) == 68, "rank");
+
+/* OPT-F7: native HIP Markov greedy scoring (replaces Triton _score). Grid (s_tiles, segs, 1), block 256. */
+typedef struct {
+    uint64_t lg, tok, slot, cache, stage, pv, pi;
+    int64_t l_seg, l_row, t_stride, c_row, s_row;
+    int32_t n_rows, n_cols, seg0, n_part;
+} tf_ds_aux_markov_score_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_markov_score_args) == 112, "tf_ds_aux_markov_score_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_score_args, lg) == 0, "lg");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_score_args, tok) == 8, "tok");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_score_args, slot) == 16, "slot");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_score_args, cache) == 24, "cache");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_score_args, stage) == 32, "stage");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_score_args, pv) == 40, "pv");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_score_args, pi) == 48, "pi");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_score_args, l_seg) == 56, "l_seg");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_score_args, l_row) == 64, "l_row");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_score_args, t_stride) == 72, "t_stride");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_score_args, c_row) == 80, "c_row");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_score_args, s_row) == 88, "s_row");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_score_args, n_rows) == 96, "n_rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_score_args, n_cols) == 100, "n_cols");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_score_args, seg0) == 104, "seg0");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_score_args, n_part) == 108, "n_part");
+
+/* OPT-F7: native HIP Markov step finish (replaces Triton _finish). Grid (n_rows, 1, 1), block 128. */
+typedef struct {
+    uint64_t pv, pi, out, send_buf;
+    int64_t o_stride;
+    int32_t n_rows, n_part, do_send, pad0;
+} tf_ds_aux_markov_finish_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_markov_finish_args) == 56, "tf_ds_aux_markov_finish_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_finish_args, pv) == 0, "pv");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_finish_args, pi) == 8, "pi");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_finish_args, out) == 16, "out");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_finish_args, send_buf) == 24, "send_buf");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_finish_args, o_stride) == 32, "o_stride");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_finish_args, n_rows) == 40, "n_rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_finish_args, n_part) == 44, "n_part");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_finish_args, do_send) == 48, "do_send");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_finish_args, pad0) == 52, "pad0");
+
+/* OPT-F7: native HIP Markov multi-rank pick (replaces Triton _pick). Grid (ceil(n_rows/32), 1, 1), block 32. */
+typedef struct {
+    uint64_t g, out;
+    int64_t o_stride;
+    int32_t n_rows, world;
+} tf_ds_aux_markov_pick_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_markov_pick_args) == 32, "tf_ds_aux_markov_pick_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_pick_args, g) == 0, "g");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_pick_args, out) == 8, "out");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_pick_args, o_stride) == 16, "o_stride");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_pick_args, n_rows) == 24, "n_rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_pick_args, world) == 28, "world");
 
 /* FITQ 2.0 Mixed-Code routed MoE per-expert descriptor (fitq2_moe.hip, 40 B).
  * Canonical code IDs: 1=fq0p75, 2=fq1, 3=fq1p25, 4=fq1p5, 5=fq1p75, 6=fq2, 7=fq2p5, 8=fq3, 9=fq3p5, 10=fq4. */

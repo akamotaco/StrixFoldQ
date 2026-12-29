@@ -255,3 +255,180 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_markov_bias(tf_ds_au
         }
     }
 }
+
+/* OPT-F7: native HIP Markov greedy scoring (replaces Triton _score, 0-bit exact).
+ * Grid (ceil(n_cols / 1024), segs, 1), block 256 (4 contiguous cols/thread via 16B LG + 8B BIAS loads). */
+extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_markov_score(tf_ds_aux_markov_score_args a) {
+    const int t = blockIdx.x;
+    const int s = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int p = s * (int)gridDim.x + t;
+    const int c0 = t * 1024 + tid * 4;
+    const int id_base = (a.seg0 + s) * a.n_cols + c0;
+    const float ninf = -__int_as_float(0x7f800000);
+    constexpr int BIG = 1 << 30;
+
+    const bool vec4 = (c0 + 3 < a.n_cols) && (((a.lg | a.cache | a.stage) & 7ull) == 0ull) &&
+                      (((a.l_seg | a.l_row | a.c_row | a.s_row) & 3ll) == 0ll) && ((a.n_cols & 3) == 0);
+
+    __shared__ float sv[8];
+    __shared__ int32_t si[8];
+
+    const int64_t seg_c_off = (int64_t)s * a.n_cols;
+    const int64_t seg_l_off = (int64_t)s * a.l_seg;
+
+    for (int r = 0; r < a.n_rows; ++r) {
+        const int64_t tok = gp<const int64_t>(a.tok)[(int64_t)r * a.t_stride];
+        const int32_t slot = gp<const int32_t>(a.slot)[tok];
+        const TF_GLOBAL uint16_t* bias = (slot >= 0)
+            ? (gp<const uint16_t>(a.cache) + (int64_t)slot * a.c_row + seg_c_off)
+            : (gp<const uint16_t>(a.stage) + (int64_t)r * a.s_row + seg_c_off);
+        const TF_GLOBAL float* lg = gp<const float>(a.lg) + seg_l_off + (int64_t)r * a.l_row;
+
+        float bv = ninf;
+        int bi = BIG;
+        if (vec4) {
+            const tf_ds_f32x4_t lv = *reinterpret_cast<const TF_GLOBAL tf_ds_f32x4_t*>(lg + c0);
+            const tf_ds_u32x2_t bp = *reinterpret_cast<const TF_GLOBAL tf_ds_u32x2_t*>(bias + c0);
+            const float vals[4] = {
+                lv.x + __half2float(__ushort_as_half((uint16_t)(bp.x & 0xFFFFu))),
+                lv.y + __half2float(__ushort_as_half((uint16_t)(bp.x >> 16))),
+                lv.z + __half2float(__ushort_as_half((uint16_t)(bp.y & 0xFFFFu))),
+                lv.w + __half2float(__ushort_as_half((uint16_t)(bp.y >> 16))),
+            };
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const int id = id_base + u;
+                if (better(vals[u], id, bv, bi)) {
+                    bv = vals[u];
+                    bi = id;
+                }
+            }
+        } else {
+            for (int u = 0; u < 4; ++u) {
+                const int c = c0 + u;
+                if (c < a.n_cols) {
+                    const float sc = lg[c] + __half2float(__ushort_as_half(bias[c]));
+                    const int id = id_base + u;
+                    if (better(sc, id, bv, bi)) {
+                        bv = sc;
+                        bi = id;
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down(bv, off, 32);
+            const int oi = __shfl_down(bi, off, 32);
+            if (better(ov, oi, bv, bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            sv[wave] = bv;
+            si[wave] = bi;
+        }
+        tf_ds_lds_sync();
+        if (wave == 0) {
+            bv = (lane < 8) ? sv[lane] : ninf;
+            bi = (lane < 8) ? si[lane] : BIG;
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                const float ov = __shfl_down(bv, off, 32);
+                const int oi = __shfl_down(bi, off, 32);
+                if (better(ov, oi, bv, bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            if (lane == 0) {
+                gp<float>(a.pv)[(int64_t)r * a.n_part + p] = bv;
+                gp<int32_t>(a.pi)[(int64_t)r * a.n_part + p] = bi;
+            }
+        }
+        if (r + 1 < a.n_rows) tf_ds_lds_sync();
+    }
+}
+
+/* OPT-F7: native HIP Markov step finish (replaces Triton _finish, 0-bit exact). Grid (n_rows, 1, 1), block 128. */
+extern "C" __global__ __launch_bounds__(128) void tf_ds_aux_markov_finish(tf_ds_aux_markov_finish_args a) {
+    const int r = blockIdx.x;
+    if (r >= a.n_rows) return;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const float ninf = -__int_as_float(0x7f800000);
+    constexpr int BIG = 1 << 30;
+
+    const TF_GLOBAL float* pv = gp<const float>(a.pv) + (int64_t)r * a.n_part;
+    const TF_GLOBAL int32_t* pi = gp<const int32_t>(a.pi) + (int64_t)r * a.n_part;
+    float bv = ninf;
+    int bi = BIG;
+    for (int p = tid; p < a.n_part; p += 128) {
+        const float v = pv[p];
+        const int i = pi[p];
+        if (better(v, i, bv, bi)) {
+            bv = v;
+            bi = i;
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down(bv, off, 32);
+        const int oi = __shfl_down(bi, off, 32);
+        if (better(ov, oi, bv, bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    __shared__ float sv[4];
+    __shared__ int32_t si[4];
+    if (lane == 0) {
+        sv[wave] = bv;
+        si[wave] = bi;
+    }
+    tf_ds_lds_sync();
+    if (wave != 0) return;
+    bv = (lane < 4) ? sv[lane] : ninf;
+    bi = (lane < 4) ? si[lane] : BIG;
+#pragma unroll
+    for (int off = 2; off > 0; off >>= 1) {
+        const float ov = __shfl_down(bv, off, 32);
+        const int oi = __shfl_down(bi, off, 32);
+        if (better(ov, oi, bv, bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    if (lane == 0) {
+        if (a.do_send != 0) {
+            *reinterpret_cast<TF_GLOBAL tf_ds_f32x4_t*>(gp<float>(a.send_buf) + (int64_t)r * 4) =
+                tf_ds_f32x4_t{bv, (float)bi, 0.0f, 0.0f};
+        } else {
+            gp<int64_t>(a.out)[(int64_t)r * a.o_stride] = (int64_t)bi;
+        }
+    }
+}
+
+/* OPT-F7: native HIP Markov multi-rank pick (replaces Triton _pick, 0-bit exact). Grid (ceil(n_rows/32), 1, 1), block 32. */
+extern "C" __global__ __launch_bounds__(32) void tf_ds_aux_markov_pick(tf_ds_aux_markov_pick_args a) {
+    const int r = blockIdx.x * 32 + threadIdx.x;
+    if (r >= a.n_rows) return;
+    const TF_GLOBAL float* g = gp<const float>(a.g);
+    float bv = g[(int64_t)r * 4];
+    int bi = (int)g[(int64_t)r * 4 + 1];
+    for (int w = 1; w < a.world; ++w) {
+        const int64_t off = ((int64_t)w * a.n_rows + r) * 4;
+        const float v = g[off];
+        const int i = (int)g[off + 1];
+        if (better(v, i, bv, bi)) {
+            bv = v;
+            bi = i;
+        }
+    }
+    gp<int64_t>(a.out)[(int64_t)r * a.o_stride] = (int64_t)bi;
+}

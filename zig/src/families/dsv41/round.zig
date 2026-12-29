@@ -219,6 +219,9 @@ pub const Round = struct {
     head_meta_send: u64 = 0, // [R, 128] u32 (512 B/row) on non-HIP; 0 on HIP (in-place in head_meta)
     head_meta: u64 = 0, // [world, R, 128] u32 (16 KiB at R=16, world=2): gathered local argmax or Top-64
     taps: u64, // bf16 [R, taps * D]
+    // OPT-F7: pre-rotated dual plain8 wq_a+wkv state fused into decode aux.hc_finish_dec_rot_q2 (intra-layer only).
+    attn_rot_ready: bool = false,
+    attn_rot_sc2: fitq_linear.Scratch = undefined,
     sink: tri_hc.Sink,
     // the mixes' side work (their dots and the Sinkhorn: useSide) on a stream of its own, joined at the next mix
     side: ?gpu.Stream = null,
@@ -280,6 +283,7 @@ pub const Round = struct {
         rd.bucket = 0;
         rd.has_cand = false;
         rd.kk = 0;
+        rd.attn_rot_ready = false;
         var eph: prompt.Arena.EphAlloc = .{ .base = direct.eph_base, .cap = direct.eph_bytes, .fallback = a };
         rd.glue = try eph.take(glue_n * max_rows * 8); // glue rows at max_rows apart
         rd.inputs = try eph.take(5 * evenRows(R) * 8);
@@ -589,7 +593,32 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     // attn_in: wq_a, wkv and (a kv source of a compressed layer) the compressor's, one group
     const has_comp = ratio != 0 and lay.comp_wkv != null;
     const ck_dt: prompt.DType = if (ratio == 1) .bf16 else .f32;
-    {
+    if (rd.attn_rot_ready) {
+        rd.attn_rot_ready = false;
+        try fitq_linear.pairSmallBf16PreRotated(e.fql.?, e.s, lay.wq_a, lay.wkv, ch.fql.?, rd.attn_rot_sc2, rd.qa, lay.wq_a.n, rd.ykv, hd, R);
+        if (has_comp) {
+            var ls: [2]weights.Linear = undefined;
+            var outs: [2]u64 = undefined;
+            var lds: [2]usize = undefined;
+            var dts: [2]prompt.DType = undefined;
+            var n: usize = 0;
+            ls[n] = lay.comp_wkv.?;
+            outs[n] = rd.ckv;
+            lds[n] = hd;
+            dts[n] = ck_dt;
+            n += 1;
+            if (lay.comp_wgate) |cg| {
+                ls[n] = cg;
+                outs[n] = rd.cgate;
+                lds[n] = hd;
+                dts[n] = .f32;
+                n += 1;
+            }
+            const xs = [_]u64{ rd.x, rd.x };
+            const ldxs = [_]usize{ c.hidden, c.hidden };
+            try prompt.grouped(e, ch, R, ls[0..n], xs[0..n], ldxs[0..n], outs[0..n], lds[0..n], dts[0..n]);
+        }
+    } else {
         var ls: [4]weights.Linear = undefined;
         var outs: [4]u64 = undefined;
         var lds: [4]usize = undefined;
@@ -1171,8 +1200,55 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
             std.mem.swap(u64, &h, &spare);
             try rd.mark(e, .engram);
         }
-        // the attention mixes, the pending post fused in (pre_mix)
-        h = try mix(e, rd, h, &spare, &pending, lay.hc_attn, pre, lay.attn_norm, rd.pre_a, R);
+        // the attention mixes, the pending post fused in (pre_mix), with fused Block-128 rot_q2 for wq_a+wkv
+        rd.attn_rot_ready = false;
+        var attn_rot: ?tri_hc.FinishRot = null;
+        var attn_sc2: fitq_linear.Scratch = undefined;
+        if (ch.fql) |fsc| {
+            if (fitq_linear.canFusePairSmallBf16(e.fql, lay.wq_a, lay.wkv, fsc, R) and lay.wq_a.k == d) {
+                const fl1 = lay.wq_a.fitq.?;
+                const fl2 = lay.wkv.fitq.?;
+                const has_comp_l = lay.ratio != 0 and lay.comp_wkv != null;
+                const has_idx_l = lay.ratio != 0 and lay.idx_wq_b != null;
+                const skip_x = probe == null and !has_comp_l and !has_idx_l;
+                if (fl1.kind == .plain8_b128 and !(fl1.sign_in_hash != 0 and fl1.sign_in_hash == fl2.sign_in_hash)) {
+                    const i8_off = std.mem.alignForward(usize, R * d, 256);
+                    const sc_off = std.mem.alignForward(usize, R * (d / 128) * 4, 256);
+                    attn_sc2 = .{
+                        .cap = fsc.cap,
+                        .x_rot_cap = fsc.x_rot_cap,
+                        .act_i8 = fsc.act_i8 + i8_off,
+                        .act_scale = fsc.act_scale + sc_off,
+                        .act_sum = fsc.act_sum,
+                        .x_rot = fsc.x_rot,
+                    };
+                    attn_rot = .{ .q2 = .{
+                        .sign_in1 = fl1.sign_in,
+                        .act_i8_1 = fsc.act_i8,
+                        .act_scale_1 = fsc.act_scale,
+                        .sign_in2 = fl2.sign_in,
+                        .act_i8_2 = attn_sc2.act_i8,
+                        .act_scale_2 = attn_sc2.act_scale,
+                        .skip_out = skip_x,
+                    } };
+                } else if (fl1.sign_in_hash != 0 and fl1.sign_in_hash == fl2.sign_in_hash) {
+                    attn_sc2 = fsc;
+                    attn_rot = .{ .q1 = .{
+                        .sign_in = fl1.sign_in,
+                        .act_i8 = fsc.act_i8,
+                        .act_scale = fsc.act_scale,
+                        .act_sum = fsc.act_sum,
+                        .skip_out = skip_x,
+                    } };
+                }
+            }
+        }
+        const mres = try mixRot(e, rd, h, &spare, &pending, lay.hc_attn, pre, lay.attn_norm, rd.pre_a, attn_rot, R);
+        h = mres.src;
+        if (mres.rotated) {
+            rd.attn_rot_ready = true;
+            rd.attn_rot_sc2 = attn_sc2;
+        }
         try rd.mark(e, .mix_attn);
         if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(l)) != null) {
             // one launch a tap, straight into its block of the taps buffer
@@ -1213,12 +1289,27 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     if (end < w.layers.len) return;
     // the head on every row: full vocab gather (.full) or local argmax / Top-64 metadata gather (.argmax / .topk64)
     const hm: HeadMode = if (probe != null) .full else rd.head_mode;
-    try tri_basic.collapseNorm(t, h, pre, w.norm, rd.xc, c.eps, R, d);
+    const head_pre_rot = blk: {
+        if (probe == null and e.fql != null and ch.fql != null) {
+            const fsc = ch.fql.?;
+            if (w.head.fitq) |fl| if (fl.rot_in == 128 and R <= fsc.cap and w.head.k == d) {
+                if (try tri_basic.collapseNormRotQ1(t, h, pre, w.norm, rd.xc, c.eps, fl.sign_in, fsc.act_i8, fsc.act_scale, fsc.act_sum, true, R, d)) {
+                    break :blk true;
+                }
+            };
+        }
+        try tri_basic.collapseNorm(t, h, pre, w.norm, rd.xc, c.eps, R, d);
+        break :blk false;
+    };
     const hn: usize = w.head.n;
     switch (hm) {
         .full => {
             const hl = e.sendOf(rd.hl, rd.hg, R * hn * 4);
-            try prompt.grouped(e, ch, R, &.{w.head}, &.{rd.xc}, &.{d}, &.{hl}, &.{hn}, &.{.f32});
+            if (head_pre_rot) {
+                try fitq_linear.linearPreRotated(e.fql.?, e.s, w.head, ch.fql.?, hl, hn, R, false, false);
+            } else {
+                try prompt.grouped(e, ch, R, &.{w.head}, &.{rd.xc}, &.{d}, &.{hl}, &.{hn}, &.{.f32});
+            }
             try Probe.check(probe, .head_cols, w.layers.len, hl);
             const hh = hn;
             try e.gatherF32(hl, rd.hg, R * hn, .at(.round_head, w.layers.len));
@@ -1229,7 +1320,11 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         },
         .argmax => {
             // Write local [R, hn] logits into rd.logits (scratch), reduce to 16 B/row (val, global_id, 0, 0), gather R*4 f32s
-            try prompt.grouped(e, ch, R, &.{w.head}, &.{rd.xc}, &.{d}, &.{rd.logits}, &.{hn}, &.{.f32});
+            if (head_pre_rot) {
+                try fitq_linear.linearPreRotated(e.fql.?, e.s, w.head, ch.fql.?, rd.logits, hn, R, false, false);
+            } else {
+                try prompt.grouped(e, ch, R, &.{w.head}, &.{rd.xc}, &.{d}, &.{rd.logits}, &.{hn}, &.{.f32});
+            }
             const meta_bytes = R * 16;
             const ms = e.sendOf(rd.head_meta_send, rd.head_meta, meta_bytes);
             try e.ops.headArgmaxLocal(e.s, rd.logits, hn, hn, @as(usize, e.comm.rank) * hn, R, ms);
@@ -1238,7 +1333,11 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         },
         .topk64 => {
             // Write local [R, hn] logits into rd.logits (scratch), select local Top-64 (512 B/row), gather R*128 f32s
-            try prompt.grouped(e, ch, R, &.{w.head}, &.{rd.xc}, &.{d}, &.{rd.logits}, &.{hn}, &.{.f32});
+            if (head_pre_rot) {
+                try fitq_linear.linearPreRotated(e.fql.?, e.s, w.head, ch.fql.?, rd.logits, hn, R, false, false);
+            } else {
+                try prompt.grouped(e, ch, R, &.{w.head}, &.{rd.xc}, &.{d}, &.{rd.logits}, &.{hn}, &.{.f32});
+            }
             const meta_bytes = R * 512;
             const ms = e.sendOf(rd.head_meta_send, rd.head_meta, meta_bytes);
             try e.ops.headTopk64Local(e.s, rd.logits, hn, hn, @as(usize, e.comm.rank) * hn, R, ms);
@@ -1252,19 +1351,23 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
 /// rounds.py pre_mix: hc_pre2 of the streams h with the pending gathered partials posted in (into the spare buffer,
 /// which becomes the streams), the Sinkhorn half deferred to the side stream (this one); returns the streams.
 fn mix(e: *const Engine, rd: *Round, h: u64, spare: *u64, pending: *?u64, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize) !u64 {
+    return (try mixRot(e, rd, h, spare, pending, params, pre_in, norm, pre_out, null, R)).src;
+}
+
+fn mixRot(e: *const Engine, rd: *Round, h: u64, spare: *u64, pending: *?u64, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, rot: ?tri_hc.FinishRot, R: usize) !tri_hc.HcPrePfResult {
     const c = e.c;
     try rd.joinSide(e);
     defer if (rd.side) |s| if (rd.join.?.record(s)) {
         rd.side_out = true;
     } else |_| {};
-    const sink = mixSink(rd.sink); // TF_DS_HC_INLINE: none, so the mixes then _hc_finish_s with its Sinkhorn half
+    const sink = mixSink(rd.sink); // TF_DS_HC_INLINE: none, so the mixes then aux.hc_finish_dec with its Sinkhorn half
     if (pending.*) |gp| {
-        const out = try tri_hc.hcPre2(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, .{ .gathered = gp, .world = e.world, .h_out = spare.* }, sink, R, c.hidden);
+        const res = try tri_hc.hcPre2Rot(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, .{ .gathered = gp, .world = e.world, .h_out = spare.* }, sink, rot, R, c.hidden);
         pending.* = null;
         spare.* = h;
-        return out;
+        return res;
     }
-    return tri_hc.hcPre2(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, null, sink, R, c.hidden);
+    return tri_hc.hcPre2Rot(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, null, sink, rot, R, c.hidden);
 }
 
 /// The `sink` a round's mixes hand hcPre2: the round's, or none with tri_hc.inline_mix (TF_DS_HC_INLINE).

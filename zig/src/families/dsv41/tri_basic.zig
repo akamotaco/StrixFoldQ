@@ -39,31 +39,86 @@ pub fn hcPre(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, norm
 
 /// hc_post: gathered [world, R, D] fp32 partials, h [R, 4, D] bf16 -> out [R, 4, D] (may alias h).
 pub fn hcPost(t: Tri, gathered: u64, h: u64, post: u64, comb: u64, out: u64, world: usize, rows: usize, d: usize) !void {
+    if (t.aux) |ax| if (ax.hc_post) |f| if (d % 1024 == 0 and (gathered | h | out) % 16 == 0) {
+        return t.runHipBlock("aux.hc_post", f, .{ u(rows), u(d / 1024), 1 }, tri_aux.hc_vec_block, tri_aux.HcPostArgs{
+            .g = gathered, .x = h, .xo = out, .post = post, .comb = comb,
+            .rs = @intCast(rows * d), .rows = @intCast(rows), .d = @intCast(d), .world = @intCast(world),
+        });
+    };
     try t.run("_hc_post", .{ u(rows), u(d / 1024), 1 }, &.{ p("G", "*fp32", gathered), aot.int("RS", @intCast(rows * d)), p("X", "*bf16", h), p("XOUT", "*bf16", out), p("POST", "*fp32", post), p("COMB", "*fp32", comb) }, &.{ ci("D", d), ci("WORLD", world), ci("BLOCK", 1024), t.pdlConst() });
 }
 
 /// rmsnorm: x [R, D] (row stride xs) bf16 -> out [R, D] (row stride os) bf16.
 pub fn rmsnorm(t: Tri, x: u64, xs: usize, w: u64, out: u64, os: usize, eps: f32, rows: usize, d: usize) !void {
+    if (t.aux) |ax| if (ax.tri_rmsnorm) |f| if (d > 0) {
+        return t.runHipBlock("aux.tri_rmsnorm", f, .{ u(rows), 1, 1 }, tri_aux.tri_rmsnorm_block, tri_aux.TriRmsnormArgs{
+            .x = x, .w = w, .out = out, .xs = @intCast(xs), .os = @intCast(os),
+            .eps = eps, .rows = @intCast(rows), .d = @intCast(d),
+        });
+    };
     try t.run("_rmsnorm", .{ u(rows), 1, 1 }, &.{ p("X", "*bf16", x), aot.int("xs", @intCast(xs)), p("W", "*bf16", w), p("OUT", "*bf16", out), aot.int("os_", @intCast(os)), aot.float("eps", eps) }, &.{ ci("D", d), ci("BLOCK", tri.pow2(d)), t.pdlConst() });
 }
 
 /// embed_init: the streams h [R, hc, D] (every stream the token's embedding row) and pre [R, hc] = (1, 0, 0, 0).
 pub fn embedInit(t: Tri, embed: u64, ids: u64, h: u64, pre: u64, rows: usize, d: usize, hc: usize) !void {
+    if (t.aux) |ax| if (ax.embed_init) |f| if (d % 1024 == 0 and (embed | h) % 16 == 0) {
+        return t.runHipBlock("aux.embed_init", f, .{ u(rows), u(d / 1024), 1 }, tri_aux.hc_vec_block, tri_aux.EmbedInitArgs{
+            .emb = embed, .ids = ids, .h = h, .pre = pre, .rows = @intCast(rows), .d = @intCast(d), .hc = @intCast(hc),
+        });
+    };
     try t.run("_embed_init", .{ u(rows), u(d / 1024), 1 }, &.{ p("EMB", "*bf16", embed), p("IDS", "*i64", ids), p("H", "*bf16", h), p("PRE", "*fp32", pre) }, &.{ ci("D", d), ci("HC", hc), ci("BLOCK", 1024), t.pdlConst() });
 }
 
 /// tap: out [R, D] (row stride os, a column block of the taps buffer) = h.to(fp32).mean(1).to(bf16), h [R, 4, D].
 pub fn tap(t: Tri, h: u64, out: u64, os: usize, rows: usize, d: usize) !void {
+    if (t.aux) |ax| if (ax.hc_tap) |f| if (d % 1024 == 0 and (h | out) % 16 == 0 and os % 8 == 0) {
+        return t.runHipBlock("aux.hc_tap", f, .{ u(rows), u(d / 1024), 1 }, tri_aux.hc_vec_block, tri_aux.HcCollapseArgs{
+            .x = h, .pre = 0, .out = out, .os = @intCast(os), .rows = @intCast(rows), .d = @intCast(d),
+        });
+    };
     try t.run("_tap", .{ u(rows), u(d / 1024), 1 }, &.{ p("H", "*bf16", h), p("OUT", "*bf16", out), aot.int("os_", @intCast(os)) }, &.{ ci("D", d), ci("BLOCK", 1024), t.pdlConst() });
 }
 
 /// collapse_norm: out [R, D] = RMSNorm(sum_j pre[j] h_j) for the head.
 pub fn collapseNorm(t: Tri, h: u64, pre: u64, w: u64, out: u64, eps: f32, rows: usize, d: usize) !void {
+    if (t.aux) |ax| if (ax.hc_finish_dec) |f| if (d == tri_aux.hc_d and (h | w | out) % 16 == 0) {
+        return t.runHipBlock("aux.hc_finish_dec", f, .{ u(rows), 1, 1 }, tri_aux.hc_finish_dec_block, tri_aux.HcFinishArgs{
+            .x = h, .part = 0, .base = 0, .scale = 0, .pre_in = pre, .nw = w,
+            .out = out, .pre_out = 0, .post = 0, .comb = 0,
+            .eps = eps, .hc_eps = 0.0, .rows = @intCast(rows), .iters = 0, .flags = 1,
+        });
+    };
     try t.run("_collapse_norm", .{ u(rows), 1, 1 }, &.{ p("X", "*bf16", h), p("PRE", "*fp32", pre), p("NW", "*bf16", w), p("OUT", "*bf16", out), aot.float("eps", eps) }, &.{ ci("D", d), ci("BLOCK", 1024), t.pdlConst() });
+}
+
+/// Fused collapse_norm + Block-128 rotated A8 quant for the head (reuses `aux.hc_finish_dec_rot_q1` with `flags = 1`).
+/// Returns true if dispatched (caller skips `rotQuantB128`), false if unsupported.
+pub fn collapseNormRotQ1(t: Tri, h: u64, pre: u64, w: u64, out: u64, eps: f32, sign_in: u64, act_i8: u64, act_scale: u64, act_sum: u64, skip_out: bool, rows: usize, d: usize) !bool {
+    const ax = t.aux orelse return false;
+    const f = ax.hc_finish_dec_rot_q1 orelse return false;
+    if (d != tri_aux.hc_d or (h | w | out) % 16 != 0) return false;
+    try t.runHipBlock("aux.hc_finish_dec_rot_q1", f, .{ u(rows), 1, 1 }, tri_aux.hc_finish_dec_block, tri_aux.HcFinishRotArgs{
+        .base = .{
+            .x = h, .part = 0, .base = 0, .scale = 0, .pre_in = pre, .nw = w,
+            .out = out, .pre_out = 0, .post = 0, .comb = 0,
+            .eps = eps, .hc_eps = 0.0, .rows = @intCast(rows), .iters = 0, .flags = 1,
+        },
+        .sign_in1 = sign_in,
+        .act_i8_1 = act_i8,
+        .act_scale_1 = act_scale,
+        .act_sum_1 = act_sum,
+        .rot_flags = if (skip_out) 1 else 0,
+    });
+    return true;
 }
 
 /// collapse: out [R, D] = sum_j pre[j] h_j (bf16), no norm.
 pub fn collapse(t: Tri, h: u64, pre: u64, out: u64, rows: usize, d: usize) !void {
+    if (t.aux) |ax| if (ax.hc_collapse) |f| if (d % 1024 == 0 and (h | out) % 16 == 0) {
+        return t.runHipBlock("aux.hc_collapse", f, .{ u(rows), u(d / 1024), 1 }, tri_aux.hc_vec_block, tri_aux.HcCollapseArgs{
+            .x = h, .pre = pre, .out = out, .os = @intCast(d), .rows = @intCast(rows), .d = @intCast(d),
+        });
+    };
     try t.run("_collapse", .{ u(rows), u(d / 1024), 1 }, &.{ p("X", "*bf16", h), p("PRE", "*fp32", pre), p("OUT", "*bf16", out) }, &.{ ci("D", d), ci("BLOCK", 1024) });
 }
 

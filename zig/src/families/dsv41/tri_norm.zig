@@ -65,6 +65,12 @@ pub fn ropeHeads(t: Tri, x: u64, cos: u64, sin: u64, pos: u64, rd: usize, invers
 
 /// rowmm2: x [R, K] bf16 (row stride xs) @ w [N, K]^T fp16 -> out [R, N] fp32, rowmm's bits: _rowmm2, _rowmm2r past 2 rows, or rowmm.
 pub fn rowmm2(t: Tri, x: u64, xs: usize, w: u64, out: u64, rows: usize, k: usize, n: usize) !void {
+    if (t.aux) |ax| if (ax.rowmm2) |f| if (k >= 256 and k <= 8192 and k % 256 == 0 and (x | w) % 16 == 0 and xs % 8 == 0) {
+        return t.runHipBlock("aux.rowmm2", f, .{ u(n), 1, 1 }, tri_aux.rowmm2_block, tri_aux.Rowmm2Args{
+            .x = x, .w = w, .out = out, .xs = @intCast(xs), .rows = @intCast(rows),
+            .k = @intCast(k), .n = @intCast(n), .scale = 1.0, .flags = 0,
+        });
+    };
     // a narrow layer: one output (one warp) a program
     const bn: usize = if (n > 64) 4 else 1;
     if (rows > rowmm2_rows and rowmm_rb > 0 and k % 256 == 0 and rows <= tri.decode_rows) {
@@ -118,6 +124,12 @@ pub fn rowmm(t: Tri, x: u64, xs: usize, w: u64, out: u64, rows: usize, k: usize,
 
 /// rowmm_wts: out [R, N] bf16 = (rowmm(x, w).to(bf16) * scale).to(bf16) in one launch (the indexer's weights).
 pub fn rowmmWts(t: Tri, x: u64, xs: usize, w: u64, scale: f32, out: u64, rows: usize, k: usize, n: usize) !void {
+    if (t.aux) |ax| if (ax.rowmm2) |f| if (k >= 256 and k <= 8192 and k % 256 == 0 and (x | w) % 16 == 0 and xs % 8 == 0) {
+        return t.runHipBlock("aux.rowmm2", f, .{ u(n), 1, 1 }, tri_aux.rowmm2_block, tri_aux.Rowmm2Args{
+            .x = x, .w = w, .out = out, .xs = @intCast(xs), .rows = @intCast(rows),
+            .k = @intCast(k), .n = @intCast(n), .scale = scale, .flags = 1,
+        });
+    };
     const bn: usize = if (n > 64) 4 else 1;
     try t.run("_rowmm2", .{ u(rows), tri.cdiv(n, bn), 1 }, &.{
         p("X", "*bf16", x), aot.int("xs", @intCast(xs)), p("W", "*fp16", w), p("OUT", "*bf16", out), aot.float("scale", scale),

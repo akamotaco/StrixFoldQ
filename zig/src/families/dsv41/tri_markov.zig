@@ -171,16 +171,50 @@ pub const Markov = struct {
         const l_seg = n * block * nc; // a segment's offset in logits [segs, rows, n_cols]
         const tok = out + 8 * i;
         try m.bias(t, tok, ts, m.slot, sc.stage, m.cols, n);
-        try t.run("_score", .{ u(m.s_tiles), u(m.segs), 1 }, &.{
-            p("LG", "*fp32", lg + 4 * i * nc), int("l_seg", l_seg),       int("l_row", block * nc),     p("TOK", "*i64", tok),
-            int("t_stride", ts),               p("SLOT", "*i32", m.slot), p("CACHE", "*fp16", m.cache), int("c_row", m.cols),
-            p("STAGE", "*fp16", sc.stage),     int("s_row", m.cols),      p("PV", "*fp32", sc.pv),      p("PI", "*i32", sc.pi),
-            int("n_rows", n),                  int("n_cols", nc),         int("seg0", m.seg0),          int("n_part", m.n_part),
-        }, &.{ ci("BC", bc), t.pdlConst() });
-        try t.run("_finish", .{ u(n), 1, 1 }, &.{
-            p("PV", "*fp32", sc.pv), p("PI", "*i32", sc.pi),      int("n_part", m.n_part),            p("OUT", "*i64", out + 8 * (i + 1)),
-            int("o_stride", ts),     p("SEND", "*fp32", sc.send), int("send", @intFromBool(m.split)),
-        }, &.{ ci("BP", m.bp), t.pdlConst() });
+        if (t.aux != null and t.aux.?.markov_score != null and bc == 1024) {
+            try t.runHipBlock("aux.markov_score", t.aux.?.markov_score.?, .{ u(m.s_tiles), u(m.segs), 1 }, tri_aux.markov_score_block, tri_aux.MarkovScoreArgs{
+                .lg = lg + 4 * i * nc,
+                .tok = tok,
+                .slot = m.slot,
+                .cache = m.cache,
+                .stage = sc.stage,
+                .pv = sc.pv,
+                .pi = sc.pi,
+                .l_seg = @intCast(l_seg),
+                .l_row = @intCast(block * nc),
+                .t_stride = @intCast(ts),
+                .c_row = @intCast(m.cols),
+                .s_row = @intCast(m.cols),
+                .n_rows = @intCast(n),
+                .n_cols = @intCast(nc),
+                .seg0 = @intCast(m.seg0),
+                .n_part = @intCast(m.n_part),
+            });
+        } else {
+            try t.run("_score", .{ u(m.s_tiles), u(m.segs), 1 }, &.{
+                p("LG", "*fp32", lg + 4 * i * nc), int("l_seg", l_seg),       int("l_row", block * nc),     p("TOK", "*i64", tok),
+                int("t_stride", ts),               p("SLOT", "*i32", m.slot), p("CACHE", "*fp16", m.cache), int("c_row", m.cols),
+                p("STAGE", "*fp16", sc.stage),     int("s_row", m.cols),      p("PV", "*fp32", sc.pv),      p("PI", "*i32", sc.pi),
+                int("n_rows", n),                  int("n_cols", nc),         int("seg0", m.seg0),          int("n_part", m.n_part),
+            }, &.{ ci("BC", bc), t.pdlConst() });
+        }
+        if (t.aux != null and t.aux.?.markov_finish != null) {
+            try t.runHipBlock("aux.markov_finish", t.aux.?.markov_finish.?, .{ u(n), 1, 1 }, tri_aux.markov_finish_block, tri_aux.MarkovFinishArgs{
+                .pv = sc.pv,
+                .pi = sc.pi,
+                .out = out + 8 * (i + 1),
+                .send_buf = sc.send,
+                .o_stride = @intCast(ts),
+                .n_rows = @intCast(n),
+                .n_part = @intCast(m.n_part),
+                .do_send = @intFromBool(m.split),
+            });
+        } else {
+            try t.run("_finish", .{ u(n), 1, 1 }, &.{
+                p("PV", "*fp32", sc.pv), p("PI", "*i32", sc.pi),      int("n_part", m.n_part),            p("OUT", "*i64", out + 8 * (i + 1)),
+                int("o_stride", ts),     p("SEND", "*fp32", sc.send), int("send", @intFromBool(m.split)),
+            }, &.{ ci("BP", m.bp), t.pdlConst() });
+        }
         return if (m.split) sc.send else null;
     }
 
@@ -207,6 +241,12 @@ pub const Markov = struct {
 
     /// Markov.pick: out[:, i + 1] (out [N, steps + 1] int64, row stride ts) from every rank's (value, index) bests g [world, N, 4] fp32.
     pub fn pick(_: Markov, t: Tri, g: u64, world: usize, out: u64, ts: usize, n: usize, i: usize) !void {
+        if (t.aux) |ax| if (ax.markov_pick) |f| {
+            return t.runHipBlock("aux.markov_pick", f, .{ tri.cdiv(n, 32), 1, 1 }, tri_aux.markov_pick_block, tri_aux.MarkovPickArgs{
+                .g = g, .out = out + 8 * (i + 1), .o_stride = @intCast(ts),
+                .n_rows = @intCast(n), .world = @intCast(world),
+            });
+        };
         try t.run("_pick", .{ u(n), 1, 1 }, &.{ p("G", "*fp32", g), int("n_rows", n), p("OUT", "*i64", out + 8 * (i + 1)), int("o_stride", ts) }, &.{ ci("WORLD", world), t.pdlConst() });
     }
 

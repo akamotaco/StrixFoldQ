@@ -485,3 +485,62 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
 void tf_ds_aux_sparse_attn_h32_d512_rot_b128(tf_ds_aux_attn_rot1024_args a) {
     sparse_attn_h32_d512_body<true>(a);
 }
+
+/* OPT-F7: native HIP sparse attention split-merge (replaces Triton _sparse_attn_merge, 0-bit exact, 0 LDS, 0 barriers).
+ * Uses hardware v_exp_f32 (log2e=0x3fb8aa3b + subnormal guard) matching Triton tl.exp bit-for-bit.
+ * Grid (rows, heads, 1), block 128 (4 dims/thread across HD=512; 160..640 WGs saturating all 40 CUs). */
+namespace {
+__device__ __forceinline__ float attn_triton_expf(float x) {
+    const float kLog2e = __uint_as_float(0x3fb8aa3bu);
+    const float prod = x * kLog2e;
+    const bool sub = prod < -126.0f;
+    const float arg = sub ? fmaf(kLog2e, x, 64.0f) : prod;
+    float r;
+    asm volatile("v_exp_f32 %0, %1" : "=v"(r) : "v"(arg));
+    return sub ? ldexpf(r, -64) : r;
+}
+}  // namespace
+
+extern "C" __global__ __launch_bounds__(128) void tf_ds_aux_sparse_attn_merge(tf_ds_aux_attn_merge_args a) {
+    const int r = blockIdx.x;
+    const int h = blockIdx.y;
+    if (r >= a.rows || h >= a.heads) return;
+    const int tid = threadIdx.x;
+    const int d0 = tid * 4;
+    if (d0 >= a.hd) return;
+    const int splits = a.splits;
+    if (splits <= 0 || splits > 16) return;
+
+    const int hb = h >> 4;
+    const int hh = h & 15;
+    const int64_t base0 = ((int64_t)r * (a.heads >> 4) + hb) * splits;
+    const TF_GLOBAL float* pm = gp<const float>(a.pm);
+    const TF_GLOBAL float* pl = gp<const float>(a.pl);
+    const TF_GLOBAL float* po = gp<const float>(a.po);
+
+    float ms[16];
+    float m = -1e30f;
+    for (int sp = 0; sp < splits; ++sp) {
+        const float v = tf_ds_readfirstlane_f32(pm[(base0 + sp) * 16 + hh]);
+        ms[sp] = v;
+        m = fmaxf(m, v);
+    }
+    float l = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (int sp = 0; sp < splits; ++sp) {
+        const float w = attn_triton_expf(ms[sp] - m);
+        const float l_sp = tf_ds_readfirstlane_f32(pl[(base0 + sp) * 16 + hh]);
+        l = fmaf(l_sp, w, l);
+        const tf_ds_f32x4_t pv = *reinterpret_cast<const TF_GLOBAL tf_ds_f32x4_t*>(
+            po + ((base0 + sp) * 16 + hh) * a.hd + d0);
+        acc0 = fmaf(pv.x, w, acc0);
+        acc1 = fmaf(pv.y, w, acc1);
+        acc2 = fmaf(pv.z, w, acc2);
+        acc3 = fmaf(pv.w, w, acc3);
+    }
+    const float sink_h = tf_ds_readfirstlane_f32(gp<const float>(a.sink)[h]);
+    l += attn_triton_expf(sink_h - m);
+    const tf_ds_u32x2_t packed = tf_ds_pack_bf16x4(acc0 / l, acc1 / l, acc2 / l, acc3 / l);
+    *reinterpret_cast<TF_GLOBAL tf_ds_u32x2_t*>(
+        gp<uint16_t>(a.out) + ((int64_t)r * a.heads + h) * a.hd + d0) = packed;
+}

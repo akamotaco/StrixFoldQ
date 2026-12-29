@@ -13,6 +13,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "abi.h"
+#include "fitq_common.cuh"
 
 typedef __bf16 tf_bf16x16 __attribute__((ext_vector_type(16)));
 typedef float tf_f32x8 __attribute__((ext_vector_type(8)));
@@ -476,4 +477,82 @@ extern "C" __global__ __launch_bounds__(64) void tf_ds_aux_rowmm_parts_e32(tf_ds
 
 extern "C" __global__ __launch_bounds__(128) void tf_ds_aux_rowmm_parts_e32_w4(tf_ds_aux_rowmm_parts_args a) {
     rowmm_parts_impl<4, 8>(a);
+}
+
+/* OPT-F7: native HIP rowmm2 / rowmm_wts (replaces Triton _rowmm2 and _rowmm2r, 0-ULP bit-exact).
+ * Grid (n, 1, 1), block 640 (20 waves = all 20 K-chunks of K=5120 in parallel, reading W once across all rows).
+ * flags bit 0: WTS (bf16 scaled output), else fp32 output. Supports K % 256 == 0, K <= 8192 (kc <= 32). */
+extern "C" __global__ __launch_bounds__(640) void tf_ds_aux_rowmm2(tf_ds_aux_rowmm2_args a) {
+    const int e = blockIdx.x;
+    if (e >= a.n) return;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int kc = a.k >> 8;
+    if (kc <= 0 || kc > 32) return;
+    const bool wts = (a.flags & 1) != 0;
+
+    __shared__ float s_part[16][32];
+
+    const TF_GLOBAL uint16_t* w_row = gp<const uint16_t>(a.w) + (int64_t)e * a.k;
+    const TF_GLOBAL uint16_t* x_base = gp<const uint16_t>(a.x);
+
+    if (kc <= 20) {
+        float wf[8];
+        if (wave < kc) {
+            const tf_u32x4 wr = *reinterpret_cast<const TF_GLOBAL tf_u32x4*>(w_row + wave * 256 + lane * 8);
+            unpack_f16x8_rowmm(wr, wf);
+        }
+        for (int r0 = 0; r0 < a.rows; r0 += 16) {
+            const int rc = (a.rows - r0 < 16) ? (a.rows - r0) : 16;
+            if (wave < kc) {
+                const TF_GLOBAL uint16_t* xp = x_base + (int64_t)r0 * a.xs + wave * 256 + lane * 8;
+                for (int rl = 0; rl < rc; ++rl) {
+                    const tf_u32x4 xr = *reinterpret_cast<const TF_GLOBAL tf_u32x4*>(xp + (int64_t)rl * a.xs);
+                    const float cs = wave_red_dpp_triton(dot8_triton_raw(wf, xr));
+                    if (lane == 31) s_part[rl][wave] = cs;
+                }
+            }
+            lds_sync();
+            if (wave == 0 && lane < rc) {
+                float acc = 0.0f;
+                for (int t = 0; t < kc; ++t) acc += s_part[lane][t];
+                const int r = r0 + lane;
+                if (wts) {
+                    gp<uint16_t>(a.out)[(int64_t)r * a.n + e] = tf_ds_bf16_rne_u16(tf_ds_bf16_round_f32(acc) * a.scale);
+                } else {
+                    gp<float>(a.out)[(int64_t)r * a.n + e] = acc;
+                }
+            }
+            if (r0 + 16 < a.rows) lds_sync();
+        }
+        return;
+    }
+
+    for (int r0 = 0; r0 < a.rows; r0 += 16) {
+        const int rc = (a.rows - r0 < 16) ? (a.rows - r0) : 16;
+        for (int t = wave; t < kc; t += 20) {
+            float wf[8];
+            const tf_u32x4 wr = *reinterpret_cast<const TF_GLOBAL tf_u32x4*>(w_row + t * 256 + lane * 8);
+            unpack_f16x8_rowmm(wr, wf);
+            const TF_GLOBAL uint16_t* xp = x_base + (int64_t)r0 * a.xs + t * 256 + lane * 8;
+            for (int rl = 0; rl < rc; ++rl) {
+                const tf_u32x4 xr = *reinterpret_cast<const TF_GLOBAL tf_u32x4*>(xp + (int64_t)rl * a.xs);
+                const float cs = wave_red_dpp_triton(dot8_triton_raw(wf, xr));
+                if (lane == 31) s_part[rl][t] = cs;
+            }
+        }
+        lds_sync();
+        if (wave == 0 && lane < rc) {
+            float acc = 0.0f;
+            for (int t = 0; t < kc; ++t) acc += s_part[lane][t];
+            const int r = r0 + lane;
+            if (wts) {
+                gp<uint16_t>(a.out)[(int64_t)r * a.n + e] = tf_ds_bf16_rne_u16(tf_ds_bf16_round_f32(acc) * a.scale);
+            } else {
+                gp<float>(a.out)[(int64_t)r * a.n + e] = acc;
+            }
+        }
+        if (r0 + 16 < a.rows) lds_sync();
+    }
 }

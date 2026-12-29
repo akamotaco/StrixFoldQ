@@ -332,11 +332,23 @@ pub const TopK = struct {
 
 /// topk_select: keys int64 [R, n] (row stride ks) -> out [R, k] int64, the k largest keys' indices sorted, -1 past vis[r].
 pub fn topkSelect(t: Tri, keys: u64, ks: usize, k: usize, vis: u64, out: u64, top: TopK, rows: usize, n: usize) !void {
+    if (t.aux) |ax| if (ax.topk_sel) |f| if (k >= 1 and k <= tri_aux.topk_pruned_max_k and n >= k and n <= topk_fused_max) {
+        return t.runHipBlock("aux.topk_sel", f, .{ u(rows), 1, 1 }, tri_aux.topk_sel_block, tri_aux.TopkSelArgs{
+            .keys = keys, .vis = vis, .out = out, .ks = @intCast(ks),
+            .rows = @intCast(rows), .n = @intCast(n), .k = @intCast(k),
+        });
+    };
     // switch "topk_fused" (served on): one launch a row for power-of-two k <= n <= TOPK_FUSED_MAX, contiguous int64 keys
     if (pow2(n) and pow2(k) and k <= n and n <= topk_fused_max and (ks == n or rows <= 1)) {
         return t.run("_topk_sel", .{ u(rows), 1, 1 }, &.{ p("KEYS", "*i64", keys), p("VIS", "*i64", vis), p("OUT", "*i64", out) }, &.{ ci("N", n), ci("KK", k), t.pdlConst() });
     }
     try top.run(top.ctx, t, keys, ks, rows, n, k, top.top);
+    if (t.aux) |ax| if (ax.topk_finish) |f| if (k >= 1 and k <= tri_aux.topk_pruned_max_k) {
+        return t.runHipBlock("aux.topk_finish", f, .{ u(rows), 1, 1 }, tri_aux.topk_sel_block, tri_aux.TopkSelArgs{
+            .keys = top.top, .vis = vis, .out = out, .ks = @intCast(k),
+            .rows = @intCast(rows), .n = @intCast(k), .k = @intCast(k),
+        });
+    };
     try t.run("_topk_finish", .{ u(rows), 1, 1 }, &.{ p("TOP", "*i64", top.top), p("VIS", "*i64", vis), p("OUT", "*i64", out) }, &.{ ci("KK", k), t.pdlConst() });
 }
 
@@ -352,6 +364,12 @@ pub const PrunedBufs = struct { tpos: u64, cand: u64, every: u64 };
 /// gatherTiles: copy each selected tile (BN = 64 int64s) holding position tpos[r, j] from keys[r, 0..n) into
 /// out[r, j*64..(j+1)*64) (INT64_MIN past n or for tpos < 0).
 pub fn gatherTiles(t: Tri, keys: u64, ks: usize, tpos: u64, out: u64, rows: usize, n: usize, k: usize) !void {
+    if (t.aux) |ax| if (ax.gather_tiles) |f| if (tile == 64) {
+        return t.runHipBlock("aux.gather_tiles", f, .{ u(rows), u(k), 1 }, tri_aux.gather_tiles_block, tri_aux.TopkSelArgs{
+            .keys = keys, .vis = tpos, .out = out, .ks = @intCast(ks),
+            .rows = @intCast(rows), .n = @intCast(n), .k = @intCast(k),
+        });
+    };
     try t.run("_gather_tiles", .{ u(rows), u(k), 1 }, &.{
         p("KEYS", "*i64", keys), p("TPOS", "*i64", tpos), p("OUT", "*i64", out), int("n", n), int("ks", ks),
     }, &.{ ci("BN", tile), ci("KK", k), t.pdlConst() });
@@ -369,8 +387,15 @@ pub fn topkSelectPruned(t: Tri, keys: u64, ks: usize, tmax: u64, k: usize, vis: 
 
 /// score_keys: fp32 scores [R, n] (contiguous) -> out [R, n] int64 keys; tmax: each 64-key tile's largest [R, cdiv(n, 64)].
 pub fn scoreKeys(t: Tri, score: u64, tmax: ?u64, out: u64, rows: usize, n: usize) !void {
+    const nt = tri.cdiv(n, tile);
+    if (t.aux) |ax| if (ax.score_keys) |f| if (tile == 64) {
+        return t.runHipBlock("aux.score_keys", f, .{ u(rows), tri.cdiv(n, 256), 1 }, tri_aux.score_keys_block, tri_aux.ScoreKeysArgs{
+            .score = score, .out = out, .tmax = tmax orelse out,
+            .rows = @intCast(rows), .n = @intCast(n), .nt = @intCast(nt), .flags = @intFromBool(tmax != null),
+        });
+    };
     try t.run("_score_keys", .{ u(rows), tri.cdiv(n, 1024), 1 }, &.{
-        p("S", "*fp32", score), p("OUT", "*i64", out), int("n", n), p("TMAX", "*i64", tmax orelse out), int("nt", tri.cdiv(n, tile)),
+        p("S", "*fp32", score), p("OUT", "*i64", out), int("n", n), p("TMAX", "*i64", tmax orelse out), int("nt", nt),
     }, &.{ ci("BN", 1024), cb("HAS_TMAX", tmax != null), ci("TB", tile), t.pdlConst() });
 }
 

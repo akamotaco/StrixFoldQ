@@ -44,24 +44,35 @@ pub const params = struct {
     // w-tri's kernels for Triton launches (tri_aux.zig): one by-value struct each
     pub const AuxAttn = extern struct { a: tri_aux.AttnArgs };
     pub const AuxAttnRot1024 = extern struct { a: tri_aux.AttnRot1024Args };
+    pub const AuxAttnMerge = extern struct { a: tri_aux.AttnMergeArgs };
     pub const AuxIndex = extern struct { a: tri_aux.IndexArgs };
     pub const AuxIndexDec = extern struct { a: tri_aux.IndexDecArgs };
     pub const AuxIndexApprox = extern struct { a: tri_aux.IndexApproxArgs };
     pub const AuxTopkPruned = extern struct { a: tri_aux.TopkPrunedArgs };
+    pub const AuxTopkSel = extern struct { a: tri_aux.TopkSelArgs };
+    pub const AuxScoreKeys = extern struct { a: tri_aux.ScoreKeysArgs };
     pub const AuxHcMix = extern struct { a: tri_aux.HcMixArgs };
     pub const AuxHcMixC = extern struct { a: tri_aux.HcMixCArgs };
     pub const AuxHcFinish = extern struct { a: tri_aux.HcFinishArgs };
     pub const AuxHcFinishRot = extern struct { a: tri_aux.HcFinishRotArgs };
+    pub const AuxHcPost = extern struct { a: tri_aux.HcPostArgs };
+    pub const AuxHcCollapse = extern struct { a: tri_aux.HcCollapseArgs };
+    pub const AuxEmbedInit = extern struct { a: tri_aux.EmbedInitArgs };
+    pub const AuxTriRmsnorm = extern struct { a: tri_aux.TriRmsnormArgs };
     pub const AuxEngramGate = extern struct { a: tri_aux.EngramGateArgs };
     pub const AuxGate = extern struct { a: tri_aux.GateArgs };
     pub const AuxRoute = extern struct { a: tri_aux.RouteArgs };
     pub const AuxRowmmParts = extern struct { a: tri_aux.RowmmPartsArgs };
+    pub const AuxRowmm2 = extern struct { a: tri_aux.Rowmm2Args };
     pub const AuxRopeHeads = extern struct { a: tri_aux.RopeHeadsArgs };
     pub const AuxKvNormRope = extern struct { a: tri_aux.KvNormRopeArgs };
     pub const AuxRmsnormRopeFp4Store = extern struct { a: tri_aux.RmsnormRopeFp4StoreArgs };
     pub const AuxRopeFp4QdP2 = extern struct { a: tri_aux.RopeFp4QdP2Args };
     pub const AuxMarkovRace = extern struct { a: tri_aux.MarkovRaceArgs };
     pub const AuxMarkovBias = extern struct { a: tri_aux.MarkovBiasArgs };
+    pub const AuxMarkovScore = extern struct { a: tri_aux.MarkovScoreArgs };
+    pub const AuxMarkovFinish = extern struct { a: tri_aux.MarkovFinishArgs };
+    pub const AuxMarkovPick = extern struct { a: tri_aux.MarkovPickArgs };
 
     // dense.zig (dense.hip / fp8.hip)
     pub const DenseGemv = extern struct { w: u64, x: u64, y: u64, k: i32, n: i32, rows: i32, ldx: i64, ldy: i64, accumulate: i32 };
@@ -129,18 +140,26 @@ comptime {
     sameLayout(ops_mod.Prefetch, C.tf_ds_prefetch);
     sameLayout(tri_aux.AttnArgs, C.tf_ds_aux_attn_args);
     sameLayout(tri_aux.AttnRot1024Args, C.tf_ds_aux_attn_rot1024_args);
+    sameLayout(tri_aux.AttnMergeArgs, C.tf_ds_aux_attn_merge_args);
     sameLayout(tri_aux.IndexArgs, C.tf_ds_aux_index_args);
     sameLayout(tri_aux.IndexDecArgs, C.tf_ds_aux_index_dec_args);
     sameLayout(tri_aux.IndexApproxArgs, C.tf_ds_aux_index_approx_args);
     sameLayout(tri_aux.TopkPrunedArgs, C.tf_ds_aux_topk_pruned_args);
+    sameLayout(tri_aux.TopkSelArgs, C.tf_ds_aux_topk_sel_args);
+    sameLayout(tri_aux.ScoreKeysArgs, C.tf_ds_aux_score_keys_args);
     sameLayout(fitq_linear.AttnRot1024Args, C.tf_ds_fitq_attn_rot1024_args);
     sameLayout(tri_aux.HcMixArgs, C.tf_ds_aux_hc_mix_args);
     sameLayout(tri_aux.HcMixCArgs, C.tf_ds_aux_hc_mix_c_args);
     sameLayout(tri_aux.HcFinishArgs, C.tf_ds_aux_hc_finish_args);
     sameLayout(tri_aux.HcFinishRotArgs, C.tf_ds_aux_hc_finish_rot_args);
+    sameLayout(tri_aux.HcPostArgs, C.tf_ds_aux_hc_post_args);
+    sameLayout(tri_aux.HcCollapseArgs, C.tf_ds_aux_hc_collapse_args);
+    sameLayout(tri_aux.EmbedInitArgs, C.tf_ds_aux_embed_init_args);
+    sameLayout(tri_aux.TriRmsnormArgs, C.tf_ds_aux_tri_rmsnorm_args);
     sameLayout(tri_aux.EngramGateArgs, C.tf_ds_aux_engram_gate_args);
     sameLayout(tri_aux.RouteArgs, C.tf_ds_aux_route_args);
     sameLayout(tri_aux.RowmmPartsArgs, C.tf_ds_aux_rowmm_parts_args);
+    sameLayout(tri_aux.Rowmm2Args, C.tf_ds_aux_rowmm2_args);
     sameLayout(tri_aux.GateArgs, C.tf_ds_aux_gate_args);
     sameLayout(tri_aux.RopeHeadsArgs, C.tf_ds_aux_rope_heads_args);
     sameLayout(tri_aux.KvNormRopeArgs, C.tf_ds_aux_kv_norm_rope_args);
@@ -149,6 +168,9 @@ comptime {
     sameLayout(tri_aux.MarkovKey, C.tf_ds_markov_key);
     sameLayout(tri_aux.MarkovRaceArgs, C.tf_ds_aux_markov_race_args);
     sameLayout(tri_aux.MarkovBiasArgs, C.tf_ds_aux_markov_bias_args);
+    sameLayout(tri_aux.MarkovScoreArgs, C.tf_ds_aux_markov_score_args);
+    sameLayout(tri_aux.MarkovFinishArgs, C.tf_ds_aux_markov_finish_args);
+    sameLayout(tri_aux.MarkovPickArgs, C.tf_ds_aux_markov_pick_args);
     sameLayout(fitq_experts.ExpertDesc, C.tf_ds_fq2_expert_desc);
     sameLayout(fitq_experts.Fq2Args, C.tf_ds_fitq2_moe_args);
     sameLayout(dense_mod.Fp8MultiArgs, C.tf_ds_fp8_multi_args);
@@ -390,6 +412,7 @@ pub fn aux(kit: *const gpu.Kit, which: tri_aux.Which) !tri_aux.Aux {
     return .{
         .attn = if (which.attn) (try gpu.Kernel("aux.sparse_attn", p.AuxAttn).bind(kit, &aux_specs.attn)).f else null,
         .attn_rot_b128 = if (which.attn) try optionalSpec(kit, "aux.sparse_attn_rot_b128", p.AuxAttnRot1024, &aux_specs.attn) else null,
+        .attn_merge = if (which.attn) try optional(kit, "aux.sparse_attn_merge", p.AuxAttnMerge) else null,
         .index = if (which.index) (try gpu.Kernel("aux.index_rows", p.AuxIndex).bind(kit, &aux_specs.index)).f else null,
         .index_kt = if (which.index) try optionalSpec(kit, "aux.index_rows_kt", p.AuxIndex, &aux_specs.index) else null,
         .index_st = if (which.index) try optionalSpec(kit, "aux.index_rows_st", p.AuxIndex, &aux_specs.index) else null,
@@ -400,17 +423,31 @@ pub fn aux(kit: *const gpu.Kit, which: tri_aux.Which) !tri_aux.Aux {
         .index_s1_iu4 = if (which.index) try optionalSpec(kit, "aux.index_s1_iu4", p.AuxIndexApprox, &aux_specs.index) else null,
         .index_s2_finish = if (which.index) try optionalSpec(kit, "aux.index_s2_finish", p.AuxIndexApprox, &aux_specs.topk_pruned) else null,
         .topk_pruned_f32 = if (which.index) try optionalSpec(kit, "aux.topk_pruned_f32", p.AuxTopkPruned, &aux_specs.topk_pruned) else null,
+        .topk_sel = if (which.index) try optional(kit, "aux.topk_sel", p.AuxTopkSel) else null,
+        .topk_finish = if (which.index) try optional(kit, "aux.topk_finish", p.AuxTopkSel) else null,
+        .gather_tiles = if (which.index) try optional(kit, "aux.gather_tiles", p.AuxTopkSel) else null,
+        .score_keys = if (which.index) try optional(kit, "aux.score_keys", p.AuxScoreKeys) else null,
         .hc_mix_c = if (which.hc) (try gpu.Kernel("aux.hc_mix_pf_c", p.AuxHcMixC).bind(kit, &aux_specs.hc)).f else null,
         .hc_mix_dec = if (which.hc) try optionalSpec(kit, "aux.hc_mix_dec", p.AuxHcMix, &aux_specs.hc) else null,
         .hc_finish_c = if (which.hc) (try gpu.Kernel("aux.hc_finish_c", p.AuxHcFinish).bind(kit, &aux_specs.hc)).f else null,
         .hc_finish_c_rot_q1 = if (which.hc) try optionalSpec(kit, "aux.hc_finish_c_rot_q1", p.AuxHcFinishRot, &aux_specs.hc) else null,
         .hc_finish_c_rot_q2 = if (which.hc) try optionalSpec(kit, "aux.hc_finish_c_rot_q2", p.AuxHcFinishRot, &aux_specs.hc) else null,
+        .hc_finish_dec = if (which.hc) try optionalSpec(kit, "aux.hc_finish_dec", p.AuxHcFinish, &aux_specs.hc) else null,
+        .hc_finish_dec_rot_q1 = if (which.hc) try optionalSpec(kit, "aux.hc_finish_dec_rot_q1", p.AuxHcFinishRot, &aux_specs.hc) else null,
+        .hc_finish_dec_rot_q2 = if (which.hc) try optionalSpec(kit, "aux.hc_finish_dec_rot_q2", p.AuxHcFinishRot, &aux_specs.hc) else null,
+        .hc_sinkhorn = if (which.hc) try optionalSpec(kit, "aux.hc_sinkhorn", p.AuxHcFinish, &aux_specs.hc) else null,
+        .hc_post = if (which.hc) try optional(kit, "aux.hc_post", p.AuxHcPost) else null,
+        .hc_collapse = if (which.hc) try optional(kit, "aux.hc_collapse", p.AuxHcCollapse) else null,
+        .hc_tap = if (which.hc) try optional(kit, "aux.hc_tap", p.AuxHcCollapse) else null,
+        .embed_init = if (which.hc) try optional(kit, "aux.embed_init", p.AuxEmbedInit) else null,
+        .tri_rmsnorm = if (which.hc) try optional(kit, "aux.tri_rmsnorm", p.AuxTriRmsnorm) else null,
         .engram_gate = if (which.hc) try optionalSpec(kit, "aux.engram_gate", p.AuxEngramGate, &aux_specs.engram_gate) else null,
         .gate = if (which.gate) (try gpu.Kernel("aux.gate_logits", p.AuxGate).bind(kit, &aux_specs.gate)).f else null,
         .gate32 = if (which.idxw) (try gpu.Kernel("aux.gate_logits", p.AuxGate).bind(kit, &aux_specs.gate32)).f else null,
         .route = if (which.gate) try optional(kit, "aux.route", p.AuxRoute) else null,
         .rowmm_parts = if (which.gate) try optionalSpec(kit, "aux.rowmm_parts", p.AuxRowmmParts, &aux_specs.rowmm_w2) else null,
         .rowmm_parts_small = if (which.gate) try optionalSpec(kit, "aux.rowmm_parts", p.AuxRowmmParts, &aux_specs.rowmm_w4) else null,
+        .rowmm2 = if (which.gate) try optional(kit, "aux.rowmm2", p.AuxRowmm2) else null,
         .rope = if (which.rope) (try gpu.Kernel("aux.rope_heads", p.AuxRopeHeads).bind(kit, &aux_specs.rope)).f else null,
         .kv_norm_rope = if (which.rope) try optional(kit, "aux.kv_norm_rope", p.AuxKvNormRope) else null,
         .rmsnorm_rope_fp4_store = if (which.rope) try optional(kit, "aux.rmsnorm_rope_fp4_store", p.AuxRmsnormRopeFp4Store) else null,
@@ -418,6 +455,9 @@ pub fn aux(kit: *const gpu.Kit, which: tri_aux.Which) !tri_aux.Aux {
         // a kit without it (an older one) drafts every stream greedily
         .markov_race = try optional(kit, "aux.markov_race", p.AuxMarkovRace),
         .markov_bias = if (which.gate) try optional(kit, "aux.markov_bias", p.AuxMarkovBias) else null,
+        .markov_score = if (which.gate) try optional(kit, "aux.markov_score", p.AuxMarkovScore) else null,
+        .markov_finish = if (which.gate) try optional(kit, "aux.markov_finish", p.AuxMarkovFinish) else null,
+        .markov_pick = if (which.gate) try optional(kit, "aux.markov_pick", p.AuxMarkovPick) else null,
     };
 }
 
@@ -441,25 +481,42 @@ test "the aux kernels' specs are registry.json's" {
     defer arena.deinit();
     const v = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), reg, .{});
     const want = [_]struct { []const u8, []const gpu.kit.SpecItem, i64 }{
-        .{ "aux.sparse_attn", &aux_specs.attn, 256 }, .{ "aux.sparse_attn_rot_b128", &aux_specs.attn, 256 }, .{ "aux.index_rows", &aux_specs.index, 256 },
+        .{ "aux.sparse_attn", &aux_specs.attn, 256 }, .{ "aux.sparse_attn_rot_b128", &aux_specs.attn, 256 }, .{ "aux.sparse_attn_merge", &aux_specs.rope, tri_aux.attn_merge_block }, .{ "aux.index_rows", &aux_specs.index, 256 },
         .{ "aux.index_rows_kt", &aux_specs.index, 256 }, .{ "aux.index_rows_st", &aux_specs.index, 256 }, .{ "aux.index_rows_pooled", &aux_specs.index, 256 }, .{ "aux.index_dec", &aux_specs.index, 256 },
         .{ "aux.index_pack_k_i4", &aux_specs.index, 256 }, .{ "aux.index_pack_q_i4", &aux_specs.index, 256 }, .{ "aux.index_s1_iu4", &aux_specs.index, 512 }, .{ "aux.index_s2_finish", &aux_specs.topk_pruned, 512 },
         .{ "aux.topk_pruned_f32", &aux_specs.topk_pruned, tri_aux.topk_pruned_block },
+        .{ "aux.topk_sel", &aux_specs.rope, tri_aux.topk_sel_block },
+        .{ "aux.topk_finish", &aux_specs.rope, tri_aux.topk_sel_block },
+        .{ "aux.gather_tiles", &aux_specs.rope, tri_aux.gather_tiles_block },
+        .{ "aux.score_keys", &aux_specs.rope, tri_aux.score_keys_block },
         .{ "aux.hc_mix_pf_c", &aux_specs.hc, 256 },
         .{ "aux.hc_mix_dec", &aux_specs.hc, tri_aux.hc_dec_block }, .{ "aux.hc_finish_c", &aux_specs.hc, tri_aux.hc_finish_block },
         .{ "aux.hc_finish_c_rot_q1", &aux_specs.hc, tri_aux.hc_finish_block },
         .{ "aux.hc_finish_c_rot_q2", &aux_specs.hc, tri_aux.hc_finish_block },
+        .{ "aux.hc_finish_dec", &aux_specs.hc, tri_aux.hc_finish_dec_block },
+        .{ "aux.hc_finish_dec_rot_q1", &aux_specs.hc, tri_aux.hc_finish_dec_block },
+        .{ "aux.hc_finish_dec_rot_q2", &aux_specs.hc, tri_aux.hc_finish_dec_block },
+        .{ "aux.hc_sinkhorn", &aux_specs.hc, tri_aux.hc_sinkhorn_block },
+        .{ "aux.hc_post", &aux_specs.rope, tri_aux.hc_vec_block },
+        .{ "aux.hc_collapse", &aux_specs.rope, tri_aux.hc_vec_block },
+        .{ "aux.hc_tap", &aux_specs.rope, tri_aux.hc_vec_block },
+        .{ "aux.embed_init", &aux_specs.rope, tri_aux.hc_vec_block },
+        .{ "aux.tri_rmsnorm", &aux_specs.rope, tri_aux.tri_rmsnorm_block },
         .{ "aux.engram_gate", &aux_specs.engram_gate, tri_aux.engram_gate_block },
         .{ "aux.gate_logits", &aux_specs.gate, 256 }, .{ "aux.gate_logits", &aux_specs.gate32, tri_aux.gate32_block },
         .{ "aux.route", &aux_specs.rope, tri_aux.route_block },
         .{ "aux.rowmm_parts", &aux_specs.rowmm_w2, tri_aux.rowmm_block_w2 },
         .{ "aux.rowmm_parts", &aux_specs.rowmm_w4, tri_aux.rowmm_block_w4 },
+        .{ "aux.rowmm2", &aux_specs.rope, tri_aux.rowmm2_block },
         .{ "aux.rope_heads", &aux_specs.rope, 256 },
         .{ "aux.kv_norm_rope", &aux_specs.rope, tri_aux.kv_norm_rope_block },
         .{ "aux.rmsnorm_rope_fp4_store", &aux_specs.rope, 256 },
         .{ "aux.rope_fp4qd_p2", &aux_specs.rope, 256 },
         .{ "aux.markov_race", &aux_specs.rope, tri_aux.markov_race_block },
         .{ "aux.markov_bias", &aux_specs.rope, tri_aux.markov_bias_block },
+        .{ "aux.markov_score", &aux_specs.rope, tri_aux.markov_score_block },
+        .{ "aux.markov_finish", &aux_specs.rope, tri_aux.markov_finish_block },
+        .{ "aux.markov_pick", &aux_specs.rope, tri_aux.markov_pick_block },
     };
     for (want) |w| {
         // exactly one entry of the id has this spec (aux.gate_logits has two builds), with the block the launch uses
@@ -594,10 +651,11 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(x.hcMean4(s, 16, 32, 5120, 4, 5120), .{.{ x.k_hc_mean4, p.HcMean4 }});
 
     // w-tri's kernels for Triton launches, through the Triton wrappers that hand them over (prompt-chunk shapes)
-    const ax: tri_aux.Aux = .{ .attn = fake(&n), .index = fake(&n), .index_kt = fake(&n), .index_st = fake(&n), .index_pooled = fake(&n), .index_dec = fake(&n), .topk_pruned_f32 = fake(&n), .hc_mix_c = fake(&n), .hc_mix_dec = fake(&n), .hc_finish_c = fake(&n), .engram_gate = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .route = fake(&n), .rowmm_parts = fake(&n), .rowmm_parts_small = fake(&n), .rope = fake(&n), .kv_norm_rope = fake(&n), .rmsnorm_rope_fp4_store = fake(&n), .rope_fp4qd_p2 = fake(&n), .markov_race = fake(&n), .markov_bias = fake(&n) };
+    const ax: tri_aux.Aux = .{ .attn = fake(&n), .attn_merge = fake(&n), .index = fake(&n), .index_kt = fake(&n), .index_st = fake(&n), .index_pooled = fake(&n), .index_dec = fake(&n), .topk_pruned_f32 = fake(&n), .topk_sel = fake(&n), .topk_finish = fake(&n), .gather_tiles = fake(&n), .score_keys = fake(&n), .hc_mix_c = fake(&n), .hc_mix_dec = fake(&n), .hc_finish_c = fake(&n), .hc_finish_dec = fake(&n), .hc_finish_dec_rot_q1 = fake(&n), .hc_finish_dec_rot_q2 = fake(&n), .hc_sinkhorn = fake(&n), .hc_post = fake(&n), .hc_collapse = fake(&n), .hc_tap = fake(&n), .embed_init = fake(&n), .tri_rmsnorm = fake(&n), .engram_gate = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .route = fake(&n), .rowmm_parts = fake(&n), .rowmm_parts_small = fake(&n), .rowmm2 = fake(&n), .rope = fake(&n), .kv_norm_rope = fake(&n), .rmsnorm_rope_fp4_store = fake(&n), .rope_fp4qd_p2 = fake(&n), .markov_race = fake(&n), .markov_bias = fake(&n), .markov_score = fake(&n), .markov_finish = fake(&n), .markov_pick = fake(&n) };
     const t: @import("tri.zig").Tri = .{ .stream = s, .aux = &ax };
     const attn = @import("tri_attn.zig");
     try expectPacked(attn.sparseAttn(t, .{ .q = 16, .out = 32, .rows = 2048, .h = 32, .hd = 512, .sink = 48, .wsrc = 64, .wsrc_rows = 2048, .wlo = 80, .ring = false, .comp = .{ .fp4 = .{ .codes = 96, .scales = 112 } }, .idx = 128, .n_idx = 512, .pos = 144, .scale = 0.044194173, .window = 128 }), .{.{ ax.attn.?, p.AuxAttn }});
+    try expectPacked(attn.sparseAttn(t, .{ .q = 16, .out = 32, .rows = 4, .h = 32, .hd = 512, .sink = 48, .wsrc = 64, .wsrc_rows = 144, .wlo = 80, .ring = true, .pos = 144, .scale = 0.044194173, .window = 128, .parts = .{ .pm = 160, .pl = 176, .po = 192 } }), .{ .{ ax.attn.?, p.AuxAttn }, .{ ax.attn_merge.?, p.AuxAttnMerge } });
     try expectPacked(@import("tri_index.zig").indexScore(t, 16, .{ .fp4 = .{ .codes = 32, .scales = 48 } }, 64, 80, 8192, 96, null, true, 112, false, 2048, 32, 128), .{.{ ax.index_kt.?, p.AuxIndex }});
     try expectPacked(@import("tri_index.zig").indexScore(t, 16, .{ .fp4 = .{ .codes = 32, .scales = 48 } }, 64, 80, 8192, 96, null, false, null, false, 2048, 32, 128), .{.{ ax.index.?, p.AuxIndex }});
     try expectPacked(dropValue(@import("tri_index.zig").indexScorePooled(t, 16, .{ .fp4 = .{ .codes = 32, .scales = 48 } }, 64, 80, 32768, 96, 112, 4096, 8, 256, 32, 128)), .{.{ ax.index_pooled.?, p.AuxIndex }});
@@ -606,8 +664,24 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(@import("tri_index.zig").indexKeysCand(t, 16, .{ .fp4 = .{ .codes = 32, .scales = 48 } }, 64, 80, 65536, 144, 64, 64, 128, 128, 96, 4, 32, 128), .{.{ ax.index_dec.?, p.AuxIndexDec }});
     try expectPacked(@import("tri_index.zig").indexScoreTmaxF32(t, 16, .{ .fp4 = .{ .codes = 32, .scales = 48 } }, 64, 80, 65536, 96, 112, 64, 32, 128), .{.{ ax.index_st.?, p.AuxIndex }});
     try expectPacked(@import("tri_index.zig").topkSelectPrunedF32(t, 16, 65536, 32, 512, 48, 64, 64, 65536), .{.{ ax.topk_pruned_f32.?, p.AuxTopkPruned }});
+    const no_topk: @import("tri_index.zig").TopK = .{ .top = 128, .run = struct {
+        fn call(_: ?*anyopaque, _: @import("tri.zig").Tri, _: u64, _: usize, _: usize, _: usize, _: usize, _: u64) anyerror!void {}
+    }.call };
+    try expectPacked(@import("tri_index.zig").topkSelect(t, 16, 4096, 512, 32, 48, no_topk, 4, 4096), .{.{ ax.topk_sel.?, p.AuxTopkSel }});
+    try expectPacked(@import("tri_index.zig").topkSelect(t, 16, 8192, 512, 32, 48, no_topk, 4, 8192), .{.{ ax.topk_finish.?, p.AuxTopkSel }});
+    try expectPacked(@import("tri_index.zig").gatherTiles(t, 16, 8192, 32, 48, 4, 8192, 512), .{.{ ax.gather_tiles.?, p.AuxTopkSel }});
+    try expectPacked(@import("tri_index.zig").scoreKeys(t, 16, 32, 48, 4, 4096), .{.{ ax.score_keys.?, p.AuxScoreKeys }});
     try expectPacked(dropValue(@import("tri_hc.zig").hcPrePf(t, 16, 32, 48, 64, 80, 96, 1e-20, 1e-6, 20, 112, 128, 144, 160, 176, .{ .gathered = 192, .world = 2, .h_out = 208 }, 1024, 5120)), .{ .{ ax.hc_mix_c.?, p.AuxHcMixC }, .{ ax.hc_finish_c.?, p.AuxHcFinish } });
+    try expectPacked(dropValue(@import("tri_hc.zig").hcPre2(t, 16, 32, 48, 64, 80, 96, 1e-20, 1e-6, 20, 112, 128, 144, 160, 176, .{ .gathered = 192, .world = 2, .h_out = 208 }, null, 4, 5120)), .{ .{ ax.hc_mix_dec.?, p.AuxHcMix }, .{ ax.hc_finish_dec.?, p.AuxHcFinish } });
+    try expectPacked(dropValue(@import("tri_hc.zig").hcPre2Rot(t, 16, 32, 48, 64, 80, 96, 1e-20, 1e-6, 20, 112, 128, 144, 160, 176, .{ .gathered = 192, .world = 2, .h_out = 208 }, null, .{ .q2 = .{ .sign_in1 = 224, .act_i8_1 = 240, .act_scale_1 = 256, .sign_in2 = 272, .act_i8_2 = 288, .act_scale_2 = 304, .skip_out = true } }, 4, 5120)), .{ .{ ax.hc_mix_dec.?, p.AuxHcMix }, .{ ax.hc_finish_dec_rot_q2.?, p.AuxHcFinishRot } });
     try expectPacked(@import("tri_basic.zig").hcPre(t, 16, 32, 48, 64, 80, 96, 1e-20, 1e-6, 20, 112, 128, 144, 160, 176, 1024, 5120), .{ .{ ax.hc_mix_c.?, p.AuxHcMixC }, .{ ax.hc_finish_c.?, p.AuxHcFinish } });
+    try expectPacked(@import("tri_basic.zig").hcPost(t, 16, 32, 48, 64, 80, 2, 16, 5120), .{.{ ax.hc_post.?, p.AuxHcPost }});
+    try expectPacked(@import("tri_basic.zig").rmsnorm(t, 16, 1280, 32, 48, 1280, 1e-6, 4, 1280), .{.{ ax.tri_rmsnorm.?, p.AuxTriRmsnorm }});
+    try expectPacked(@import("tri_basic.zig").embedInit(t, 16, 32, 48, 64, 4, 5120, 4), .{.{ ax.embed_init.?, p.AuxEmbedInit }});
+    try expectPacked(@import("tri_basic.zig").tap(t, 16, 32, 5120, 4, 5120), .{.{ ax.hc_tap.?, p.AuxHcCollapse }});
+    try expectPacked(@import("tri_basic.zig").collapseNorm(t, 16, 32, 48, 64, 1e-6, 4, 5120), .{.{ ax.hc_finish_dec.?, p.AuxHcFinish }});
+    try expectPacked(dropValue(@import("tri_basic.zig").collapseNormRotQ1(t, 16, 32, 48, 64, 1e-6, 80, 96, 112, 128, true, 4, 5120)), .{.{ ax.hc_finish_dec_rot_q1.?, p.AuxHcFinishRot }});
+    try expectPacked(@import("tri_basic.zig").collapse(t, 16, 32, 48, 4, 5120), .{.{ ax.hc_collapse.?, p.AuxHcCollapse }});
     // Pack D1 fused launcher: sparse_attn_rot_b128
     var ax_d = ax;
     ax_d.attn_rot_b128 = fake(&n);
@@ -620,14 +694,18 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(norm.route(t, 16, 20, 32, 6, 1.5, 384, 48, 64, 6, 384, 7), .{.{ ax.route.?, p.AuxRoute }});
     try expectPacked(dropValue(norm.rowmmGate(t, 16, 5120, 32, 48, 6, 5120, 384)), .{.{ ax.rowmm_parts.?, p.AuxRowmmParts }});
     try expectPacked(dropValue(norm.rowmmGate(t, 16, 5120, 32, 48, 5, 5120, 128)), .{.{ ax.rowmm_parts_small.?, p.AuxRowmmParts }});
+    try expectPacked(norm.rowmm2(t, 16, 5120, 32, 48, 4, 5120, 32), .{.{ ax.rowmm2.?, p.AuxRowmm2 }});
+    try expectPacked(norm.rowmmWts(t, 16, 5120, 32, 0.0156, 48, 4, 5120, 32), .{.{ ax.rowmm2.?, p.AuxRowmm2 }});
     try expectPacked(norm.ropeHeads(t, 16, 32, 48, 64, 64, false, 2048, 32, 512), .{.{ ax.rope.?, p.AuxRopeHeads }});
     try expectPacked(norm.kvNormRope(t, 16, 32, 48, 64, 80, 96, 144, 112, 1e-6, true, 64, 128, 4, 512), .{.{ ax.kv_norm_rope.?, p.AuxKvNormRope }});
     try expectPacked(dropValue(attn.tryRmsnormRopeFp4Store(t, 16, 128, 32, 48, 64, 80, 96, 112, 128, 1e-6, 4, 128, 64, 32, false, false)), .{.{ ax.rmsnorm_rope_fp4_store.?, p.AuxRmsnormRopeFp4Store }});
     try expectPacked(dropValue(attn.tryRopeFp4QdP2(t, 16, 32, 48, 64, 80, 4, 32, 128, 64)), .{.{ ax.rope_fp4qd_p2.?, p.AuxRopeFp4QdP2 }});
     const mk = @import("tri_markov.zig");
     try expectPacked(mk.race(t, ax.markov_race.?, .{ .lg = 16, .tok = 32, .slot = 48, .cache = 64, .stage = 80, .keys = 96, .send = 112, .l_row = 5 * 64640, .t_stride = 6, .c_row = 64640, .s_row = 64640, .n_rows = 4, .n_cols = 64640, .id0 = 64640, .step = 2 }), .{.{ ax.markov_race.?, p.AuxMarkovRace }});
-    const mk_m: mk.Markov = .{ .head = 0x1000, .emb = 0x2000, .none = 0x3000, .slot = 0x3000, .world = 2, .rank_dim = 256, .split = true, .n_cols = 64640, .segs = 1, .seg0 = 0, .cols = 64640, .b_tiles = 253, .s_tiles = 64, .n_part = 64, .bp = 64 };
+    const mk_m: mk.Markov = .{ .head = 0x1000, .emb = 0x2000, .none = 0x3000, .slot = 0x3000, .cache = 0x4000, .world = 2, .rank_dim = 256, .split = true, .n_cols = 64640, .segs = 1, .seg0 = 0, .cols = 64640, .b_tiles = 253, .s_tiles = 64, .n_part = 64, .bp = 64 };
     try expectPacked(mk_m.bias(t, 16, 6, 48, 80, 64640, 4), .{.{ ax.markov_bias.?, p.AuxMarkovBias }});
+    try expectPacked(dropValue(mk_m.localBest(t, 0x5000, 0x6000, 4, 4, 5, 0, .{ .pv = 0x7000, .pi = 0x8000, .send = 0x9000, .stage = 0xa000 })), .{ .{ ax.markov_bias.?, p.AuxMarkovBias }, .{ ax.markov_score.?, p.AuxMarkovScore }, .{ ax.markov_finish.?, p.AuxMarkovFinish } });
+    try expectPacked(mk_m.pick(t, 0x9000, 2, 0x6000, 4, 4, 0), .{.{ ax.markov_pick.?, p.AuxMarkovPick }});
 
     // dense.hip, on dense/FP8 shapes
     const dk: dense_mod.Kernels = .{

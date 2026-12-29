@@ -159,6 +159,12 @@ pub fn sparseAttn(t: Tri, a: Attn) !void {
         cb("FINAL", final), cb("HAS_BASE", based), t.pdlConst(),       cb("WPF", wpf),
     });
     if (final or a.skip_merge) return;
+    if (t.aux) |ax| if (ax.attn_merge) |f| if (a.hd == tri_aux.attn_hd and a.h % 16 == 0 and sp >= 1 and sp <= 16 and (pp.po | a.out) % 16 == 0) {
+        return t.runHipBlock("aux.sparse_attn_merge", f, .{ u(a.rows), u(a.h), 1 }, tri_aux.attn_merge_block, tri_aux.AttnMergeArgs{
+            .pm = pp.pm, .pl = pp.pl, .po = pp.po, .sink = a.sink, .out = a.out,
+            .rows = @intCast(a.rows), .heads = @intCast(a.h), .hd = @intCast(a.hd), .splits = @intCast(sp),
+        });
+    };
     const merged = [_]aot.Arg{ p("PM", "*fp32", pp.pm), p("PL", "*fp32", pp.pl), p("PO", "*fp32", pp.po), p("SINK", "*fp32", a.sink), p("OUT", "*bf16", a.out) };
     try t.run("_sparse_attn_merge", .{ u(a.rows), u(groups), 1 }, &merged, &.{ ci("H", a.h), ci("HD", a.hd), ci("HB", hb), ci("SPLITS", sp), t.pdlConst() });
 }

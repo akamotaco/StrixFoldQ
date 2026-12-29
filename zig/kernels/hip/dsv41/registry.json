@@ -74,6 +74,10 @@
    "kernels": [
     {"id": "aux.topk_i64", "symbol": "tf_ds_aux_topk_i64", "block": [1024, 1, 1], "numerics": "exact"},
     {"id": "aux.topk_pruned_f32", "symbol": "tf_ds_aux_topk_pruned_f32", "spec": {"bn": 64}, "block": [1024, 1, 1], "numerics": "exact"},
+    {"id": "aux.topk_sel", "symbol": "tf_ds_aux_topk_sel", "block": [512, 1, 1], "numerics": "exact"},
+    {"id": "aux.topk_finish", "symbol": "tf_ds_aux_topk_finish", "block": [512, 1, 1], "numerics": "exact"},
+    {"id": "aux.gather_tiles", "symbol": "tf_ds_aux_gather_tiles", "block": [64, 1, 1], "numerics": "exact"},
+    {"id": "aux.score_keys", "symbol": "tf_ds_aux_score_keys", "block": [256, 1, 1], "numerics": "exact"},
     {"id": "aux.topk_indices", "symbol": "tf_ds_aux_topk_indices", "block": [1024, 1, 1], "numerics": "exact"},
     {"id": "aux.iota_vis", "symbol": "tf_ds_aux_iota_vis", "block": [256, 1, 1], "numerics": "exact"},
     {"id": "aux.cand_fast", "symbol": "tf_ds_aux_cand_fast", "block": [256, 1, 1], "numerics": "exact"},
@@ -93,7 +97,8 @@
    "kit": "dsv41",
    "kernels": [
     {"id": "aux.sparse_attn", "symbol": "tf_ds_aux_sparse_attn_h32_d512", "spec": {"heads": 32, "hd": 512}, "block": [256, 1, 1], "numerics": "sparse_attn_sink_bf16p"},
-    {"id": "aux.sparse_attn_rot_b128", "symbol": "tf_ds_aux_sparse_attn_h32_d512_rot_b128", "spec": {"heads": 32, "hd": 512}, "block": [256, 1, 1], "numerics": "sparse_attn_sink_bf16p"}
+    {"id": "aux.sparse_attn_rot_b128", "symbol": "tf_ds_aux_sparse_attn_h32_d512_rot_b128", "spec": {"heads": 32, "hd": 512}, "block": [256, 1, 1], "numerics": "sparse_attn_sink_bf16p"},
+    {"id": "aux.sparse_attn_merge", "symbol": "tf_ds_aux_sparse_attn_merge", "block": [128, 1, 1], "numerics": "sparse_attn_sink_bf16p"}
    ]
   },
   {
@@ -122,6 +127,15 @@
     {"id": "aux.hc_finish_c", "symbol": "tf_ds_aux_hc_finish_c_d5120", "spec": {"d": 5120, "nb": 40}, "block": [320, 1, 1], "numerics": "hc_finish_fp32_bound"},
     {"id": "aux.hc_finish_c_rot_q1", "symbol": "tf_ds_aux_hc_finish_c_rot_q1_d5120", "spec": {"d": 5120, "nb": 40}, "block": [320, 1, 1], "numerics": "hc_finish_fp32_bound"},
     {"id": "aux.hc_finish_c_rot_q2", "symbol": "tf_ds_aux_hc_finish_c_rot_q2_d5120", "spec": {"d": 5120, "nb": 40}, "block": [320, 1, 1], "numerics": "hc_finish_fp32_bound"},
+    {"id": "aux.hc_finish_dec", "symbol": "tf_ds_aux_hc_finish_dec_d5120", "spec": {"d": 5120, "nb": 40}, "block": [640, 1, 1], "numerics": "hc_finish_fp32_bound"},
+    {"id": "aux.hc_finish_dec_rot_q1", "symbol": "tf_ds_aux_hc_finish_dec_rot_q1_d5120", "spec": {"d": 5120, "nb": 40}, "block": [640, 1, 1], "numerics": "hc_finish_fp32_bound"},
+    {"id": "aux.hc_finish_dec_rot_q2", "symbol": "tf_ds_aux_hc_finish_dec_rot_q2_d5120", "spec": {"d": 5120, "nb": 40}, "block": [640, 1, 1], "numerics": "hc_finish_fp32_bound"},
+    {"id": "aux.hc_sinkhorn", "symbol": "tf_ds_aux_hc_sinkhorn_d5120", "spec": {"d": 5120, "nb": 40}, "block": [32, 1, 1], "numerics": "hc_finish_fp32_bound"},
+    {"id": "aux.hc_post", "symbol": "tf_ds_aux_hc_post", "block": [128, 1, 1], "numerics": "exact"},
+    {"id": "aux.hc_collapse", "symbol": "tf_ds_aux_hc_collapse", "block": [128, 1, 1], "numerics": "exact"},
+    {"id": "aux.hc_tap", "symbol": "tf_ds_aux_hc_tap", "block": [128, 1, 1], "numerics": "exact"},
+    {"id": "aux.embed_init", "symbol": "tf_ds_aux_embed_init", "block": [128, 1, 1], "numerics": "exact"},
+    {"id": "aux.tri_rmsnorm", "symbol": "tf_ds_aux_tri_rmsnorm", "block": [256, 1, 1], "numerics": "hc_finish_fp32_bound"},
     {"id": "aux.engram_gate", "symbol": "tf_ds_aux_engram_gate_d5120", "spec": {"d": 5120}, "block": [320, 1, 1], "numerics": "engram_gate_fp32_bound"}
    ]
   },
@@ -147,7 +161,8 @@
     {"id": "aux.gate_logits", "symbol": "tf_ds_aux_gate_logits_n32_d5120", "spec": {"d": 5120, "bn": 32}, "block": [128, 1, 1], "numerics": "gate_logits_fp32_bound"},
     {"id": "aux.route", "symbol": "tf_ds_aux_route_parts_512", "block": [256, 1, 1], "numerics": "router_noaux_tc_exact"},
     {"id": "aux.rowmm_parts", "symbol": "tf_ds_aux_rowmm_parts_e32", "spec": {"ewg": 32, "epw": 16}, "block": [64, 1, 1], "numerics": "exact"},
-    {"id": "aux.rowmm_parts", "symbol": "tf_ds_aux_rowmm_parts_e32_w4", "spec": {"ewg": 32, "epw": 8}, "block": [128, 1, 1], "numerics": "exact"}
+    {"id": "aux.rowmm_parts", "symbol": "tf_ds_aux_rowmm_parts_e32_w4", "spec": {"ewg": 32, "epw": 8}, "block": [128, 1, 1], "numerics": "exact"},
+    {"id": "aux.rowmm2", "symbol": "tf_ds_aux_rowmm2", "block": [640, 1, 1], "numerics": "exact"}
    ]
   },
   {
@@ -167,7 +182,10 @@
    "kit": "dsv41",
    "kernels": [
     {"id": "aux.markov_race", "symbol": "tf_ds_aux_markov_race", "block": [1024, 1, 1], "numerics": "markov_race_fp32"},
-    {"id": "aux.markov_bias", "symbol": "tf_ds_aux_markov_bias", "block": [256, 1, 1], "numerics": "markov_bias_wmma_f16"}
+    {"id": "aux.markov_bias", "symbol": "tf_ds_aux_markov_bias", "block": [256, 1, 1], "numerics": "markov_bias_wmma_f16"},
+    {"id": "aux.markov_score", "symbol": "tf_ds_aux_markov_score", "block": [256, 1, 1], "numerics": "exact"},
+    {"id": "aux.markov_finish", "symbol": "tf_ds_aux_markov_finish", "block": [128, 1, 1], "numerics": "exact"},
+    {"id": "aux.markov_pick", "symbol": "tf_ds_aux_markov_pick", "block": [32, 1, 1], "numerics": "exact"}
    ]
   },
   {
