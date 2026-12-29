@@ -2193,10 +2193,7 @@ fn readEngramBatch(eh: *EngramHost, j: usize, t: engram_io.Table, ids: []const i
             else
                 return error.AioUnavailable;
         }
-        // Bypass row-cache insertion on large prefill chunks (n >= 256 tokens) so streaming prompt scans
-        // still get cache hits + pinned scales + in-batch dedup without evicting hot decode Engram rows.
-        const populate_cache = eh.n_cols == 0 or ids.len < 256 * eh.n_cols;
-        ec.finishWithPopulate(j, t, out_w, out_s, plan, populate_cache);
+        ec.finish(j, t, out_w, out_s, plan);
         return;
     }
     if (eh.paio) |aio| try aioGatherOpt(aio, t, ids, out_w, out_s) else if (eh.pool) |p| try p.gather(t, ids, out_w, out_s) else return error.AioUnavailable;
