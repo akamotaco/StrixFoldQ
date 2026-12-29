@@ -93,22 +93,30 @@ pub const Kernels = struct {
     fq2_pre128_fq5p5_bf16: ?gpu.Function = null,
     fq2_pre128_fq6_f32: ?gpu.Function = null,
     fq2_pre128_fq6_bf16: ?gpu.Function = null,
+    fq2_pre256_fq6_f32: ?gpu.Function = null,
+    fq2_pre256_fq6_bf16: ?gpu.Function = null,
     fq2_pre128_plain8_f32: ?gpu.Function = null,
     fq2_pre128_plain8_bf16: ?gpu.Function = null,
+    fq2_pre256_plain8_f32: ?gpu.Function = null,
+    fq2_pre256_plain8_bf16: ?gpu.Function = null,
     fq2_pre128_plain8_add_bf16: ?gpu.Function = null,
     fq2_pre128_fq3p5_bf16_rope: ?gpu.Function = null,
     fq2_pre128_fq4_bf16_rope: ?gpu.Function = null,
     fq2_pre128_fq5p5_bf16_rope: ?gpu.Function = null,
     fq2_pre128_fq6_bf16_rope: ?gpu.Function = null,
+    fq2_pre256_fq6_bf16_rope: ?gpu.Function = null,
     fq2_pre128_plain8_bf16_rope: ?gpu.Function = null,
+    fq2_pre256_plain8_bf16_rope: ?gpu.Function = null,
     fq2_woa_pre128_fq3p5_bf16: ?gpu.Function = null,
     fq2_woa_pre128_fq4_bf16: ?gpu.Function = null,
     fq2_woa_pre256_fq4_bf16: ?gpu.Function = null,
     fq2_woa_pre128_plain8_bf16: ?gpu.Function = null,
+    fq2_woa_pre256_plain8_bf16: ?gpu.Function = null,
     fq2_woa_pre128_fq3p5_rot_q_b128: ?gpu.Function = null,
     fq2_woa_pre128_fq4_rot_q_b128: ?gpu.Function = null,
     fq2_woa_pre256_fq4_rot_q_b128: ?gpu.Function = null,
     fq2_woa_pre128_plain8_rot_q_b128: ?gpu.Function = null,
+    fq2_woa_pre256_plain8_rot_q_b128: ?gpu.Function = null,
     fq2_shared_swiglu_rot_q_pre128_fq4: ?gpu.Function = null,
 };
 
@@ -176,6 +184,14 @@ fn fq2Pre128Kernel(k: *const Kernels, kind: weights.FitqLinearKind, out_bf16: bo
     };
 }
 
+fn fq2Pre256Kernel(k: *const Kernels, kind: weights.FitqLinearKind, out_bf16: bool) ?gpu.Function {
+    return switch (kind) {
+        .fq6_b128 => if (out_bf16) k.fq2_pre256_fq6_bf16 else k.fq2_pre256_fq6_f32,
+        .plain8_b128 => if (out_bf16) k.fq2_pre256_plain8_bf16 else k.fq2_pre256_plain8_f32,
+        else => null,
+    };
+}
+
 fn fq2RopeKernel(k: *const Kernels, kind: weights.FitqLinearKind, is_decode: bool) ?gpu.Function {
     return switch (kind) {
         .fq3p5_b128 => if (is_decode) k.fq2_dec_fq3p5_bf16_rope else k.fq2_pre_fq3p5_bf16_rope,
@@ -198,6 +214,14 @@ fn fq2RopePre128Kernel(k: *const Kernels, kind: weights.FitqLinearKind) ?gpu.Fun
     };
 }
 
+fn fq2RopePre256Kernel(k: *const Kernels, kind: weights.FitqLinearKind) ?gpu.Function {
+    return switch (kind) {
+        .fq6_b128 => k.fq2_pre256_fq6_bf16_rope,
+        .plain8_b128 => k.fq2_pre256_plain8_bf16_rope,
+        else => null,
+    };
+}
+
 fn fq2WoaKernel(k: *const Kernels, kind: weights.FitqLinearKind, is_decode: bool) ?gpu.Function {
     return switch (kind) {
         .fq3p5_b128 => if (is_decode) k.fq2_woa_dec_fq3p5_bf16 else k.fq2_woa_pre_fq3p5_bf16,
@@ -211,7 +235,7 @@ fn fq2WoaWideKernel(k: *const Kernels, kind: weights.FitqLinearKind, bm: usize) 
     return switch (kind) {
         .fq3p5_b128 => if (bm == 128) k.fq2_woa_pre128_fq3p5_bf16 else null,
         .fq4_b128 => if (bm == 256) k.fq2_woa_pre256_fq4_bf16 else k.fq2_woa_pre128_fq4_bf16,
-        .plain8_b128 => if (bm == 128) k.fq2_woa_pre128_plain8_bf16 else null,
+        .plain8_b128 => if (bm == 256) k.fq2_woa_pre256_plain8_bf16 else k.fq2_woa_pre128_plain8_bf16,
         else => null,
     };
 }
@@ -220,7 +244,7 @@ fn fq2WoaRotQKernel(k: *const Kernels, kind: weights.FitqLinearKind, bm: usize) 
     return switch (kind) {
         .fq3p5_b128 => if (bm == 128) k.fq2_woa_pre128_fq3p5_rot_q_b128 else null,
         .fq4_b128 => if (bm == 256) k.fq2_woa_pre256_fq4_rot_q_b128 else k.fq2_woa_pre128_fq4_rot_q_b128,
-        .plain8_b128 => if (bm == 128) k.fq2_woa_pre128_plain8_rot_q_b128 else null,
+        .plain8_b128 => if (bm == 256) k.fq2_woa_pre256_plain8_rot_q_b128 else k.fq2_woa_pre128_plain8_rot_q_b128,
         else => null,
     };
 }
@@ -313,7 +337,9 @@ fn launchFq2(
         const gx: u32 = if (use_head_m32) (l.n / 64) else (l.n / 128);
         try gpu.launch.launch(f, .{ .grid = .{ .x = gx }, .block = .{ .x = 512 } }, s, &a);
     } else {
-        const fn128 = if (rows > 64) fq2Pre128Kernel(k, fl.kind, out_bf16) else null;
+        const blocks256: u32 = ((@as(u32, @intCast(rows)) + 255) / 256) * (l.n / 128);
+        const fn256 = if (rows >= 256 and blocks256 >= 64) fq2Pre256Kernel(k, fl.kind, out_bf16) else null;
+        const fn128 = if (fn256 == null and rows > 64) fq2Pre128Kernel(k, fl.kind, out_bf16) else null;
         var a: gpu.Args = .{};
         a.add(fl.streams);
         a.add(fl.s_row);
@@ -329,7 +355,9 @@ fn launchFq2(
         a.add(fl.unit);
         a.add(fl.c_shift);
         if (!out_bf16) a.add(@as(i32, @intFromBool(accumulate)));
-        if (fn128) |f| {
+        if (fn256) |f| {
+            try gpu.launch.launch(f, .{ .grid = .{ .x = blocks256 }, .block = .{ .x = 512 } }, s, &a);
+        } else if (fn128) |f| {
             const blocks: u32 = ((@as(u32, @intCast(rows)) + 127) / 128) * (l.n / 128);
             try gpu.launch.launch(f, .{ .grid = .{ .x = blocks }, .block = .{ .x = 512 } }, s, &a);
         } else {
@@ -530,7 +558,9 @@ pub fn linearPreRotatedRope(
         a.add(fl.c_shift);
         try gpu.launch.launch(f, .{ .grid = .{ .x = l.n / 128 }, .block = .{ .x = 512 } }, s, &a);
     } else {
-        const fn128 = if (rows > 64) fq2RopePre128Kernel(k, fl.kind) else null;
+        const blocks256: u32 = ((@as(u32, @intCast(rows)) + 255) / 256) * (l.n / 128);
+        const fn256 = if (rows >= 256 and blocks256 >= 64) fq2RopePre256Kernel(k, fl.kind) else null;
+        const fn128 = if (fn256 == null and rows > 64) fq2RopePre128Kernel(k, fl.kind) else null;
         a.add(@as(i32, @intCast(rows)));
         a.add(@as(i32, @intCast(l.n)));
         a.add(@as(i32, @intCast(l.k)));
@@ -538,7 +568,9 @@ pub fn linearPreRotatedRope(
         a.add(@as(i64, @intCast(ldy)));
         a.add(fl.unit);
         a.add(fl.c_shift);
-        if (fn128) |f| {
+        if (fn256) |f| {
+            try gpu.launch.launch(f, .{ .grid = .{ .x = blocks256 }, .block = .{ .x = 512 } }, s, &a);
+        } else if (fn128) |f| {
             const blocks: u32 = ((@as(u32, @intCast(rows)) + 127) / 128) * (l.n / 128);
             try gpu.launch.launch(f, .{ .grid = .{ .x = blocks }, .block = .{ .x = 512 } }, s, &a);
         } else {

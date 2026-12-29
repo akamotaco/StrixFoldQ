@@ -2426,7 +2426,9 @@ DEFINE_FQ2_PRE_WIDE(fq4,    kFq4,      128, 12)
 DEFINE_FQ2_PRE_WIDE(fq5,    kFq5,      128, 12)
 DEFINE_FQ2_PRE_WIDE(fq5p5,  kFq5p5,    128, 12)
 DEFINE_FQ2_PRE_WIDE(fq6,    kFq6,      128, 12)
+DEFINE_FQ2_PRE_WIDE(fq6,    kFq6,      256, 8)
 DEFINE_FQ2_PRE_WIDE(plain8, kFqPlain8, 128, 12)
+DEFINE_FQ2_PRE_WIDE(plain8, kFqPlain8, 256, 8)
 extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(12, 16)))
 tf_ds_fq2_pre128_plain8_add_bf16(
     const uint32_t* streams, const float* s_row, const uint32_t* out_signs,
@@ -2455,7 +2457,9 @@ DEFINE_FQ2_PRE_WIDE_ROPE(fq3p5,  kFq3p5,    128, 12)
 DEFINE_FQ2_PRE_WIDE_ROPE(fq4,    kFq4,      128, 12)
 DEFINE_FQ2_PRE_WIDE_ROPE(fq5p5,  kFq5p5,    128, 12)
 DEFINE_FQ2_PRE_WIDE_ROPE(fq6,    kFq6,      128, 12)
+DEFINE_FQ2_PRE_WIDE_ROPE(fq6,    kFq6,      256, 8)
 DEFINE_FQ2_PRE_WIDE_ROPE(plain8, kFqPlain8, 128, 12)
+DEFINE_FQ2_PRE_WIDE_ROPE(plain8, kFqPlain8, 256, 8)
 
 /* Wide 4-group wo_a prefill (BM=128 / BM=256): standalone BF16 and fused wo_a -> wo_b Block-128 rot+A8 quant! */
 #define DEFINE_FQ2_WOA_WIDE(NAME, CODE, BM_VAL, MIN_WV)                                             \
@@ -2481,6 +2485,7 @@ DEFINE_FQ2_WOA_WIDE(fq3p5,  kFq3p5,    128, 12)
 DEFINE_FQ2_WOA_WIDE(fq4,    kFq4,      128, 12)
 DEFINE_FQ2_WOA_WIDE(fq4,    kFq4,      256, 8)
 DEFINE_FQ2_WOA_WIDE(plain8, kFqPlain8, 128, 12)
+DEFINE_FQ2_WOA_WIDE(plain8, kFqPlain8, 256, 8)
 
 #define DEFINE_FQ2_WOA_WIDE_ROT_Q(NAME, CODE, BM_VAL, MIN_WV)                                       \
 extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(MIN_WV, 16))) \
@@ -2508,6 +2513,7 @@ DEFINE_FQ2_WOA_WIDE_ROT_Q(fq3p5,  kFq3p5,    128, 12)
 DEFINE_FQ2_WOA_WIDE_ROT_Q(fq4,    kFq4,      128, 12)
 DEFINE_FQ2_WOA_WIDE_ROT_Q(fq4,    kFq4,      256, 8)
 DEFINE_FQ2_WOA_WIDE_ROT_Q(plain8, kFqPlain8, 128, 12)
+DEFINE_FQ2_WOA_WIDE_ROT_Q(plain8, kFqPlain8, 256, 8)
 
 /* ============================================================================
  * 8. Fused 3-in-1 Prefill Shared Experts: w1(fq4) + w3(fq4) + WHT128 + BF16 SwiGLU
