@@ -2692,6 +2692,7 @@ pub fn replayCut(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     try attnMixes(e, ch, li);
     if (e.w.layers[li].comp_wkv == null) return error.NoKvSource;
     try kvSourceUpdate(e, ch, cs, sh, li);
+    ch.attn_rot_ready = false; // kvSourceUpdate may touch fql scratch; callers skipping attnMixes use ch.x safely
     const first = @max(ch.start, replay) - ch.start;
     if (first >= ch.n) return false;
     if (first == 0) return true;

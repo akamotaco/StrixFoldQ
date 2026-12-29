@@ -389,6 +389,12 @@ pub const MarkovRaceArgs = extern struct { lg: u64, tok: u64, slot: u64, cache: 
 /// tf_ds_aux_markov_bias_args: DSpark Markov bias rows for missed tokens (0-spill FP16 WMMA replacing Triton _bias).
 pub const MarkovBiasArgs = extern struct { tok: u64, slot: u64, emb: u64, head: u64, out: u64, t_stride: i64, o_row: i64, n_rows: i32, n_cols: i32, seg0: i32, rank: i32 };
 
+/// tf_ds_aux_markov_pack_i8_args: startup FP16 -> per-row symmetric INT8 quantizer for this rank's markov_head slice.
+pub const MarkovPackI8Args = extern struct { head_f16: u64, head_i8: u64, head_scale: u64, n_cols: i32, rank: i32 };
+
+/// tf_ds_aux_markov_bias_i8_args: MALL-resident INT8 Markov bias rows for missed tokens (v_dot4_i32_i8, 0 spills).
+pub const MarkovBiasI8Args = extern struct { tok: u64, slot: u64, emb: u64, head_i8: u64, head_scale: u64, out: u64, t_stride: i64, o_row: i64, n_rows: i32, n_cols: i32, seg0: i32, rank: i32 };
+
 /// tf_ds_aux_markov_score_args: native HIP Markov greedy scoring (replaces Triton _score).
 pub const MarkovScoreArgs = extern struct {
     lg: u64,
@@ -436,6 +442,9 @@ pub const markov_race_block = 1024;
 /// aux.markov_bias's block and compiled rank: 8 waves covering 256 columns per WG, rank 256.
 pub const markov_bias_block = 256;
 pub const markov_bias_rank = 256;
+pub const markov_pack_i8_block = 256;
+pub const markov_bias_i8_block = 256;
+pub const markov_bias_i8_cols = 64;
 pub const markov_score_block = 256;
 pub const markov_finish_block = 128;
 pub const markov_pick_block = 32;
@@ -601,6 +610,8 @@ pub const Aux = struct {
     rope_fp4qd_p2: ?gpu.Function = null, // fused indexer query RoPE + FP4 pow2 quant-dequant
     markov_race: ?gpu.Function = null, // the drafter's Markov step of a sampled pass (tri_markov.raceBest; no Triton form)
     markov_bias: ?gpu.Function = null, // DSpark Markov bias rows (0-spill FP16 WMMA replacing Triton _bias)
+    markov_pack_i8: ?gpu.Function = null, // startup FP16 -> INT8 quantizer for markov_head slice
+    markov_bias_i8: ?gpu.Function = null, // MALL-resident INT8 Markov bias rows (v_dot4_i32_i8)
     markov_score: ?gpu.Function = null, // DSpark Markov greedy scoring (replacing Triton _score)
     markov_finish: ?gpu.Function = null, // DSpark Markov step finish (replacing Triton _finish)
     markov_pick: ?gpu.Function = null, // DSpark Markov multi-rank pick (replacing Triton _pick)

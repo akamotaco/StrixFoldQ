@@ -1403,7 +1403,9 @@ pub const Model = struct {
         defer if (ahead) |th| th.join();
         const eff_replay: usize = if (m.hin) |ht| (if (ht.needsFullDecoder(c.layers)) 0 else replay) else replay;
         for (0..c.layers) |li| {
+            var skip_attn_mix = false;
             if (li == c.layers / 2) {
+                const start_before = ch.start;
                 if (!try prompt.replayCut(e, ch, &m.view, &shared, li, eff_replay, m.host_pos)) {
                     // encoder-only: no synchronize either (as at the chunk's end below), so the next chunk's host steps
                     // run while this one's last layers do; the profile alone waits
@@ -1415,6 +1417,7 @@ pub const Model = struct {
                 }
                 floor = eff_replay;
                 kv_done = li;
+                skip_attn_mix = (ch.start == start_before and e.w.layers[li].engram_wkv == null);
             }
             if (e.w.layers[li].engram_wkv != null) {
                 const eh = if (m.eh) |*x| x else return error.NoEngramTables;
@@ -1427,7 +1430,7 @@ pub const Model = struct {
                 try m.engramAheadNext(li, seq, start, n, &ahead);
                 if (pt) |t| try t.mark(m.stream, .engram);
             }
-            try prompt.attnMixes(e, ch, li);
+            if (!skip_attn_mix) try prompt.attnMixes(e, ch, li);
             // a DSpark tap reads the streams after the layer's Engram (_forward_k's order), once the mixes have posted
             // the pending MoE gather into them, as a round takes it: the prompt's arithmetic is then the same whether or
             // not the drafter is loaded (a tap before the mixes posted on its own, which the fused mixes do not match bit
@@ -1729,9 +1732,11 @@ pub const Model = struct {
         if (pend) |q| try e.comm.gatherEnd(q, e.s);
         if (a_past) return error.SplitPastReplay;
         const ch = hs[1];
+        const b_start_before = ch.start;
         if (!try prompt.replayCut(e, ch, &m.view, &sh[1], cut, replay, m.host_pos[s..n])) return false;
+        const skip_cut_mix = (ch.start == b_start_before);
         for (cut..c.layers) |li| {
-            try prompt.attnMixes(e, ch, li);
+            if (!(li == cut and skip_cut_mix)) try prompt.attnMixes(e, ch, li);
             if (taps) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j); // (after the mixes, U52)
             try prompt.attention(e, ch, &m.view, &sh[1], li, m.ring_view[li], replay, li == cut);
             try prompt.gather(e, ch, ch.attnOut(e), ch.ga, .at(.prompt_attn, li));

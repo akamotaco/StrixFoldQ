@@ -781,7 +781,9 @@ pub fn canFuseWoaWobDec(
     }
     const fl0 = woaGroupMatch(ws) orelse return false;
     const flb = wob.fitq orelse return false;
-    if (fql.fq2_attn_merge_rope_rot_b128 == null or fq2WoaDecRotQKernel(fql, fl0.kind) == null) return false;
+    if (fql.fq2_attn_merge_rope_rot_b128 == null) return false;
+    const woa_ok = if (rows <= 16) fq2WoaDecRotQKernel(fql, fl0.kind) != null else (fq2WoaRotQKernel(fql, fl0.kind, 128) != null or fq2WoaDecRotQKernel(fql, fl0.kind) != null);
+    if (!woa_ok) return false;
     const wob_ok = if (rows <= 16) fq2DecKernel(fql, flb.kind, flb.rot_out, false) != null else fq2PreKernel(fql, flb.kind, false) != null;
     if (!wob_ok) return false;
     const uw = ws.len * ws[0].n;
@@ -823,7 +825,9 @@ pub fn woaWobDecFromAttnParts(
     if (wob.k != uw) return error.UnsupportedShape;
 
     const f_merge = k.fq2_attn_merge_rope_rot_b128 orelse return error.MissingKernel;
-    const f_woa = fq2WoaDecRotQKernel(k, fl0.kind) orelse return error.MissingKernel;
+    // For rows > 16 (Par4 R=20), use 1-pass BM=128 woa_pre128_*_rot_q_b128 (reads 24 MiB wo_a weights ONCE instead of 2x r0+=16).
+    const f_woa = (if (rows > 16) fq2WoaRotQKernel(k, fl0.kind, 128) else null) orelse
+        (fq2WoaDecRotQKernel(k, fl0.kind) orelse return error.MissingKernel);
     {
         var a: gpu.Args = .{};
         a.add(AttnRot1024Args{

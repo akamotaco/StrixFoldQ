@@ -715,6 +715,41 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_args, n_cols) == 60, "n_cols");
 TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_args, seg0) == 64, "seg0");
 TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_args, rank) == 68, "rank");
 
+// tf_ds_aux_markov_pack_i8_args (aux_markov.hip, tf_ds_aux_markov_pack_i8): on-the-fly startup quantizer
+// converting this rank's [n_cols, 256] FP16 markov_head slice to symmetric per-row INT8 (16 MiB, MALL-resident).
+// Grid (ceil(n_cols / 8), 1, 1), block 256.
+typedef struct {
+    uint64_t head_f16, head_i8, head_scale;
+    int32_t n_cols, rank;
+} tf_ds_aux_markov_pack_i8_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_markov_pack_i8_args) == 32, "tf_ds_aux_markov_pack_i8_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_pack_i8_args, head_f16) == 0, "head_f16");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_pack_i8_args, head_i8) == 8, "head_i8");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_pack_i8_args, head_scale) == 16, "head_scale");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_pack_i8_args, n_cols) == 24, "n_cols");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_pack_i8_args, rank) == 28, "rank");
+
+// tf_ds_aux_markov_bias_i8_args (aux_markov.hip, tf_ds_aux_markov_bias_i8): MALL-resident INT8 Markov bias
+// rows for missed tokens using native v_dot4_i32_i8 (0 spills, 4.3 KiB LDS). Grid (ceil(n_cols / 64), 1, 1), block 256.
+typedef struct {
+    uint64_t tok, slot, emb, head_i8, head_scale, out;
+    int64_t t_stride, o_row;
+    int32_t n_rows, n_cols, seg0, rank;
+} tf_ds_aux_markov_bias_i8_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_markov_bias_i8_args) == 80, "tf_ds_aux_markov_bias_i8_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_i8_args, tok) == 0, "tok");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_i8_args, slot) == 8, "slot");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_i8_args, emb) == 16, "emb");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_i8_args, head_i8) == 24, "head_i8");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_i8_args, head_scale) == 32, "head_scale");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_i8_args, out) == 40, "out");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_i8_args, t_stride) == 48, "t_stride");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_i8_args, o_row) == 56, "o_row");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_i8_args, n_rows) == 64, "n_rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_i8_args, n_cols) == 68, "n_cols");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_i8_args, seg0) == 72, "seg0");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_i8_args, rank) == 76, "rank");
+
 /* OPT-F7: native HIP Markov greedy scoring (replaces Triton _score). Grid (s_tiles, segs, 1), block 256. */
 typedef struct {
     uint64_t lg, tok, slot, cache, stage, pv, pi;

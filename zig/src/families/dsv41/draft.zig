@@ -387,6 +387,23 @@ pub const Drafter = struct {
             try e.s.synchronize(); // (the host table is freed next)
         }
         try dr.mk.fill(e.t, tok, k, cache, slot);
+        // Stage 5b: build MALL-resident INT8 markov_head slice (16.03 MiB vs 31.56 MiB FP16) for runtime cache misses
+        // after filling the 256-row hot cache in exact FP16 (TF_DS_MARKOV_HEAD_INT8=0 to disable; target 0-bit exact).
+        const want_mk_i8 = if (std.c.getenv("TF_DS_MARKOV_HEAD_INT8")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        if (want_mk_i8 and dr.mk.segs == 1 and dr.mk.rank_dim == tri_aux.markov_bias_rank) {
+            if (e.t.aux) |ax| if (ax.markov_pack_i8 != null and ax.markov_bias_i8 != null) {
+                const head_i8 = try a.take(dr.mk.n_cols * dr.mk.rank_dim);
+                const head_scale = try a.take(dr.mk.n_cols * 4);
+                try dr.mk.packI8(e.t, head_i8, head_scale);
+                std.log.info("dsv41: rank {d} built MALL-resident INT8 markov_head ({d}x{d}, {d:.1} MiB vs {d:.1} MiB FP16)", .{
+                    sp.rank,
+                    dr.mk.n_cols,
+                    dr.mk.rank_dim,
+                    @as(f64, @floatFromInt(dr.mk.n_cols * dr.mk.rank_dim + dr.mk.n_cols * 4)) / (1024.0 * 1024.0),
+                    @as(f64, @floatFromInt(dr.mk.n_cols * dr.mk.rank_dim * 2)) / (1024.0 * 1024.0),
+                });
+            };
+        }
         dr.msc = .{
             .pv = try eph.take(s_cap * dr.mk.n_part * 4),
             .pi = try eph.take(s_cap * dr.mk.n_part * 4),

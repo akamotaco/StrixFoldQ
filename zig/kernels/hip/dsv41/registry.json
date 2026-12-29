@@ -183,6 +183,8 @@
    "kernels": [
     {"id": "aux.markov_race", "symbol": "tf_ds_aux_markov_race", "block": [1024, 1, 1], "numerics": "markov_race_fp32"},
     {"id": "aux.markov_bias", "symbol": "tf_ds_aux_markov_bias", "block": [256, 1, 1], "numerics": "markov_bias_wmma_f16"},
+    {"id": "aux.markov_pack_i8", "symbol": "tf_ds_aux_markov_pack_i8", "block": [256, 1, 1], "numerics": "markov_head_i8"},
+    {"id": "aux.markov_bias_i8", "symbol": "tf_ds_aux_markov_bias_i8", "block": [256, 1, 1], "numerics": "markov_head_i8"},
     {"id": "aux.markov_score", "symbol": "tf_ds_aux_markov_score", "block": [256, 1, 1], "numerics": "exact"},
     {"id": "aux.markov_finish", "symbol": "tf_ds_aux_markov_finish", "block": [128, 1, 1], "numerics": "exact"},
     {"id": "aux.markov_pick", "symbol": "tf_ds_aux_markov_pick", "block": [32, 1, 1], "numerics": "exact"}

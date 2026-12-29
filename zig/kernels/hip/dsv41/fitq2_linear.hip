@@ -2347,7 +2347,11 @@ static __device__ __forceinline__ void tf_ds_fq2_pre_wide_body(
     const int num_n = n >> 7;
     const int bid = blockIdx.x;
     int tile_m, tile_n;
-    if (!tf_ds_tile_swizzle(bid, num_m, num_n, 4, tile_m, tile_n)) return;
+    // Stage 5b: when N >> M (e.g. engram_wkv N=12800 vs M=4096, wq_b N=16384 vs M=4096), sweep M within small
+    // N-groups so the smaller activation matrix stays MALL-resident and each weight tile streams once from DRAM.
+    const bool n_major = (num_n >= num_m * 2);
+    if (!(n_major ? tf_ds_tile_swizzle(bid, num_n, num_m, 4, tile_n, tile_m)
+                  : tf_ds_tile_swizzle(bid, num_m, num_n, 4, tile_m, tile_n))) return;
     tile_m = __builtin_amdgcn_readfirstlane(tile_m);
     tile_n = __builtin_amdgcn_readfirstlane(tile_n);
 

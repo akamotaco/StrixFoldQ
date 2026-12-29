@@ -70,6 +70,8 @@ pub const params = struct {
     pub const AuxRopeFp4QdP2 = extern struct { a: tri_aux.RopeFp4QdP2Args };
     pub const AuxMarkovRace = extern struct { a: tri_aux.MarkovRaceArgs };
     pub const AuxMarkovBias = extern struct { a: tri_aux.MarkovBiasArgs };
+    pub const AuxMarkovPackI8 = extern struct { a: tri_aux.MarkovPackI8Args };
+    pub const AuxMarkovBiasI8 = extern struct { a: tri_aux.MarkovBiasI8Args };
     pub const AuxMarkovScore = extern struct { a: tri_aux.MarkovScoreArgs };
     pub const AuxMarkovFinish = extern struct { a: tri_aux.MarkovFinishArgs };
     pub const AuxMarkovPick = extern struct { a: tri_aux.MarkovPickArgs };
@@ -163,6 +165,8 @@ comptime {
     sameLayout(tri_aux.MarkovKey, C.tf_ds_markov_key);
     sameLayout(tri_aux.MarkovRaceArgs, C.tf_ds_aux_markov_race_args);
     sameLayout(tri_aux.MarkovBiasArgs, C.tf_ds_aux_markov_bias_args);
+    sameLayout(tri_aux.MarkovPackI8Args, C.tf_ds_aux_markov_pack_i8_args);
+    sameLayout(tri_aux.MarkovBiasI8Args, C.tf_ds_aux_markov_bias_i8_args);
     sameLayout(tri_aux.MarkovScoreArgs, C.tf_ds_aux_markov_score_args);
     sameLayout(tri_aux.MarkovFinishArgs, C.tf_ds_aux_markov_finish_args);
     sameLayout(tri_aux.MarkovPickArgs, C.tf_ds_aux_markov_pick_args);
@@ -442,6 +446,8 @@ pub fn aux(kit: *const gpu.Kit, which: tri_aux.Which) !tri_aux.Aux {
         // a kit without it (an older one) drafts every stream greedily
         .markov_race = try optional(kit, "aux.markov_race", p.AuxMarkovRace),
         .markov_bias = if (which.gate) try optional(kit, "aux.markov_bias", p.AuxMarkovBias) else null,
+        .markov_pack_i8 = if (which.gate) try optional(kit, "aux.markov_pack_i8", p.AuxMarkovPackI8) else null,
+        .markov_bias_i8 = if (which.gate) try optional(kit, "aux.markov_bias_i8", p.AuxMarkovBiasI8) else null,
         .markov_score = if (which.gate) try optional(kit, "aux.markov_score", p.AuxMarkovScore) else null,
         .markov_finish = if (which.gate) try optional(kit, "aux.markov_finish", p.AuxMarkovFinish) else null,
         .markov_pick = if (which.gate) try optional(kit, "aux.markov_pick", p.AuxMarkovPick) else null,
@@ -501,6 +507,8 @@ test "the aux kernels' specs are registry.json's" {
         .{ "aux.rope_fp4qd_p2", &aux_specs.rope, 256 },
         .{ "aux.markov_race", &aux_specs.rope, tri_aux.markov_race_block },
         .{ "aux.markov_bias", &aux_specs.rope, tri_aux.markov_bias_block },
+        .{ "aux.markov_pack_i8", &aux_specs.rope, tri_aux.markov_pack_i8_block },
+        .{ "aux.markov_bias_i8", &aux_specs.rope, tri_aux.markov_bias_i8_block },
         .{ "aux.markov_score", &aux_specs.rope, tri_aux.markov_score_block },
         .{ "aux.markov_finish", &aux_specs.rope, tri_aux.markov_finish_block },
         .{ "aux.markov_pick", &aux_specs.rope, tri_aux.markov_pick_block },
@@ -638,7 +646,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(x.hcMean4(s, 16, 32, 5120, 4, 5120), .{.{ x.k_hc_mean4, p.HcMean4 }});
 
     // w-tri's kernels for Triton launches, through the Triton wrappers that hand them over (prompt-chunk shapes)
-    const ax: tri_aux.Aux = .{ .attn = fake(&n), .attn_merge = fake(&n), .index = fake(&n), .index_kt = fake(&n), .index_st = fake(&n), .index_pooled = fake(&n), .index_dec = fake(&n), .topk_pruned_f32 = fake(&n), .topk_sel = fake(&n), .topk_finish = fake(&n), .gather_tiles = fake(&n), .score_keys = fake(&n), .hc_mix_c = fake(&n), .hc_mix_dec = fake(&n), .hc_finish_c = fake(&n), .hc_finish_dec = fake(&n), .hc_finish_dec_rot_q1 = fake(&n), .hc_finish_dec_rot_q2 = fake(&n), .hc_sinkhorn = fake(&n), .hc_post = fake(&n), .hc_collapse = fake(&n), .hc_tap = fake(&n), .embed_init = fake(&n), .tri_rmsnorm = fake(&n), .engram_gate = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .route = fake(&n), .rowmm_parts = fake(&n), .rowmm_parts_small = fake(&n), .rowmm2 = fake(&n), .rope = fake(&n), .kv_norm_rope = fake(&n), .rmsnorm_rope_fp4_store = fake(&n), .rope_fp4qd_p2 = fake(&n), .markov_race = fake(&n), .markov_bias = fake(&n), .markov_score = fake(&n), .markov_finish = fake(&n), .markov_pick = fake(&n) };
+    const ax: tri_aux.Aux = .{ .attn = fake(&n), .attn_merge = fake(&n), .index = fake(&n), .index_kt = fake(&n), .index_st = fake(&n), .index_pooled = fake(&n), .index_dec = fake(&n), .topk_pruned_f32 = fake(&n), .topk_sel = fake(&n), .topk_finish = fake(&n), .gather_tiles = fake(&n), .score_keys = fake(&n), .hc_mix_c = fake(&n), .hc_mix_dec = fake(&n), .hc_finish_c = fake(&n), .hc_finish_dec = fake(&n), .hc_finish_dec_rot_q1 = fake(&n), .hc_finish_dec_rot_q2 = fake(&n), .hc_sinkhorn = fake(&n), .hc_post = fake(&n), .hc_collapse = fake(&n), .hc_tap = fake(&n), .embed_init = fake(&n), .tri_rmsnorm = fake(&n), .engram_gate = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .route = fake(&n), .rowmm_parts = fake(&n), .rowmm_parts_small = fake(&n), .rowmm2 = fake(&n), .rope = fake(&n), .kv_norm_rope = fake(&n), .rmsnorm_rope_fp4_store = fake(&n), .rope_fp4qd_p2 = fake(&n), .markov_race = fake(&n), .markov_bias = fake(&n), .markov_pack_i8 = fake(&n), .markov_bias_i8 = fake(&n), .markov_score = fake(&n), .markov_finish = fake(&n), .markov_pick = fake(&n) };
     const t: @import("tri.zig").Tri = .{ .stream = s, .aux = &ax };
     const attn = @import("tri_attn.zig");
     try expectPacked(attn.sparseAttn(t, .{ .q = 16, .out = 32, .rows = 2048, .h = 32, .hd = 512, .sink = 48, .wsrc = 64, .wsrc_rows = 2048, .wlo = 80, .ring = false, .comp = .{ .fp4 = .{ .codes = 96, .scales = 112 } }, .idx = 128, .n_idx = 512, .pos = 144, .scale = 0.044194173, .window = 128 }), .{.{ ax.attn.?, p.AuxAttn }});
@@ -691,6 +699,9 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(mk.race(t, ax.markov_race.?, .{ .lg = 16, .tok = 32, .slot = 48, .cache = 64, .stage = 80, .keys = 96, .send = 112, .l_row = 5 * 64640, .t_stride = 6, .c_row = 64640, .s_row = 64640, .n_rows = 4, .n_cols = 64640, .id0 = 64640, .step = 2 }), .{.{ ax.markov_race.?, p.AuxMarkovRace }});
     const mk_m: mk.Markov = .{ .head = 0x1000, .emb = 0x2000, .none = 0x3000, .slot = 0x3000, .cache = 0x4000, .world = 2, .rank_dim = 256, .split = true, .n_cols = 64640, .segs = 1, .seg0 = 0, .cols = 64640, .b_tiles = 253, .s_tiles = 64, .n_part = 64, .bp = 64 };
     try expectPacked(mk_m.bias(t, 16, 6, 48, 80, 64640, 4), .{.{ ax.markov_bias.?, p.AuxMarkovBias }});
+    var mk_m_i8 = mk_m;
+    try expectPacked(mk_m_i8.packI8(t, 0xb000, 0xc000), .{.{ ax.markov_pack_i8.?, p.AuxMarkovPackI8 }});
+    try expectPacked(mk_m_i8.bias(t, 16, 6, 48, 80, 64640, 4), .{.{ ax.markov_bias_i8.?, p.AuxMarkovBiasI8 }});
     try expectPacked(dropValue(mk_m.localBest(t, 0x5000, 0x6000, 4, 4, 5, 0, .{ .pv = 0x7000, .pi = 0x8000, .send = 0x9000, .stage = 0xa000 })), .{ .{ ax.markov_bias.?, p.AuxMarkovBias }, .{ ax.markov_score.?, p.AuxMarkovScore }, .{ ax.markov_finish.?, p.AuxMarkovFinish } });
     try expectPacked(mk_m.pick(t, 0x9000, 2, 0x6000, 4, 4, 0), .{.{ ax.markov_pick.?, p.AuxMarkovPick }});
 
@@ -798,7 +809,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(fitq_linear.woaInvRope(&flk, s, &fq2_woa, flsc, 0x1000, 16384, 0x3000, 0x4000, 0x5000, 64, 0x2000, 4096, 64), .{ .{ flk.fq2_woa_rot_q_b128_rope.?, p.FitqRotQRope }, .{ flk.fq2_woa_pre_fq4_bf16.?, p.FitqWoaDecT4Bf16 } });
     try expectPacked(fitq_linear.woaFromAttnParts(&flk, s, &fq2_woa, flsc, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 8, 64, 0x8000, 4096, 4), .{ .{ flk.fq2_attn_merge_rope_rot_b128.?, p.FitqAttnRot1024 }, .{ flk.fq2_woa_dec_fq4_bf16.?, p.FitqWoaDecT4Bf16 } });
     try expectPacked(fitq_linear.woaWobDecFromAttnParts(&flk, s, &fq2_woa, fq2_wob, flsc, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 8, 64, 0x8000, 0x9000, 5120, 4), .{ .{ flk.fq2_attn_merge_rope_rot_b128.?, p.FitqAttnRot1024 }, .{ flk.fq2_woa_dec_fq4_rot_q_b128.?, p.Fitq2WoaRotQ }, .{ flk.fq2_dec_fq3p5_f32.?, p.FitqLinDecT4F32 } });
-    try expectPacked(fitq_linear.woaWobDecFromAttnParts(&flk, s, &fq2_woa, fq2_wob, flsc, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 8, 64, 0x8000, 0x9000, 5120, 20), .{ .{ flk.fq2_attn_merge_rope_rot_b128.?, p.FitqAttnRot1024 }, .{ flk.fq2_woa_dec_fq4_rot_q_b128.?, p.Fitq2WoaRotQ }, .{ flk.fq2_pre_fq3p5_f32.?, p.FitqLinPreT4F32 } });
+    try expectPacked(fitq_linear.woaWobDecFromAttnParts(&flk, s, &fq2_woa, fq2_wob, flsc, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 8, 64, 0x8000, 0x9000, 5120, 20), .{ .{ flk.fq2_attn_merge_rope_rot_b128.?, p.FitqAttnRot1024 }, .{ flk.fq2_woa_pre128_fq4_rot_q_b128.?, p.Fitq2WoaRotQ }, .{ flk.fq2_pre_fq3p5_f32.?, p.FitqLinPreT4F32 } });
     try expectPacked(fitq_linear.linear(&flk, s, fq2_head, flsc, 0x1000, 5120, 0x2000, 64640, 4, false, false), .{ .{ flk.fq2_rot_q_b128, p.FitqRotQ }, .{ flk.fq2_head_fq6_f32.?, p.FitqLinDecT4F32 } });
     // Wide long-prefill (BM=128 exact Block-128) + fused sharedSwigluPreFused packing checks
     try expectPacked(fitq_linear.linear(&flk, s, fq2_wob, flsc, 0x1000, 4096, 0x2000, 5120, 128, false, false), .{ .{ flk.fq2_rot_q_b128, p.FitqRotQ }, .{ flk.fq2_pre128_fq3p5_f32.?, p.FitqLinPreT4F32 } });

@@ -460,3 +460,210 @@ extern "C" __global__ __launch_bounds__(32) void tf_ds_aux_markov_pick(tf_ds_aux
     }
     gp<int64_t>(a.out)[(int64_t)r * a.o_stride] = (int64_t)bi;
 }
+
+namespace {
+__device__ __forceinline__ uint32_t pack_s8x4_f32(float f0, float f1, float f2, float f3, float inv) {
+    auto q = [&](float x) -> uint32_t {
+        const float s = fminf(fmaxf(nearbyintf(x * inv), -127.0f), 127.0f);
+        return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(s))));
+    };
+    return q(f0) | (q(f1) << 8) | (q(f2) << 16) | (q(f3) << 24);
+}
+
+__device__ __forceinline__ uint16_t f32_to_f16_bits(float v) {
+    asm volatile("" : "+v"(v));
+    return __half_as_ushort(__float2half_rn(v));
+}
+
+__device__ __forceinline__ int32_t sdot4_16lanes_reduce(const uint4& w, const uint4& e) {
+    int32_t acc = 0;
+    acc = tf_ds_sdot4(w.x, e.x, acc);
+    acc = tf_ds_sdot4(w.y, e.y, acc);
+    acc = tf_ds_sdot4(w.z, e.z, acc);
+    acc = tf_ds_sdot4(w.w, e.w, acc);
+    acc += tf_ds_xor_lane_i32<8>(acc);
+    acc += tf_ds_xor_lane_i32<4>(acc);
+    acc += tf_ds_xor_lane_i32<2>(acc);
+    acc += tf_ds_xor_lane_i32<1>(acc);
+    return acc;
+}
+}  // namespace
+
+/* Stage 5b: on-the-fly startup quantizer converting this rank's [n_cols, 256] FP16 markov_head slice to
+ * symmetric per-row INT8 + FP32 scale (16.03 MiB vs 31.56 MiB -> fits inside 32 MiB MALL across all 5 steps).
+ * Grid (ceil(n_cols / 8), 1, 1), block 256 (8 waves = 8 rows/WG, 32 lanes/row = 8 fp16/lane). */
+extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_markov_pack_i8(tf_ds_aux_markov_pack_i8_args a) {
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int row = blockIdx.x * 8 + wave;
+    if (row >= a.n_cols) return;
+
+    const uint4 raw = *reinterpret_cast<const TF_GLOBAL uint4*>(
+        gp<const uint16_t>(a.head_f16) + (int64_t)row * 256 + lane * 8);
+    const uint32_t rw[4] = {raw.x, raw.y, raw.z, raw.w};
+    float v[8];
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        v[2 * i]     = __half2float(__ushort_as_half(static_cast<uint16_t>(rw[i] & 0xFFFFu)));
+        v[2 * i + 1] = __half2float(__ushort_as_half(static_cast<uint16_t>(rw[i] >> 16)));
+        amax = fmaxf(amax, fmaxf(fabsf(v[2 * i]), fabsf(v[2 * i + 1])));
+    }
+    amax = tf_ds_wave_max(amax);
+    const float scale = fmaxf(amax, 1e-8f) * (1.0f / 127.0f);
+    const float inv = 1.0f / scale;
+    const uint32_t p0 = pack_s8x4_f32(v[0], v[1], v[2], v[3], inv);
+    const uint32_t p1 = pack_s8x4_f32(v[4], v[5], v[6], v[7], inv);
+    *reinterpret_cast<TF_GLOBAL uint2*>(
+        gp<uint8_t>(a.head_i8) + (int64_t)row * 256 + lane * 8) = make_uint2(p0, p1);
+    if (lane == 0) gp<float>(a.head_scale)[row] = scale;
+}
+
+/* Stage 5b: MALL-resident INT8 Markov bias for missed tokens (rank=256, segs=1, 0 spills, 4.3 KiB LDS).
+ * Grid (ceil(n_cols / 64), 1, 1), block 256 (8 waves x 8 cols/wave = 64 cols/WG; 16 lanes/col = 1 uint4 load/col). */
+extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_markov_bias_i8(tf_ds_aux_markov_bias_i8_args a) {
+    __shared__ __attribute__((aligned(16))) uint32_t sE[16][64];  // 4,096 B: up to 16 missed rows x 256 int8
+    __shared__ float sEsc[16];
+    __shared__ int64_t sTok[16];
+    __shared__ uint8_t sMissIdx[16];
+    __shared__ uint32_t sMissMask;
+    __shared__ int sNMiss;
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    if (tid < 32) {
+        const bool active = tid < a.n_rows;
+        const int64_t tk = active ? gp<const int64_t>(a.tok)[(int64_t)tid * a.t_stride] : 0;
+        const int32_t sl = active ? gp<const int32_t>(a.slot)[tk] : 0;
+        const bool miss = active && (sl < 0);
+        if (tid < 16) sTok[tid] = tk;
+        const uint32_t mask = static_cast<uint32_t>(__ballot(miss)) & 0xFFFFu;
+        if (tid == 0) {
+            sMissMask = mask;
+            int nm = 0;
+            for (int r = 0; r < 16; ++r) {
+                if ((mask >> r) & 1u) sMissIdx[nm++] = static_cast<uint8_t>(r);
+            }
+            sNMiss = nm;
+        }
+    }
+    tf_ds_lds_sync();
+
+    const uint32_t miss_mask = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(sMissMask)));
+    if (miss_mask == 0u) return;
+    const int n_miss = __builtin_amdgcn_readfirstlane(sNMiss);
+
+    // Quantize missed embedding rows E[r, 0..255] bf16 -> per-row symmetric int8 in LDS (8 waves handle rows 0..15).
+    for (int r = wave; r < 16; r += 8) {
+        if (((miss_mask >> r) & 1u) == 0u) continue;
+        const uint4 raw = *reinterpret_cast<const TF_GLOBAL uint4*>(
+            gp<const uint16_t>(a.emb) + sTok[r] * 256 + lane * 8);
+        const uint32_t rw[4] = {raw.x, raw.y, raw.z, raw.w};
+        float v[8];
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            v[2 * i]     = __uint_as_float(rw[i] << 16);
+            v[2 * i + 1] = __uint_as_float(rw[i] & 0xFFFF0000u);
+            amax = fmaxf(amax, fmaxf(fabsf(v[2 * i]), fabsf(v[2 * i + 1])));
+        }
+        amax = tf_ds_wave_max(amax);
+        const float esc = fmaxf(amax, 1e-8f) * (1.0f / 127.0f);
+        const float inv = 1.0f / esc;
+        sE[r][lane * 2]     = pack_s8x4_f32(v[0], v[1], v[2], v[3], inv);
+        sE[r][lane * 2 + 1] = pack_s8x4_f32(v[4], v[5], v[6], v[7], inv);
+        if (lane == 0) sEsc[r] = esc;
+    }
+    tf_ds_lds_sync();
+
+    const int half = lane >> 4;
+    const int l16 = lane & 15;
+    const int c_wave = blockIdx.x * 64 + wave * 8;
+    const TF_GLOBAL uint8_t* h_i8 = gp<const uint8_t>(a.head_i8);
+    const TF_GLOBAL float* h_sc = gp<const float>(a.head_scale);
+
+    if (n_miss == 1) {
+        const int r0 = static_cast<int>(sMissIdx[0]);
+        const uint4 e0 = *reinterpret_cast<const uint4*>(&sE[r0][l16 * 4]);
+        const float esc0 = sEsc[r0];
+        uint4 wv[4];
+        float hs[4];
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int c = c_wave + it * 2 + half;
+            if (c < a.n_cols) {
+                wv[it] = *reinterpret_cast<const TF_GLOBAL uint4*>(h_i8 + (int64_t)c * 256 + l16 * 16);
+                hs[it] = h_sc[c];
+            } else {
+                wv[it] = make_uint4(0, 0, 0, 0);
+                hs[it] = 0.0f;
+            }
+        }
+        TF_GLOBAL uint16_t* out_r = gp<uint16_t>(a.out) + (int64_t)r0 * a.o_row;
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int c = c_wave + it * 2 + half;
+            const int32_t acc = sdot4_16lanes_reduce(wv[it], e0);
+            if (l16 == 0 && c < a.n_cols) {
+                out_r[c] = f32_to_f16_bits(static_cast<float>(acc) * (hs[it] * esc0));
+            }
+        }
+        return;
+    }
+
+    if (n_miss <= 4) {
+        int rv[4] = {0, 0, 0, 0};
+        uint4 ev[4];
+        float escv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            if (m < n_miss) {
+                rv[m] = static_cast<int>(sMissIdx[m]);
+                ev[m] = *reinterpret_cast<const uint4*>(&sE[rv[m]][l16 * 4]);
+                escv[m] = sEsc[rv[m]];
+            }
+        }
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int c = c_wave + it * 2 + half;
+            uint4 w = make_uint4(0, 0, 0, 0);
+            float hs = 0.0f;
+            if (c < a.n_cols) {
+                w = *reinterpret_cast<const TF_GLOBAL uint4*>(h_i8 + (int64_t)c * 256 + l16 * 16);
+                hs = h_sc[c];
+            }
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                if (m >= n_miss) break;
+                const int32_t acc = sdot4_16lanes_reduce(w, ev[m]);
+                if (l16 == 0 && c < a.n_cols) {
+                    gp<uint16_t>(a.out)[(int64_t)rv[m] * a.o_row + c] =
+                        f32_to_f16_bits(static_cast<float>(acc) * (hs * escv[m]));
+                }
+            }
+        }
+        return;
+    }
+
+    for (int it = 0; it < 4; ++it) {
+        const int c = c_wave + it * 2 + half;
+        uint4 w = make_uint4(0, 0, 0, 0);
+        float hs = 0.0f;
+        if (c < a.n_cols) {
+            w = *reinterpret_cast<const TF_GLOBAL uint4*>(h_i8 + (int64_t)c * 256 + l16 * 16);
+            hs = h_sc[c];
+        }
+        for (int m = 0; m < n_miss; ++m) {
+            const int r = static_cast<int>(sMissIdx[m]);
+            const uint4 e = *reinterpret_cast<const uint4*>(&sE[r][l16 * 4]);
+            const int32_t acc = sdot4_16lanes_reduce(w, e);
+            if (l16 == 0 && c < a.n_cols) {
+                gp<uint16_t>(a.out)[(int64_t)r * a.o_row + c] =
+                    f32_to_f16_bits(static_cast<float>(acc) * (hs * sEsc[r]));
+            }
+        }
+    }
+}

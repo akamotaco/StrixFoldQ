@@ -88,6 +88,8 @@ pub fn raceRow(lg: []const f32, bias: []const f16, key: tri_aux.MarkovKey, posit
 /// markov.Markov: one drafter's Markov loop on one rank: the head rows it scores, the cached bias rows, every token's slot.
 pub const Markov = struct {
     head: u64, // markov_head [V, rank] fp16
+    head_i8: u64 = 0, // optional MALL-resident per-row symmetric int8 slice [n_cols, rank] (segs == 1)
+    head_scale: u64 = 0, // fp32 per-row scales [n_cols] for head_i8
     emb: u64, // markov_embed [V, rank] bf16
     none: u64, // int32 [V], every entry -1: the slot table before fill
     slot: u64, // int32 [V]: a token's cached row, -1 none
@@ -132,8 +134,43 @@ pub const Markov = struct {
         };
     }
 
+    /// Stage 5b: quantize this rank's FP16 markov_head slice [n_cols, 256] into MALL-resident INT8 + FP32 scale.
+    pub fn packI8(m: *Markov, t: Tri, head_i8: u64, head_scale: u64) !void {
+        if (m.segs != 1 or m.rank_dim != tri_aux.markov_bias_rank) return error.UnsupportedShape;
+        const ax = t.aux orelse return error.MissingKernel;
+        const f = ax.markov_pack_i8 orelse return error.MissingKernel;
+        const src = m.head + @as(u64, @intCast(m.seg0 * m.n_cols * m.rank_dim)) * 2;
+        try t.runHipBlock("aux.markov_pack_i8", f, .{ tri.cdiv(m.n_cols, 8), 1, 1 }, tri_aux.markov_pack_i8_block, tri_aux.MarkovPackI8Args{
+            .head_f16 = src,
+            .head_i8 = head_i8,
+            .head_scale = head_scale,
+            .n_cols = @intCast(m.n_cols),
+            .rank = @intCast(m.rank_dim),
+        });
+        m.head_i8 = head_i8;
+        m.head_scale = head_scale;
+    }
+
     /// Markov.bias: _bias for n rows (tokens tok[r * t_stride] int64) into out [n, cols] fp16 (row stride o_row), each row whose token has no slot.
     pub fn bias(m: Markov, t: Tri, tok: u64, t_stride: usize, slot: u64, out: u64, o_row: usize, n: usize) !void {
+        if (m.head_i8 != 0 and m.head_scale != 0 and m.segs == 1 and m.rank_dim == tri_aux.markov_bias_rank and n <= np and (m.emb | m.head_i8) % 16 == 0) {
+            if (t.aux) |ax| if (ax.markov_bias_i8) |f| {
+                return t.runHipBlock("aux.markov_bias_i8", f, .{ tri.cdiv(m.n_cols, tri_aux.markov_bias_i8_cols), 1, 1 }, tri_aux.markov_bias_i8_block, tri_aux.MarkovBiasI8Args{
+                    .tok = tok,
+                    .slot = slot,
+                    .emb = m.emb,
+                    .head_i8 = m.head_i8,
+                    .head_scale = m.head_scale,
+                    .out = out,
+                    .t_stride = @intCast(t_stride),
+                    .o_row = @intCast(o_row),
+                    .n_rows = @intCast(n),
+                    .n_cols = @intCast(m.n_cols),
+                    .seg0 = @intCast(m.seg0),
+                    .rank = @intCast(m.rank_dim),
+                });
+            };
+        }
         if (t.aux) |ax| if (ax.markov_bias) |f| if (m.rank_dim == tri_aux.markov_bias_rank and n <= np and (m.emb | m.head) % 16 == 0) {
             return t.runHipBlock("aux.markov_bias", f, .{ u(m.b_tiles), u(m.segs), 1 }, tri_aux.markov_bias_block, tri_aux.MarkovBiasArgs{
                 .tok = tok,
