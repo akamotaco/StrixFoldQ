@@ -1,4 +1,4 @@
-# StrixFoldQ — Pure FITQ 2.0 (`feat/dsv41-fitq2`)
+# StrixFoldQ — Pure FITQ 2.0
 
 Native AMD HIP (`gfx1151`) **Pure FITQ 2.0 (`3.25 bpw`)** inference engine for **`DeepSeek-V4.1-Flash-1214`** across **two 128 GB AMD Strix Halo boxes** connected over Dual 40 Gbps USB4.
 
@@ -66,7 +66,7 @@ hf download akamotaco/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw-StrixFold \
 ### Step 3 — Build Engine & Prepare TP=2 Rank Caches (`node1`)
 
 ```bash
-git clone -b feat/dsv41-fitq2 https://github.com/akamotaco/StrixFoldQ.git ~/ai/StrixFold && cd ~/ai/StrixFold
+git clone https://github.com/akamotaco/StrixFoldQ.git ~/ai/StrixFold && cd ~/ai/StrixFold
 
 # Build native HIP binaries + kernel kit (see docs/DEEPSEEK-1214.md §2 for one-time AOT kit setup)
 tools/dsv41-hip/zig_build.sh native-hip -Dhip-triton-kit=$HOME/tfp/tri/kit/gfx1151 -Doptimize=ReleaseFast
