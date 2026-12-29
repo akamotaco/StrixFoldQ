@@ -40,7 +40,7 @@ __device__ __forceinline__ uint64_t tf_ds_score_key(float x, int32_t j) {
 // across the digits (32 a thread); longer rows are read again each digit. keys [rows, n] (row stride ks).
 // (w-tri, 2026-10-19: the CUDA port's thread-0 bin scan and fixed eight digits took 7.5 ms for 2048 rows of 1K keys.)
 namespace {
-constexpr int TOPK_REG = 32;                                   // keys a thread holds (n <= 32 x 1024)
+constexpr int TOPK_REG = 32;                                   // keys a thread holds (n <= 32 x 1024; required by topk_pruned_f32)
 constexpr uint64_t TOPK_SIGN_BIT = 0x8000000000000000ull;
 constexpr int64_t TOPK_PAD_KEY = (-9223372036854775807LL - 1LL);
 
@@ -307,13 +307,14 @@ __device__ inline void stage1_tmax_stream(const TF_GLOBAL int64_t* trow, int32_t
 // OPT-3: 12-bit Pass-0 wide radix select (4096 bins) + LDS survivor compaction (up to 4096 keys) + coalesced b128 loads
 // for n <= 32768. Reduces Pass-0 LDS atomic collisions on clustered positive ReLU score exponents and finishes remaining
 // digits purely in LDS; falls back to general 8-bit/4-bit passes on degenerate duplicate boundaries (e.g. INT64_MIN pad).
-extern "C" __global__ void __launch_bounds__(1024) tf_ds_aux_topk_i64(const int64_t* keys, int64_t ks, int32_t n, int32_t k,
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(1024, 1024), amdgpu_waves_per_eu(16, 16))) tf_ds_aux_topk_i64(const int64_t* keys, int64_t ks, int32_t n, int32_t k,
                                                                            int64_t* top) {
     if (k <= 0 || n <= 0) return;
     constexpr int WIDE_BITS = 12;
     constexpr int BINS = 1 << WIDE_BITS;
     constexpr int SHIFT0 = 64 - WIDE_BITS;
-    constexpr int SURV_CAP = 4096;
+    constexpr int SURV_CAP = 3584; // 28,672 B + aux <= 32 KiB LDS (allows 2 WGs/CU = 100% occ)
+    constexpr int I64_REG = 24;    // 24 keys/thread (n <= 24576) fits <=96 VGPR -> 100% occ with 0 spills
     __shared__ alignas(16) uint8_t scratch_lds[SURV_CAP * 8];
     __shared__ unsigned int hist256[256];
     __shared__ unsigned int wave_sums[32];
@@ -322,7 +323,7 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ds_aux_topk_i64(const int6
     const TF_GLOBAL int64_t* row = reinterpret_cast<const TF_GLOBAL int64_t*>((uintptr_t)keys) + (int64_t)blockIdx.x * ks;
     TF_GLOBAL int64_t* out = reinterpret_cast<TF_GLOBAL int64_t*>((uintptr_t)top) + (int64_t)blockIdx.x * k;
     const int tid = threadIdx.x;
-    const bool regs = n <= TOPK_REG * 1024;
+    const bool regs = n <= I64_REG * 1024;
     const bool aligned16 = ((((uint64_t)(uintptr_t)row) & 15ull) == 0ull);
 
     unsigned int* histW = reinterpret_cast<unsigned int*>(scratch_lds);
@@ -333,11 +334,11 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ds_aux_topk_i64(const int6
     }
     __syncthreads();
 
-    uint64_t kr[TOPK_REG];
+    uint64_t kr[I64_REG];
     if (regs) {
         if (aligned16) {
 #pragma unroll
-            for (int p = 0; p < TOPK_REG / 2; ++p) {
+            for (int p = 0; p < I64_REG / 2; ++p) {
                 const int i = (tid + p * 1024) * 2;
                 if (i + 1 < n) {
                     const tf_u32x4 v = *reinterpret_cast<const TF_GLOBAL tf_u32x4*>(row + i);
@@ -361,7 +362,7 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ds_aux_topk_i64(const int6
             }
         } else {
 #pragma unroll
-            for (int p = 0; p < TOPK_REG / 2; ++p) {
+            for (int p = 0; p < I64_REG / 2; ++p) {
                 const int i = (tid + p * 1024) * 2;
                 if (i < n) {
                     const uint64_t u0 = (uint64_t)row[i] ^ TOPK_SIGN_BIT;
@@ -393,7 +394,7 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ds_aux_topk_i64(const int6
     if (cnt0 == rest0) {
         if (regs) {
 #pragma unroll
-            for (int p = 0; p < TOPK_REG / 2; ++p) {
+            for (int p = 0; p < I64_REG / 2; ++p) {
                 const int i = (tid + p * 1024) * 2;
                 if (i < n && (uint32_t)(kr[2 * p] >> SHIFT0) >= ubin0) {
                     const int at = atomicAdd(&count_s, 1);
@@ -419,7 +420,7 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ds_aux_topk_i64(const int6
         uint64_t* surv = reinterpret_cast<uint64_t*>(scratch_lds);
         if (regs) {
 #pragma unroll
-            for (int p = 0; p < TOPK_REG / 2; ++p) {
+            for (int p = 0; p < I64_REG / 2; ++p) {
                 const int i = (tid + p * 1024) * 2;
                 if (i < n) {
                     const uint64_t u0 = kr[2 * p];
@@ -450,7 +451,7 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ds_aux_topk_i64(const int6
     radix_select_from_prefix<SHIFT0, true>(ubin0, rest0, k, out, count_s, hist256, [&](auto&& fn) {
         if (regs) {
 #pragma unroll
-            for (int p = 0; p < TOPK_REG / 2; ++p) {
+            for (int p = 0; p < I64_REG / 2; ++p) {
                 const int i = (tid + p * 1024) * 2;
                 if (i < n) fn(kr[2 * p]);
                 if (i + 1 < n) fn(kr[2 * p + 1]);

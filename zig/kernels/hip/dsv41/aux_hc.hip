@@ -213,37 +213,43 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_hc_mix_pf_c_d5120(tf
             pr[3 * mg + 2] = acc[2];
             if (mg == 0) pr[24] = ss;
         }
-        // Emit pre-collapsed c_out from LDS xs[0..3] after mix_half finishes: zero extra VGPRs in compute()
-        // and clean coalesced 16-byte NT stores (8 cols/thread x 2 passes = 8 rows x 512 cols) off the DRAM hot path.
+        // Emit pre-collapsed c_out from LDS xs[0..3] after mix_half finishes: keep cached in 32 MiB MALL for
+        // rows <= 2048 (<=20 MiB), NT store above (split loops prevent LLVM from tail-merging slc away).
+        auto emit_c_out = [&]<bool NT>() {
 #pragma unroll
-        for (int k = 0; k < 2; ++k) {
-            const int item8 = k * 256 + tid;        // 0..511 = 8 rows x 64 octets
-            const int rl8 = item8 >> 6;             // 0..7
-            const int o8 = item8 & 63;              // 0..63 (col offset o8*8)
-            const int rw8 = step * RS + rl8;
-            const int row8 = r0 + rw8;
-            if (row8 < rows) {
-                const float p0 = pc[rw8][20], p1 = pc[rw8][21], p2 = pc[rw8][22], p3 = pc[rw8][23];
-                const tf_u32x4 v0 = *reinterpret_cast<const tf_u32x4*>(&xs[0][rl8][o8 * 8]);
-                const tf_u32x4 v1 = *reinterpret_cast<const tf_u32x4*>(&xs[1][rl8][o8 * 8]);
-                const tf_u32x4 v2 = *reinterpret_cast<const tf_u32x4*>(&xs[2][rl8][o8 * 8]);
-                const tf_u32x4 v3 = *reinterpret_cast<const tf_u32x4*>(&xs[3][rl8][o8 * 8]);
-                const uint32_t a0[4] = {v0.x, v0.y, v0.z, v0.w};
-                const uint32_t a1[4] = {v1.x, v1.y, v1.z, v1.w};
-                const uint32_t a2[4] = {v2.x, v2.y, v2.z, v2.w};
-                const uint32_t a3[4] = {v3.x, v3.y, v3.z, v3.w};
-                uint32_t ow[4];
+            for (int k = 0; k < 2; ++k) {
+                const int item8 = k * 256 + tid;        // 0..511 = 8 rows x 64 octets
+                const int rl8 = item8 >> 6;             // 0..7
+                const int o8 = item8 & 63;              // 0..63 (col offset o8*8)
+                const int rw8 = step * RS + rl8;
+                const int row8 = r0 + rw8;
+                if (row8 < rows) {
+                    const float p0 = pc[rw8][20], p1 = pc[rw8][21], p2 = pc[rw8][22], p3 = pc[rw8][23];
+                    const tf_u32x4 v0 = *reinterpret_cast<const tf_u32x4*>(&xs[0][rl8][o8 * 8]);
+                    const tf_u32x4 v1 = *reinterpret_cast<const tf_u32x4*>(&xs[1][rl8][o8 * 8]);
+                    const tf_u32x4 v2 = *reinterpret_cast<const tf_u32x4*>(&xs[2][rl8][o8 * 8]);
+                    const tf_u32x4 v3 = *reinterpret_cast<const tf_u32x4*>(&xs[3][rl8][o8 * 8]);
+                    const uint32_t a0[4] = {v0.x, v0.y, v0.z, v0.w};
+                    const uint32_t a1[4] = {v1.x, v1.y, v1.z, v1.w};
+                    const uint32_t a2[4] = {v2.x, v2.y, v2.z, v2.w};
+                    const uint32_t a3[4] = {v3.x, v3.y, v3.z, v3.w};
+                    uint32_t ow[4];
 #pragma unroll
-                for (int u = 0; u < 4; ++u) {
-                    const uint32_t ol = bf16_rne(((p0 * lo_f(a0[u]) + p1 * lo_f(a1[u])) + p2 * lo_f(a2[u])) + p3 * lo_f(a3[u]));
-                    const uint32_t oh = bf16_rne(((p0 * hi_f(a0[u]) + p1 * hi_f(a1[u])) + p2 * hi_f(a2[u])) + p3 * hi_f(a3[u]));
-                    ow[u] = ol | (oh << 16);
+                    for (int u = 0; u < 4; ++u) {
+                        const uint32_t ol = bf16_rne(((p0 * lo_f(a0[u]) + p1 * lo_f(a1[u])) + p2 * lo_f(a2[u])) + p3 * lo_f(a3[u]));
+                        const uint32_t oh = bf16_rne(((p0 * hi_f(a0[u]) + p1 * hi_f(a1[u])) + p2 * hi_f(a2[u])) + p3 * hi_f(a3[u]));
+                        ow[u] = ol | (oh << 16);
+                    }
+                    const tf_u32x4 packed_c = tf_u32x4{ow[0], ow[1], ow[2], ow[3]};
+                    TF_GLOBAL tf_u32x4* dst_c = reinterpret_cast<TF_GLOBAL tf_u32x4*>(
+                        gp<uint16_t>(a.c_out) + (int64_t)row8 * D + c * KB + o8 * 8);
+                    if constexpr (NT) tf_ds_nt_store(packed_c, dst_c);
+                    else *dst_c = packed_c;
                 }
-                __builtin_nontemporal_store(
-                    tf_u32x4{ow[0], ow[1], ow[2], ow[3]},
-                    reinterpret_cast<TF_GLOBAL tf_u32x4*>(gp<uint16_t>(a.c_out) + (int64_t)row8 * D + c * KB + o8 * 8));
             }
-        }
+        };
+        if (rows > 2048) emit_c_out.template operator()<true>();
+        else emit_c_out.template operator()<false>();
         if (more) lds_sync();
     }
 }
@@ -492,7 +498,7 @@ template <int Waves>
 struct HcRotStage<false, Waves> {};
 
 // RotMode: 0 = plain bf16 out (zero staging LDS), 1 = single rot+A8+sum (q1), 2 = dual plain8 rot+A8 (q2).
-template <int RotMode>
+template <int RotMode, bool NT>
 __device__ __forceinline__ void hc_finish_c_body(const tf_ds_aux_hc_finish_args& base,
                                                  const tf_ds_aux_hc_finish_rot_args* rot) {
     const int r = blockIdx.x;
@@ -513,7 +519,8 @@ __device__ __forceinline__ void hc_finish_c_body(const tf_ds_aux_hc_finish_args&
 #pragma unroll
     for (int k = 0; k < 2; ++k) {
         const int col = k * 2560 + tid * 8;
-        const tf_u32x4 cp = __builtin_nontemporal_load(reinterpret_cast<const TF_GLOBAL tf_u32x4*>(out + col));
+        const TF_GLOBAL tf_u32x4* cp_ptr = reinterpret_cast<const TF_GLOBAL tf_u32x4*>(out + col);
+        const tf_u32x4 cp = NT ? __builtin_nontemporal_load(cp_ptr) : *cp_ptr;
         const uint32_t ac[4] = {cp.x, cp.y, cp.z, cp.w};
 #pragma unroll
         for (int u = 0; u < 4; ++u) {
@@ -556,7 +563,9 @@ __device__ __forceinline__ void hc_finish_c_body(const tf_ds_aux_hc_finish_args&
         }
         const tf_u32x4 packed = tf_u32x4{ow[0], ow[1], ow[2], ow[3]};
         if (write_out) {
-            __builtin_nontemporal_store(packed, reinterpret_cast<TF_GLOBAL tf_u32x4*>(out + col));
+            TF_GLOBAL tf_u32x4* dst_o = reinterpret_cast<TF_GLOBAL tf_u32x4*>(out + col);
+            if constexpr (NT) tf_ds_nt_store(packed, dst_o);
+            else *dst_o = packed;
         }
         if constexpr (RotMode > 0) {
             hc_emit_rot_stage<RotMode>(stage.bf16[wave], packed, rot, r, static_cast<uint32_t>(k * 20 + wave * 2), lane);
@@ -569,17 +578,20 @@ __device__ __forceinline__ void hc_finish_c_body(const tf_ds_aux_hc_finish_args&
 
 /* Pack D2: slim mHC finish reading pre-collapsed c[r, 5120] from a.out (4x less reads, 0-bit exact). */
 extern "C" __global__ __launch_bounds__(320) void tf_ds_aux_hc_finish_c_d5120(tf_ds_aux_hc_finish_args a) {
-    hc_finish_c_body<0>(a, nullptr);
+    if (a.rows > 2048) hc_finish_c_body<0, true>(a, nullptr);
+    else hc_finish_c_body<0, false>(a, nullptr);
 }
 
 /* Stage 5: fused hc_finish_c + Block-128 rotated A8 quant (single-output MoE with act_sum, 0-bit exact). */
 extern "C" __global__ __launch_bounds__(320) void tf_ds_aux_hc_finish_c_rot_q1_d5120(tf_ds_aux_hc_finish_rot_args a) {
-    hc_finish_c_body<1>(a.base, &a);
+    if (a.base.rows > 2048) hc_finish_c_body<1, true>(a.base, &a);
+    else hc_finish_c_body<1, false>(a.base, &a);
 }
 
 /* Stage 5: fused hc_finish_c + dual plain8 Block-128 rotated A8 quant (wq_a + wkv, optional skip_out, 0-bit exact). */
 extern "C" __global__ __launch_bounds__(320) void tf_ds_aux_hc_finish_c_rot_q2_d5120(tf_ds_aux_hc_finish_rot_args a) {
-    hc_finish_c_body<2>(a.base, &a);
+    if (a.base.rows > 2048) hc_finish_c_body<2, true>(a.base, &a);
+    else hc_finish_c_body<2, false>(a.base, &a);
 }
 
 namespace {

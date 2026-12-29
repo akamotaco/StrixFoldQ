@@ -212,10 +212,11 @@ pub const Core = struct {
                     });
                     return k.fail(3);
                 }
-            } else if ((bytes >= bulk_sync_bytes or is_direct_extra) and tx_acked < q) {
-                // Bulk / Engram-extra direct gathers (e.g., fillSplit shared ekg_p0/ekg_p1): ensure local NIC has
+            } else if (is_direct_extra and tx_acked < q) {
+                // Engram-extra direct gathers (shared single-set ekg_p0/ekg_p1 in fillSplit): ensure local NIC has
                 // finished DMA-reading the send half before waking the GPU so the next kernel on m.stream cannot
-                // overwrite it in flight. Decode/draft direct_bufs[0..3] (<= 320 KiB) stay pipelined.
+                // overwrite it in flight. Non-aliased direct_bufs[0..3] (A.ga/B.ga/A.gm/B.gm & decode) overlap
+                // local TX completion with the other half's compute (protected by needTxAck + tx_acked >= q - 1).
                 const tx_out = k.waitSend(q, site, bytes, t0, &wc_tx, &tx_acked);
                 if (tx_out != 0) return tx_out;
                 if (k.stop.load(.acquire) != 0) return 0;

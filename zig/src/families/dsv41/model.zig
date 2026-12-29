@@ -1581,6 +1581,10 @@ pub const Model = struct {
         const halves = prompt.engramHalves(e); // the Engram exchange in two column-half gathers (TP2 on HIP)
         const is_direct_p1 = hs[0].ekg_p1 != 0 and hs[1].ekg_p1 != 0;
         const p1_limit: usize = if (e.comm.slot_cap > 0) e.comm.slot_cap else 36 * 1024 * 1024;
+        // Both ranks deterministically use the early Engram schedule on Layer 0 of Chunk 0 too: `ahead` was
+        // spawned before Layer 0 and completes while L0 A.attention runs, allowing all four L1 Engram RDMA
+        // transfers (A.p0/B.p0/A.p1/B.p1) to overlap with L0/L1 compute instead of stalling cold TTFT.
+        _ = pre_read;
         var early_staged: usize = std.math.maxInt(usize); // Engram layer whose rows/p0/sum/A.p1 ran in layer li-1
         for (0..cut) |li| {
             const lay = e.w.layers[li];
@@ -1589,8 +1593,7 @@ pub const Model = struct {
             // Zero-stall early Engram schedule: on layer li preceding Engram layer li+1, interleave A.rows/B.rows/
             // A.sum/B.sum and A.p0/B.p0/A.p1 with layer li's attention/MoE steps so every big transfer (A.ga, B.ga,
             // A.p1, B.p1) is covered by >=16 ms compute and tiny Phase-0 (12 MiB) is covered by B.rows/A.sum.
-            const early = halves and lay.engram_wkv == null and next_ew != null and !next_chunked_p1 and
-                (pre_read or li + 1 != c.engram_layers.slice()[0]);
+            const early = halves and lay.engram_wkv == null and next_ew != null and !next_chunked_p1;
             if (early) {
                 const eh = if (m.eh) |*x| x else return error.NoEngramTables;
                 const next_li = li + 1;

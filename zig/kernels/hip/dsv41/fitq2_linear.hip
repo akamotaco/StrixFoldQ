@@ -1208,13 +1208,17 @@ static __device__ __forceinline__ void tf_ds_fq2_pre_body(
 #pragma unroll
         for (int j = 0; j < 4; ++j) i_acc[j] = {0, 0, 0, 0, 0, 0, 0, 0};
 
-        // 8 tiles = 4 pairs of dual-half-wave cooperative decode!
+        // 8 tiles = 4 pairs of dual-half-wave cooperative decode with 1-step weight prefetch!
+        Fq2RawTile<Code> raw = Fq2FetchRaw<Code>(
+            row_tiles + static_cast<uint64_t>(tj0 + static_cast<uint32_t>(half_id)) * kW, sub_lane);
 #pragma unroll
         for (uint32_t dt = 0; dt < 8u; dt += 2u) {
             uint32_t qm[4];
-            Fq2DecodeTile<Code>(
-                row_tiles + static_cast<uint64_t>(tj0 + dt + static_cast<uint32_t>(half_id)) * kW,
-                sub_lane, half_base, qm);
+            Fq2UnpackTile<Code>(raw, sub_lane, half_base, qm);
+            if (dt + 2u < 8u) {
+                raw = Fq2FetchRaw<Code>(
+                    row_tiles + static_cast<uint64_t>(tj0 + dt + 2u + static_cast<uint32_t>(half_id)) * kW, sub_lane);
+            }
             uint32_t qo[4];
 #pragma unroll
             for (int c = 0; c < 4; ++c) qo[c] = tf_ds_xor_lane16_u32(qm[c]);
