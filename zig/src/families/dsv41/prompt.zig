@@ -91,6 +91,25 @@ pub const Arena = struct {
         a.n = 0;
     }
 
+    /// Fixed-offset sub-allocator over a strictly disjoint ephemeral slice (falling back to `Arena.take` if full).
+    /// Keeps every aliased device pointer constant across graph captures (0-bit exact).
+    pub const EphAlloc = struct {
+        base: u64 = 0,
+        cap: usize = 0,
+        off: usize = 0,
+        fallback: *Arena,
+
+        pub fn take(ea: *EphAlloc, bytes: usize) !u64 {
+            const n = std.mem.alignForward(usize, @max(bytes, 1), 256);
+            if (ea.base != 0 and ea.off + n <= ea.cap) {
+                const p = ea.base + ea.off;
+                ea.off += n;
+                return p;
+            }
+            return ea.fallback.take(bytes);
+        }
+    };
+
     pub fn take(a: *Arena, bytes: usize) !u64 {
         if (bytes >= own) {
             const i = try a.grow(std.mem.alignForward(usize, bytes, 256));
@@ -294,6 +313,8 @@ pub const Chunk = struct {
     gm: u64, // fp32 [world, cap, D]: its gather (the pending post)
     fitq: ?fitq_experts.Scratch = null, // FITQ routed MoE scratch
     fql: ?fitq_linear.Scratch = null, // FITQ t4 linear & plain8 head scratch
+    eph_dec_base: u64 = 0, // disjoint slice inside eph free during decode Round and Drafter passes
+    eph_dec_bytes: usize = 0,
     gl: u64, // fp32 [16, D / 256, experts]: rowmm_gate's chunk sums (chunks of up to 16 rows)
     cidxp: u64 = 0, // int64 [cap, index_topk + 16]: the selection padded with -1 to whole 16-column tiles
     // Engram (zero when no layer has it)
@@ -488,6 +509,8 @@ pub const Chunk = struct {
         }
         ch.fitq = sh.fitq;
         ch.fql = sh.fql;
+        ch.eph_dec_base = sh.eph_dec_base;
+        ch.eph_dec_bytes = sh.eph_dec_bytes;
         ch.blas_ws = sh.blas_ws;
         ch.gl = sh.gl;
         ch.head_x = sh.head_x;
@@ -503,6 +526,8 @@ pub const Chunk = struct {
 /// All fields here are strictly ephemeral within a single half's step on the single engine stream.
 pub const SharedScratch = struct {
     h_alt: u64 = 0,
+    eph_dec_base: u64 = 0,
+    eph_dec_bytes: usize = 0,
     fitq: ?fitq_experts.Scratch,
     fql: ?fitq_linear.Scratch,
     blas_ws: u64,
@@ -626,11 +651,35 @@ pub fn allocSharedScratchFor(e: *const Engine, a: *Arena, cap: usize, tokens: us
     var sh_g_b: usize = 0;
     var sh_u_b: usize = 0;
     var sh_h_b: usize = 0;
+    var all_shared_fq2 = e.fql != null and e.fql.?.fq2_shared_swiglu_rot_q_pre128_fq4 != null and e.hin_tap == null and std.c.getenv("TF_DS_CAPTURE_HIN_DIR") == null;
+    if (all_shared_fq2) {
+        for (e.w.layers) |lay| {
+            const sf = lay.shared orelse continue;
+            const ok = sf.w1.fitq != null and sf.w3.fitq != null and sf.w2.fitq != null and
+                sf.w1.fitq.?.kind == .fq4_b128 and sf.w3.fitq.?.kind == .fq4_b128 and
+                sf.w1.fitq.?.rot_in == 128 and sf.w3.fitq.?.rot_in == 128 and sf.w2.fitq.?.rot_in == 128 and
+                sf.w1.fitq.?.rot_out == 128 and sf.w3.fitq.?.rot_out == 128 and sf.w2.fitq.?.rot_out == 128 and
+                sf.w1.fitq.?.sign_in_hash != 0 and sf.w1.fitq.?.sign_in_hash == sf.w3.fitq.?.sign_in_hash and
+                lay.fitq_experts != null and lay.fitq_experts.?.gu_sign_in_hash == sf.w1.fitq.?.sign_in_hash;
+            if (!ok) {
+                all_shared_fq2 = false;
+                break;
+            }
+        }
+    }
     for (e.w.layers) |lay| {
         const sf = lay.shared orelse continue;
-        sh_g_b = align256(cap * sf.w1.n * 4);
-        sh_u_b = align256(cap * sf.w3.n * 4);
-        sh_h_b = align256(cap * sf.w1.n * 2);
+        if (all_shared_fq2) {
+            // Fused FITQ 2.0 prefill uses buf_g = i8[cap, I] and buf_u = f32[cap, I/128] + i32[cap, I/128];
+            // small n <= 20 fallback uses at most 20 rows of f32/bf16 (-40 MiB/node vs 45 MiB FP32 scratch).
+            sh_g_b = align256(@max(cap * sf.w1.n, 20 * sf.w1.n * 4));
+            sh_u_b = align256(@max(2 * align256(cap * (sf.w1.n / 128) * 4), 20 * sf.w3.n * 4));
+            sh_h_b = align256(20 * sf.w1.n * 2);
+        } else {
+            sh_g_b = align256(cap * sf.w1.n * 4);
+            sh_u_b = align256(cap * sf.w3.n * 4);
+            sh_h_b = align256(cap * sf.w1.n * 2);
+        }
         break;
     }
     const sh_tot = sh_g_b + sh_u_b + sh_h_b;
@@ -647,17 +696,22 @@ pub fn allocSharedScratchFor(e: *const Engine, a: *Arena, cap: usize, tokens: us
 
     // Mutually-exclusive single-stream phases share ONE ephemeral slab (0-bit exact):
     //   Phase A (Engram):    kv + eb
-    //   Phase B (Attention): q + o + keys/score; keys/score is dead before sparseAttn/wo_a/wo_b/fql
+    //   Phase B (Attention): q + max(o, keys/score) — keys/score is 100% dead before sparseAttn writes o (-128 MiB!)
     //   Phase C (MoE):       shared(sh_g + sh_u + sh_h) + fitq.down_out
     //                        (fitq.mid holds packed A8 mid inside dead fql.act_i8 -> strictly disjoint from down_out!)
     //   Tail [tail_base..]:  sh.u (aliased by fitq.act_i8) + fql.act_i8 (aliased by fitq.mid during MoE)
+    //   Decode/Draft slice:  [sh_tot + decode_down_max .. tail_base) is untouched during Round/Drafter -> aliases m.rd/m.dr!
     const fitq_peak_b = if (has_fitq_lin and lsz[0] >= fitq_mid_b) fitq_down_b else @max(fitq_mid_b, fitq_down_b);
-    const attn_pool = q_bytes + o_bytes + keys_bytes;
+    const attn_pool = q_bytes + @max(o_bytes, keys_bytes);
     const engram_pool = kv_bytes + eb_bytes;
     const moe_pool = sh_tot + fitq_peak_b;
-    const tail_base = @max(q_bytes + o_bytes, @max(engram_pool, moe_pool));
-    const eph_bytes = @max(attn_pool, tail_base + u_bytes + fql_act_i8_b);
+    const tail_base = @max(attn_pool, @max(engram_pool, moe_pool));
+    const eph_bytes = tail_base + u_bytes + fql_act_i8_b;
     const eph = try a.take(eph_bytes);
+    const dec_down_max = align256(@max(e.round_rows, 48) * c.top_k * d * 4);
+    const eph_dec_off = sh_tot + dec_down_max;
+    const eph_dec_base: u64 = if (tail_base > eph_dec_off) eph + eph_dec_off else 0;
+    const eph_dec_bytes: usize = tail_base -| eph_dec_off;
 
     var fql: ?fitq_linear.Scratch = null;
     if (has_fitq_lin) {
@@ -705,6 +759,8 @@ pub fn allocSharedScratchFor(e: *const Engine, a: *Arena, cap: usize, tokens: us
 
     var sh: SharedScratch = .{
         .h_alt = try a.take(cap * c.hc * d * 2),
+        .eph_dec_base = eph_dec_base,
+        .eph_dec_bytes = eph_dec_bytes,
         .fitq = null,
         .fql = fql,
         .blas_ws = try a.take(blas.Blas.workspace_bytes),
@@ -761,8 +817,8 @@ pub fn allocSharedScratchFor(e: *const Engine, a: *Arena, cap: usize, tokens: us
         sh.iq4 = try a.take(cap * ih * 2);
         sh.wl = try a.take(cap * c.index_heads * 4);
         sh.iw = try a.take(cap * c.index_heads * 2);
-        // sh.keys (128 MiB) shares eph with attention (after q + o); sh.score aliases sh.keys.
-        sh.keys = eph + q_bytes + o_bytes;
+        // sh.keys (128 MiB) aliases sh.o inside eph (keys/score is 100% dead before sparseAttn writes o).
+        sh.keys = eph + q_bytes;
         sh.score = sh.keys;
         sh.tmax = try a.take(((2 * ke) / tri_index.tile + cap) * 8);
         sh.ktop = try a.take(cap * c.index_topk * 8);
@@ -771,7 +827,9 @@ pub fn allocSharedScratchFor(e: *const Engine, a: *Arena, cap: usize, tokens: us
         const pool_ms = (max_comp + cb - 1) / cb;
         if (pool_ms > c.candidate_blocks) {
             sh.bmax = try a.take(@max(16 * pool_ms, key_elems / cb + cap) * 4);
-            sh.pidx = try a.take(cap * c.candidate_blocks * 8);
+            // Pooled indexer only runs when !keyed and n_comp_end > candidate_blocks * cb, so rb <= key_elems / (candidate_blocks * cb + 1) (< 1024 -> <= 16 MiB).
+            const max_pidx_rows = @max(@as(usize, 16), @min(cap, key_elems / (c.candidate_blocks * cb + 1)));
+            sh.pidx = try a.take(max_pidx_rows * c.candidate_blocks * 8);
         }
         sh.every = try a.take(cap * 8);
         {

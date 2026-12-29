@@ -144,9 +144,6 @@ pub const Model = struct {
     draft_ms: f64, // a drafter pass's cost (Options.draft_ms): with round_ms, the profile lanes and chooseK use
     pool_cap: usize,
     context_cap: usize, // the most positions one stream reaches (Options.context; at most pool_cap)
-    cache_dir: std.Io.Dir,
-    cache_file: std.Io.File,
-    ix: rank_cache.Index,
     w: weights.Weights,
     fan: fan_mod.Fan,
     coll: coll.Coll, // the TP collectives the engine calls
@@ -374,34 +371,38 @@ pub const Model = struct {
         m.aux_which = try tri_aux.Which.fromEnv();
         errdefer m.kit.deinit();
 
-        // the weights (and the DSpark blocks) from the lane's rank cache
-        m.cache_dir = try std.Io.Dir.cwd().openDir(io, o.cache_dir, .{ .iterate = true });
-        errdefer m.cache_dir.close(io);
-        const cache_name = try rank_cache.find(a, io, m.cache_dir, o.rank, o.world);
-        m.ix = try rank_cache.open(gpa, io, m.cache_dir, cache_name);
-        errdefer m.ix.deinit();
-        m.cache_file = try m.cache_dir.openFile(io, cache_name, .{});
-        errdefer m.cache_file.close(io);
-        const sp = try fan_mod.split(o.rank, o.world);
-        // TF_DS_WEIGHT_OVERRIDE: sidecar TFDSRK01 file overriding individual tensors or sparse expert slices in-place on GPU
-        var ov_file: ?std.Io.File = null;
-        defer if (ov_file) |*f| f.close(io);
-        var ov_ix: ?rank_cache.Index = null;
-        defer if (ov_ix) |*ix| ix.deinit();
-        if (std.c.getenv("TF_DS_WEIGHT_OVERRIDE")) |v| if (std.mem.span(v).len > 0) {
-            const ov_path = std.mem.span(v);
-            ov_file = try std.Io.Dir.cwd().openFile(io, ov_path, .{});
-            ov_ix = try rank_cache.openFile(gpa, io, ov_file.?);
-            m.override_path = try a.dupe(u8, ov_path);
-            m.override_id = try normalizeOverrideId(a, ov_path, o.rank);
-            std.log.info("dsv41: rank {d} opened weight override {s} ({d} entries, id {s})", .{ o.rank, ov_path, ov_ix.?.entries.count(), m.override_id });
-        };
-        const ov_cache: ?weights.OverrideCache = if (ov_file != null and ov_ix != null)
-            .{ .file = ov_file.?, .index = &ov_ix.?, .io = io }
-        else
-            null;
-        m.w = try weights.load(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io, .override = ov_cache } }, c.*, sp, o.drafts);
+        // the weights (and the DSpark blocks) from the lane's rank cache; released immediately after load.
+        {
+            var cache_dir = try std.Io.Dir.cwd().openDir(io, o.cache_dir, .{ .iterate = true });
+            defer cache_dir.close(io);
+            const cache_name = try rank_cache.find(a, io, cache_dir, o.rank, o.world);
+            var ix = try rank_cache.open(gpa, io, cache_dir, cache_name);
+            defer ix.deinit();
+            var cache_file = try cache_dir.openFile(io, cache_name, .{});
+            defer cache_file.close(io);
+            const sp_load = try fan_mod.split(o.rank, o.world);
+            // TF_DS_WEIGHT_OVERRIDE: sidecar TFDSRK01 file overriding individual tensors or sparse expert slices in-place on GPU
+            var ov_file: ?std.Io.File = null;
+            defer if (ov_file) |*f| f.close(io);
+            var ov_ix: ?rank_cache.Index = null;
+            defer if (ov_ix) |*oix| oix.deinit();
+            if (std.c.getenv("TF_DS_WEIGHT_OVERRIDE")) |v| if (std.mem.span(v).len > 0) {
+                const ov_path = std.mem.span(v);
+                ov_file = try std.Io.Dir.cwd().openFile(io, ov_path, .{});
+                ov_ix = try rank_cache.openFile(gpa, io, ov_file.?);
+                m.override_path = try a.dupe(u8, ov_path);
+                m.override_id = try normalizeOverrideId(a, ov_path, o.rank);
+                std.log.info("dsv41: rank {d} opened weight override {s} ({d} entries, id {s})", .{ o.rank, ov_path, ov_ix.?.entries.count(), m.override_id });
+            };
+            const ov_cache: ?weights.OverrideCache = if (ov_file != null and ov_ix != null)
+                .{ .file = ov_file.?, .index = &ov_ix.?, .io = io }
+            else
+                null;
+            m.w = try weights.load(gpa, d, .{ .cache = .{ .file = cache_file, .index = &ix, .io = io, .override = ov_cache } }, c.*, sp_load, o.drafts);
+            m.w.releaseNames();
+        }
         errdefer m.w.deinit();
+        const sp = try fan_mod.split(o.rank, o.world);
         if (o.drafts and m.w.dspark == null) return error.NoDrafter;
         {
             const w_gib = @as(f64, @floatFromInt(m.w.bytes)) / @as(f64, 1 << 30);
@@ -655,13 +656,13 @@ pub const Model = struct {
             m.coll.direct_buf_bytes >= dec_direct_need;
         const db = m.coll.direct_bufs;
         const rd_direct: round.Round.DirectBufs = if (can_dec_direct)
-            .{ .ga = db[0], .gm = db[1], .ekg = db[2], .head_meta = db[3] }
+            .{ .ga = db[0], .gm = db[1], .ekg = db[2], .head_meta = db[3], .eph_base = m.ch.eph_dec_base, .eph_bytes = m.ch.eph_dec_bytes }
         else
-            .{};
+            .{ .eph_base = m.ch.eph_dec_base, .eph_bytes = m.ch.eph_dec_bytes };
         const dr_direct: draft.Drafter.DirectBufs = if (can_dec_direct)
-            .{ .ga = db[0], .gm = db[1], .mg = db[3] }
+            .{ .ga = db[0], .gm = db[1], .mg = db[3], .eph_base = m.ch.eph_dec_base, .eph_bytes = m.ch.eph_dec_bytes }
         else
-            .{};
+            .{ .eph_base = m.ch.eph_dec_base, .eph_bytes = m.ch.eph_dec_bytes };
         if (can_dec_direct) {
             std.log.info("dsv41: rank {d} decode/draft direct zero-copy RDMA enabled (reusing direct_bufs[0..3])", .{o.rank});
         }
@@ -727,12 +728,11 @@ pub const Model = struct {
             if (!o.engram_aio) m.epool = try engram_io.Pool.init(gpa, io, 64);
             m.eh = try prompt.EngramHost.initWithShard(a, c, engram.Hasher.init(c.*, map, mult), &m.tables.?, m.epool, sp.rank, sp.world, m.prefill_chunk, m.engram_shard);
             if (o.engram_aio) {
-                // a round's reads, 2 x 12 x its rows at most: 1,024 slots for each 16 rows of the round-row setting
-                m.aio = try engram_aio.Aio.init(gpa, io, 1024 * ((o.round_rows + 15) / 16));
+                // Prompt chunks and decode rounds never overlap: share one 4096-slot AIO ring (-8 MiB mlocked RAM).
+                const aio_slots = @max(@as(usize, 4096), 1024 * ((o.round_rows + 15) / 16));
+                m.aio = try engram_aio.Aio.init(gpa, io, aio_slots);
                 m.eh.?.aio = m.aio;
-                // a prompt chunk's reads (2 x 12 x 2,048 at most): a ring of 4,096 slots (32 MiB), 1,024 rows a batch
-                m.paio = try engram_aio.Aio.init(gpa, io, 4096);
-                m.eh.?.paio = m.paio;
+                m.eh.?.paio = m.aio;
             }
         } else if (c.engram_layers.slice().len > 0) return error.NoEngramTables;
         errdefer if (m.tables) |*t| t.close();
@@ -740,11 +740,10 @@ pub const Model = struct {
         errdefer if (m.aio) |x| x.deinit();
         errdefer if (m.paio) |x| x.deinit();
 
-        // a vision checkpoint's image routing bias (without it a prompt with images is refused; text runs as ever)
+        // a vision checkpoint's image routing bias (loaded eagerly; img_buf allocated lazily on first image request, -320 MiB/node on text)
         if (c.vision and o.modalities == .text_image) {
             const path = o.vision_bias orelse try std.fs.path.join(a, &.{ o.kit_dir, "vision", "gate_bias_vl.safetensors" });
             m.loadVisionBias(path) catch |err| return if (err == error.FileNotFound) error.NoVisionKit else err;
-            m.img_buf = try gpu.DeviceBuffer.alloc(m.ctx.d, m.image_rows * c.hidden * 2);
         }
         errdefer if (m.img_buf) |*b| b.free();
 
@@ -879,7 +878,7 @@ pub const Model = struct {
         m.host_pos = try a.alloc(i64, m.prefill_chunk);
         m.ids64 = try a.alloc(i64, m.prefill_chunk);
         m.vocab = sp.world * m.w.head.n;
-        m.logits = try a.alloc(f32, round.max_rows * m.vocab);
+        m.logits = if (o.rank == 0) try a.alloc(f32, round.max_rows * m.vocab) else &.{};
         m.head_meta_host = try a.alloc(u32, sp.world * round.max_rows * 128);
         m.hin = try hin_tap.Tap.fromEnv(gpa, io, d, c, o.rank, o.world);
         m.eng.hin_tap = m.hin;
@@ -938,9 +937,6 @@ pub const Model = struct {
         m.coll.close();
         m.fan.close();
         m.w.deinit();
-        m.cache_file.close(m.io);
-        m.ix.deinit();
-        m.cache_dir.close(m.io);
         m.kit.deinit();
         m.staging.deinit();
         m.stream.deinit();
@@ -1275,10 +1271,16 @@ pub const Model = struct {
         return m.image_rows;
     }
 
-    /// Prepares `img_buf` for `total_bytes` of image rows and synchronizes `m.stream` once before incremental writes.
+    /// Prepares `img_buf` for `total_bytes` of image rows (allocating lazily on first image) and synchronizes `m.stream`.
     pub fn prepareImages(m: *Model, total_bytes: usize) !void {
         if (total_bytes == 0) return;
-        if (m.img_buf == null or m.img_buf.?.len < total_bytes) return error.TooManyImageRows;
+        const cap_bytes = m.image_rows * m.eng.c.hidden * 2;
+        if (total_bytes > cap_bytes) return error.TooManyImageRows;
+        if (m.img_buf == null) {
+            m.img_buf = try gpu.DeviceBuffer.alloc(m.ctx.d, cap_bytes);
+        } else if (m.img_buf.?.len < total_bytes) {
+            return error.TooManyImageRows;
+        }
         try m.stream.synchronize();
     }
 

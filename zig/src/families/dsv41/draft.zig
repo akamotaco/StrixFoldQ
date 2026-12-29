@@ -269,7 +269,7 @@ pub const Drafter = struct {
         return (r + 1) & ~@as(usize, 1);
     }
 
-    pub const DirectBufs = struct { ga: u64 = 0, gm: u64 = 0, mg: u64 = 0 };
+    pub const DirectBufs = struct { ga: u64 = 0, gm: u64 = 0, mg: u64 = 0, eph_base: u64 = 0, eph_bytes: usize = 0 };
 
     /// Same as init, sizing pass buffers to at most `stream_cap` concurrent streams (saves ~195 MiB GTT at streams=4).
     pub fn initMax(e: *const Engine, a: *prompt.Arena, sp: plan.Split, stream_cap: usize) !Drafter {
@@ -297,35 +297,37 @@ pub const Drafter = struct {
         dr.streams = 0;
         dr.steps = 0;
         dr.graphs = null;
-        dr.rows = try a.take(6 * rowStride(R) * 8);
-        dr.bidx = try a.take(R * pick_pad * 8);
+        var eph: prompt.Arena.EphAlloc = .{ .base = direct.eph_base, .cap = direct.eph_bytes, .fallback = a };
+        const s_cap: usize = @max(@as(usize, 1), @min(@as(usize, max_streams), stream_cap));
+        dr.rows = try eph.take(6 * rowStride(R) * 8);
+        dr.bidx = try eph.take(R * pick_pad * 8);
         dr.wlo = try a.take(8);
         try prompt.fill(e, dr.wlo, 0, 8);
-        dr.h = try a.take(R * hc * d * 2);
-        dr.h_alt = try a.take(R * hc * d * 2);
-        dr.x = try a.take(R * d * 2);
-        dr.part = try a.take(R * tri_basic.hc_blocks * 32 * 4);
-        dr.pre = try a.take(R * hc * 4);
-        dr.pre_a = try a.take(R * hc * 4);
-        dr.pre_f = try a.take(R * hc * 4);
-        dr.post = try a.take(R * hc * 4);
-        dr.comb = try a.take(R * hc * hc * 4);
-        dr.qa = try a.take(R * b0.wq_a.n * 2);
-        dr.ykv = try a.take(R * hd * 2);
-        dr.qr = try a.take(R * b0.wq_a.n * 2);
-        dr.q = try a.take(R * hl * hd * 2);
-        dr.kvb = try a.take(R * hd * 2);
-        dr.o = try a.take(R * hl * hd * 2);
-        dr.pm_ = try a.take(R * hl * tri_attn.attn_splits * 4);
-        dr.pl_ = try a.take(R * hl * tri_attn.attn_splits * 4);
-        dr.po_ = try a.take(R * hl * tri_attn.attn_splits * hd * 4);
-        dr.u = try a.take(R * b0.groups * b0.wo_a[0].n * 2);
+        dr.h = try eph.take(R * hc * d * 2);
+        dr.h_alt = try eph.take(R * hc * d * 2);
+        dr.x = try eph.take(R * d * 2);
+        dr.part = try eph.take(R * tri_basic.hc_blocks * 32 * 4);
+        dr.pre = try eph.take(R * hc * 4);
+        dr.pre_a = try eph.take(R * hc * 4);
+        dr.pre_f = try eph.take(R * hc * 4);
+        dr.post = try eph.take(R * hc * 4);
+        dr.comb = try eph.take(R * hc * hc * 4);
+        dr.qa = try eph.take(R * b0.wq_a.n * 2);
+        dr.ykv = try eph.take(R * hd * 2);
+        dr.qr = try eph.take(R * b0.wq_a.n * 2);
+        dr.q = try eph.take(R * hl * hd * 2);
+        dr.kvb = try eph.take(R * hd * 2);
+        dr.o = try eph.take(R * hl * hd * 2);
+        dr.pm_ = try eph.take(R * hl * tri_attn.attn_splits * 4);
+        dr.pl_ = try eph.take(R * hl * tri_attn.attn_splits * 4);
+        dr.po_ = try eph.take(R * hl * tri_attn.attn_splits * hd * 4);
+        dr.u = try eph.take(R * b0.groups * b0.wo_a[0].n * 2);
         dr.pa = 0;
-        dr.ga = if (direct.ga != 0) direct.ga else try a.take(e.world * R * d * 4);
+        dr.ga = if (direct.ga != 0) direct.ga else try eph.take(e.world * R * d * 4);
         const ne: usize = c.draft_experts;
         const use_aux_gate = if (e.t.aux) |ax| ax.gate != null and d == 5120 and ne % 64 == 0 else false;
-        dr.gl = try a.take(@max(@as(usize, 16), R) * (d / 256) * ne * 4);
-        dr.xf = if (use_aux_gate) 0 else try a.take(R * d * 4);
+        dr.gl = try eph.take(@max(@as(usize, 16), R) * (d / 256) * ne * 4);
+        dr.xf = if (use_aux_gate) 0 else try eph.take(R * d * 4);
         dr.gate_f = @splat(0);
         if (!use_aux_gate) {
             for (ds.blocks, 0..) |lay, j| {
@@ -333,10 +335,10 @@ pub const Drafter = struct {
                 try e.ops.f16ToF32(e.s, lay.gate_w, dr.gate_f[j], ne * d);
             }
         }
-        dr.pick = try a.take(R * dr.slots_moe * 4);
-        dr.mw = try a.take(R * dr.slots_moe * 4);
+        dr.pick = try eph.take(R * dr.slots_moe * 4);
+        dr.mw = try eph.take(R * dr.slots_moe * 4);
         dr.pm = 0;
-        dr.gm = if (direct.gm != 0) direct.gm else try a.take(e.world * R * d * 4);
+        dr.gm = if (direct.gm != 0) direct.gm else try eph.take(e.world * R * d * 4);
         var exp_inter: usize = 0;
         if (b0.fitq_experts) |fex| {
             exp_inter = fex.inter;
@@ -345,17 +347,17 @@ pub const Drafter = struct {
                 .cap = R,
                 .top_k = dr.topk,
                 .e_local = fex.e_local,
-                .act_i8 = try a.take(sz[0]),
-                .act_scale = try a.take(sz[1]),
-                .act_sum = try a.take(sz[2]),
-                .mid = try a.take(sz[3]),
-                .down_out = try a.take(sz[4]),
-                .rows_token = try a.take(sz[5]),
-                .rows_expert = try a.take(sz[6]),
-                .slot_to_pos = try a.take(sz[7]),
-                .groups = try a.take(sz[8]),
-                .bounds = try a.take(sz[9]),
-                .counters = try a.take(sz[10]),
+                .act_i8 = try eph.take(sz[0]),
+                .act_scale = try eph.take(sz[1]),
+                .act_sum = try eph.take(sz[2]),
+                .mid = try eph.take(sz[3]),
+                .down_out = try eph.take(sz[4]),
+                .rows_token = try eph.take(sz[5]),
+                .rows_expert = try eph.take(sz[6]),
+                .slot_to_pos = try eph.take(sz[7]),
+                .groups = try eph.take(sz[8]),
+                .bounds = try eph.take(sz[9]),
+                .counters = try eph.take(sz[10]),
             };
         } else if (b0.q4_experts) |qex| {
             exp_inter = qex.inter;
@@ -367,29 +369,29 @@ pub const Drafter = struct {
                 .act_i8 = 0,
                 .act_scale = 0,
                 .act_sum = 0,
-                .mid = try a.take(sz[3]),
-                .down_out = try a.take(sz[4]),
-                .rows_token = try a.take(sz[5]),
-                .rows_expert = try a.take(sz[6]),
-                .slot_to_pos = try a.take(sz[7]),
-                .groups = try a.take(sz[8]),
+                .mid = try eph.take(sz[3]),
+                .down_out = try eph.take(sz[4]),
+                .rows_token = try eph.take(sz[5]),
+                .rows_expert = try eph.take(sz[6]),
+                .slot_to_pos = try eph.take(sz[7]),
+                .groups = try eph.take(sz[8]),
                 .bounds = 0,
-                .counters = try a.take(sz[10]),
+                .counters = try eph.take(sz[10]),
             };
         } else return notPorted(@src());
         const iw: usize = if (b0.shared) |sh| sh.w1.n else exp_inter;
-        dr.sh_g = try a.take(R * iw * 4);
-        dr.sh_u = try a.take(R * iw * 4);
-        dr.sh_h = try a.take(R * iw * 2);
-        dr.xc = try a.take(R * d * 2);
-        dr.xn = try a.take(R * d * 2);
-        dr.local = try a.take(R * e.w.head.n * 4);
+        dr.sh_g = try eph.take(R * iw * 4);
+        dr.sh_u = try eph.take(R * iw * 4);
+        dr.sh_h = try eph.take(R * iw * 2);
+        dr.xc = try eph.take(R * d * 2);
+        dr.xn = try eph.take(R * d * 2);
+        dr.local = try eph.take(R * e.w.head.n * 4);
         // the Markov loop: every token's slot -1 (none), then the cached rows of the first 256 frequent tokens
         const none = try a.take(c.vocab * 4);
         try gpu.fill32Async(e.d, e.s.handle, none, 0xffffffff, c.vocab);
         dr.mk = try tri_markov.Markov.init(c.*, sp, ds.markov_head, ds.markov_embed, none);
         const k = markov_tokens.cached.len;
-        const tok = try a.take(k * 8);
+        const tok = try eph.take(k * 8);
         try prompt.upload(e, tok, &markov_tokens.cached, k * 8);
         const cache = try a.take(k * dr.mk.cols * 2);
         const slot = try a.take(c.vocab * 4);
@@ -403,25 +405,25 @@ pub const Drafter = struct {
         }
         try dr.mk.fill(e.t, tok, k, cache, slot);
         dr.msc = .{
-            .pv = try a.take(max_streams * dr.mk.n_part * 4),
-            .pi = try a.take(max_streams * dr.mk.n_part * 4),
-            .send = try a.take(max_streams * 4 * 4),
-            .stage = try a.take(max_streams * dr.mk.cols * 2),
+            .pv = try eph.take(s_cap * dr.mk.n_part * 4),
+            .pi = try eph.take(s_cap * dr.mk.n_part * 4),
+            .send = try a.take(s_cap * 4 * 4),
+            .stage = try eph.take(s_cap * dr.mk.cols * 2),
         };
-        try prompt.fill(e, dr.msc.send, 0, max_streams * 4 * 4);
-        dr.mg = if (direct.mg != 0) direct.mg else try a.take(dr.mk.world * max_streams * 4 * 4);
-        dr.keys = try a.take(max_streams * @sizeOf(SampleKey));
-        dr.out = try a.take(max_streams * (max_block + 1) * 8);
+        try prompt.fill(e, dr.msc.send, 0, s_cap * 4 * 4);
+        dr.mg = if (direct.mg != 0) direct.mg else try eph.take(dr.mk.world * s_cap * 4 * 4);
+        dr.keys = try eph.take(s_cap * @sizeOf(SampleKey));
+        dr.out = try eph.take(s_cap * (max_block + 1) * 8);
         // the confidence head
         const rank = c.markov_rank;
         const fused_conf = e.ops.dspark_conf != null;
-        dr.embs = if (fused_conf) 0 else try a.take(R * rank * 2);
-        dr.xcf = if (fused_conf) 0 else try a.take(R * d * 4);
-        dr.ef = if (fused_conf) 0 else try a.take(R * rank * 4);
-        dr.conf_in = if (fused_conf) 0 else try a.take(R * (d + rank) * 4);
+        dr.embs = if (fused_conf) 0 else try eph.take(R * rank * 2);
+        dr.xcf = if (fused_conf) 0 else try eph.take(R * d * 4);
+        dr.ef = if (fused_conf) 0 else try eph.take(R * rank * 4);
+        dr.conf_in = if (fused_conf) 0 else try eph.take(R * (d + rank) * 4);
         dr.confw = try a.take((d + rank) * 4);
         try e.ops.f16ToF32(e.s, ds.conf, dr.confw, d + rank);
-        dr.conf = try a.take(R * 4);
+        dr.conf = try eph.take(R * 4);
         // absorbs
         const ring = c.window + ring_extra;
         dr.at = try a.take(ring * dr.taps_w * 2);

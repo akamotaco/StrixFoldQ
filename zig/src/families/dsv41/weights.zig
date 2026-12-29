@@ -137,6 +137,11 @@ pub const Weights = struct {
     named: std.ArrayList(Named) = .empty,
     bytes: u64 = 0,
 
+    pub fn releaseNames(w: *Weights) void {
+        for (w.named.items) |n| w.gpa.free(n.name);
+        w.named.clearAndFree(w.gpa);
+    }
+
     pub fn deinit(w: *Weights) void {
         for (w.buffers.items) |*b| b.free();
         for (w.named.items) |n| w.gpa.free(n.name);

@@ -141,11 +141,6 @@ pub const RdmaProxy = struct {
 pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *const gpu.Kit, fan: *const Fan, id: *const coll.Identity) anyerror!coll.Coll {
     _ = io;
     const d = ctx.d;
-    const nslot: u32 = @intCast(try tcp_proxy.envU("TF_COLL_SLOTS", 8));
-    if (nslot < 2 or nslot > max_slots) {
-        std.log.err("collectives: TF_COLL_SLOTS={d}: kind=rdma needs 2 to {d} slots (receive-slot reuse is safe only transitively)", .{ nslot, max_slots });
-        return error.BadSetting;
-    }
     const slot_kib = try tcp_proxy.envU("TF_COLL_SLOT_KIB", 4352); // 4.25 MiB: a 16-row head gather (4,136,960 B) plus the trailer fits
     const slot_bytes = std.mem.alignForward(u64, slot_kib << 10, 4096);
     if (slot_bytes <= nic.trailer_bytes) {
@@ -153,6 +148,13 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
         return error.BadSetting;
     }
     const direct_kib = try tcp_proxy.envU("TF_COLL_DIRECT_KIB", if (slot_kib >= 20480) 81920 else 0);
+    // When direct zero-copy buffers are active, staged gathers are rare and sequential: 2 slots suffice (-51 MiB slab).
+    const default_nslot: u64 = if (direct_kib > 0) 2 else 8;
+    const nslot: u32 = @intCast(try tcp_proxy.envU("TF_COLL_SLOTS", default_nslot));
+    if (nslot < 2 or nslot > max_slots) {
+        std.log.err("collectives: TF_COLL_SLOTS={d}: kind=rdma needs 2 to {d} slots (receive-slot reuse is safe only transitively)", .{ nslot, max_slots });
+        return error.BadSetting;
+    }
     const direct_bytes: u64 = if (direct_kib > 0) std.mem.alignForward(u64, direct_kib << 10, 4096) else 0;
     const direct_count: u32 = if (direct_bytes > 0) 4 else 0;
     // Shared single-set engram_direct (p0 + p1: 248 MiB at cap=4096, 124 MiB at cap=2048) fits in direct_bytes * 8 / 5 (256 / 128 MiB).

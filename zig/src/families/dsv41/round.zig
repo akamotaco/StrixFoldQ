@@ -249,7 +249,7 @@ pub const Round = struct {
         return e.sendOf(rd.pm, rd.gm, rd.r * e.c.hidden * 4);
     }
 
-    pub const DirectBufs = struct { ga: u64 = 0, gm: u64 = 0, ekg: u64 = 0, head_meta: u64 = 0 };
+    pub const DirectBufs = struct { ga: u64 = 0, gm: u64 = 0, ekg: u64 = 0, head_meta: u64 = 0, eph_base: u64 = 0, eph_bytes: usize = 0 };
 
     pub fn init(e: *const Engine, a: *prompt.Arena, context_cap: usize) !Round {
         return initWithDirect(e, a, context_cap, .{});
@@ -280,32 +280,33 @@ pub const Round = struct {
         rd.bucket = 0;
         rd.has_cand = false;
         rd.kk = 0;
-        rd.glue = try a.take(glue_n * max_rows * 8); // glue rows at max_rows apart
-        rd.inputs = try a.take(5 * evenRows(R) * 8);
+        var eph: prompt.Arena.EphAlloc = .{ .base = direct.eph_base, .cap = direct.eph_bytes, .fallback = a };
+        rd.glue = try eph.take(glue_n * max_rows * 8); // glue rows at max_rows apart
+        rd.inputs = try eph.take(5 * evenRows(R) * 8);
         rd.ids = rd.inputs;
         rd.pos = rd.inputs;
         rd.zero = try a.take(8);
         try prompt.fill(e, rd.zero, 0, 8);
-        rd.h = try a.take(R * hc * d * 2);
-        rd.h_alt = try a.take(R * hc * d * 2);
-        rd.x = try a.take(R * d * 2);
-        rd.part = try a.take(R * tri_basic.hc_blocks * 32 * 4);
-        rd.pre = try a.take(R * hc * 4);
-        rd.pre_a = try a.take(R * hc * 4);
-        rd.pre_f = try a.take(R * hc * 4);
-        rd.post = try a.take(R * hc * 4);
-        rd.comb = try a.take(R * hc * hc * 4);
-        rd.qa = try a.take(R * c.q_lora * 2);
-        rd.ykv = try a.take(R * hd * 2);
-        rd.ckv = try a.take(R * hd * 4);
-        rd.cgate = try a.take(R * hd * 4);
-        rd.qr = try a.take(R * c.q_lora * 2);
-        rd.kout = try a.take(R * hd * 2);
-        rd.q = try a.take(R * hl * hd * 2);
-        rd.iq = try a.take(R * c.index_heads * c.index_head_dim * 2);
-        rd.iq4 = try a.take(R * c.index_heads * c.index_head_dim * 2);
-        rd.iw = try a.take(R * c.index_heads * 2);
-        rd.keys = try a.take(R * nb_max * 8);
+        rd.h = try eph.take(R * hc * d * 2);
+        rd.h_alt = try eph.take(R * hc * d * 2);
+        rd.x = try eph.take(R * d * 2);
+        rd.part = try eph.take(R * tri_basic.hc_blocks * 32 * 4);
+        rd.pre = try eph.take(R * hc * 4);
+        rd.pre_a = try eph.take(R * hc * 4);
+        rd.pre_f = try eph.take(R * hc * 4);
+        rd.post = try eph.take(R * hc * 4);
+        rd.comb = try eph.take(R * hc * hc * 4);
+        rd.qa = try eph.take(R * c.q_lora * 2);
+        rd.ykv = try eph.take(R * hd * 2);
+        rd.ckv = try eph.take(R * hd * 4);
+        rd.cgate = try eph.take(R * hd * 4);
+        rd.qr = try eph.take(R * c.q_lora * 2);
+        rd.kout = try eph.take(R * hd * 2);
+        rd.q = try eph.take(R * hl * hd * 2);
+        rd.iq = try eph.take(R * c.index_heads * c.index_head_dim * 2);
+        rd.iq4 = try eph.take(R * c.index_heads * c.index_head_dim * 2);
+        rd.iw = try eph.take(R * c.index_heads * 2);
+        rd.keys = try eph.take(R * nb_max * 8);
         const max_unpruned = @max(tri_index.topk_fused_max, c.index_topk * tri_index.tile);
         const can_alias_score = nb_max >= max_unpruned + (max_unpruned + 1) / 2 and
             tri_index.canDecPruneF32(e.t, .{ .fp4 = .{ .codes = 0, .scales = 0 } }, nb_max, @min(c.index_topk, nb_max), c.index_heads, c.index_head_dim);
@@ -313,21 +314,21 @@ pub const Round = struct {
             rd.score = rd.keys;
             rd.score_small = rd.keys + R * max_unpruned * 8;
         } else {
-            rd.score = try a.take(R * nb_max * 4);
+            rd.score = try eph.take(R * nb_max * 4);
             rd.score_small = rd.score;
         }
-        rd.cand = try a.take(R * (nb_max / c.candidate_block + 1));
-        rd.bmax = try a.take(R * (nb_max / c.candidate_block + 1) * 4);
-        rd.pidx = try a.take(R * c.candidate_blocks * 8);
-        rd.cblk = try a.take(R * c.candidate_blocks * 4);
+        rd.cand = try eph.take(R * (nb_max / c.candidate_block + 1));
+        rd.bmax = try eph.take(R * (nb_max / c.candidate_block + 1) * 4);
+        rd.pidx = try eph.take(R * c.candidate_blocks * 8);
+        rd.cblk = try eph.take(R * c.candidate_blocks * 4);
         rd.has_cblk = false;
-        rd.cidx = try a.take(R * c.index_topk * 8);
-        rd.ktop = try a.take(R * c.index_topk * 8);
-        rd.tmax = try a.take(R * (nb_max / tri_index.tile + 1) * 8);
+        rd.cidx = try eph.take(R * c.index_topk * 8);
+        rd.ktop = try eph.take(R * c.index_topk * 8);
+        rd.tmax = try eph.take(R * (nb_max / tri_index.tile + 1) * 8);
         const fused_pruned = e.t.aux != null and e.t.aux.?.topk_pruned_f32 != null and c.index_topk <= tri_aux.topk_pruned_max_k;
         rd.pbufs = .{
-            .tpos = if (fused_pruned) 0 else try a.take(R * c.index_topk * 8),
-            .cand = if (fused_pruned) 0 else try a.take(R * c.index_topk * tri_index.tile * 8),
+            .tpos = if (fused_pruned) 0 else try eph.take(R * c.index_topk * 8),
+            .cand = if (fused_pruned) 0 else try eph.take(R * c.index_topk * tri_index.tile * 8),
             .every = try a.take(R * 8),
         };
         {
@@ -335,32 +336,32 @@ pub const Round = struct {
             var ev: [max_rows]i64 = @splat(tri_index.every_vis);
             try prompt.upload(e, rd.pbufs.every, &ev, R * 8);
         }
-        rd.kvg = try a.take(R * 2 * hd * 4);
-        rd.sg = try a.take(R * 2 * hd * 4);
-        rd.lat2 = try a.take(R * hd * 2);
-        rd.lat = try a.take(R * hd * 2);
-        rd.ikp = try a.take(R * c.index_head_dim * 2);
-        rd.ik = try a.take(R * c.index_head_dim * 2);
-        rd.o = try a.take(R * hl * hd * 2);
-        rd.pm_ = try a.take(R * hl * tri_attn.attn_splits * 4);
-        rd.pl_ = try a.take(R * hl * tri_attn.attn_splits * 4);
-        rd.po_ = try a.take(R * hl * tri_attn.attn_splits * hd * 4);
-        rd.u = try a.take(R * l0.groups * l0.wo_a[0].n * 2);
+        rd.kvg = try eph.take(R * 2 * hd * 4);
+        rd.sg = try eph.take(R * 2 * hd * 4);
+        rd.lat2 = try eph.take(R * hd * 2);
+        rd.lat = try eph.take(R * hd * 2);
+        rd.ikp = try eph.take(R * c.index_head_dim * 2);
+        rd.ik = try eph.take(R * c.index_head_dim * 2);
+        rd.o = try eph.take(R * hl * hd * 2);
+        rd.pm_ = try eph.take(R * hl * tri_attn.attn_splits * 4);
+        rd.pl_ = try eph.take(R * hl * tri_attn.attn_splits * 4);
+        rd.po_ = try eph.take(R * hl * tri_attn.attn_splits * hd * 4);
+        rd.u = try eph.take(R * l0.groups * l0.wo_a[0].n * 2);
         rd.pa = 0;
-        rd.ga = if (direct.ga != 0) direct.ga else try a.take(e.world * R * d * 4);
-        rd.gl = try a.take(R * (d / 256) * c.experts * 4);
-        rd.pick = try a.take(R * e.slots() * 4);
-        rd.mw = try a.take(R * e.slots() * 4);
+        rd.ga = if (direct.ga != 0) direct.ga else try eph.take(e.world * R * d * 4);
+        rd.gl = try eph.take(R * (d / 256) * c.experts * 4);
+        rd.pick = try eph.take(R * e.slots() * 4);
+        rd.mw = try eph.take(R * e.slots() * 4);
         rd.pm = 0;
-        rd.gm = if (direct.gm != 0) direct.gm else try a.take(e.world * R * d * 4);
+        rd.gm = if (direct.gm != 0) direct.gm else try eph.take(e.world * R * d * 4);
         rd.sh_g = 0;
         rd.sh_u = 0;
         rd.sh_h = 0;
         for (w.layers) |lay| {
             const sh = lay.shared orelse continue;
-            rd.sh_g = try a.take(R * sh.w1.n * 4);
-            rd.sh_u = try a.take(R * sh.w3.n * 4);
-            rd.sh_h = try a.take(R * sh.w1.n * 2);
+            rd.sh_g = try eph.take(R * sh.w1.n * 4);
+            rd.sh_u = try eph.take(R * sh.w3.n * 4);
+            rd.sh_h = try eph.take(R * sh.w1.n * 2);
             break;
         }
         rd.e_in = 0;
@@ -369,20 +370,20 @@ pub const Round = struct {
         rd.ekv = 0;
         for (w.layers) |lay| {
             const ew = lay.engram_wkv orelse continue;
-            rd.e_in = try a.take(R * ew.k * 2);
+            rd.e_in = try eph.take(R * ew.k * 2);
             const en = ew.n;
             rd.ek = 0;
-            rd.ekg = if (direct.ekg != 0) direct.ekg else try a.take(e.world * R * en * 4);
-            rd.ekv = try a.take(R * en * 2);
+            rd.ekg = if (direct.ekg != 0) direct.ekg else try eph.take(e.world * R * en * 4);
+            rd.ekv = try eph.take(R * en * 2);
             break;
         }
-        rd.xc = try a.take(R * d * 2);
+        rd.xc = try eph.take(R * d * 2);
         const hh = w.head.n;
         rd.hl = 0;
-        rd.hg = try a.take(e.world * R * hh * 4);
-        rd.logits = try a.take(R * e.world * hh * 4);
+        rd.hg = try eph.take(e.world * R * hh * 4);
+        rd.logits = try eph.take(R * e.world * hh * 4);
         rd.head_meta_send = 0;
-        rd.head_meta = if (direct.head_meta != 0) direct.head_meta else try a.take(e.world * R * 512);
+        rd.head_meta = if (direct.head_meta != 0) direct.head_meta else try eph.take(e.world * R * 512);
         rd.taps = try a.take(R * @max(c.dspark_taps.slice().len, 1) * d * 2);
         var ev = try gpu.Event.init(e.d, false);
         errdefer ev.deinit();
