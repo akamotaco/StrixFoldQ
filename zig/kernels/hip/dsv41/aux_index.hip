@@ -645,6 +645,9 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_dec_h32_d128(t
     const bool has_cand = (a.flags & 8) != 0, dead_pad = (a.flags & 16) != 0, cand_blks = (a.flags & 32) != 0;
 
     const int n = a.n, nout = a.nout, nt = a.nt, cs = a.cs, cb = a.cb;
+    const bool cb_pow2 = (cb > 0) && ((cb & (cb - 1)) == 0);
+    const int cb_sh = cb_pow2 ? (__ffs(cb) - 1) : 0;
+    const int64_t cb_mask = static_cast<int64_t>(cb - 1);
     const int64_t vis = gp<const int64_t>(a.vis)[row];
     const int64_t kb = has_base ? gp<const int64_t>(a.kb)[row] : 0;
 
@@ -673,9 +676,11 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_dec_h32_d128(t
         bool ok = false;
         if (cand_blks) {
             if (pos_j < nout) {
-                const int32_t blk = gp<const int32_t>(a.cand)[(int64_t)row * cs + (pos_j / cb)];
+                const int64_t b_idx = cb_pow2 ? (pos_j >> cb_sh) : (pos_j / cb);
+                const int64_t b_rem = cb_pow2 ? (pos_j & cb_mask) : (pos_j % cb);
+                const int32_t blk = gp<const int32_t>(a.cand)[(int64_t)row * cs + b_idx];
                 if (blk >= 0) {
-                    t = (int64_t)blk * cb + (pos_j % cb);
+                    t = (int64_t)blk * cb + b_rem;
                     ok = (t < n) && (t < vis);
                 }
             }
@@ -744,8 +749,10 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_dec_h32_d128(t
             const int64_t pos_j = t0 + j * 16 + l16;
             if (cand_blks) {
                 if (pos_j < nout) {
-                    const int32_t blk = gp<const int32_t>(a.cand)[(int64_t)row * cs + (pos_j / cb)];
-                    const int64_t t = (int64_t)blk * cb + (pos_j % cb);
+                    const int64_t b_idx = cb_pow2 ? (pos_j >> cb_sh) : (pos_j / cb);
+                    const int64_t b_rem = cb_pow2 ? (pos_j & cb_mask) : (pos_j % cb);
+                    const int32_t blk = gp<const int32_t>(a.cand)[(int64_t)row * cs + b_idx];
+                    const int64_t t = (int64_t)blk * cb + b_rem;
                     const bool ok = (blk >= 0) && (t < n);
                     if (!ok) {
                         gp<int64_t>(a.out)[(int64_t)row * nout + pos_j] = INT64_MIN;
@@ -758,7 +765,8 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_dec_h32_d128(t
                 const int64_t t = pos_j;
                 if (t >= vis) sc = -__builtin_inff();
                 if (has_cand && t < n) {
-                    if (gp<const uint8_t>(a.cand)[(int64_t)row * cs + (t / cb)] == 0)
+                    const int64_t c_idx = cb_pow2 ? (t >> cb_sh) : (t / cb);
+                    if (gp<const uint8_t>(a.cand)[(int64_t)row * cs + c_idx] == 0)
                         sc = -__builtin_inff();
                 }
                 if (keys) {

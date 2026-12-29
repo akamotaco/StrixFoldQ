@@ -21,16 +21,18 @@ typedef _Float16 tf_h8 __attribute__((ext_vector_type(8)));
 #define TF_GLOBAL __attribute__((address_space(1)))
 
 namespace {
-constexpr int D = 5120, BK = 32, PITCH = BK + 8;    // rows of 80 bytes: conflict-free fragments
+constexpr int D = 5120, BK = 32, PITCH = BK;        // exact 64B rows + XOR swizzle -> 32,768 B LDS (4 WGs/WGP!)
 
 template <class T> __device__ inline TF_GLOBAL T* gp(uint64_t a) { return (TF_GLOBAL T*)a; }
 
 __device__ inline void lds_sync() { asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory"); }
 
-// 16 consecutive bf16 of LDS (16-byte aligned) as a fragment
-__device__ inline tf_bf16x16 frag(const __bf16* p) {
-    const tf_u32x4 lo = *reinterpret_cast<const tf_u32x4*>(p);
-    const tf_u32x4 hi = *reinterpret_cast<const tf_u32x4*>(p + 8);
+// 16 consecutive bf16 of XOR-swizzled LDS row (4 x 16B chunks, c_swz = c ^ ((r >> 1) & 3)): 0 bank conflicts.
+__device__ inline tf_bf16x16 frag_swz(const __bf16* row_ptr, int r, int ks) {
+    const int sw = (r >> 1) & 3;
+    const tf_u32x4* chunks = reinterpret_cast<const tf_u32x4*>(row_ptr);
+    const tf_u32x4 lo = chunks[(2 * ks) ^ sw];
+    const tf_u32x4 hi = chunks[(2 * ks + 1) ^ sw];
     uint32_t w[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
     tf_bf16x16 v;
     __builtin_memcpy(&v, w, 32);
@@ -88,16 +90,17 @@ __device__ inline void gate_logits(const tf_ds_aux_gate_args& a) {
     auto store = [&](int b) {
 #pragma unroll
         for (int i = 0; i < XC / NT; ++i) {
-            const int p = tid + i * NT;
-            *reinterpret_cast<tf_u32x4*>(&xs[b][p >> 2][(p & 3) * 8]) = rx[i];
+            const int p = tid + i * NT, r = p >> 2, c = p & 3;
+            reinterpret_cast<tf_u32x4*>(&xs[b][r][0])[c ^ ((r >> 1) & 3)] = rx[i];
         }
 #pragma unroll
         for (int i = 0; i < WC / NT; ++i) {
-            const int p = tid + i * NT;
+            const int p = tid + i * NT, e = p >> 2, c = p & 3;
+            const int cs = c ^ ((e >> 1) & 3);
             tf_u32x4 h, l;
             split8(rw[i], h, l);
-            *reinterpret_cast<tf_u32x4*>(&wh[b][p >> 2][(p & 3) * 8]) = h;
-            *reinterpret_cast<tf_u32x4*>(&wl[b][p >> 2][(p & 3) * 8]) = l;
+            reinterpret_cast<tf_u32x4*>(&wh[b][e][0])[cs] = h;
+            reinterpret_cast<tf_u32x4*>(&wl[b][e][0])[cs] = l;
         }
     };
 
@@ -118,11 +121,15 @@ __device__ inline void gate_logits(const tf_ds_aux_gate_args& a) {
         for (int ks = 0; ks < BK / 16; ++ks) {
             tf_bf16x16 af[TM], bh[TN], bl[TN];
 #pragma unroll
-            for (int i = 0; i < TM; ++i) af[i] = frag(&xs[b][16 * (TM * wm + i) + l16][16 * ks]);
+            for (int i = 0; i < TM; ++i) {
+                const int rr = 16 * (TM * wm + i) + l16;
+                af[i] = frag_swz(&xs[b][rr][0], rr, ks);
+            }
 #pragma unroll
             for (int j = 0; j < TN; ++j) {
-                bh[j] = frag(&wh[b][16 * (TN * wn + j) + l16][16 * ks]);
-                bl[j] = frag(&wl[b][16 * (TN * wn + j) + l16][16 * ks]);
+                const int ee = 16 * (TN * wn + j) + l16;
+                bh[j] = frag_swz(&wh[b][ee][0], ee, ks);
+                bl[j] = frag_swz(&wl[b][ee][0], ee, ks);
             }
 #pragma unroll
             for (int i = 0; i < TM; ++i)

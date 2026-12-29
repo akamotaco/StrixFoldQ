@@ -90,6 +90,11 @@ __device__ __forceinline__ float pow2_ceil(float v) {
     return __uint_as_float(ex << 23);
 }
 
+// Exact IEEE-754 reciprocal of a normal power-of-two float s = 2^k (k in [-126, 126]): x * pow2_rcp(s) == __fdiv_rn(x, s) bit-for-bit.
+__device__ __forceinline__ float pow2_rcp(float s) {
+    return __uint_as_float((254u << 23) - __float_as_uint(s));
+}
+
 // Exact match to tri_kernels.py _e2m1_round (t clamped to [-6, 6], ties to even code).
 __device__ __forceinline__ uint32_t e2m1_round(float t) {
     const float a = fabsf(t);
@@ -196,8 +201,9 @@ extern "C" __global__ __launch_bounds__(128) void tf_ds_aux_kv_norm_rope(tf_ds_a
         amax0 = fmaxf(amax0, __shfl_xor(amax0, 2, 32));
         amax0 = fmaxf(amax0, __shfl_xor(amax0, 1, 32));
         const float sb0 = pow2_ceil(__fdiv_rn(fmaxf(amax0, 1e-4f), 448.0f));
-        re0 = e4m3_rt(fminf(fmaxf(__fdiv_rn(re0, sb0), -448.0f), 448.0f)) * sb0;
-        im0 = e4m3_rt(fminf(fmaxf(__fdiv_rn(im0, sb0), -448.0f), 448.0f)) * sb0;
+        const float rsb0 = pow2_rcp(sb0);
+        re0 = e4m3_rt(fminf(fmaxf(re0 * rsb0, -448.0f), 448.0f)) * sb0;
+        im0 = e4m3_rt(fminf(fmaxf(im0 * rsb0, -448.0f), 448.0f)) * sb0;
 
         float amax1 = fmaxf(fabsf(re1), fabsf(im1));
         amax1 = fmaxf(amax1, __shfl_xor(amax1, 8, 32));
@@ -205,8 +211,9 @@ extern "C" __global__ __launch_bounds__(128) void tf_ds_aux_kv_norm_rope(tf_ds_a
         amax1 = fmaxf(amax1, __shfl_xor(amax1, 2, 32));
         amax1 = fmaxf(amax1, __shfl_xor(amax1, 1, 32));
         const float sb1 = pow2_ceil(__fdiv_rn(fmaxf(amax1, 1e-4f), 448.0f));
-        re1 = e4m3_rt(fminf(fmaxf(__fdiv_rn(re1, sb1), -448.0f), 448.0f)) * sb1;
-        im1 = e4m3_rt(fminf(fmaxf(__fdiv_rn(im1, sb1), -448.0f), 448.0f)) * sb1;
+        const float rsb1 = pow2_rcp(sb1);
+        re1 = e4m3_rt(fminf(fmaxf(re1 * rsb1, -448.0f), 448.0f)) * sb1;
+        im1 = e4m3_rt(fminf(fmaxf(im1 * rsb1, -448.0f), 448.0f)) * sb1;
     }
 
     const uint32_t out0 = bf16_rne(re0) | (bf16_rne(im0) << 16);
@@ -403,8 +410,9 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_rope_fp4qd_p2(tf_ds_
     amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
 
     const float sc = pow2_ceil(__fdiv_rn(fmaxf(amax, 6.0f * 0x1p-126f), 6.0f));
-    const float te = fminf(fmaxf(__fdiv_rn(xe, sc), -6.0f), 6.0f);
-    const float to = fminf(fmaxf(__fdiv_rn(xo, sc), -6.0f), 6.0f);
+    const float rsc = pow2_rcp(sc);
+    const float te = fminf(fmaxf(xe * rsc, -6.0f), 6.0f);
+    const float to = fminf(fmaxf(xo * rsc, -6.0f), 6.0f);
     const float ge = e2m1_mag(e2m1_round(te));
     const float go = e2m1_mag(e2m1_round(to));
     const float qe = __uint_as_float(__float_as_uint(ge) | (__float_as_uint(te) & 0x80000000u));

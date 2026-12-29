@@ -157,12 +157,39 @@ static __device__ __forceinline__ bool tf_ds_tile_swizzle(
     return tile_m < num_m && tile_n < num_n;
 }
 
+template <int M>
+static __device__ __forceinline__ int32_t tf_ds_xor_lane_i32(int32_t v) {
+    if constexpr (M == 16) {
+        return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xFEDCBA98u, false, false);
+    } else {
+        return __builtin_amdgcn_update_dpp(0, v, 0x160 + M, 0xF, 0xF, false);
+    }
+}
+
 static __device__ __forceinline__ float tf_ds_wave_sum(float v) {
-    v += __shfl_xor(v, 16);
-    v += __shfl_xor(v, 8);
-    v += __shfl_xor(v, 4);
-    v += __shfl_xor(v, 2);
-    v += __shfl_xor(v, 1);
+    v += tf_ds_xor_lane_f32<16>(v);
+    v += tf_ds_xor_lane_f32<8>(v);
+    v += tf_ds_xor_lane_f32<4>(v);
+    v += tf_ds_xor_lane_f32<2>(v);
+    v += tf_ds_xor_lane_f32<1>(v);
+    return v;
+}
+
+static __device__ __forceinline__ float tf_ds_wave_max(float v) {
+    v = fmaxf(v, tf_ds_xor_lane_f32<16>(v));
+    v = fmaxf(v, tf_ds_xor_lane_f32<8>(v));
+    v = fmaxf(v, tf_ds_xor_lane_f32<4>(v));
+    v = fmaxf(v, tf_ds_xor_lane_f32<2>(v));
+    v = fmaxf(v, tf_ds_xor_lane_f32<1>(v));
+    return v;
+}
+
+static __device__ __forceinline__ int32_t tf_ds_wave_sum_i32(int32_t v) {
+    v += tf_ds_xor_lane_i32<16>(v);
+    v += tf_ds_xor_lane_i32<8>(v);
+    v += tf_ds_xor_lane_i32<4>(v);
+    v += tf_ds_xor_lane_i32<2>(v);
+    v += tf_ds_xor_lane_i32<1>(v);
     return v;
 }
 
@@ -254,8 +281,7 @@ static __device__ __forceinline__ void tf_ds_wave_rot_quant_b128(
         v[i] *= kInvSqrt128;
         lmax = fmaxf(lmax, fabsf(v[i]));
     }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) lmax = fmaxf(lmax, __shfl_xor(lmax, off, 32));
+    lmax = tf_ds_wave_max(lmax);
     const float amax = fmaxf(lmax, 1e-8f);
     const float inv_s = 127.0f / amax;
     uint32_t packed = 0u;
@@ -268,8 +294,7 @@ static __device__ __forceinline__ void tf_ds_wave_rot_quant_b128(
     }
     dst_u32_blk[lane] = packed;
     if constexpr (NeedSum) {
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) lsum += __shfl_xor(lsum, off, 32);
+        lsum = tf_ds_wave_sum_i32(lsum);
         if (lane == 0) {
             *dst_scale = amax / 127.0f;
             *dst_sum = lsum;
