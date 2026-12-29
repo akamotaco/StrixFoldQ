@@ -213,7 +213,7 @@ pub const Drafter = struct {
     mw: u64,
     pm: u64,
     gm: u64,
-    q4_sc: fitq_experts.Scratch, // native Q4_0 grouped MoE scratch
+    q4_sc: fitq_experts.Scratch, // routed MoE scratch (FITQ 2.0 or legacy Q4_0)
     sh_g: u64 = 0, // shared expert scratch for R > 16 fallback
     sh_u: u64 = 0,
     sh_h: u64 = 0,
@@ -336,25 +336,47 @@ pub const Drafter = struct {
         dr.mw = try a.take(R * dr.slots_moe * 4);
         dr.pm = 0;
         dr.gm = if (direct.gm != 0) direct.gm else try a.take(e.world * R * d * 4);
-        const fex = b0.q4_experts orelse return notPorted(@src());
-        const sz = fitq_experts.Scratch.q4Sizes(R, dr.topk, d, fex.inter, fex.e_local);
-        dr.q4_sc = .{
-            .cap = R,
-            .top_k = dr.topk,
-            .e_local = fex.e_local,
-            .act_i8 = 0,
-            .act_scale = 0,
-            .act_sum = 0,
-            .mid = try a.take(sz[3]),
-            .down_out = try a.take(sz[4]),
-            .rows_token = try a.take(sz[5]),
-            .rows_expert = try a.take(sz[6]),
-            .slot_to_pos = try a.take(sz[7]),
-            .groups = try a.take(sz[8]),
-            .bounds = 0,
-            .counters = try a.take(sz[10]),
-        };
-        const iw: usize = if (b0.shared) |sh| sh.w1.n else fex.inter;
+        var exp_inter: usize = 0;
+        if (b0.fitq_experts) |fex| {
+            exp_inter = fex.inter;
+            const sz = fitq_experts.Scratch.sizesForMode(R, dr.topk, d, fex.inter, fex.e_local, false);
+            dr.q4_sc = .{
+                .cap = R,
+                .top_k = dr.topk,
+                .e_local = fex.e_local,
+                .act_i8 = try a.take(sz[0]),
+                .act_scale = try a.take(sz[1]),
+                .act_sum = try a.take(sz[2]),
+                .mid = try a.take(sz[3]),
+                .down_out = try a.take(sz[4]),
+                .rows_token = try a.take(sz[5]),
+                .rows_expert = try a.take(sz[6]),
+                .slot_to_pos = try a.take(sz[7]),
+                .groups = try a.take(sz[8]),
+                .bounds = try a.take(sz[9]),
+                .counters = try a.take(sz[10]),
+            };
+        } else if (b0.q4_experts) |qex| {
+            exp_inter = qex.inter;
+            const sz = fitq_experts.Scratch.q4Sizes(R, dr.topk, d, qex.inter, qex.e_local);
+            dr.q4_sc = .{
+                .cap = R,
+                .top_k = dr.topk,
+                .e_local = qex.e_local,
+                .act_i8 = 0,
+                .act_scale = 0,
+                .act_sum = 0,
+                .mid = try a.take(sz[3]),
+                .down_out = try a.take(sz[4]),
+                .rows_token = try a.take(sz[5]),
+                .rows_expert = try a.take(sz[6]),
+                .slot_to_pos = try a.take(sz[7]),
+                .groups = try a.take(sz[8]),
+                .bounds = 0,
+                .counters = try a.take(sz[10]),
+            };
+        } else return notPorted(@src());
+        const iw: usize = if (b0.shared) |sh| sh.w1.n else exp_inter;
         dr.sh_g = try a.take(R * iw * 4);
         dr.sh_u = try a.take(R * iw * 4);
         dr.sh_h = try a.take(R * iw * 2);
@@ -748,10 +770,17 @@ pub const Drafter = struct {
         try tri_norm.route(e.t, dr.gl, kc, lay.gate_b, dr.topk, c.routed_scaling, shared_id, dr.pick, dr.mw, R, ne, dr.slots_moe);
         // (on HIP the MoE gather's own block: an in-place gather, Engine.sendOf)
         const pm = e.sendOf(dr.pm, dr.gm, R * c.hidden * 4);
-        const fex = lay.q4_experts orelse return notPorted(@src());
-        const dk = e.dk orelse return error.NoDenseKernels;
         const fk = e.fk orelse return error.NoFitqKernels;
-        try fitq_experts.decodeQ4(dk, fk, e.s, fex, dr.q4_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm, c.hidden, R, dr.topk, c.swiglu_limit);
+        if (lay.fitq_experts) |fex| {
+            if (R >= fitq_experts.prefill_min_rows) {
+                try fitq_experts.prompt(fk, e.s, fex, dr.q4_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm, c.hidden, R, dr.topk, c.swiglu_limit);
+            } else {
+                try fitq_experts.decode(fk, e.s, fex, dr.q4_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm, c.hidden, R, dr.topk, c.swiglu_limit);
+            }
+        } else if (lay.q4_experts) |qex| {
+            const dk = e.dk orelse return error.NoDenseKernels;
+            try fitq_experts.decodeQ4(dk, fk, e.s, qex, dr.q4_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm, c.hidden, R, dr.topk, c.swiglu_limit);
+        } else return notPorted(@src());
         if (lay.shared) |sh| try prompt.sharedExpert(e, ch, sh, dr.x, R, .{ .g = dr.sh_g, .u = dr.sh_u, .h = dr.sh_h }, pm, R <= 20);
     }
 };

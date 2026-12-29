@@ -502,10 +502,14 @@ pub const Model = struct {
                     std.log.err("dspark layer {d} has an FP8 projection and the kit is missing fp8.* kernels", .{lay.idx});
                     return error.MissingKernel;
                 }
+                if (lay.fitq_experts != null and m.fk == null) {
+                    std.log.err("dspark layer {d} has FITQ 2.0 routed experts and the kit has no fitq2.moe.* kernels", .{lay.idx});
+                    return error.MissingKernel;
+                }
                 if (lay.q4_experts != null) {
                     const ok = m.dk != null and m.dk.?.fp8_moe_q4_gateup != null and m.dk.?.fp8_moe_q4_down != null and m.fk != null;
                     if (!ok) {
-                        std.log.err("dspark layer {d} has Q4 routed experts and the kit is missing fp8.moe_q4_* / fitq.moe.* kernels", .{lay.idx});
+                        std.log.err("dspark layer {d} has Q4 routed experts and the kit is missing fp8.moe_q4_* / fitq2.moe.* kernels", .{lay.idx});
                         return error.MissingKernel;
                     }
                 }

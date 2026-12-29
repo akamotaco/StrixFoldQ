@@ -385,40 +385,52 @@ const Loader = struct {
         return b.ptr;
     }
 
-    /// Loads a layer's FITQ 2.0 mixed-code Block-128 routed experts from the rank cache.
-    fn fitq2Experts(L: *Loader, p: []const u8) !FitqExperts {
+    /// Loads a layer's FITQ 2.0 mixed-code Block-128 routed experts from the base cache or sidecar override `ov`.
+    fn fitq2Experts(L: *Loader, ov: ?OverrideCache, p: []const u8) !FitqExperts {
         var kb: [256]u8 = undefined;
         var nb: [256]u8 = undefined;
-        const mi_bytes = try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.meta_i32|None", .{p}));
+        const mi_key = try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.meta_i32|None", .{p});
+        const mi_bytes = if (ov) |o| try L.readOverride(o, mi_key) else try L.entry(mi_key);
         if (mi_bytes.len != 16) return error.UnexpectedTensor;
         const expert_lo: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[0..4], .little));
         const e_local: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[4..8], .little));
         const d: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[8..12], .little));
         const inter: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[12..16], .little));
-        const desc_bytes = try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.desc|None", .{p}));
+        const desc_key = try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.desc|None", .{p});
+        const desc_bytes = if (ov) |o| try L.readOverride(o, desc_key) else try L.entry(desc_key);
         if (desc_bytes.len != @as(usize, e_local) * 40) return error.BadSize;
         const desc = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq2.desc", .{p}), desc_bytes);
-        const gu_si_bytes = try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.gu_sign_in|None", .{p}));
+        const gu_si_key = try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.gu_sign_in|None", .{p});
+        const gu_si_bytes = if (ov) |o| try L.readOverride(o, gu_si_key) else try L.entry(gu_si_key);
         if (gu_si_bytes.len != (@as(usize, d) + 31) / 32 * 4) return error.BadSize;
         const gu_sign_in_hash = std.hash.Wyhash.hash(0, gu_si_bytes);
         const gu_sign_in = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq2.gu_sign_in", .{p}), gu_si_bytes);
-        const gu_sr_bytes = try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.gu_s_row|None", .{p}));
+        const gu_sr_key = try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.gu_s_row|None", .{p});
+        const gu_sr_bytes = if (ov) |o| try L.readOverride(o, gu_sr_key) else try L.entry(gu_sr_key);
         if (gu_sr_bytes.len != @as(usize, e_local) * 2 * inter * 4) return error.BadSize;
         const gu_s_row = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq2.gu_s_row", .{p}), gu_sr_bytes);
-        const gu_os_bytes = try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.gu_out_signs|None", .{p}));
+        const gu_os_key = try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.gu_out_signs|None", .{p});
+        const gu_os_bytes = if (ov) |o| try L.readOverride(o, gu_os_key) else try L.entry(gu_os_key);
         if (gu_os_bytes.len != @as(usize, e_local) * ((2 * @as(usize, inter) + 31) / 32) * 4) return error.BadSize;
         const gu_out_signs = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq2.gu_out_signs", .{p}), gu_os_bytes);
-        const gu_streams = try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq2.gu_streams", .{p}), try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.gu_streams|None", .{p}));
-        const dn_si_bytes = try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.down_sign_in|None", .{p}));
+        const gu_st_name = try std.fmt.bufPrint(&nb, "{s}.ffn.fitq2.gu_streams", .{p});
+        const gu_st_key = try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.gu_streams|None", .{p});
+        const gu_streams = if (ov) |o| try L.uploadLargeOverride(o, gu_st_name, gu_st_key) else try L.uploadLargeCache(gu_st_name, gu_st_key);
+        const dn_si_key = try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.down_sign_in|None", .{p});
+        const dn_si_bytes = if (ov) |o| try L.readOverride(o, dn_si_key) else try L.entry(dn_si_key);
         if (dn_si_bytes.len != @as(usize, e_local) * ((@as(usize, inter) + 31) / 32) * 4) return error.BadSize;
         const down_sign_in = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq2.down_sign_in", .{p}), dn_si_bytes);
-        const dn_sr_bytes = try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.down_s_row|None", .{p}));
+        const dn_sr_key = try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.down_s_row|None", .{p});
+        const dn_sr_bytes = if (ov) |o| try L.readOverride(o, dn_sr_key) else try L.entry(dn_sr_key);
         if (dn_sr_bytes.len != @as(usize, e_local) * d * 4) return error.BadSize;
         const down_s_row = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq2.down_s_row", .{p}), dn_sr_bytes);
-        const dn_os_bytes = try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.down_out_signs|None", .{p}));
+        const dn_os_key = try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.down_out_signs|None", .{p});
+        const dn_os_bytes = if (ov) |o| try L.readOverride(o, dn_os_key) else try L.entry(dn_os_key);
         if (dn_os_bytes.len != @as(usize, e_local) * ((@as(usize, d) + 31) / 32) * 4) return error.BadSize;
         const down_out_signs = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq2.down_out_signs", .{p}), dn_os_bytes);
-        const down_streams = try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq2.down_streams", .{p}), try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.down_streams|None", .{p}));
+        const dn_st_name = try std.fmt.bufPrint(&nb, "{s}.ffn.fitq2.down_streams", .{p});
+        const dn_st_key = try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.down_streams|None", .{p});
+        const down_streams = if (ov) |o| try L.uploadLargeOverride(o, dn_st_name, dn_st_key) else try L.uploadLargeCache(dn_st_name, dn_st_key);
         return .{
             .gu_streams = gu_streams,
             .gu_s_row = gu_s_row,
@@ -699,11 +711,16 @@ const Loader = struct {
         lay.gate_b = try L.plain(try std.fmt.bufPrint(&nb, "{s}.ffn.gate.bias", .{p}), .f32);
         const xp = s.expertParts(c);
         var kb2: [256]u8 = undefined;
-        const has_fitq2 = L.has(try std.fmt.bufPrint(&kb2, "{s}.ffn.fitq2.meta_i32|None", .{p}));
+        const f2_key = try std.fmt.bufPrint(&kb2, "{s}.ffn.fitq2.meta_i32|None", .{p});
+        const ov_fitq2: ?OverrideCache = if (L.overrideCache()) |ov|
+            (if (ov.index.get(f2_key) != null) ov else null)
+        else
+            null;
+        const has_fitq2 = ov_fitq2 != null or L.has(f2_key);
         const has_q4_exp = L.has(try std.fmt.bufPrint(&kb2, "{s}.ffn.q4.meta_i32|None", .{p}));
         lay.n_experts = @intCast(n_experts);
         if (has_fitq2) {
-            lay.fitq_experts = try L.fitq2Experts(p);
+            lay.fitq_experts = try L.fitq2Experts(ov_fitq2, p);
         } else if (has_q4_exp) {
             lay.q4_experts = try L.q4Experts(p);
         } else {
