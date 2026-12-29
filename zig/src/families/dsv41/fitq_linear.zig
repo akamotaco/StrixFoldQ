@@ -38,6 +38,7 @@ pub const Kernels = struct {
     fq2_pre_fq3p5_bf16: ?gpu.Function = null,
     fq2_dec_fq4_f32: ?gpu.Function = null,
     fq2_dec_m32_fq4_f32: ?gpu.Function = null,
+    fq2_dec_m32_fq4_bf16: ?gpu.Function = null,
     fq2_dec_fq4_bf16: ?gpu.Function = null,
     fq2_pre_fq4_f32: ?gpu.Function = null,
     fq2_pre_fq4_bf16: ?gpu.Function = null,
@@ -345,8 +346,8 @@ fn launchFq2(
     accumulate: bool,
 ) !void {
     // 1-pass up-to-32-row decode path for fq4 (Par4 draft R=17..32 wo_b/shared.w2 -> 8 KiB LDS, full CU occupancy).
-    const dec_m32_fn: ?gpu.Function = if (rows > 16 and rows <= 32 and fl.rot_out == 128 and !out_bf16 and fl.kind == .fq4_b128)
-        k.fq2_dec_m32_fq4_f32
+    const dec_m32_fn: ?gpu.Function = if (rows > 16 and rows <= 32 and fl.rot_out == 128 and fl.kind == .fq4_b128)
+        (if (out_bf16) k.fq2_dec_m32_fq4_bf16 else k.fq2_dec_m32_fq4_f32)
     else
         null;
     if (rows <= 16 or fl.rot_out <= 1 or dec_m32_fn != null) {
@@ -777,8 +778,8 @@ fn validateWoa(ws: []const weights.Linear, sc: Scratch, rows: usize, ldy: usize)
 }
 
 /// Whether decode (`rows <= 24`) can fuse `attn_merge_rope_rot_b128 -> woa_dec_*_rot_q_b128 (into buf_u) -> wo_b`,
-/// eliminating `rd.u`/`dr.u` BF16 roundtrip + `fq2_rot_q_b128(wo_b)` (-40 launches/round, -9/draft pass, 0-bit identical).
-pub fn canFuseWoaWobDec(
+/// eliminating `rd.u`/`dr.u` BF16 roundtrip + `fq2_rot_q_b128(wo_b)` (-40 launches/round, -9/draft pass).
+pub fn canFuseWoaWobDecOut(
     k: ?*const Kernels,
     ws: []const weights.Linear,
     wob: weights.Linear,
@@ -787,6 +788,7 @@ pub fn canFuseWoaWobDec(
     h: usize,
     hd: usize,
     rd: usize,
+    out_bf16: bool,
 ) bool {
     const fql = k orelse return false;
     if (rows == 0 or rows > 24 or rows > sc.cap or ws.len != 4 or h != 32 or hd != 512 or rd == 0 or rd > 512 or (rd & 7) != 0) {
@@ -797,7 +799,12 @@ pub fn canFuseWoaWobDec(
     if (fql.fq2_attn_merge_rope_rot_b128 == null) return false;
     const woa_ok = if (rows <= 16) fq2WoaDecRotQKernel(fql, fl0.kind) != null else (fq2WoaRotQKernel(fql, fl0.kind, 128) != null or fq2WoaDecRotQKernel(fql, fl0.kind) != null);
     if (!woa_ok) return false;
-    const wob_ok = if (rows <= 16) fq2DecKernel(fql, flb.kind, flb.rot_out, false) != null else fq2PreKernel(fql, flb.kind, false) != null;
+    const m32_ok = rows > 16 and rows <= 32 and flb.rot_out == 128 and flb.kind == .fq4_b128 and
+        (if (out_bf16) fql.fq2_dec_m32_fq4_bf16 != null else fql.fq2_dec_m32_fq4_f32 != null);
+    const wob_ok = if (rows <= 16)
+        fq2DecKernel(fql, flb.kind, flb.rot_out, out_bf16) != null
+    else
+        (m32_ok or fq2PreKernel(fql, flb.kind, out_bf16) != null);
     if (!wob_ok) return false;
     const uw = ws.len * ws[0].n;
     if (wob.k != uw or wob.n == 0 or wob.n % 128 != 0 or flb.rot_in != 128 or flb.rot_out != 128) return false;
@@ -807,9 +814,22 @@ pub fn canFuseWoaWobDec(
     return i8_bytes + 2 * sc_bytes <= rows * uw * 2;
 }
 
-/// Fused decode attention output projection:
+pub fn canFuseWoaWobDec(
+    k: ?*const Kernels,
+    ws: []const weights.Linear,
+    wob: weights.Linear,
+    sc: Scratch,
+    rows: usize,
+    h: usize,
+    hd: usize,
+    rd: usize,
+) bool {
+    return canFuseWoaWobDecOut(k, ws, wob, sc, rows, h, hd, rd, false);
+}
+
+/// Fused decode attention output projection (FP32 or Phase 3A BF16 `out`):
 /// attn_merge_rope_rot_b128 -> woa_dec_*_rot_q_b128 (writing wo_b's Block-128 A8 into `buf_u`) -> wo_b (fq2_dec/pre).
-pub fn woaWobDecFromAttnParts(
+pub fn woaWobDecFromAttnPartsOut(
     k: *const Kernels,
     s: gpu.Stream,
     ws: []const weights.Linear,
@@ -828,6 +848,7 @@ pub fn woaWobDecFromAttnParts(
     out: u64,
     ldo: usize,
     rows: usize,
+    out_bf16: bool,
 ) !void {
     if (rows == 0 or ws.len == 0) return;
     if (ws.len != 4 or splits == 0 or splits > 8 or rd == 0 or rd > 512 or (rd & 7) != 0) return error.UnsupportedShape;
@@ -901,7 +922,30 @@ pub fn woaWobDecFromAttnParts(
         .act_sum = out_act_sum,
         .x_rot = sc.x_rot,
     };
-    try launchFq2(k, s, wob, flb, sc_wob, out, ldo, rows, false, false);
+    try launchFq2(k, s, wob, flb, sc_wob, out, ldo, rows, out_bf16, false);
+}
+
+pub fn woaWobDecFromAttnParts(
+    k: *const Kernels,
+    s: gpu.Stream,
+    ws: []const weights.Linear,
+    wob: weights.Linear,
+    sc: Scratch,
+    pm: u64,
+    pl: u64,
+    po: u64,
+    sink: u64,
+    cos_t: u64,
+    sin_t: u64,
+    pos: u64,
+    splits: usize,
+    rd: usize,
+    buf_u: u64,
+    out: u64,
+    ldo: usize,
+    rows: usize,
+) !void {
+    return woaWobDecFromAttnPartsOut(k, s, ws, wob, sc, pm, pl, po, sink, cos_t, sin_t, pos, splits, rd, buf_u, out, ldo, rows, false);
 }
 
 /// Fused sparse-attn split merge + inverse RoPE + Block-128 rot+A8 quant + FITQ 2.0 wo_a decode projection.

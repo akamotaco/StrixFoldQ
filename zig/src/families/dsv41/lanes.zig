@@ -100,13 +100,36 @@ pub var trace_rounds: u8 = 0;
 /// TF_DS_ROUND_LOGITS_SHA (rank 0): a line a verify window, each row's sha256 of its full fp32 logits (roundShaLine).
 pub var round_sha = false;
 
+/// TF_DS_DECODE_LOGITS_DIR (rank 0): dump each verify window's full fp32 logits [rows, V] for exact KLD verification.
+pub var dump_logits_dir: ?[]const u8 = null;
+
 /// The logits a verify round holds on the host for the trace and the digests: none, a greedy round's, the sampled ones.
 const Traced = enum { none, fetch, sampled };
 
-/// A round's Traced: with neither trace_rounds >= 2 nor round_sha nothing beyond what the draws read (as before).
+/// A round's Traced: with neither trace_rounds >= 2 nor round_sha nor dump_logits_dir nothing beyond what the draws read.
 fn tracedSource(greedy: bool) Traced {
-    if (trace_rounds < 2 and !round_sha) return .none;
+    if (trace_rounds < 2 and !round_sha and dump_logits_dir == null) return .none;
     return if (greedy) .fetch else .sampled;
+}
+
+fn dumpRoundLogits(io: std.Io, dir: []const u8, seq: u64, nround: u64, at: u64, row_ids: []const i32, traced: []const f32, row0: usize, n: usize, V: usize) !void {
+    if (n == 0) return;
+    var path_buf: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/seq{d:0>3}-r{d:0>4}-at{d}-n{d}.bin", .{ dir, seq, nround, at, n });
+    var f = try std.Io.Dir.cwd().createFile(io, path, .{});
+    defer f.close(io);
+    var hdr: [16]u8 = undefined;
+    std.mem.writeInt(u32, hdr[0..4], @intCast(n), .little);
+    std.mem.writeInt(u32, hdr[4..8], @intCast(V), .little);
+    std.mem.writeInt(u64, hdr[8..16], at, .little);
+    var off: u64 = 0;
+    try f.writePositionalAll(io, &hdr, off);
+    off += hdr.len;
+    const id_bytes = std.mem.sliceAsBytes(row_ids[0..n]);
+    try f.writePositionalAll(io, id_bytes, off);
+    off += id_bytes.len;
+    const lg_bytes = std.mem.sliceAsBytes(traced[row0 * V ..][0 .. n * V]);
+    try f.writePositionalAll(io, lg_bytes, off);
 }
 
 /// The longest round_sha line: its keys, then one quoted 64-hex digest a row of a window.
@@ -1487,7 +1510,7 @@ pub const Lanes = struct {
             wins[k] = .{ .slot = l.slot, .base = l.base, .end = l.end, .start = start, .absorb = m.drafting() and w.stream.drafts, .ids = ids[k][0..rows] };
         }
         var greedy = true;
-        var need_full = round_sha or trace_rounds >= 2;
+        var need_full = round_sha or trace_rounds >= 2 or dump_logits_dir != null;
         for (windows) |w| {
             const l = self.streams.getPtr(w.stream).?;
             if (l.grammar != null) need_full = true;
@@ -1575,6 +1598,9 @@ pub const Lanes = struct {
             if (round_sha) {
                 var lb: [round_sha_line_max]u8 = undefined;
                 std.debug.print("{s}\n", .{try roundShaLine(&lb, l.seq, l.round, w.stream.cache_len, traced, row0, w.rows(), V)});
+            }
+            if (dump_logits_dir) |dir| {
+                try dumpRoundLogits(m.io, dir, l.seq, l.round, w.stream.cache_len, ids[k][0..w.rows()], traced, row0, w.rows(), V);
             }
             l.round += 1;
         }

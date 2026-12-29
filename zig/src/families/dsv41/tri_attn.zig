@@ -12,6 +12,15 @@ const p = aot.ptr;
 /// kernels.ATTN_SPLITS: the key splits of a decode / verify window's rows.
 pub const attn_splits = 8;
 
+/// Phase 3B (TF_DS_ATTN_SPLITS_PAR4=1): halve decode/draft attention splits (8 -> 4) when `rows >= par4_min_rows`
+/// (40..96 WGs saturate all 40 CUs while cutting `po` FP32 partial DRAM traffic 2x: -336 MB/round @ R=16).
+pub var attn_splits_par4: bool = false;
+pub const par4_min_rows: usize = 10;
+
+pub fn decodeSplits(rows: usize) usize {
+    return if (attn_splits_par4 and rows >= par4_min_rows) 4 else attn_splits;
+}
+
 fn ci(name: []const u8, v: usize) aot.Const {
     return aot.ci(name, @intCast(v));
 }
@@ -105,7 +114,7 @@ pub fn sparseAttn(t: Tri, a: Attn) !void {
     const ct: []const u8 = if (pack) "*u8" else "*bf16";
     var n_idx: usize = if (has) a.n_idx else 0;
     const split_max: usize = if (a.split_max_rows != 0) a.split_max_rows else tri.decode_rows;
-    const sp: usize = if (a.rows <= split_max and !a.one_split) attn_splits else 1;
+    const sp: usize = if (a.rows <= split_max and !a.one_split) decodeSplits(a.rows) else 1;
     const groups = a.h / hb;
     const final = sp == 1;
     var picks: usize = if (has) tri.cdiv(n_idx, bn) else 0;
@@ -413,4 +422,37 @@ test "fused aux.rmsnorm_rope_fp4_store and aux.rope_fp4qd_p2 dispatch on support
     try std.testing.expectEqual([3]u32{ 5, 1, 1 }, log.items.items[1].grid);
     try std.testing.expectEqual(@as(i32, 2), log.hipArgs(tri_aux.RmsnormRopeFp4StoreArgs, 1).flags);
     try std.testing.expectEqual([3]u32{ 32, 1, 1 }, log.items.items[2].grid);
+}
+
+test "Phase 3B decodeSplits: 8 for R < 10 or flag off, 4 for R >= 10 when attn_splits_par4 is enabled" {
+    const saved = attn_splits_par4;
+    defer attn_splits_par4 = saved;
+    attn_splits_par4 = false;
+    try std.testing.expectEqual(@as(usize, 8), decodeSplits(1));
+    try std.testing.expectEqual(@as(usize, 8), decodeSplits(16));
+    try std.testing.expectEqual(@as(usize, 8), decodeSplits(20));
+    attn_splits_par4 = true;
+    try std.testing.expectEqual(@as(usize, 8), decodeSplits(1));
+    try std.testing.expectEqual(@as(usize, 8), decodeSplits(6));
+    try std.testing.expectEqual(@as(usize, 8), decodeSplits(9));
+    try std.testing.expectEqual(@as(usize, 4), decodeSplits(10));
+    try std.testing.expectEqual(@as(usize, 4), decodeSplits(16));
+    try std.testing.expectEqual(@as(usize, 4), decodeSplits(20));
+    var log: tri.Log = .{ .gpa = std.testing.allocator };
+    defer log.deinit();
+    const f: gpu.Function = undefined;
+    const aux: tri_aux.Aux = .{ .attn = f, .attn_merge = f };
+    const t: Tri = .{ .log = &log, .aux = &aux };
+    const fp4: Comp = .{ .fp4 = .{ .codes = 0x600, .scales = 0x700 } };
+    try sparseAttn(t, .{
+        .q = 0x100, .out = 0x200, .rows = 16, .h = 32, .hd = 512, .sink = 0x300,
+        .wsrc = 0x400, .wsrc_rows = 576, .wlo = 0x500, .ring = true, .comp = fp4,
+        .idx = 0x800, .n_idx = 512, .pos = 0x900, .scale = 0.044194173, .window = 128,
+        .wbase = 0xa00, .cbase = 0xb00, .ring_rows = 144,
+        .parts = .{ .pm = 0xc00, .pl = 0xd00, .po = 0xe00 },
+    });
+    try std.testing.expectEqual(@as(usize, 2), log.items.items.len);
+    try std.testing.expectEqual([3]u32{ 16, 1, 4 }, log.items.items[0].grid);
+    try std.testing.expectEqual(@as(i32, 4), log.hipArgs(tri_aux.AttnArgs, 0).splits);
+    try std.testing.expectEqual(@as(i32, 4), log.hipArgs(tri_aux.AttnMergeArgs, 1).splits);
 }

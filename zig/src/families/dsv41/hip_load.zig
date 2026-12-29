@@ -225,6 +225,8 @@ pub fn fitqExperts(kit: *const gpu.Kit) !?fitq_experts.Kernels {
         .combine = try bind(kit, "fitq2.moe.combine", p2),
         .combine_add = try optional(kit, "fitq2.moe.combine_add", p2),
         .combine_bf16 = try optional(kit, "fitq2.moe.combine_bf16", p2),
+        .combine_out_bf16 = try optional(kit, "fitq2.moe.combine_out_bf16", p2),
+        .combine_add_out_bf16 = try optional(kit, "fitq2.moe.combine_add_out_bf16", p2),
     };
 }
 
@@ -245,6 +247,7 @@ pub fn fitqLinear(kit: *const gpu.Kit) !?fitq_linear.Kernels {
         .fq2_pre_fq3p5_bf16 = try optional(kit, "fitq2.lin.pre_fq3p5_bf16", p.FitqLinPreT4Bf16),
         .fq2_dec_fq4_f32 = try optional(kit, "fitq2.lin.dec_fq4_f32", p.FitqLinDecT4F32),
         .fq2_dec_m32_fq4_f32 = try optional(kit, "fitq2.lin.dec_m32_fq4_f32", p.FitqLinDecT4F32),
+        .fq2_dec_m32_fq4_bf16 = try optional(kit, "fitq2.lin.dec_m32_fq4_bf16", p.FitqLinDecT4Bf16),
         .fq2_dec_fq4_bf16 = try optional(kit, "fitq2.lin.dec_fq4_bf16", p.FitqLinDecT4Bf16),
         .fq2_pre_fq4_f32 = try optional(kit, "fitq2.lin.pre_fq4_f32", p.FitqLinPreT4F32),
         .fq2_pre_fq4_bf16 = try optional(kit, "fitq2.lin.pre_fq4_bf16", p.FitqLinPreT4Bf16),
@@ -754,6 +757,15 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(fitq_experts.decodeFq2RunPrepped(&fk2, s, fex_fq2, fsc_tp2, 0x1000, 5120, 0x2000, 0x3000, 7, 0x4000, 5120, 4, 6, 10.0, true), .{
         .{ fk2.gateup_dec, F2 }, .{ fk2.down_dec, F2 }, .{ fk2.combine_add.?, F2 },
     });
+    var fk2_obf16 = fk2;
+    fk2_obf16.combine_out_bf16 = fake(&n);
+    fk2_obf16.combine_add_out_bf16 = fake(&n);
+    try expectPacked(fitq_experts.decodeFq2RunPreppedBf16(&fk2_obf16, s, fex_fq2, fsc_tp2, 0x5000, 5120, 0x2000, 0x3000, 7, 0x4000, 5120, 4, 6, 10.0, true), .{
+        .{ fk2_obf16.gateup_dec, F2 }, .{ fk2_obf16.down_dec, F2 }, .{ fk2_obf16.combine_add_out_bf16.?, F2 },
+    });
+    try expectPacked(fitq_experts.decodeFq2RunPreppedBf16(&fk2_obf16, s, fex_fq2, fsc_tp2, 0x5000, 5120, 0x2000, 0x3000, 7, 0x4000, 5120, 4, 6, 10.0, false), .{
+        .{ fk2_obf16.gateup_dec, F2 }, .{ fk2_obf16.down_dec, F2 }, .{ fk2_obf16.combine_out_bf16.?, F2 },
+    });
     const saved_bf16 = fitq_experts.prefill_down_bf16;
     defer fitq_experts.prefill_down_bf16 = saved_bf16;
     fitq_experts.prefill_down_bf16 = false;
@@ -875,6 +887,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     // Phase 1 M<=32 decode & fused Markov/MoE fq2-only packing checks
     var flk_m32 = flk;
     flk_m32.fq2_dec_m32_fq4_f32 = fake(&n);
+    flk_m32.fq2_dec_m32_fq4_bf16 = fake(&n);
     flk_m32.fq2_dec_m32_fq4_bf16_rope = fake(&n);
     flk_m32.fq2_woa_dec_m32_fq4_rot_q_b128 = fake(&n);
     flk_m32.fq2_dec_small2_m32_fq4 = fake(&n);
@@ -883,6 +896,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     var fq2_wob_4 = fq2_sh_w2_4;
     fq2_wob_4.k = 4096;
     try expectPacked(fitq_linear.woaWobDecFromAttnParts(&flk_m32, s, &fq2_woa, fq2_wob_4, flsc, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 8, 64, 0x8000, 0x9000, 5120, 20), .{ .{ flk_m32.fq2_attn_merge_rope_rot_b128.?, p.FitqAttnRot1024 }, .{ flk_m32.fq2_woa_dec_m32_fq4_rot_q_b128.?, p.Fitq2WoaRotQ }, .{ flk_m32.fq2_dec_m32_fq4_f32.?, p.FitqLinDecT4F32 } });
+    try expectPacked(fitq_linear.woaWobDecFromAttnPartsOut(&flk_m32, s, &fq2_woa, fq2_wob_4, flsc, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 4, 64, 0x8000, 0x9000, 5120, 20, true), .{ .{ flk_m32.fq2_attn_merge_rope_rot_b128.?, p.FitqAttnRot1024 }, .{ flk_m32.fq2_woa_dec_m32_fq4_rot_q_b128.?, p.Fitq2WoaRotQ }, .{ flk_m32.fq2_dec_m32_fq4_bf16.?, p.FitqLinDecT4Bf16 } });
     var fk2_fq2 = fk2;
     fk2_fq2.gateup_dec_fq2 = fake(&n);
     fk2_fq2.down_dec_fq2 = fake(&n);

@@ -2033,6 +2033,17 @@ tf_ds_fq2_dec_m32_fq4_f32(
         y, n, k, rows, ldy, unit, c_shift, accumulate, blockIdx.x, 0u);
 }
 
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(8, 16)))
+tf_ds_fq2_dec_m32_fq4_bf16(
+    const uint32_t* streams, const float* s_row, const uint32_t* out_signs,
+    const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,
+    __hip_bfloat16* y, int32_t n, int32_t k, int32_t rows, int64_t ldy,
+    float unit, float c_shift) {
+    tf_ds_fq2_dec_m32_body<kFq4, true, false, true, false>(
+        streams, s_row, out_signs, act_i8, act_scale, act_sum,
+        y, n, k, rows, ldy, unit, c_shift, 0, blockIdx.x, 0u);
+}
+
 extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(12, 16)))
 tf_ds_fq2_dec_m32_fq4_bf16_rope(
     const uint32_t* streams, const float* s_row, const uint32_t* out_signs,

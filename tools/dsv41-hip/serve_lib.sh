@@ -273,6 +273,7 @@ serve_env() {
   [ "$RANK" = 0 ] && [ "$TOWER_SLICE_MS" != 0 ] && SERVE_ENV+=(TF_DS_TOWER_SLICE_MS="$TOWER_SLICE_MS")
   [ -n "${TRACE_ROUNDS:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_TRACE_ROUNDS="$TRACE_ROUNDS")
   [ -n "${ROUND_LOGITS_SHA:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_ROUND_LOGITS_SHA="$ROUND_LOGITS_SHA")
+  [ -n "${DECODE_LOGITS_DIR:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_DECODE_LOGITS_DIR="$DECODE_LOGITS_DIR")
   [ -n "${GRAPHS_EAGER:-}" ] && SERVE_ENV+=(TF_DS_GRAPHS_EAGER="$GRAPHS_EAGER")
   # the prefetch's forked stream overlaps the graph's main branch only with HIP's segment scheduling (a debug variable)
   [ "$L2_PREFETCH" = 1 ] && SERVE_ENV+=(DEBUG_HIP_GRAPH_SEGMENT_SCHEDULING=1)
@@ -292,6 +293,8 @@ serve_env() {
   [ "${DECODE_DIRECT:-1}" = 0 ] && SERVE_ENV+=(TF_DS_DECODE_DIRECT=0)
   [ "${MOE_PREFILL_BF16:-0}" != 0 ] && SERVE_ENV+=(TF_DS_MOE_PREFILL_BF16="$MOE_PREFILL_BF16")
   [ "${INDEX_APPROX:-0}" != 0 ] && SERVE_ENV+=(TF_DS_INDEX_APPROX="$INDEX_APPROX")
+  [ "${DECODE_BF16_GATHER:-0}" != 0 ] && SERVE_ENV+=(TF_DS_DECODE_BF16_GATHER="$DECODE_BF16_GATHER")
+  [ "${ATTN_SPLITS_PAR4:-0}" != 0 ] && SERVE_ENV+=(TF_DS_ATTN_SPLITS_PAR4="$ATTN_SPLITS_PAR4")
   # sf-disk, both ranks alike (the handshake compares " disk=1"); nothing at all when off
   if serve_disk_on; then
     mkdir -p "${PROMPT_DISK_DIR:-$HOME/strixfold-cache/prefix}" && chmod 700 "${PROMPT_DISK_DIR:-$HOME/strixfold-cache/prefix}" ||

@@ -220,6 +220,7 @@
     {"id": "fitq2.lin.pre_fq3p5_bf16", "symbol": "tf_ds_fq2_pre_fq3p5_bf16", "block": [256, 1, 1], "numerics": "fitq2_wmma_i8"},
     {"id": "fitq2.lin.dec_fq4_f32", "symbol": "tf_ds_fq2_dec_fq4_f32", "block": [512, 1, 1], "numerics": "fitq2_linear_row_invariant"},
     {"id": "fitq2.lin.dec_m32_fq4_f32", "symbol": "tf_ds_fq2_dec_m32_fq4_f32", "block": [512, 1, 1], "numerics": "fitq2_linear_row_invariant"},
+    {"id": "fitq2.lin.dec_m32_fq4_bf16", "symbol": "tf_ds_fq2_dec_m32_fq4_bf16", "block": [512, 1, 1], "numerics": "fitq2_linear_row_invariant"},
     {"id": "fitq2.lin.dec_fq4_bf16", "symbol": "tf_ds_fq2_dec_fq4_bf16", "block": [512, 1, 1], "numerics": "fitq2_linear_row_invariant"},
     {"id": "fitq2.lin.pre_fq4_f32", "symbol": "tf_ds_fq2_pre_fq4_f32", "block": [256, 1, 1], "numerics": "fitq2_wmma_i8"},
     {"id": "fitq2.lin.pre_fq4_bf16", "symbol": "tf_ds_fq2_pre_fq4_bf16", "block": [256, 1, 1], "numerics": "fitq2_wmma_i8"},
@@ -321,7 +322,9 @@
     {"id": "fitq2.moe.down_pre_bf16", "symbol": "tf_ds_fq2_moe_down_pre_bf16", "block": [256, 1, 1], "numerics": "fitq2_wmma_i8"},
     {"id": "fitq2.moe.combine", "symbol": "tf_ds_fq2_moe_combine", "block": [256, 1, 1], "numerics": "fitq2_combine_f32"},
     {"id": "fitq2.moe.combine_add", "symbol": "tf_ds_fq2_moe_combine_add", "block": [256, 1, 1], "numerics": "fitq2_combine_f32"},
-    {"id": "fitq2.moe.combine_bf16", "symbol": "tf_ds_fq2_moe_combine_bf16", "block": [256, 1, 1], "numerics": "fitq2_combine_f32"}
+    {"id": "fitq2.moe.combine_bf16", "symbol": "tf_ds_fq2_moe_combine_bf16", "block": [256, 1, 1], "numerics": "fitq2_combine_f32"},
+    {"id": "fitq2.moe.combine_out_bf16", "symbol": "tf_ds_fq2_moe_combine_out_bf16", "block": [256, 1, 1], "numerics": "fitq2_combine_f32"},
+    {"id": "fitq2.moe.combine_add_out_bf16", "symbol": "tf_ds_fq2_moe_combine_add_out_bf16", "block": [256, 1, 1], "numerics": "fitq2_combine_f32"}
    ]
   },
   {

@@ -153,10 +153,17 @@ pub const Engine = struct {
     // engramHalves' rows exchange (engramPeerLoad), by Engram layer: the peer rank's projection of this rank's column
     // half (colHalf of its linear); null: the fp32 projections exchange
     engram_peer: [2]?weights.Linear = .{ null, null },
+    /// Phase 3A (TF_DS_DECODE_BF16_GATHER=1): halve decode/draft attention & MoE RDMA AllGather payload to BF16.
+    decode_bf16_gather: bool = false,
 
     /// A decode-size all-gather of `count` fp32 a rank into `dst`, rank after rank, at `site`.
     pub fn gatherF32(e: *const Engine, src: u64, dst: u64, count: usize, site: coll.Site) !void {
         return e.comm.allGather(site, src, dst, count, .f32, e.s);
+    }
+
+    /// A decode-size all-gather of `count` bf16 a rank into `dst`, rank after rank, at `site`.
+    pub fn gatherBf16(e: *const Engine, src: u64, dst: u64, count: usize, site: coll.Site) !void {
+        return e.comm.allGather(site, src, dst, count, .bf16, e.s);
     }
 
     /// Where this rank's part of an all-gather of `bytes` a rank into `recv` is written: the rank's own block of

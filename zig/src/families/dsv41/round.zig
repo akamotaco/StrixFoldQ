@@ -245,13 +245,19 @@ pub const Round = struct {
     cur_ratio: u8 = 0, // the layer a stretch is on (its compress ratio) // clocks at every phase mark too (Model.useClock(true)), not only around the stretches
     clk: u64 = 0, // [1 + 2 * max_clocks] u64: the count, then each clock and its phase (PhaseTimer.Phase or clock_*)
 
-    /// Where the round writes its attention partial and the MoE's [r, D] (fp32): pa / pm, or on HIP their gathers' own
-    /// blocks (Engine.sendOf: in-place gathers); the gathers send from the same place.
+    /// Where the round writes its attention partial and the MoE's [r, D] (fp32 or Phase 3A bf16): pa / pm, or on HIP
+    /// their gathers' own blocks (Engine.sendOf: in-place gathers); the gathers send from the same place.
     fn attnOut(rd: *const Round, e: *const Engine) u64 {
         return e.sendOf(rd.pa, rd.ga, rd.r * e.c.hidden * 4);
     }
+    fn attnOutBf16(rd: *const Round, e: *const Engine) u64 {
+        return e.sendOf(rd.pa, rd.ga, rd.r * e.c.hidden * 2);
+    }
     fn moeOut(rd: *const Round, e: *const Engine) u64 {
         return e.sendOf(rd.pm, rd.gm, rd.r * e.c.hidden * 4);
+    }
+    fn moeOutBf16(rd: *const Round, e: *const Engine) u64 {
+        return e.sendOf(rd.pm, rd.gm, rd.r * e.c.hidden * 2);
     }
 
     pub const DirectBufs = struct { ga: u64 = 0, gm: u64 = 0, ekg: u64 = 0, head_meta: u64 = 0, eph_base: u64 = 0, eph_bytes: usize = 0 };
@@ -577,9 +583,18 @@ fn ropeOf(e: *const Engine, lay: weights.Layer) prompt.Rope {
     return if (lay.ratio != 0) e.compressed else e.plain;
 }
 
+const PendingGather = struct { ptr: u64, bf16: bool };
+
+fn canDecodeBf16Gather(e: *const Engine, R: usize, probe: ?Probe) bool {
+    if (!e.decode_bf16_gather or probe != null or e.world > 2) return false;
+    const ax = e.t.aux orelse return false;
+    return ax.hc_mix_dec != null and ax.hc_post != null and
+        e.c.hidden == tri_aux.hc_d and R <= tri_aux.hc_dec_max_rows;
+}
+
 /// _attention2 with _kv_idx (kv_done: q_kv_norm wrote the window KV), the served switches, xh none (hc_rot off): the
-/// layer's attention partial pa [R, D] fp32 from its mixed rows x.
-fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, sh: *prompt.Shared, li: usize) !void {
+/// layer's attention partial pa [R, D] (fp32, or bf16 when `want_bf16` succeeds) from its mixed rows x.
+fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, sh: *prompt.Shared, li: usize, want_bf16: bool) !bool {
     const lay = e.w.layers[li];
     const c = e.c;
     const t = e.t;
@@ -854,19 +869,22 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     if (!fused_woa) try tri_norm.ropeHeads(t, rd.o, rope.cos, rope.sin, pos, rd_dim, true, R, hl, hd);
     try rd.mark(e, .a_core);
     const uw = lay.groups * lay.wo_a[0].n;
+    const sp = tri_attn.decodeSplits(R);
+    const out_bf16 = want_bf16 and lay.wo_b.fitq != null and e.fql != null and ch.fql != null and R <= ch.fql.?.cap;
+    const attn_out = if (out_bf16) rd.attnOutBf16(e) else rd.attnOut(e);
     const fused_woa_wob = fused_woa and ch.fql != null and
-        fitq_linear.canFuseWoaWobDec(e.fql, lay.wo_a[0..lay.groups], lay.wo_b, ch.fql.?, R, hl, hd, rd_dim);
+        fitq_linear.canFuseWoaWobDecOut(e.fql, lay.wo_a[0..lay.groups], lay.wo_b, ch.fql.?, R, hl, hd, rd_dim, out_bf16);
     if (fused_woa_wob) {
         const fql = e.fql.?;
         const fsc = ch.fql.?;
-        try fitq_linear.woaWobDecFromAttnParts(fql, e.s, lay.wo_a[0..lay.groups], lay.wo_b, fsc, rd.pm_, rd.pl_, rd.po_, lay.sink, rope.cos, rope.sin, pos, tri_attn.attn_splits, rd_dim, rd.u, rd.attnOut(e), c.hidden, R);
+        try fitq_linear.woaWobDecFromAttnPartsOut(fql, e.s, lay.wo_a[0..lay.groups], lay.wo_b, fsc, rd.pm_, rd.pl_, rd.po_, lay.sink, rope.cos, rope.sin, pos, sp, rd_dim, rd.u, attn_out, c.hidden, R, out_bf16);
         try rd.mark(e, .a_woa);
         try rd.mark(e, .a_x);
     } else {
         if (fused_woa) {
             const fql = e.fql.?;
             const fsc = ch.fql orelse return error.NoFitqLinearScratch;
-            try fitq_linear.woaFromAttnParts(fql, e.s, lay.wo_a[0..lay.groups], fsc, rd.pm_, rd.pl_, rd.po_, lay.sink, rope.cos, rope.sin, pos, tri_attn.attn_splits, rd_dim, rd.u, uw, R);
+            try fitq_linear.woaFromAttnParts(fql, e.s, lay.wo_a[0..lay.groups], fsc, rd.pm_, rd.pl_, rd.po_, lay.sink, rope.cos, rope.sin, pos, sp, rd_dim, rd.u, uw, R);
         } else if (lay.wo_a[0].fitq != null) {
             const fql = e.fql orelse return error.NoFitqLinearKernels;
             const fsc = ch.fql orelse return error.NoFitqLinearScratch;
@@ -884,9 +902,9 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         if (lay.wo_b.fitq != null) {
             const fql = e.fql orelse return error.NoFitqLinearKernels;
             const fsc = ch.fql orelse return error.NoFitqLinearScratch;
-            try fitq_linear.linear(fql, e.s, lay.wo_b, fsc, rd.u, uw, rd.attnOut(e), c.hidden, R, false, false);
+            try fitq_linear.linear(fql, e.s, lay.wo_b, fsc, rd.u, uw, attn_out, c.hidden, R, out_bf16, false);
         } else if (lay.wo_b.dense != 0) {
-            try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, lay.wo_b, rd.u, uw, rd.attnOut(e), c.hidden, R, false);
+            try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, lay.wo_b, rd.u, uw, attn_out, c.hidden, R, false);
         } else return error.UnsupportedProjection;
     }
     // the prefetch behind wo_b: the ffn mix's weights, the router, and the shared expert's weights
@@ -895,10 +913,12 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     const sh_u = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w3) else [2]u64{ 0, 0 };
     const sh_d = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w2) else [2]u64{ 0, 0 };
     try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, sh_g, sh_u, sh_d }, prefetchBudget());
+    return out_bf16;
 }
 
 /// Model.moe of a decode window: gate chunk sums (rowmm_gate), routing, FITQ routed experts, standalone shared expert.
-fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
+/// Returns true if the output was written as BF16 into `rd.moeOutBf16(e)` (Phase 3A).
+fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, want_bf16: bool) !bool {
     const lay = e.w.layers[li];
     const c = e.c;
     const R = rd.r;
@@ -916,23 +936,32 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
         fex.gu_sign_in_hash != 0 and
         lay.shared.?.w1.fitq != null and lay.shared.?.w1.fitq.?.sign_in_hash == fex.gu_sign_in_hash and
         fitq_linear.canFuseSharedSwiglu(e.fql, lay.shared.?.w1, lay.shared.?.w3, lay.shared.?.w2, ch.fql.?, R);
+    const use_bf16 = want_bf16 and fuse_fq2_shared and fk.combine_add_out_bf16 != null and
+        (e.heads() * c.head_dim * 2 >= c.hidden * 4);
     if (fuse_fq2_shared) {
         const sh = lay.shared.?;
         const fql_sc = ch.fql.?;
+        const moe_out = if (use_bf16) rd.moeOutBf16(e) else rd.moeOut(e);
         // 1. Decode route only when FFN hc_finish_dec_rot_q1 already rotated fsc.act_*; else fused rot_in+route.
         if (ffn_pre_rot) {
-            try fitq_experts.decodeFq2RouteOnly(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit);
+            try fitq_experts.decodeFq2RouteOnly(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, moe_out, c.hidden, R, c.top_k, c.swiglu_limit);
         } else {
-            try fitq_experts.decodeFq2Prep(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit);
+            try fitq_experts.decodeFq2Prep(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, moe_out, c.hidden, R, c.top_k, c.swiglu_limit);
         }
         // 2. Shared expert FIRST (accumulate=false) reading fsc.act_* directly while shared.{w1,w3,w2} are warm in MALL.
+        //    In Phase 3A BF16 mode, write FP32 shared output to dead `rd.o` so combine_add_out_bf16 sums in FP32 -> BF16.
+        const sh_out = if (use_bf16) rd.o else moe_out;
         try fitq_linear.sharedSwigluFusedWithIn(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, fql_sc, .{
             .act_i8 = fsc.act_i8,
             .act_scale = fsc.act_scale,
             .act_sum = fsc.act_sum,
-        }, rd.moeOut(e), c.hidden, R, c.swiglu_limit, false);
+        }, sh_out, c.hidden, R, c.swiglu_limit, false);
         // 3. FITQ 2.0 mixed-code routed MoE accumulating onto shared output (fsc.act_* untouched by step 2).
-        try fitq_experts.decodeFq2RunPrepped(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit, true);
+        if (use_bf16) {
+            try fitq_experts.decodeFq2RunPreppedBf16(fk, e.s, fex, fsc, rd.o, c.hidden, rd.pick, rd.mw, sl, moe_out, c.hidden, R, c.top_k, c.swiglu_limit, true);
+        } else {
+            try fitq_experts.decodeFq2RunPrepped(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, moe_out, c.hidden, R, c.top_k, c.swiglu_limit, true);
+        }
     } else {
         if (ffn_pre_rot) {
             try fitq_experts.decodeFq2RouteOnly(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit);
@@ -953,6 +982,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
             try rd.prefetch(e, &.{ .{ nx.hc_attn[0], hcFnBytes(c) }, linearBytes(nx.wq_a), linearBytes(nx.wkv), if (nx.comp_wkv) |x| linearBytes(x) else .{ 0, 0 }, if (nx.comp_wgate) |x| linearBytes(x) else .{ 0, 0 }, linearBytes(nx.wq_b) }, pb);
         }
     } else try rd.prefetch(e, &.{linearBytes(e.w.head)}, prefetchBudget());
+    return use_bf16;
 }
 
 /// A FITQ 2.0 native stream buffer or a dense BF16 weight (first byte and length).
@@ -1198,7 +1228,8 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     var pre = cy.pre;
     var pre_f = cy.pre_f;
     var ntap = cy.ntap;
-    var pending: ?u64 = null;
+    var pending: ?PendingGather = null;
+    const bf16_ok = canDecodeBf16Gather(e, R, probe);
     for (li..end) |l| {
         const lay = w.layers[l];
         rd.cur_ratio = lay.ratio;
@@ -1273,15 +1304,19 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
             ntap += 1;
         }
         try Probe.check(probe, .attn_in, l, rd.x);
-        try attention(e, rd, ch, cs, rings, &sh, l);
+        const attn_bf16 = try attention(e, rd, ch, cs, rings, &sh, l, bf16_ok);
         try rd.mark(e, .attn);
         try Probe.check(probe, .attn_out, l, rd.attnOut(e));
         // an index layer's selection: int64 [R, kk], -1 past each row's visible entries
         if (lay.ratio != 0 and lay.idx_wq_b != null and rd.kk > 0) try Probe.dump(probe, "Ref.indexer.cidx", l, rd.cidx, &.{ @intCast(R), @intCast(rd.kk) }, "int64");
-        try e.gatherF32(rd.attnOut(e), rd.ga, R * d, .at(.round_attn, l));
+        if (attn_bf16) {
+            try e.gatherBf16(rd.attnOutBf16(e), rd.ga, R * d, .at(.round_attn, l));
+        } else {
+            try e.gatherF32(rd.attnOut(e), rd.ga, R * d, .at(.round_attn, l));
+        }
         try rd.mark(e, .gather_a);
         try Probe.check(probe, .attn_gather, l, rd.ga);
-        pending = rd.ga;
+        pending = .{ .ptr = rd.ga, .bf16 = attn_bf16 };
         rd.ffn_rot_ready = false;
         const ffn_rot: ?tri_hc.FinishRot = if (ch.fitq) |fsc| blk: {
             if (lay.fitq_experts) |fex| {
@@ -1302,22 +1337,32 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         rd.ffn_rot_ready = fmres.rotated;
         try rd.mark(e, .mix_ffn);
         try Probe.check(probe, .moe_in, l, rd.x);
-        try moe(e, rd, ch, l);
+        const moe_bf16 = try moe(e, rd, ch, l, bf16_ok);
         try rd.mark(e, .moe);
         try Probe.check(probe, .moe_out, l, rd.moeOut(e));
         try Probe.check(probe, .route_in, l, rd.gl);
         try Probe.check(probe, .route_pick, l, rd.pick);
         try Probe.check(probe, .route_wts, l, rd.mw);
-        try e.gatherF32(rd.moeOut(e), rd.gm, R * d, .at(.round_moe, l));
+        if (moe_bf16) {
+            try e.gatherBf16(rd.moeOutBf16(e), rd.gm, R * d, .at(.round_moe, l));
+        } else {
+            try e.gatherF32(rd.moeOut(e), rd.gm, R * d, .at(.round_moe, l));
+        }
         try rd.mark(e, .gather_m);
         if (rd.clk_layers) try rd.clock(e, @intCast(64 + l));
         try Probe.check(probe, .moe_gather, l, rd.gm);
-        pending = rd.gm;
+        pending = .{ .ptr = rd.gm, .bf16 = moe_bf16 };
         std.mem.swap(u64, &pre, &pre_f);
     }
     try rd.joinSide(e); // (a stretch ends joined: the post reads the side work's post and comb)
     try rd.joinPrefetch(e);
-    if (pending) |gp| try tri_basic.hcPost(t, gp, h, rd.post, rd.comb, h, e.world, R, d);
+    if (pending) |gp| {
+        if (gp.bf16) {
+            try tri_basic.hcPostBf16(t, gp.ptr, h, rd.post, rd.comb, h, e.world, R, d);
+        } else {
+            try tri_basic.hcPost(t, gp.ptr, h, rd.post, rd.comb, h, e.world, R, d);
+        }
+    }
     try rd.mark(e, .post);
     cy.* = .{ .h = h, .spare = spare, .pre = pre, .pre_f = pre_f, .ntap = ntap, .sh = sh, .kk = rd.kk, .has_cand = rd.has_cand, .has_cblk = rd.has_cblk };
     if (end < w.layers.len) return;
@@ -1384,11 +1429,11 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
 
 /// rounds.py pre_mix: hc_pre2 of the streams h with the pending gathered partials posted in (into the spare buffer,
 /// which becomes the streams), the Sinkhorn half deferred to the side stream (this one); returns the streams.
-fn mix(e: *const Engine, rd: *Round, h: u64, spare: *u64, pending: *?u64, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize) !u64 {
+fn mix(e: *const Engine, rd: *Round, h: u64, spare: *u64, pending: *?PendingGather, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize) !u64 {
     return (try mixRot(e, rd, h, spare, pending, params, pre_in, norm, pre_out, null, R)).src;
 }
 
-fn mixRot(e: *const Engine, rd: *Round, h: u64, spare: *u64, pending: *?u64, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, rot: ?tri_hc.FinishRot, R: usize) !tri_hc.HcPrePfResult {
+fn mixRot(e: *const Engine, rd: *Round, h: u64, spare: *u64, pending: *?PendingGather, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, rot: ?tri_hc.FinishRot, R: usize) !tri_hc.HcPrePfResult {
     const c = e.c;
     try rd.joinSide(e);
     defer if (rd.side) |s| if (rd.join.?.record(s)) {
@@ -1396,7 +1441,7 @@ fn mixRot(e: *const Engine, rd: *Round, h: u64, spare: *u64, pending: *?u64, par
     } else |_| {};
     const sink = mixSink(rd.sink); // TF_DS_HC_INLINE: none, so the mixes then aux.hc_finish_dec with its Sinkhorn half
     if (pending.*) |gp| {
-        const res = try tri_hc.hcPre2Rot(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, .{ .gathered = gp, .world = e.world, .h_out = spare.* }, sink, rot, R, c.hidden);
+        const res = try tri_hc.hcPre2Rot(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, .{ .gathered = gp.ptr, .world = e.world, .h_out = spare.*, .g_bf16 = gp.bf16 }, sink, rot, R, c.hidden);
         pending.* = null;
         spare.* = h;
         return res;
