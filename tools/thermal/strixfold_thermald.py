@@ -7,10 +7,11 @@ CRITICAL SAFETY POLICY:
   refuses to start with a hard error (exit 1) and performs zero writes.
 
 Modes (read safely via O_NOFOLLOW from /var/lib/strixfold-thermal/mode):
-  off          : Stock quiet BIOS 120W Balanced + BIOS SmartGuardian auto fan (default)
-  boost-140w   : Quiet 120W idle <-> dynamic 140W prefill boost + balanced active fan
-  summer-120w  : Quiet 120W idle <-> 120W cool + aggressive summer active fan
-  summer-140w  : Quiet 120W idle <-> dynamic 140W boost + aggressive summer active fan
+  off           : Stock quiet BIOS 120W Balanced + BIOS SmartGuardian auto fan (default)
+  balanced-120w : Quiet 120W idle <-> 120W low-noise linear fan (~2350-2750 RPM)
+  boost-140w    : Quiet 120W idle <-> dynamic 140W prefill boost + balanced active fan
+  summer-120w   : Quiet 120W idle <-> 120W cool + aggressive summer active fan
+  summer-140w   : Quiet 120W idle <-> dynamic 140W boost + aggressive summer active fan
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ import time
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
-VALID_MODES = ("off", "boost-140w", "summer-120w", "summer-140w")
+VALID_MODES = ("off", "balanced-120w", "boost-140w", "summer-120w", "summer-140w")
 
 DEFAULT_MODE_FILE = "/var/lib/strixfold-thermal/mode"
 DEFAULT_STATUS_FILE = "/run/strixfold-thermal/status.json"
@@ -36,6 +37,16 @@ DEFAULT_RYZENADJ = "/usr/local/bin/ryzenadj"
 FALLBACK_RYZENADJ = "/home/ubuntu/ai/thermal/RyzenAdj/build/ryzenadj"
 
 # Piecewise linear (temp_c, pwm_0_255) fan curves
+CURVE_BALANCED = [
+    (45.0, 95),
+    (55.0, 115),
+    (65.0, 135),
+    (75.0, 165),
+    (82.0, 195),
+    (86.0, 225),
+    (90.0, 255),
+]
+
 CURVE_BOOST = [
     (45.0, 130),
     (55.0, 145),
@@ -402,14 +413,15 @@ class ThermalDaemon:
             self.state = "OFF"
             return
 
+        is_balanced = mode == "balanced-120w"
         is_summer = mode in ("summer-120w", "summer-140w")
         allow_boost = mode in ("boost-140w", "summer-140w")
-        curve = CURVE_SUMMER if is_summer else CURVE_BOOST
+        curve = CURVE_SUMMER if is_summer else (CURVE_BALANCED if is_balanced else CURVE_BOOST)
 
-        busy_thr = 25 if is_summer else 35
-        pwr_thr = 35.0 if is_summer else 45.0
-        temp_trigger = 58.0 if is_summer else 72.0
-        cool_temp = 50.0 if is_summer else 56.0
+        busy_thr = 25 if is_summer else (30 if is_balanced else 35)
+        pwr_thr = 35.0 if is_summer else (40.0 if is_balanced else 45.0)
+        temp_trigger = 58.0 if is_summer else (65.0 if is_balanced else 72.0)
+        cool_temp = 50.0 if is_summer else (54.0 if is_balanced else 56.0)
         boost_stop_temp = 82.0 if is_summer else 84.0
         boost_resume_temp = 74.0 if is_summer else 76.0
 
@@ -605,6 +617,10 @@ def run_self_test() -> int:
     for _ in range(16):
         d.step("boost-140w", Telemetry(gpu_busy=0, power_w=10.0, temp_c=50.0), 0.5)
     assert d.state == "IDLE" and not d.fan_manual and d.current_pwm == d.auto_start_pwm
+    # Balanced-120w stays 120W with quiet linear fan (~165 PWM at 75C)
+    d.step("balanced-120w", Telemetry(gpu_busy=99, power_w=118.0, temp_c=75.0), 0.5)
+    d.step("balanced-120w", Telemetry(gpu_busy=99, power_w=118.0, temp_c=75.0), 0.5)
+    assert d.state == "ACTIVE" and d.applied_tdp_w == 120 and d.fan_manual and 160 <= d.current_pwm <= 170
     # Summer-120w never exceeds 120W even under 99% load
     d.step("summer-120w", Telemetry(gpu_busy=99, power_w=118.0, temp_c=68.0), 0.5)
     d.step("summer-120w", Telemetry(gpu_busy=99, power_w=118.0, temp_c=68.0), 0.5)

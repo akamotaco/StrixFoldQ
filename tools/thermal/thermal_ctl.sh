@@ -9,6 +9,7 @@
 # Usage:
 #   thermal_ctl.sh                                  (interactive menu)
 #   thermal_ctl.sh off [--if-installed]             (quiet stock 120W BIOS auto fan)
+#   thermal_ctl.sh balanced-120w                    (quiet idle <-> 120W low-noise linear fan)
 #   thermal_ctl.sh on | boost-140w                  (quiet idle <-> 140W prefill boost + balanced fan)
 #   thermal_ctl.sh summer-120w                      (quiet idle <-> 120W cool + aggressive summer fan)
 #   thermal_ctl.sh summer-140w                      (quiet idle <-> 140W boost + aggressive summer fan)
@@ -39,6 +40,7 @@ err()  { echo -e "${c_red}[ERR ]${c_reset} $*" >&2; }
 normalize_mode() {
   case "${1:-}" in
     off|quiet|120w|default|stock|disable|disabled|0) echo "off" ;;
+    balanced|balanced-120w|quiet-120w|mid)           echo "balanced-120w" ;;
     on|boost|boost-140w|140w|perf|performance|1)     echo "boost-140w" ;;
     summer|summer-120w|cool|2)                       echo "summer-120w" ;;
     summer-140w|summer-boost|max|3)                  echo "summer-140w" ;;
@@ -48,11 +50,12 @@ normalize_mode() {
 
 mode_label() {
   case "${1:-off}" in
-    off)         echo "OFF (120W 정숙 · BIOS 자동 팬)" ;;
-    boost-140w)  echo "ON: boost-140w (유휴 정숙 ↔ 부하 시 140W + 능동 팬)" ;;
-    summer-120w) echo "ON: summer-120w (유휴 정숙 ↔ 부하/고온 시 120W + 여름 강력 팬)" ;;
-    summer-140w) echo "ON: summer-140w (유휴 정숙 ↔ 부하 시 140W + 여름 강력 팬)" ;;
-    *)           echo "${1:-unknown}" ;;
+    off)           echo "OFF (120W 정숙 · BIOS 자동 팬)" ;;
+    balanced-120w) echo "ON: balanced-120w (유휴 정숙 ↔ 부하 시 120W + 저소음 선형 팬)" ;;
+    boost-140w)    echo "ON: boost-140w (유휴 정숙 ↔ 부하 시 140W + 능동 팬)" ;;
+    summer-120w)   echo "ON: summer-120w (유휴 정숙 ↔ 부하/고온 시 120W + 여름 강력 팬)" ;;
+    summer-140w)   echo "ON: summer-140w (유휴 정숙 ↔ 부하 시 140W + 여름 강력 팬)" ;;
+    *)             echo "${1:-unknown}" ;;
   esac
 }
 
@@ -189,7 +192,7 @@ cmd_set() {
 
   local mode
   if ! mode=$(normalize_mode "$raw_mode"); then
-    err "알 수 없는 열 제어 모드: '${raw_mode}' (사용 가능: off | boost-140w | summer-120w | summer-140w)"
+    err "알 수 없는 열 제어 모드: '${raw_mode}' (사용 가능: off | balanced-120w | boost-140w | summer-120w | summer-140w)"
     exit 2
   fi
 
@@ -230,22 +233,24 @@ interactive_menu() {
   echo "  Beelink GTR9 Pro 동적 전력/팬 제어 (양쪽 노드 동기)"
   echo "  현재: $(cmd_brief)"
   echo "============================================================"
-  echo "  1) OFF          — 기본 정숙 (120W + BIOS 자동 팬)"
-  echo "  2) boost-140w   — 유휴 정숙 ↔ 부하 시 140W 부스트 + 균형 능동 팬"
-  echo "  3) summer-120w  — 유휴 정숙 ↔ 부하/고온 시 120W + 여름 강력 팬"
-  echo "  4) summer-140w  — 유휴 정숙 ↔ 부하 시 140W 부스트 + 여름 강력 팬"
-  echo "  5) 상세 상태 확인 (status)"
+  echo "  1) OFF           — 기본 정숙 (120W + BIOS 자동 팬)"
+  echo "  2) balanced-120w — 유휴 정숙 ↔ 부하 시 120W + 저소음 선형 팬 (~2350-2750 RPM)"
+  echo "  3) boost-140w    — 유휴 정숙 ↔ 부하 시 140W 부스트 + 균형 능동 팬"
+  echo "  4) summer-120w   — 유휴 정숙 ↔ 부하/고온 시 120W + 여름 강력 팬"
+  echo "  5) summer-140w   — 유휴 정숙 ↔ 부하 시 140W 부스트 + 여름 강력 팬"
+  echo "  6) 상세 상태 확인 (status)"
   echo "  0) 돌아가기"
   echo "============================================================"
-  read -r -p "모드 선택 [0-5]: " ch || return 0
+  read -r -p "모드 선택 [0-6]: " ch || return 0
   case "${ch:-}" in
     1) cmd_set off ;;
-    2) cmd_set boost-140w ;;
-    3) cmd_set summer-120w ;;
-    4) cmd_set summer-140w ;;
-    5) cmd_status ;;
+    2) cmd_set balanced-120w ;;
+    3) cmd_set boost-140w ;;
+    4) cmd_set summer-120w ;;
+    5) cmd_set summer-140w ;;
+    6) cmd_status ;;
     0|"") return 0 ;;
-    *) warn "0~5 중에서 선택해 주세요." ;;
+    *) warn "0~6 중에서 선택해 주세요." ;;
   esac
 }
 
@@ -267,10 +272,10 @@ case "${1:-menu}" in
   status)    cmd_status ;;
   brief)     cmd_brief ;;
   set)       shift; cmd_set "${1:-}" "${2:-}" ;;
-  off|quiet|120w|on|boost|boost-140w|140w|summer|summer-120w|summer-140w|summer-boost)
+  off|quiet|120w|balanced|balanced-120w|quiet-120w|mid|on|boost|boost-140w|140w|summer|summer-120w|summer-140w|summer-boost)
              cmd_set "$1" "${2:-}" ;;
   *)
-    echo "사용법: $0 [off | boost-140w | summer-120w | summer-140w | status | brief | check | preflight]"
+    echo "사용법: $0 [off | balanced-120w | boost-140w | summer-120w | summer-140w | status | brief | check | preflight]"
     exit 2
     ;;
 esac

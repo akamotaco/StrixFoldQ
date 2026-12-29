@@ -854,6 +854,7 @@ cmd_start_mistral5() {
       --reserve-answer=*|--reserve-answer-tokens=*) reserve_answer="${arg#*=}" ;;
       --temp=*)                           temp="${arg#--temp=}" ;;
       --thermal=*)                        thermal_mode="${arg#--thermal=}" ;;
+      --balanced|--balanced-120w)         thermal_mode="balanced-120w" ;;
       --thermal|--thermal-on|--boost-140w) thermal_mode="boost-140w" ;;
       --thermal-off|--quiet)              thermal_mode="off" ;;
       --summer|--summer-120w)             thermal_mode="summer-120w" ;;
@@ -868,6 +869,7 @@ cmd_start_mistral5() {
 
   case "$thermal_mode" in
     off|quiet|120w|default|stock|disable|disabled|0) thermal_mode="off" ;;
+    balanced|balanced-120w|quiet-120w|mid)           thermal_mode="balanced-120w" ;;
     on|boost|boost-140w|140w|perf|performance|1)     thermal_mode="boost-140w" ;;
     summer|summer-120w|cool|2)                       thermal_mode="summer-120w" ;;
     summer-140w|summer-boost|max|3)                  thermal_mode="summer-140w" ;;
@@ -1125,6 +1127,7 @@ cmd_start() {
       fitq15-16k|fitq15-stock-16k)                     is_fitq15=1; is_unbound=0; profile="16k" ;;
       fitq15-unbound-16k)                              is_fitq15=1; is_unbound=1; profile="16k" ;;
       --thermal=*)                  thermal_mode="${arg#--thermal=}" ;;
+      --balanced|--balanced-120w)   thermal_mode="balanced-120w" ;;
       --thermal|--thermal-on|--boost-140w) thermal_mode="boost-140w" ;;
       --thermal-off|--quiet)        thermal_mode="off" ;;
       --summer|--summer-120w)       thermal_mode="summer-120w" ;;
@@ -1277,11 +1280,12 @@ cmd_start() {
   # 열 제어 모드 정규화 및 사전 검증 (ON 시 Beelink GTR9 Pro 전용 필터링 강제)
   case "$thermal_mode" in
     off|quiet|120w|default|stock|disable|disabled|0) thermal_mode="off" ;;
+    balanced|balanced-120w|quiet-120w|mid)           thermal_mode="balanced-120w" ;;
     on|boost|boost-140w|140w|perf|performance|1)     thermal_mode="boost-140w" ;;
     summer|summer-120w|cool|2)                       thermal_mode="summer-120w" ;;
     summer-140w|summer-boost|max|3)                  thermal_mode="summer-140w" ;;
     *)
-      err "알 수 없는 --thermal 모드: '${thermal_mode}' (사용 가능: off | boost-140w | summer-120w | summer-140w)"
+      err "알 수 없는 --thermal 모드: '${thermal_mode}' (사용 가능: off | balanced-120w | boost-140w | summer-120w | summer-140w)"
       return 2
       ;;
   esac
