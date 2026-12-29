@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""extract_fitq_vision.py: extract StrixFold vision sidecar + gate_bias_vl.safetensors from model.fitq.
+"""extract_fitq_vision.py: extract StrixFold vision sidecar + gate_bias_vl.safetensors
+from either a Pure FITQ 2.0 checkpoint directory (`fitq_manifest.json` v2 + safetensors shards)
+or a legacy FITQ 1.0 `model.fitq` file.
 
 Usage:
-    ~/venvs/tfp-inputs/bin/python tools/dsv41-hip/extract_fitq_vision.py \
-        --model /home/ubuntu/ai/models/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw/model.fitq \
-        --vision-out /home/ubuntu/models/tf-port/fitq-1214/vision \
+    python3 tools/dsv41-hip/extract_fitq_vision.py \
+        --model /path/to/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw \
+        --vision-out /home/ubuntu/models/tf-port/fitq2-325/vision \
         --bias-out /home/ubuntu/tfp/ds-kit-1m/vision/gate_bias_vl.safetensors
 
 Produces:
@@ -12,15 +14,18 @@ Produces:
      All 266 vision.*/aligner.*/image_* tensors in BF16 (135 exact BF16 byte-for-byte +
      131 int8row decoded via exact HalfToFloat(scale[r]) * (u8 - 128) -> IEEE RNE BF16).
   2. BIAS_OUT (gate_bias_vl.safetensors)
-     All 43 exact F32 *.ffn.gate.bias_vl tensors byte-for-byte.
+     All exact F32 *.ffn.gate.bias_vl tensors byte-for-byte (43 with MTP, or 40 main-only).
 """
 import argparse
 import hashlib
 import json
+import mmap
 import os
 import struct
 import sys
-import torch
+from pathlib import Path
+
+import numpy as np
 
 SHAPES = {
     "vision.patch_embed.proj.weight": [1024, 588],
@@ -57,32 +62,118 @@ def numel(shape):
     return n
 
 
-def read_part(f, data_base, rec, part_name):
-    off, nbytes = rec["parts"][part_name]
-    f.seek(data_base + off)
-    raw = f.read(nbytes)
-    if len(raw) != nbytes:
-        raise ValueError(f"truncated read for {part_name}: got {len(raw)}, expected {nbytes}")
-    return raw
+def f32_to_bf16_bytes(arr: np.ndarray) -> bytes:
+    u = np.ascontiguousarray(arr, dtype="<f4").view("<u4")
+    rounded = u + np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))
+    return (rounded >> np.uint32(16)).astype("<u2").tobytes()
 
 
-def decode_int8row_to_bf16_bytes(f, data_base, rec, name):
+def bf16_bytes_to_f32(raw: bytes | memoryview) -> np.ndarray:
+    u16 = np.frombuffer(raw, dtype="<u2")
+    return (u16.astype("<u4") << np.uint32(16)).view("<f4")
+
+
+class FitqSource:
+    """Unified read-only adapter for FITQ 1.0 (`model.fitq`) and FITQ 2.0 (`fitq_manifest.json` v2)."""
+
+    def __init__(self, path: str):
+        p = Path(path)
+        self.label = p.name
+        self._v1_f = None
+        self._v1_base = 0
+        self._v2_dir = None
+        self._v2_shards = {}
+        self._v2_files = []
+
+        if p.is_dir():
+            mpath = p / "fitq_manifest.json"
+            if not mpath.is_file():
+                sys.exit(f"missing fitq_manifest.json in FITQ 2.0 directory: {p}")
+            self._open_v2(mpath)
+        elif p.name == "fitq_manifest.json":
+            self._open_v2(p)
+        else:
+            self._open_v1(p)
+
+    def _open_v1(self, p: Path):
+        f = open(p, "rb")
+        magic, ver, mlen = struct.unpack("<4sIQ", f.read(16))
+        if magic != b"FITQ" or ver != 1:
+            f.close()
+            sys.exit(f"unexpected FITQ header: magic={magic!r}, ver={ver}")
+        self._v1_f = f
+        self._v1_base = 16 + mlen
+        self.manifest = json.loads(f.read(mlen))
+        self.tensors = self.manifest["tensors"]
+        self.version = 1
+
+    def _open_v2(self, mpath: Path):
+        self._v2_dir = mpath.parent
+        self.label = self._v2_dir.name
+        with open(mpath, "r", encoding="utf-8") as f:
+            self.manifest = json.load(f)
+        if self.manifest.get("format") != "FITQ" or self.manifest.get("version") != 2:
+            sys.exit(
+                f"unexpected FITQ v2 manifest: format={self.manifest.get('format')!r}, "
+                f"version={self.manifest.get('version')!r}"
+            )
+        self.tensors = self.manifest["tensors"]
+        self._v2_files = [self._v2_dir / s["file"] for s in self.manifest["meta"]["shards"]]
+        self.version = 2
+
+    def _shard_view(self, idx: int, st_name: str) -> memoryview:
+        sh = self._v2_shards.get(idx)
+        if sh is None:
+            spath = self._v2_files[idx]
+            f = open(spath, "rb")
+            mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+            hlen = struct.unpack("<Q", mm[:8])[0]
+            hdr = json.loads(mm[8 : 8 + hlen])
+            sh = (f, mm, hdr, 8 + hlen)
+            self._v2_shards[idx] = sh
+        _, mm, hdr, base = sh
+        lo, hi = hdr[st_name]["data_offsets"]
+        return memoryview(mm)[base + lo : base + hi]
+
+    def read_part(self, rec: dict, part_name: str) -> bytes | memoryview:
+        if self.version == 1:
+            off, nbytes = rec["parts"][part_name]
+            self._v1_f.seek(self._v1_base + off)
+            raw = self._v1_f.read(nbytes)
+            if len(raw) != nbytes:
+                raise ValueError(f"truncated read for {part_name}: got {len(raw)}, expected {nbytes}")
+            return raw
+        return self._shard_view(int(rec["shard"]), rec["parts"][part_name])
+
+    def close(self):
+        if self._v1_f is not None:
+            self._v1_f.close()
+            self._v1_f = None
+        for f, mm, _, _ in self._v2_shards.values():
+            mm.close()
+            f.close()
+        self._v2_shards.clear()
+
+
+def decode_int8row_to_bf16_chunks(src: FitqSource, rec: dict, name: str, row_chunk: int = 1024):
     shape = rec["shape"]
     if len(shape) != 2:
         raise ValueError(f"expected 2D int8row, got shape={shape}")
     r, k = shape
-    scale_raw = read_part(f, data_base, rec, "scale")
-    u8_raw = read_part(f, data_base, rec, "u8")
+    scale_raw = src.read_part(rec, "scale")
+    u8_raw = src.read_part(rec, "u8")
     if len(scale_raw) != r * 2 or len(u8_raw) != r * k:
         raise ValueError(f"bad part sizes for int8row {shape}: scale={len(scale_raw)}, u8={len(u8_raw)}")
-    scale = torch.frombuffer(bytearray(scale_raw), dtype=torch.float16).reshape(r, 1).to(torch.float32)
-    if not torch.isfinite(scale).all() or (scale < 0).any():
-        raise ValueError(f"{name}: invalid int8row scale (min={scale.min().item()}, max={scale.max().item()})")
-    u8 = torch.frombuffer(bytearray(u8_raw), dtype=torch.uint8).reshape(r, k).to(torch.int32)
-    vals = (scale * (u8 - 128).to(torch.float32)).to(torch.bfloat16).contiguous()
-    if not torch.isfinite(vals).all():
-        raise ValueError(f"{name}: non-finite decoded BF16 values")
-    return vals.view(torch.uint8).numpy().tobytes()
+    scale = np.frombuffer(scale_raw, dtype="<f2").reshape(r, 1).astype("<f4")
+    if not np.isfinite(scale).all() or (scale < 0).any():
+        raise ValueError(f"{name}: invalid int8row scale (min={float(scale.min())}, max={float(scale.max())})")
+    u8 = np.frombuffer(u8_raw, dtype=np.uint8).reshape(r, k)
+    for r0 in range(0, r, row_chunk):
+        r1 = min(r, r0 + row_chunk)
+        vals = scale[r0:r1] * (u8[r0:r1].astype(np.int16) - np.int16(128)).astype("<f4")
+        if not np.isfinite(vals).all():
+            raise ValueError(f"{name}: non-finite decoded BF16 values")
+        yield f32_to_bf16_bytes(vals)
 
 
 def identity(digests):
@@ -94,19 +185,19 @@ def identity(digests):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", required=True, help="Path to model.fitq")
+    ap.add_argument(
+        "--model",
+        required=True,
+        help="Path to FITQ 2.0 checkpoint directory (or fitq_manifest.json) or legacy FITQ 1.0 model.fitq",
+    )
     ap.add_argument("--vision-out", required=True, help="Output directory for vision sidecar")
     ap.add_argument("--bias-out", required=True, help="Output path for gate_bias_vl.safetensors")
     ap.add_argument("--overwrite", action="store_true")
     args = ap.parse_args()
 
-    with open(args.model, "rb") as f:
-        magic, ver, mlen = struct.unpack("<4sIQ", f.read(16))
-        if magic != b"FITQ" or ver != 1:
-            sys.exit(f"unexpected FITQ header: magic={magic!r}, ver={ver}")
-        data_base = 16 + mlen
-        manifest = json.loads(f.read(mlen))
-        tensors = manifest["tensors"]
+    src = FitqSource(args.model)
+    try:
+        tensors = src.tensors
 
         # ---- 1. Vision sidecar (266 BF16 tensors) ----
         vis_names = sorted(k for k in tensors if k.startswith(("vision.", "aligner.", "image_")))
@@ -133,7 +224,7 @@ def main():
             off += nbytes
         hdr["__metadata__"] = {
             "format": "pt",
-            "source": "FITQ vision sidecar (135 exact BF16 + 131 int8row->BF16) from " + os.path.basename(args.model),
+            "source": f"FITQ v{src.version} vision sidecar (135 exact BF16 + 131 int8row->BF16) from {src.label}",
         }
         js = json.dumps(hdr, separators=(",", ":")).encode()
         js += b" " * (-len(js) % 8)
@@ -151,23 +242,31 @@ def main():
                 for k in vis_names:
                     rec = tensors[k]
                     kind = rec["kind"]
+                    expect_n = 2 * numel(SHAPES[k])
+                    th = hashlib.sha256()
+                    written = 0
                     if kind == "exact" and rec.get("dtype") == "BF16":
-                        raw = read_part(f, data_base, rec, "data")
-                        bf = torch.frombuffer(bytearray(raw), dtype=torch.bfloat16)
-                        if not torch.isfinite(bf).all() or bf.abs().max().item() > 1e4:
-                            sys.exit(f"{k}: suspicious exact BF16 values (max_abs={bf.abs().max().item()})")
+                        raw = src.read_part(rec, "data")
+                        bf = bf16_bytes_to_f32(raw)
+                        if not np.isfinite(bf).all() or float(np.abs(bf).max()) > 1e4:
+                            sys.exit(f"{k}: suspicious exact BF16 values (max_abs={float(np.abs(bf).max())})")
+                        dst.write(raw)
+                        whole.update(raw)
+                        th.update(raw)
+                        written = len(raw)
                         exact_cnt += 1
                     elif kind == "int8row":
-                        raw = decode_int8row_to_bf16_bytes(f, data_base, rec, k)
+                        for ch in decode_int8row_to_bf16_chunks(src, rec, k):
+                            dst.write(ch)
+                            whole.update(ch)
+                            th.update(ch)
+                            written += len(ch)
                         int8_cnt += 1
                     else:
                         sys.exit(f"unsupported vision tensor kind for {k}: {rec}")
-                    expect_n = 2 * numel(SHAPES[k])
-                    if len(raw) != expect_n:
-                        sys.exit(f"{k}: decoded {len(raw)} bytes, expected {expect_n}")
-                    digests[k] = hashlib.sha256(raw).hexdigest()
-                    dst.write(raw)
-                    whole.update(raw)
+                    if written != expect_n:
+                        sys.exit(f"{k}: decoded {written} bytes, expected {expect_n}")
+                    digests[k] = th.hexdigest()
                 dst.flush()
                 os.fsync(dst.fileno())
             os.replace(tmp, vis_path)
@@ -201,19 +300,19 @@ def main():
             os.fsync(out_f.fileno())
         os.replace(sums_tmp, sums_path)
 
-        # ---- 2. gate_bias_vl.safetensors (43 exact F32 tensors) ----
+        # ---- 2. gate_bias_vl.safetensors (exact F32 *.ffn.gate.bias_vl) ----
         bvl_names = sorted(k for k in tensors if k.endswith(".ffn.gate.bias_vl"))
-        if len(bvl_names) != 43:
-            sys.exit(f"expected 43 *.ffn.gate.bias_vl tensors, got {len(bvl_names)}")
+        if len(bvl_names) not in (40, 43):
+            sys.exit(f"expected 40 or 43 *.ffn.gate.bias_vl tensors, got {len(bvl_names)}")
         b_data, b_hdr, b_off = [], {}, 0
         for k in bvl_names:
             rec = tensors[k]
             if rec.get("kind") != "exact" or rec.get("dtype") != "F32":
                 sys.exit(f"{k}: expected exact F32, got {rec}")
-            raw = read_part(f, data_base, rec, "data")
-            f32 = torch.frombuffer(bytearray(raw), dtype=torch.float32)
-            if not torch.isfinite(f32).all() or f32.abs().max().item() > 1e3:
-                sys.exit(f"{k}: suspicious F32 bias_vl values (max_abs={f32.abs().max().item()})")
+            raw = bytes(src.read_part(rec, "data"))
+            f32 = np.frombuffer(raw, dtype="<f4")
+            if not np.isfinite(f32).all() or float(np.abs(f32).max()) > 1e3:
+                sys.exit(f"{k}: suspicious F32 bias_vl values (max_abs={float(np.abs(f32).max())})")
             expect_n = 4 * numel(rec["shape"])
             if len(raw) != expect_n:
                 sys.exit(f"{k}: got {len(raw)} bytes, expected {expect_n}")
@@ -221,7 +320,7 @@ def main():
             b_data.append(raw)
             b_off += len(raw)
         b_hdr["__metadata__"] = {
-            "source": "FITQ exact F32 *.ffn.gate.bias_vl from " + os.path.basename(args.model),
+            "source": f"FITQ v{src.version} exact F32 *.ffn.gate.bias_vl from {src.label}",
         }
         b_js = json.dumps(b_hdr).encode()
         b_js += b" " * (-len(b_js) % 8)
@@ -241,6 +340,7 @@ def main():
         bias_sha = hashlib.sha256(b_blob).hexdigest()
 
         print(json.dumps({
+            "fitq_version": src.version,
             "vision_tensors": len(vis_names),
             "vision_exact_bf16": exact_cnt,
             "vision_int8row_decoded": int8_cnt,
@@ -251,6 +351,8 @@ def main():
             "bias_bytes": len(b_blob),
             "bias_sha256": bias_sha,
         }, indent=2))
+    finally:
+        src.close()
 
 
 if __name__ == "__main__":

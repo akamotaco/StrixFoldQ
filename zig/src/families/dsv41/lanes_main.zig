@@ -146,10 +146,11 @@ pub fn main(init: std.process.Init) !u8 {
     var out = std.Io.File.stdout().writer(io, &out_buf);
     const w = &out.interface;
 
-    // rank 1 leaves through rank1Exit after its teardown (this defer runs last): a stop is 0, a lost peer 1
+    // rank 1 leaves through rank1Exit after its teardown (this defer runs last): a stop is 0, a lost peer 1.
+    // Under rocprofv3 (ROCPROF_OUTPUT_PATH set), allow normal libc exit() so rocprofiler-sdk flushes trace CSVs.
     var rank1_code: u8 = 1;
     var rank1_leaving = false; // only its two normal ways out; an error exit is unchanged
-    defer if (o.rank != 0 and rank1_leaving) rank1Exit(rank1_code);
+    defer if (o.rank != 0 and rank1_leaving and std.c.getenv("ROCPROF_OUTPUT_PATH") == null) rank1Exit(rank1_code);
 
     const dev_ord: c_int = blk: {
         const raw = std.c.getenv("TF_HIP_DEVICE") orelse break :blk 0;

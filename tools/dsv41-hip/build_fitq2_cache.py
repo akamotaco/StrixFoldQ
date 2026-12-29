@@ -529,8 +529,8 @@ def write_embed_bf16(
         u8_view = ckpt.part_view("embed.weight", "u8")
         sc_view = ckpt.part_view("embed.weight", "scale")
         for w in writers.values():
-            w.add_bytes("embed.weight.q|None", "uint8", [V, D], bytes(u8_view))
-            w.add_bytes("embed.weight.scales|None", "float16", [V], bytes(sc_view))
+            w.add("embed.weight.q|None", "uint8", [V, D], u8_view)
+            w.add("embed.weight.scales|None", "float16", [V], sc_view)
         return
 
     u8 = np.frombuffer(ckpt.part_view("embed.weight", "u8"), dtype=np.uint8).reshape(V, D)
@@ -700,26 +700,29 @@ def write_layer_fitq2_experts(
 
 
 def export_gate_bias_vl_safetensors(ckpt: Fitq2Checkpoint, out_path: Path, n_layers: int) -> None:
-    """Export `layers.{l}.ffn.gate.bias_vl` as a compact safetensors file for vision VL routing."""
+    """Export `*.ffn.gate.bias_vl` (40 main + any mtp layers) as an 8B-aligned safetensors file."""
+    bvl_names = sorted(k for k in ckpt.tensors if k.endswith(".ffn.gate.bias_vl"))
+    if not bvl_names:
+        raise ValueError("No *.ffn.gate.bias_vl tensors found in FITQ 2.0 checkpoint")
     header: dict[str, dict] = {}
     blobs: list[bytes] = []
     off = 0
-    for l in range(n_layers):
-        tname = f"layers.{l}.ffn.gate.bias_vl"
-        if tname not in ckpt.tensors:
-            return
+    for tname in bvl_names:
         raw = bytes(ckpt.part_view(tname, "data"))
         n = len(raw) // 4
         header[tname] = {"dtype": "F32", "shape": [n], "data_offsets": [off, off + len(raw)]}
         blobs.append(raw)
         off += len(raw)
     hb = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    hb += b" " * (-len(hb) % 8)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_path, "wb") as f:
+    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+    with open(tmp_path, "wb") as f:
         f.write(struct.pack("<Q", len(hb)))
         f.write(hb)
         for b in blobs:
             f.write(b)
+    os.replace(tmp_path, out_path)
 
 
 def write_engram_fitq_json(ckpt: Fitq2Checkpoint, out_path: Path) -> None:

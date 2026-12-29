@@ -148,7 +148,7 @@ serve_load() {
 # serve_disk_on: true when the configuration turns sf-disk on (PROMPT_DISK_GIB > 0).
 serve_disk_on() { awk -v g="${PROMPT_DISK_GIB:-0}" 'BEGIN { exit !(g > 0) }'; }
 
-# serve_check: every input this rank reads is here (paths only; verify_inputs.sh checks the bytes).
+# serve_check: every input this rank reads is here (paths + manifest/vision/bias sha256 checks).
 serve_check() {
   local f
   for f in "$MODEL_DIR/config.json" "$MODEL_DIR/tokenizer.json" "$MODEL_DIR/chat_template.jinja" "$RANK_CACHE" "$DS_KIT/engram.json" "$ENGRAM_DIR" "$TOKEN_MAP" "$KIT/manifest.json" \
@@ -174,7 +174,7 @@ serve_check() {
   [ "$sum" = "$BUNDLE_SHA256" ] || die "rank $RANK: inputs_manifest.json is $sum, the config pins $BUNDLE_SHA256"
   # U16: RANK_CACHE holds exactly the cache file the manifest names for this rank (the engine takes any
   # rank<R>of<W>-*.bin, so a stale or substituted cache under another key is refused here), and with VERIFY_REPORT=1
-  # this box's verify_inputs.sh report (BUNDLE.verify-rank<R>-<host>.json) passed for this manifest
+  # an optional per-host report (BUNDLE.verify-rank<R>-<host>.json) must match this manifest.
   python3 - "$BUNDLE/inputs_manifest.json" "$RANK_CACHE" "$RANK" "$WORLD" "${VERIFY_REPORT:-0}" \
     "$BUNDLE.verify-rank$RANK-$(hostname).json" "$BUNDLE_SHA256" <<'PY' || die "rank $RANK: the inputs are not the verified bundle's"
 import json, os, sys
@@ -185,7 +185,7 @@ if len(want) != 1 or have != want:
     sys.exit(f"rank cache {cache} holds {have or 'no cache'}, the manifest names {want}")
 if need_report == "1":
     if not os.path.exists(report):
-        sys.exit(f"no verify report {report} (tools/dsv41-hip/verify_inputs.sh)")
+        sys.exit(f"no verify report {report} (set VERIFY_REPORT=0 or generate the per-host verify report)")
     r = json.load(open(report))
     if r.get("status") != "pass" or r.get("rank") != int(rank) or r.get("manifest_sha256") != sha:
         sys.exit(f"verify report {report}: status {r.get('status')}, rank {r.get('rank')}, manifest "

@@ -317,7 +317,7 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_rot_args, sign_in2) == 136, "sign_in2"
 TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_rot_args, act_i8_2) == 144, "act_i8_2");
 TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_rot_args, act_scale_2) == 152, "act_scale_2");
 TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_rot_args, rot_flags) == 160, "rot_flags");
-TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, pad0) == 100, "pad0");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_rot_args, rot_pad0) == 164, "rot_pad0");
 
 /* OPT-5: single-pass mHC Engram gate (aux_hc.hip, tf_ds_aux_engram_gate_d5120), replacing Triton _engram_gate.
  * Reads V once per row and H/K once per stream (NT loads/stores for rows > 256, cached for rows <= 256; identical

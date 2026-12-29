@@ -560,7 +560,7 @@ cmd_info() {
   echo "  (로컬 설치 경로)     : ${HOME}/.pi/agent/models.json"
   echo ""
   echo "  [모델 ID 안내]"
-  echo "   - DeepSeek (StrixFold)     : dsv41-fitq (1.0 Stock) / dsv41-fitq-unbound (1.0 Unbound) / dsv41-fitq15 (1.5 Pro Stock) / dsv41-fitq15-unbound (1.5 Pro Unbound)"
+  echo "   - DeepSeek (StrixFold)     : dsv41-fitq2-325 (Pure 2.0 Stock) / dsv41-fitq2-325-unbound (Pure 2.0 Unbound) / dsv41-fitq15* (1.5) / dsv41-fitq* (1.0)"
   echo "   - Mistral 5 Flash (TP=2)   : mistral5-flash-fitq2 (원본) / mistral5-flash-fitq2-ablit (비검열 Rank-1)"
   echo ""
   echo "  [pi agent 실행 (집 LAN — 인증서 설정 불필요)]"
@@ -669,7 +669,7 @@ PY
     return 0
   fi
 
-  local ctx=524288 active_model="dsv41-fitq"
+  local ctx=524288 active_model="dsv41-fitq2-325"
   if [ -f "$ACTIVE_FILE" ] && [ -f "$(cat "$ACTIVE_FILE")" ]; then
     local aconf cval mval
     aconf=$(cat "$ACTIVE_FILE")
@@ -695,7 +695,11 @@ for pname, prov in data.get("providers", {}).items():
     prov["baseUrl"] = f"{base}/v1"
     for m in prov.get("models", []):
         m["id"] = active_model
-        if active_model == "dsv41-fitq15-unbound":
+        if active_model == "dsv41-fitq2-325-unbound":
+            m["name"] = f"DeepSeek-V4.1-Flash 1214 FITQ 2.0 3.25bpw Unbound ({usable // 1024}K, {'Text' if text_only else 'Vision'})"
+        elif active_model == "dsv41-fitq2-325":
+            m["name"] = f"DeepSeek-V4.1-Flash 1214 FITQ 2.0 3.25bpw ({usable // 1024}K, {'Text' if text_only else 'Vision'})"
+        elif active_model == "dsv41-fitq15-unbound":
             m["name"] = f"DeepSeek-V4.1-Flash 1214 FITQ 1.5 Pro Unbound ({usable // 1024}K, {'Text' if text_only else 'Vision'})"
         elif active_model == "dsv41-fitq15":
             m["name"] = f"DeepSeek-V4.1-Flash 1214 FITQ 1.5 Pro ({usable // 1024}K, {'Text' if text_only else 'Vision'})"
@@ -1140,7 +1144,7 @@ cmd_start() {
   local max_image_pixels="$DEFAULT_MAX_IMAGE_PIXELS"
   local max_tokens_opt=""
   local max_image_tokens="$DEFAULT_MAX_IMAGE_TOKENS"
-  local is_fitq2=0
+  local is_fitq2=1
   local conf=""
   local base_conf=""
   local model_id=""
@@ -1151,10 +1155,13 @@ cmd_start() {
   # 유연한 인자 파싱: 프로필(524k|1m|wide|16k), 가중치(--fitq2|--fitq2-unbound|--stock|--unbound|--fitq15|--fitq15-unbound), 열제어(--thermal=...), 새치기(--cut-in|--no-cut-in) 순서 무관
   for arg in "$@"; do
     case "$arg" in
-      --fitq2|--fitq2-stock|--fitq2-325|fitq2|fitq2-stock|2.0) is_fitq2=1; is_fitq15=0; is_unbound=0 ;;
+      --fitq2|--fitq2-325|fitq2|2.0)                   is_fitq2=1; is_fitq15=0 ;;
+      --fitq2-stock|fitq2-stock)                       is_fitq2=1; is_fitq15=0; is_unbound=0 ;;
       --fitq2-unbound|--fitq2-325-unbound|fitq2-unbound|2.0-unbound) is_fitq2=1; is_fitq15=0; is_unbound=1 ;;
       --unbound|unbound|u)                             is_unbound=1 ;;
-      --stock|stock|s|orig)                            is_fitq2=0; is_fitq15=0; is_unbound=0 ;;
+      --stock|stock|s|orig)                            is_fitq2=1; is_fitq15=0; is_unbound=0 ;;
+      --fitq10|--fitq10-stock|1.0)                     is_fitq2=0; is_fitq15=0; is_unbound=0 ;;
+      --fitq10-unbound|1.0-unbound)                    is_fitq2=0; is_fitq15=0; is_unbound=1 ;;
       --fitq15|--fitq15-pro|--fitq15-stock|fitq15|fitq15-stock|1.5) is_fitq2=0; is_fitq15=1 ;;
       --fitq15-unbound|--fitq15-pro-unbound|fitq15-unbound|1.5-unbound) is_fitq2=0; is_fitq15=1; is_unbound=1 ;;
       524k|default|std|current)                        profile="524k" ;;
@@ -1696,7 +1703,9 @@ menu_status_summary() {
       mname=$(awk -F= '/^SERVE_NAME=/{print $2}' "$ac")
       ctx=$(awk -F= '/^CONTEXT=/{print $2}' "$ac")
       pool=$(awk -F= '/^POOL=/{print $2}' "$ac")
-      if echo "$ac" | grep -q "fitq15-unbound"; then var_tag="FITQ 1.5 Pro Unbound"
+      if echo "$ac" | grep -q "fitq2.*unbound"; then var_tag="Pure FITQ 2.0 Unbound"
+      elif echo "$ac" | grep -q "fitq2"; then var_tag="Pure FITQ 2.0 Stock"
+      elif echo "$ac" | grep -q "fitq15-unbound"; then var_tag="FITQ 1.5 Pro Unbound"
       elif echo "$ac" | grep -q "fitq15"; then var_tag="FITQ 1.5 Pro Stock"
       elif echo "$ac" | grep -q "unbound"; then var_tag="FITQ 1.0 Unbound"
       else var_tag="FITQ 1.0 Stock"
@@ -1895,21 +1904,39 @@ menu_start_deepseek() {
       if [ "$prof" != "16k" ]; then
         echo ""
         echo "  비전 윈도우 / 누적 픽셀 상한 (윈도우 스트리밍 + IMAGE_MEMO=${DEFAULT_IMAGE_MEMO} 자동 적용):"
-        echo "    1) 128K 윈도우 / 4G 픽셀 (최대 1024장 멀티턴 세션) [기본]"
-        echo "    2) 128K 윈도우 / 1G 픽셀 (~500장 FHD)"
-        echo "    3)  64K 윈도우 / 256M 픽셀 (VRAM 절약 모드)"
-        echo "    0) 취소"
-        local pchoice
-        read -r -p "  이미지 상한 선택 [1-3, 기본 1(128K/4G)]: " pchoice || return 0
-        pchoice="${pchoice:-1}"
-        case "$pchoice" in
-          1|4g|4096m|128k) img_tok_arg="128k"; px_arg="4g" ;;
-          2|1g|1024m)      img_tok_arg="128k"; px_arg="1g" ;;
-          3|256|256m|64k)  img_tok_arg="64k";  px_arg="256m" ;;
-          96k)             img_tok_arg="96k";  px_arg="4g" ;;
-          0|q)             return 0 ;;
-          *) warn "잘못된 선택입니다: $pchoice"; return 0 ;;
-        esac
+        if [[ "$variant" == fitq2* ]]; then
+          echo "    1)  32K 윈도우 / 4G 픽셀 (Pure FITQ 2.0 VRAM 안전 기본) [기본]"
+          echo "    2)  64K 윈도우 / 4G 픽셀"
+          echo "    3) 128K 윈도우 / 4G 픽셀 (대용량 비전 · VRAM 여유 확인 필요)"
+          echo "    0) 취소"
+          local pchoice
+          read -r -p "  이미지 상한 선택 [1-3, 기본 1(32K/4G)]: " pchoice || return 0
+          pchoice="${pchoice:-1}"
+          case "$pchoice" in
+            1|32k)           img_tok_arg="32k";  px_arg="4g" ;;
+            2|64k)           img_tok_arg="64k";  px_arg="4g" ;;
+            3|128k|4g|4096m) img_tok_arg="128k"; px_arg="4g" ;;
+            96k)             img_tok_arg="96k";  px_arg="4g" ;;
+            0|q)             return 0 ;;
+            *) warn "잘못된 선택입니다: $pchoice"; return 0 ;;
+          esac
+        else
+          echo "    1) 128K 윈도우 / 4G 픽셀 (최대 1024장 멀티턴 세션) [기본]"
+          echo "    2) 128K 윈도우 / 1G 픽셀 (~500장 FHD)"
+          echo "    3)  64K 윈도우 / 256M 픽셀 (VRAM 절약 모드)"
+          echo "    0) 취소"
+          local pchoice
+          read -r -p "  이미지 상한 선택 [1-3, 기본 1(128K/4G)]: " pchoice || return 0
+          pchoice="${pchoice:-1}"
+          case "$pchoice" in
+            1|4g|4096m|128k) img_tok_arg="128k"; px_arg="4g" ;;
+            2|1g|1024m)      img_tok_arg="128k"; px_arg="1g" ;;
+            3|256|256m|64k)  img_tok_arg="64k";  px_arg="256m" ;;
+            96k)             img_tok_arg="96k";  px_arg="4g" ;;
+            0|q)             return 0 ;;
+            *) warn "잘못된 선택입니다: $pchoice"; return 0 ;;
+          esac
+        fi
 
         echo ""
         echo "  64K+ 롱컨텍스트 근사 인덱서 (2-stage IU4 — 디코드 0-bit 무변경):"

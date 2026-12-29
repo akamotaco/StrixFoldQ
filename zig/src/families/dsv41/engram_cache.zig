@@ -706,11 +706,6 @@ pub const EngramCache = struct {
             }
         } else {
             for (0..plan.n_miss) |u| {
-                if (u + 4 < plan.n_miss) {
-                    const pf_s = lc.setOf(@intCast(plan.miss_ids[u + 4]));
-                    @prefetch(&lc.tags[pf_s * 2], .{ .rw = .write, .locality = 1, .cache = .data });
-                    @prefetch(&lc.w_buf[pf_s * 2 * lc.row_w], .{ .rw = .write, .locality = 1, .cache = .data });
-                }
                 const dst_i: usize = plan.miss_dst[u];
                 @memcpy(out_w[dst_i * rw ..][0..rw], plan.miss_w[u * rw ..][0..rw]);
                 if (copy_s) @memcpy(out_s[dst_i * rs ..][0..rs], plan.miss_s[u * rs ..][0..rs]);
@@ -1090,5 +1085,63 @@ test "EngramCache asymmetric l1_cache_pct split and mlock stay bit-identical" {
                 try std.testing.expectEqualSlices(u8, exp_s[u * row_s ..][0..row_s], gs[k * row_s ..][0..row_s]);
             }
         }
+    }
+}
+
+test "EngramCache finish with row_cache_bytes == 0 and n_miss > 4 does not OOB prefetch" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const n_rows: usize = 64;
+    const row_w: usize = 128;
+    const row_s: usize = 2;
+    const w0 = try a.alloc(u8, n_rows * row_w);
+    defer a.free(w0);
+    const s0 = try a.alloc(u8, n_rows * row_s);
+    defer a.free(s0);
+    for (w0, 0..) |*b, i| b.* = @intCast((i * 19 + 1) & 0xff);
+    for (s0, 0..) |*b, i| b.* = @intCast((i * 7 + 3) & 0xff);
+    try tmp.dir.writeFile(io, .{ .sub_path = "l1_w.bin", .data = w0 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "l1_s.bin", .data = s0 });
+
+    const dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer a.free(dir);
+    var json_buf: [512]u8 = undefined;
+    const json = try std.fmt.bufPrint(&json_buf,
+        \\{{"format":"int8row","layers":{{"1":{{"path_w":"l1_w.bin","base_w":0,"row_w":{d},"path_s":"l1_s.bin","base_s":0,"row_s":{d},"rows":{d}}}}}}}
+    , .{ row_w, row_s, n_rows });
+    try tmp.dir.writeFile(io, .{ .sub_path = "engram_fitq.json", .data = json });
+
+    var tables = try engram_io.Tables.open(a, io, dir);
+    defer tables.close();
+    var h: engram.Hasher = .{ .layers = 1, .ngram = 2, .heads = 1, .mult = @splat(@splat(1)), .map = &.{0}, .pad = 0 };
+    h.primes[0][0] = 64;
+    h.offsets[0][0] = 0;
+
+    const ec = try EngramCache.init(a, io, &.{1}, &tables, &h, 0, 2, 16, 16, .{
+        .row_cache_bytes = 0,
+        .pin_scales = false,
+        .mlock = false,
+    });
+    defer ec.deinit();
+    try std.testing.expectEqual(@as(usize, 0), ec.caches[0].sets);
+
+    const pool = try engram_io.Pool.init(a, io, 2);
+    defer pool.deinit(a);
+    const ids = [_]i64{ 0, 5, 11, 22, 33, 44, 55, 5 }; // 7 distinct misses (> 4) + 1 dup
+    var gw: [ids.len * row_w]u8 = @splat(0);
+    var gs: [ids.len * row_s]u8 = @splat(0);
+    const tab = tables.layers.get(1).?;
+    const plan = &ec.decode_plans[0];
+    try ec.prepare(0, tab, &ids, &gw, &gs, plan);
+    try std.testing.expectEqual(@as(usize, 7), plan.n_miss);
+    try pool.gatherOpt(tab, plan.missIds(), plan.missW(), plan.missS());
+    ec.finish(0, tab, &gw, &gs, plan);
+    for (ids, 0..) |id, k| {
+        const u: usize = @intCast(id);
+        try std.testing.expectEqualSlices(u8, w0[u * row_w ..][0..row_w], gw[k * row_w ..][0..row_w]);
+        try std.testing.expectEqualSlices(u8, s0[u * row_s ..][0..row_s], gs[k * row_s ..][0..row_s]);
     }
 }

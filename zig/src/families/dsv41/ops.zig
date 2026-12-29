@@ -55,7 +55,7 @@ pub const Ops = struct {
         a.add(in);
         a.add(out);
         a.add(@as(u64, count));
-        try go(o.to_f32, s, blocks(count, 256), 256, &a);
+        try go(o.to_f32, s, blocks((count + 7) >> 3, 256), 256, &a);
     }
 
     /// `.float()` of `count` fp16 values (exact).
@@ -65,7 +65,7 @@ pub const Ops = struct {
         a.add(in);
         a.add(out);
         a.add(@as(u64, count));
-        try go(o.f16_to_f32, s, blocks(count, 256), 256, &a);
+        try go(o.f16_to_f32, s, blocks((count + 7) >> 3, 256), 256, &a);
     }
 
     /// Comm.sum of two ranks' fp32 partials then `.to(bf16)`: out = bf16(g0 + g1), one fp32 add in rank order.
@@ -76,7 +76,7 @@ pub const Ops = struct {
         a.add(g1);
         a.add(out);
         a.add(@as(u64, count));
-        try go(o.add2_bf16, s, blocks(count, 256), 256, &a);
+        try go(o.add2_bf16, s, blocks((count + 3) >> 2, 256), 256, &a);
     }
 
     /// keys.topk(k, sorted=False).values of unique int64 keys [rows, n] (row stride ks) into top [rows, k], the set in no
