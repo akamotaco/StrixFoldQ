@@ -69,6 +69,7 @@ pub const Kernels = struct {
     fq2_woa_dec_fq3p5_bf16: ?gpu.Function = null,
     fq2_woa_pre_fq3p5_bf16: ?gpu.Function = null,
     fq2_woa_dec_fq4_bf16: ?gpu.Function = null,
+    fq2_woa_dec_fq4_rot_q_b128: ?gpu.Function = null,
     fq2_woa_pre_fq4_bf16: ?gpu.Function = null,
     fq2_woa_dec_plain8_bf16: ?gpu.Function = null,
     fq2_woa_dec_plain8_rot_q_b128: ?gpu.Function = null,
@@ -223,6 +224,14 @@ fn fq2WoaWideKernel(k: *const Kernels, kind: weights.FitqLinearKind, bm: usize) 
         .fq3p5_b128 => if (bm == 128) k.fq2_woa_pre128_fq3p5_bf16 else null,
         .fq4_b128 => if (bm == 256) k.fq2_woa_pre256_fq4_bf16 else k.fq2_woa_pre128_fq4_bf16,
         .plain8_b128 => if (bm == 128) k.fq2_woa_pre128_plain8_bf16 else null,
+        else => null,
+    };
+}
+
+fn fq2WoaDecRotQKernel(k: *const Kernels, kind: weights.FitqLinearKind) ?gpu.Function {
+    return switch (kind) {
+        .fq4_b128 => k.fq2_woa_dec_fq4_rot_q_b128,
+        .plain8_b128 => k.fq2_woa_dec_plain8_rot_q_b128,
         else => null,
     };
 }
@@ -456,15 +465,33 @@ pub fn canFuseRmsnormRot256(k: ?*const Kernels, l: weights.Linear, d: usize) boo
         l.k == d and d > 0 and d <= 5120 and d % 128 == 0;
 }
 
+fn woaGroupMatch(ws: []const weights.Linear) ?weights.FitqLinear {
+    if (ws.len == 0 or ws.len > 4) return null;
+    const fl0 = ws[0].fitq orelse return null;
+    const n_group = ws[0].n;
+    if (ws[0].k != 4096 or fl0.rot_in != 128 or fl0.rot_out != 128 or n_group == 0 or n_group % 128 != 0) {
+        return null;
+    }
+    for (ws[1..]) |w| {
+        const fl = w.fitq orelse return null;
+        if (fl.kind != fl0.kind or w.k != 4096 or w.n != n_group or fl.rot_in != 128 or fl.rot_out != 128 or
+            fl.unit != fl0.unit or fl.c_shift != fl0.c_shift or fl.sign_in_hash != fl0.sign_in_hash)
+        {
+            return null;
+        }
+    }
+    return fl0;
+}
+
 /// Whether `sparseAttn(splits) + ropeHeads(inv) + wo_a` can fuse merge + inv-RoPE + Block-128 rot+quant (`woaFromAttnParts`).
 pub fn canFuseWoaAttnParts(k: ?*const Kernels, ws: []const weights.Linear, rows: usize, h: usize, hd: usize, rd: usize) bool {
     const fql = k orelse return false;
-    if (ws.len != 4 or rows == 0 or rows > 16 or h != 32 or hd != 512 or rd == 0 or rd > 512 or (rd & 7) != 0) {
+    if (ws.len != 4 or rows == 0 or rows > 24 or h != 32 or hd != 512 or rd == 0 or rd > 512 or (rd & 7) != 0) {
         return false;
     }
-    const fl0 = ws[0].fitq orelse return false;
-    return fql.fq2_attn_merge_rope_rot_b128 != null and fq2WoaKernel(fql, fl0.kind, true) != null and
-        ws[0].k == 4096 and fl0.rot_in == 128 and fl0.rot_out == 128;
+    const fl0 = woaGroupMatch(ws) orelse return false;
+    const woa_ok = if (rows <= 16) fq2WoaKernel(fql, fl0.kind, true) != null else fq2WoaKernel(fql, fl0.kind, false) != null;
+    return fql.fq2_attn_merge_rope_rot_b128 != null and woa_ok;
 }
 
 /// Whether `wq_b` decode (`rows <= 16`) can fuse forward RoPE into `dec_*_bf16_rope`.
@@ -498,10 +525,9 @@ pub fn canFuseWoaInvRope(k: ?*const Kernels, ws: []const weights.Linear, hd: usi
     if (ws.len == 0 or ws.len > 4 or hd != 512 or rd == 0 or rd > 512 or (rd & 7) != 0) {
         return false;
     }
-    const fl0 = ws[0].fitq orelse return false;
+    const fl0 = woaGroupMatch(ws) orelse return false;
     return fql.fq2_woa_rot_q_b128_rope != null and
-        fq2WoaKernel(fql, fl0.kind, true) != null and fq2WoaKernel(fql, fl0.kind, false) != null and
-        ws[0].k == 4096 and fl0.rot_in == 128 and fl0.rot_out == 128;
+        fq2WoaKernel(fql, fl0.kind, true) != null and fq2WoaKernel(fql, fl0.kind, false) != null;
 }
 
 /// FITQ 2.0 Block-128 decode or prefill -> BF16 with fused forward RoPE (assumes `sc.act_*` pre-rotated).
@@ -693,23 +719,18 @@ fn launchWoa(
 }
 
 fn validateWoa(ws: []const weights.Linear, sc: Scratch, rows: usize, ldy: usize) !weights.FitqLinear {
-    if (ws.len > 4 or rows > sc.cap) return error.UnsupportedShape;
-    const fl0 = ws[0].fitq orelse return error.NotFitqLinear;
+    if (ws.len == 0 or ws.len > 4 or rows > sc.cap) return error.UnsupportedShape;
+    _ = ws[0].fitq orelse return error.NotFitqLinear;
     const n_group = ws[0].n;
-    if (ws[0].k != 4096 or fl0.rot_in != 128 or fl0.rot_out != 128 or n_group == 0 or n_group % 128 != 0 or ldy < ws.len * n_group or ldy % 4 != 0) {
-        return error.UnsupportedShape;
-    }
+    if (ldy < ws.len * n_group or ldy % 4 != 0) return error.UnsupportedShape;
     for (ws[1..]) |w| {
-        const fl = w.fitq orelse return error.NotFitqLinear;
-        if (fl.kind != fl0.kind or w.k != 4096 or w.n != n_group or fl.rot_in != 128 or fl.rot_out != 128 or fl.unit != fl0.unit or fl.c_shift != fl0.c_shift or fl.sign_in_hash != fl0.sign_in_hash) {
-            return error.UnsupportedShape;
-        }
+        if (w.fitq == null) return error.NotFitqLinear;
     }
-    return fl0;
+    return woaGroupMatch(ws) orelse return error.UnsupportedShape;
 }
 
-/// Whether decode (`rows <= 16`) can fuse `attn_merge_rope_rot_b128 -> woa_dec_plain8_rot_q_b128 (into buf_u) -> wo_b`,
-/// eliminating `rd.u` BF16 roundtrip + `fq2_rot_q_b128(wo_b)` (-40 launches/round, 0-bit identical).
+/// Whether decode (`rows <= 24`) can fuse `attn_merge_rope_rot_b128 -> woa_dec_*_rot_q_b128 (into buf_u) -> wo_b`,
+/// eliminating `rd.u`/`dr.u` BF16 roundtrip + `fq2_rot_q_b128(wo_b)` (-40 launches/round, -9/draft pass, 0-bit identical).
 pub fn canFuseWoaWobDec(
     k: ?*const Kernels,
     ws: []const weights.Linear,
@@ -721,14 +742,14 @@ pub fn canFuseWoaWobDec(
     rd: usize,
 ) bool {
     const fql = k orelse return false;
-    if (rows == 0 or rows > 16 or rows > sc.cap or ws.len != 4 or h != 32 or hd != 512 or rd == 0 or rd > 512 or (rd & 7) != 0) {
+    if (rows == 0 or rows > 24 or rows > sc.cap or ws.len != 4 or h != 32 or hd != 512 or rd == 0 or rd > 512 or (rd & 7) != 0) {
         return false;
     }
-    const fl0 = ws[0].fitq orelse return false;
+    const fl0 = woaGroupMatch(ws) orelse return false;
     const flb = wob.fitq orelse return false;
-    if (fl0.kind != .plain8_b128 or fql.fq2_attn_merge_rope_rot_b128 == null or fql.fq2_woa_dec_plain8_rot_q_b128 == null) return false;
-    if (ws[0].k != 4096 or fl0.rot_in != 128 or fl0.rot_out != 128) return false;
-    if (fq2DecKernel(fql, flb.kind, flb.rot_out, false) == null) return false;
+    if (fql.fq2_attn_merge_rope_rot_b128 == null or fq2WoaDecRotQKernel(fql, fl0.kind) == null) return false;
+    const wob_ok = if (rows <= 16) fq2DecKernel(fql, flb.kind, flb.rot_out, false) != null else fq2PreKernel(fql, flb.kind, false) != null;
+    if (!wob_ok) return false;
     const uw = ws.len * ws[0].n;
     if (wob.k != uw or wob.n == 0 or wob.n % 128 != 0 or flb.rot_in != 128 or flb.rot_out != 128) return false;
     _ = validateWoa(ws, sc, rows, uw) catch return false;
@@ -738,7 +759,7 @@ pub fn canFuseWoaWobDec(
 }
 
 /// Fused decode attention output projection:
-/// attn_merge_rope_rot_b128 -> woa_dec_plain8_rot_q_b128 (writing wo_b's Block-128 A8 into `buf_u`) -> wo_b (fq2_dec).
+/// attn_merge_rope_rot_b128 -> woa_dec_*_rot_q_b128 (writing wo_b's Block-128 A8 into `buf_u`) -> wo_b (fq2_dec/pre).
 pub fn woaWobDecFromAttnParts(
     k: *const Kernels,
     s: gpu.Stream,
@@ -765,10 +786,10 @@ pub fn woaWobDecFromAttnParts(
     const uw: usize = ws.len * ws[0].n;
     const fl0 = try validateWoa(ws, sc, rows, uw);
     const flb = wob.fitq orelse return error.NotFitqLinear;
-    if (fl0.kind != .plain8_b128 or wob.k != uw) return error.UnsupportedShape;
+    if (wob.k != uw) return error.UnsupportedShape;
 
     const f_merge = k.fq2_attn_merge_rope_rot_b128 orelse return error.MissingKernel;
-    const f_woa = k.fq2_woa_dec_plain8_rot_q_b128 orelse return error.MissingKernel;
+    const f_woa = fq2WoaDecRotQKernel(k, fl0.kind) orelse return error.MissingKernel;
     {
         var a: gpu.Args = .{};
         a.add(AttnRot1024Args{
@@ -956,7 +977,7 @@ fn fq2Small2Kernel(k: *const Kernels, kind: weights.FitqLinearKind) ?gpu.Functio
 /// Supports both shared-sign_in (`fq4`/`fq5`/`plain8`) and distinct-sign_in `plain8_b128` pairs via `rot_q2_b128`.
 pub fn canFusePairSmallBf16(k: ?*const Kernels, l1: weights.Linear, l2: weights.Linear, sc: Scratch, rows: usize) bool {
     const fql = k orelse return false;
-    if (rows == 0 or rows > 16 or rows > sc.cap or rows > sc.x_rot_cap) return false;
+    if (rows == 0 or rows > 24 or rows > sc.cap or rows > sc.x_rot_cap) return false;
     if (fql.fq2_unrot2_bf16 == null) return false;
     const fl1 = l1.fitq orelse return false;
     const fl2 = l2.fitq orelse return false;
@@ -1096,13 +1117,14 @@ pub fn canFuseSharedSwiglu(
     rows: usize,
 ) bool {
     const fql = k orelse return false;
-    if (rows == 0 or rows > 16 or rows > sc.cap or rows > sc.x_rot_cap) return false;
+    if (rows == 0 or rows > 32 or rows > sc.cap or rows > sc.x_rot_cap) return false;
     if (fql.fq2_unrot_swiglu_rot_q_b128 == null) return false;
     const fl1 = w1.fitq orelse return false;
     const fl3 = w3.fitq orelse return false;
     const fl2 = w2.fitq orelse return false;
     if (fl1.kind != fl3.kind or fq2Small2Kernel(fql, fl1.kind) == null) return false;
-    if (fq2DecKernel(fql, fl2.kind, fl2.rot_out, false) == null) return false;
+    const w2_ok = if (rows <= 16) fq2DecKernel(fql, fl2.kind, fl2.rot_out, false) != null else fq2PreKernel(fql, fl2.kind, false) != null;
+    if (!w2_ok) return false;
     return fl1.rot_in == 128 and fl3.rot_in == 128 and fl2.rot_in == 128 and
         fl1.rot_out == 128 and fl3.rot_out == 128 and fl2.rot_out == 128 and
         w1.k == w3.k and w1.k > 0 and w1.k <= 5120 and w1.k % 128 == 0 and
@@ -1299,18 +1321,14 @@ pub fn sharedSwigluPreW2Finish(
     try launchFq2(k, s, w2, fl2, sc_w2, out, ldo, rows, false, accumulate);
 }
 
-/// Whether shared_experts prefill (`rows > 16`) can run the fused 3-in-1 INT8-WMMA kernel
-/// (w1+w3 + WHT128 + BF16 SwiGLU + w2 rot_q_b128 into existing scratch buffers `buf_g`/`buf_u` -> w2).
-pub fn canFuseSharedSwigluPre(
+/// Whether shared_experts (w1, w3, w2) satisfy all kernel & shape invariants for fused Block-128 prefill.
+pub fn canFuseSharedSwigluPreShape(
     k: ?*const Kernels,
     w1: weights.Linear,
     w3: weights.Linear,
     w2: weights.Linear,
-    sc: Scratch,
-    rows: usize,
 ) bool {
     const fql = k orelse return false;
-    if (rows <= 16 or rows > sc.cap) return false;
     if (fql.fq2_shared_swiglu_rot_q_pre128_fq4 == null) return false;
     const fl1 = w1.fitq orelse return false;
     const fl3 = w3.fitq orelse return false;
@@ -1323,6 +1341,20 @@ pub fn canFuseSharedSwigluPre(
         w1.n == w3.n and w1.n == w2.k and w1.n > 0 and w1.n % 128 == 0 and
         w2.n > 0 and w2.n % 128 == 0 and
         fl1.sign_in_hash != 0 and fl1.sign_in_hash == fl3.sign_in_hash and fl1.c_shift == fl3.c_shift;
+}
+
+/// Whether shared_experts prefill (`rows > 32`) can run the fused 3-in-1 INT8-WMMA kernel
+/// (w1+w3 + WHT128 + BF16 SwiGLU + w2 rot_q_b128 into existing scratch buffers `buf_g`/`buf_u` -> w2).
+pub fn canFuseSharedSwigluPre(
+    k: ?*const Kernels,
+    w1: weights.Linear,
+    w3: weights.Linear,
+    w2: weights.Linear,
+    sc: Scratch,
+    rows: usize,
+) bool {
+    if (rows <= 32 or rows > sc.cap) return false;
+    return canFuseSharedSwigluPreShape(k, w1, w3, w2);
 }
 
 /// Fused 3-in-1 FITQ 2.0 shared_experts prefill:

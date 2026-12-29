@@ -1409,6 +1409,27 @@ DEFINE_FQ2_WOA_KERNELS(fq3p5,  kFq3p5)
 DEFINE_FQ2_WOA_KERNELS(fq4,    kFq4)
 DEFINE_FQ2_WOA_KERNELS(plain8, kFqPlain8)
 
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512)))
+tf_ds_fq2_woa_dec_fq4_rot_q_b128(
+    const uint32_t* st0, const uint32_t* st1, const uint32_t* st2, const uint32_t* st3,
+    const float* sr0, const float* sr1, const float* sr2, const float* sr3,
+    const uint32_t* os0, const uint32_t* os1, const uint32_t* os2, const uint32_t* os3,
+    const uint32_t* sign_in_wob,
+    const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,
+    int8_t* out_act_i8, float* out_act_scale, int32_t* out_act_sum,
+    int32_t n_group, int32_t k, int32_t groups, int32_t rows,
+    int64_t ldy, float unit, float c_shift) {
+    const uint32_t g = blockIdx.y;
+    if (g >= static_cast<uint32_t>(groups)) return;
+    const Fq2WoaGroup wg = Fq2WoaSelectGroup(
+        g, st0, st1, st2, st3, sr0, sr1, sr2, sr3, os0, os1, os2, os3,
+        act_i8, act_scale, act_sum, n_group, k, rows);
+    tf_ds_fq2_dec_body<kFq4, true, false, true, true>(
+        wg.st, wg.sr, wg.os, wg.act_i8, wg.act_scale, wg.act_sum,
+        out_act_i8, n_group, k, rows, ldy, unit, c_shift, 0, blockIdx.x, wg.out_col_base,
+        nullptr, nullptr, nullptr, 0, sign_in_wob, out_act_scale, out_act_sum);
+}
+
 extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16)))
 tf_ds_fq2_woa_dec_plain8_rot_q_b128(
     const uint32_t* st0, const uint32_t* st1, const uint32_t* st2, const uint32_t* st3,

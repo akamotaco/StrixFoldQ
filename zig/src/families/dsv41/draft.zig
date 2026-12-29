@@ -449,8 +449,7 @@ pub const Drafter = struct {
     /// taps), each stage's wkv of it normed and roped into its ring row (position % ring).
     pub fn absorb(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *Pool, slot: usize, taps: u64, n: usize, start: usize) !void {
         if (n == 0 or slot >= pool.slots) return error.BadAbsorb;
-        const keep = @min(n, pool.ring);
-        if (keep > 128) return notPorted(@src()); // main_proj's prompt GEMM (the served lane's replay keeps 128 rows)
+        const keep = @min(n, @min(pool.ring, @as(usize, 128)));
         const first = start + n - keep;
         var pos: [max_absorb * 9]i64 = undefined;
         var rows: [max_absorb * 9]i64 = undefined;
@@ -498,8 +497,31 @@ pub const Drafter = struct {
         const d = c.hidden;
         const hd = c.head_dim;
         try prompt.grouped(e, ch, n, &.{dr.ds.main_proj}, &.{taps}, &.{dr.taps_w}, &.{dr.ay}, &.{d}, &.{.bf16});
-        try tri_basic.rmsnorm(e.t, dr.ay, d, dr.ds.main_norm, dr.ax, d, c.eps, n, d);
         const S = dr.ds.blocks.len;
+        const shared_fq2_wkv = blk: {
+            if (S == 0 or ch.fql == null or n > ch.fql.?.cap) break :blk false;
+            if (!fitq_linear.canFuseRmsnormRot256(e.fql, dr.ds.blocks[0].wkv, d)) break :blk false;
+            for (dr.ds.blocks[1..S]) |lay| {
+                if (!fitq_linear.canShareRotB128(e.fql, dr.ds.blocks[0].wkv, lay.wkv)) break :blk false;
+            }
+            break :blk true;
+        };
+        if (shared_fq2_wkv) {
+            const fql = e.fql.?;
+            const fsc = ch.fql.?;
+            // Single fused RMSNorm + Block-128 rot+A8 quant shared across all S stages' wkv (-2 launches/absorb).
+            try fitq_linear.rmsnormRot256(fql, e.s, dr.ds.blocks[0].wkv, fsc, dr.ay, d, dr.ds.main_norm, dr.ax, d, c.eps, n);
+            var j0: usize = 0;
+            if (S >= 2 and fitq_linear.canFusePairSmallBf16(e.fql, dr.ds.blocks[0].wkv, dr.ds.blocks[1].wkv, fsc, n)) {
+                try fitq_linear.pairSmallBf16PreRotated(fql, e.s, dr.ds.blocks[0].wkv, dr.ds.blocks[1].wkv, fsc, fsc, dr.ak[0], hd, dr.ak[1], hd, n);
+                j0 = 2;
+            }
+            for (j0..S) |j| {
+                try fitq_linear.linearPreRotated(fql, e.s, dr.ds.blocks[j].wkv, fsc, dr.ak[j], hd, n, true, false);
+            }
+            return;
+        }
+        try tri_basic.rmsnorm(e.t, dr.ay, d, dr.ds.main_norm, dr.ax, d, c.eps, n, d);
         var ls: [max_stages]weights.Linear = undefined;
         var xs: [max_stages]u64 = undefined;
         var ldxs: [max_stages]usize = undefined;
@@ -744,7 +766,7 @@ pub const Drafter = struct {
         // each row sees its stream's 128 newest absorbed positions (to q0 - 1) and every block row of its stream.
         const uw = lay.groups * lay.wo_a[0].n;
         const gw = hl * hd / lay.groups;
-        const fused_woa_parts = ch.fql != null and R <= ch.fql.?.cap and
+        const fused_woa_parts = ch.fql != null and R <= ch.fql.?.cap and R <= tri_aux.rowmm_max_rows and
             fitq_linear.canFuseWoaAttnParts(e.fql, lay.wo_a[0..lay.groups], R, hl, hd, rd);
         const fused_woa_inv_rope = !fused_woa_parts and ch.fql != null and R <= ch.fql.?.cap and
             fitq_linear.canFuseWoaInvRope(e.fql, lay.wo_a[0..lay.groups], hd, rd);
@@ -861,6 +883,22 @@ pub const Drafter = struct {
         const pm = e.sendOf(dr.pm, dr.gm, R * c.hidden * 4);
         const fk = e.fk orelse return error.NoFitqKernels;
         if (lay.fitq_experts) |fex| {
+            const fuse_fq2_shared = R < fitq_experts.prefill_min_rows and lay.shared != null and ch.fql != null and
+                fk.rot_in_route != null and fk.combine_add != null and
+                fex.gu_sign_in_hash != 0 and
+                lay.shared.?.w1.fitq != null and lay.shared.?.w1.fitq.?.sign_in_hash == fex.gu_sign_in_hash and
+                fitq_linear.canFuseSharedSwiglu(e.fql, lay.shared.?.w1, lay.shared.?.w3, lay.shared.?.w2, ch.fql.?, R);
+            if (fuse_fq2_shared) {
+                const sh = lay.shared.?;
+                try fitq_experts.decodeFq2Prep(fk, e.s, fex, dr.q4_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm, c.hidden, R, dr.topk, c.swiglu_limit);
+                try fitq_linear.sharedSwigluFusedWithIn(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, ch.fql.?, .{
+                    .act_i8 = dr.q4_sc.act_i8,
+                    .act_scale = dr.q4_sc.act_scale,
+                    .act_sum = dr.q4_sc.act_sum,
+                }, pm, c.hidden, R, c.swiglu_limit, false);
+                try fitq_experts.decodeFq2RunPrepped(fk, e.s, fex, dr.q4_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm, c.hidden, R, dr.topk, c.swiglu_limit, true);
+                return;
+            }
             if (R >= fitq_experts.prefill_min_rows) {
                 try fitq_experts.prompt(fk, e.s, fex, dr.q4_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm, c.hidden, R, dr.topk, c.swiglu_limit);
             } else {

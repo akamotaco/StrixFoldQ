@@ -824,7 +824,8 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     }
     try rd.mark(e, .a_idx);
     const gk = lay.wo_a[0].k;
-    const fused_woa = fitq_linear.canFuseWoaAttnParts(e.fql, lay.wo_a[0..lay.groups], R, hl, hd, rd_dim);
+    const fused_woa = ch.fql != null and R <= ch.fql.?.cap and R <= tri.decode_rows and
+        fitq_linear.canFuseWoaAttnParts(e.fql, lay.wo_a[0..lay.groups], R, hl, hd, rd_dim);
     try tri_attn.sparseAttn(t, .{
         .q = rd.q,
         .out = rd.o,
@@ -1075,6 +1076,9 @@ pub const Graphs = struct {
             return;
         }
         const start = cy.*;
+        const saved_hm = rd.head_mode;
+        rd.head_mode = key.head_mode;
+        defer rd.head_mode = saved_hm;
         try gpu.graph.beginCapture(e.s, .thread_local);
         stretch(e, rd, ch, cs, rings, cy, li, end, null) catch |err| {
             if (gpu.graph.endCapture(e.s)) |got| {
@@ -1156,7 +1160,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
         ahead = true;
         li = end;
     }
-    if (graphs != null) {
+    if (graphs != null and !eager) {
         try Probe.check(probe, .logits, w.layers.len, rd.logits);
         if (cy.ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
     }

@@ -285,6 +285,7 @@ pub fn fitqLinear(kit: *const gpu.Kit) !?fitq_linear.Kernels {
         .fq2_woa_dec_fq3p5_bf16 = try optional(kit, "fitq2.lin.woa_dec_fq3p5_bf16", p.FitqWoaDecT4Bf16),
         .fq2_woa_pre_fq3p5_bf16 = try optional(kit, "fitq2.lin.woa_pre_fq3p5_bf16", p.FitqWoaDecT4Bf16),
         .fq2_woa_dec_fq4_bf16 = try optional(kit, "fitq2.lin.woa_dec_fq4_bf16", p.FitqWoaDecT4Bf16),
+        .fq2_woa_dec_fq4_rot_q_b128 = try optional(kit, "fitq2.lin.woa_dec_fq4_rot_q_b128", p.Fitq2WoaRotQ),
         .fq2_woa_pre_fq4_bf16 = try optional(kit, "fitq2.lin.woa_pre_fq4_bf16", p.FitqWoaDecT4Bf16),
         .fq2_woa_dec_plain8_bf16 = try optional(kit, "fitq2.lin.woa_dec_plain8_bf16", p.FitqWoaDecT4Bf16),
         .fq2_woa_dec_plain8_rot_q_b128 = try optional(kit, "fitq2.lin.woa_dec_plain8_rot_q_b128", p.Fitq2WoaRotQ),
@@ -800,7 +801,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
         .fq2_dec_fq6_bf16_rope = fake(&n), .fq2_pre_fq6_bf16_rope = fake(&n),
         .fq2_dec_plain8_bf16_rope = fake(&n), .fq2_pre_plain8_bf16_rope = fake(&n),
         .fq2_woa_dec_fq3p5_bf16 = fake(&n), .fq2_woa_pre_fq3p5_bf16 = fake(&n),
-        .fq2_woa_dec_fq4_bf16 = fake(&n), .fq2_woa_pre_fq4_bf16 = fake(&n),
+        .fq2_woa_dec_fq4_bf16 = fake(&n), .fq2_woa_dec_fq4_rot_q_b128 = fake(&n), .fq2_woa_pre_fq4_bf16 = fake(&n),
         .fq2_woa_dec_plain8_bf16 = fake(&n), .fq2_woa_dec_plain8_rot_q_b128 = fake(&n), .fq2_woa_pre_plain8_bf16 = fake(&n),
         .fq2_head_fq4_f32 = fake(&n), .fq2_head_fq5_f32 = fake(&n), .fq2_head_fq6_f32 = fake(&n), .fq2_head_plain8_f32 = fake(&n), .fq2_head_plain8_m32_f32 = fake(&n),
         .fq2_dec_small2_fq4 = fake(&n), .fq2_dec_small2_plain8 = fake(&n), .fq2_unrot2_bf16 = fake(&n), .fq2_unrot_swiglu_rot_q_b128 = fake(&n),
@@ -837,6 +838,8 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(fitq_linear.woa(&flk, s, &fq2_woa, flsc, 0x1000, 16384, 0x2000, 4096, 4), .{ .{ flk.fq2_woa_rot_q_b128.?, p.FitqRotQ }, .{ flk.fq2_woa_dec_fq4_bf16.?, p.FitqWoaDecT4Bf16 } });
     try expectPacked(fitq_linear.woaInvRope(&flk, s, &fq2_woa, flsc, 0x1000, 16384, 0x3000, 0x4000, 0x5000, 64, 0x2000, 4096, 64), .{ .{ flk.fq2_woa_rot_q_b128_rope.?, p.FitqRotQRope }, .{ flk.fq2_woa_pre_fq4_bf16.?, p.FitqWoaDecT4Bf16 } });
     try expectPacked(fitq_linear.woaFromAttnParts(&flk, s, &fq2_woa, flsc, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 8, 64, 0x8000, 4096, 4), .{ .{ flk.fq2_attn_merge_rope_rot_b128.?, p.FitqAttnRot1024 }, .{ flk.fq2_woa_dec_fq4_bf16.?, p.FitqWoaDecT4Bf16 } });
+    try expectPacked(fitq_linear.woaWobDecFromAttnParts(&flk, s, &fq2_woa, fq2_wob, flsc, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 8, 64, 0x8000, 0x9000, 5120, 4), .{ .{ flk.fq2_attn_merge_rope_rot_b128.?, p.FitqAttnRot1024 }, .{ flk.fq2_woa_dec_fq4_rot_q_b128.?, p.Fitq2WoaRotQ }, .{ flk.fq2_dec_fq3p5_f32.?, p.FitqLinDecT4F32 } });
+    try expectPacked(fitq_linear.woaWobDecFromAttnParts(&flk, s, &fq2_woa, fq2_wob, flsc, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 8, 64, 0x8000, 0x9000, 5120, 20), .{ .{ flk.fq2_attn_merge_rope_rot_b128.?, p.FitqAttnRot1024 }, .{ flk.fq2_woa_dec_fq4_rot_q_b128.?, p.Fitq2WoaRotQ }, .{ flk.fq2_pre_fq3p5_f32.?, p.FitqLinPreT4F32 } });
     try expectPacked(fitq_linear.linear(&flk, s, fq2_head, flsc, 0x1000, 5120, 0x2000, 64640, 4, false, false), .{ .{ flk.fq2_rot_q_b128, p.FitqRotQ }, .{ flk.fq2_head_fq6_f32.?, p.FitqLinDecT4F32 } });
     // Wide long-prefill (BM=128 exact Block-128) + fused sharedSwigluPreFused packing checks
     try expectPacked(fitq_linear.linear(&flk, s, fq2_wob, flsc, 0x1000, 4096, 0x2000, 5120, 128, false, false), .{ .{ flk.fq2_rot_q_b128, p.FitqRotQ }, .{ flk.fq2_pre128_fq3p5_f32.?, p.FitqLinPreT4F32 } });

@@ -1459,8 +1459,9 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_aux_topk_sel(tf_ds_aux_t
     TF_GLOBAL int64_t* orow = reinterpret_cast<TF_GLOBAL int64_t*>((uintptr_t)a.out) + (int64_t)r * k;
     const int64_t v = vis[r];
     if (tid < k) {
-        const int64_t idx = (int64_t)(uint64_t)cols_s[tid];
-        orow[tid] = idx < v ? idx : -1LL;
+        const uint32_t col = cols_s[tid];
+        const int64_t idx = (int64_t)(uint64_t)col;
+        orow[tid] = (col != 0xFFFFFFFFu && idx < v) ? idx : -1LL;
     }
 }
 
@@ -1478,8 +1479,9 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_aux_topk_finish(tf_ds_au
     const int64_t v = reinterpret_cast<const TF_GLOBAL int64_t*>((uintptr_t)a.vis)[r];
     TF_GLOBAL int64_t* orow = reinterpret_cast<TF_GLOBAL int64_t*>((uintptr_t)a.out) + (int64_t)r * k;
     if (tid < k) {
-        const int64_t idx = (int64_t)(uint64_t)cols_s[tid];
-        orow[tid] = idx < v ? idx : -1LL;
+        const uint32_t col = cols_s[tid];
+        const int64_t idx = (int64_t)(uint64_t)col;
+        orow[tid] = (col != 0xFFFFFFFFu && idx < v) ? idx : -1LL;
     }
 }
 

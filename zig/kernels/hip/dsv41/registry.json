@@ -266,6 +266,7 @@
     {"id": "fitq2.lin.woa_dec_fq3p5_bf16", "symbol": "tf_ds_fq2_woa_dec_fq3p5_bf16", "block": [512, 1, 1], "numerics": "fitq2_linear_row_invariant"},
     {"id": "fitq2.lin.woa_pre_fq3p5_bf16", "symbol": "tf_ds_fq2_woa_pre_fq3p5_bf16", "block": [256, 1, 1], "numerics": "fitq2_wmma_i8"},
     {"id": "fitq2.lin.woa_dec_fq4_bf16", "symbol": "tf_ds_fq2_woa_dec_fq4_bf16", "block": [512, 1, 1], "numerics": "fitq2_linear_row_invariant"},
+    {"id": "fitq2.lin.woa_dec_fq4_rot_q_b128", "symbol": "tf_ds_fq2_woa_dec_fq4_rot_q_b128", "block": [512, 1, 1], "numerics": "fitq2_linear_row_invariant"},
     {"id": "fitq2.lin.woa_pre_fq4_bf16", "symbol": "tf_ds_fq2_woa_pre_fq4_bf16", "block": [256, 1, 1], "numerics": "fitq2_wmma_i8"},
     {"id": "fitq2.lin.woa_dec_plain8_bf16", "symbol": "tf_ds_fq2_woa_dec_plain8_bf16", "block": [512, 1, 1], "numerics": "fitq2_linear_row_invariant"},
     {"id": "fitq2.lin.woa_dec_plain8_rot_q_b128", "symbol": "tf_ds_fq2_woa_dec_plain8_rot_q_b128", "block": [512, 1, 1], "numerics": "fitq2_linear_row_invariant"},

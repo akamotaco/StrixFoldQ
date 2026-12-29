@@ -286,6 +286,7 @@ pub const Chunk = struct {
     vis_blk: u64 = 0, // int64 [cap]: an indexer row block's vis when its view of vis is not 16-byte aligned
     keys: u64 = 0, // int64 [rows of a block, n_comp]: at most key_elems
     score: u64 = 0, // fp32 [rows of a block, n_comp]: the candidate pool's layers' index scores
+    score_bytes: usize = 0, // backing bytes available at ch.score/ch.keys (max(o_bytes, keys_bytes))
     tmax: u64 = 0, // int64 [rows of a block, cdiv(n_comp, 64)]
     cidx: u64 = 0, // int64 [cap, index_topk]: the selected latents
     max_comp: usize = 0,
@@ -469,6 +470,7 @@ pub const Chunk = struct {
             ch.vis_blk = try a.take(cap * 8);
             ch.keys = sh.keys;
             ch.score = sh.score;
+            ch.score_bytes = sh.score_bytes;
             ch.tmax = sh.tmax;
             ch.cidx = try a.take(cap * c.index_topk * 8);
             ch.ktop = sh.ktop;
@@ -564,6 +566,7 @@ pub const SharedScratch = struct {
     iw: u64 = 0,
     keys: u64 = 0,
     score: u64 = 0,
+    score_bytes: usize = 0,
     tmax: u64 = 0,
     ktop: u64 = 0,
     cidxp: u64 = 0,
@@ -607,6 +610,18 @@ pub fn allocSharedScratchFor(e: *const Engine, a: *Arena, cap: usize, tokens: us
             }
         }
     }
+    if (!has_fitq_lin) if (e.w.dspark) |ds| {
+        if (ds.main_proj.fitq != null) {
+            has_fitq_lin = true;
+        } else {
+            for (ds.blocks) |lay| {
+                if (lay.wq_a.fitq != null or lay.wq_b.fitq != null or lay.wkv.fitq != null or lay.wo_a[0].fitq != null or lay.wo_b.fitq != null or (lay.shared != null and (lay.shared.?.w1.fitq != null or lay.shared.?.w2.fitq != null))) {
+                    has_fitq_lin = true;
+                    break;
+                }
+            }
+        }
+    };
     const align256 = struct {
         fn go(n: usize) usize {
             return std.mem.alignForward(usize, n, 256);
@@ -655,11 +670,7 @@ pub fn allocSharedScratchFor(e: *const Engine, a: *Arena, cap: usize, tokens: us
     if (all_shared_fq2) {
         for (e.w.layers) |lay| {
             const sf = lay.shared orelse continue;
-            const ok = sf.w1.fitq != null and sf.w3.fitq != null and sf.w2.fitq != null and
-                sf.w1.fitq.?.kind == .fq4_b128 and sf.w3.fitq.?.kind == .fq4_b128 and
-                sf.w1.fitq.?.rot_in == 128 and sf.w3.fitq.?.rot_in == 128 and sf.w2.fitq.?.rot_in == 128 and
-                sf.w1.fitq.?.rot_out == 128 and sf.w3.fitq.?.rot_out == 128 and sf.w2.fitq.?.rot_out == 128 and
-                sf.w1.fitq.?.sign_in_hash != 0 and sf.w1.fitq.?.sign_in_hash == sf.w3.fitq.?.sign_in_hash and
+            const ok = fitq_linear.canFuseSharedSwigluPreShape(e.fql, sf.w1, sf.w3, sf.w2) and
                 lay.fitq_experts != null and lay.fitq_experts.?.gu_sign_in_hash == sf.w1.fitq.?.sign_in_hash;
             if (!ok) {
                 all_shared_fq2 = false;
@@ -671,10 +682,10 @@ pub fn allocSharedScratchFor(e: *const Engine, a: *Arena, cap: usize, tokens: us
         const sf = lay.shared orelse continue;
         if (all_shared_fq2) {
             // Fused FITQ 2.0 prefill uses buf_g = i8[cap, I] and buf_u = f32[cap, I/128] + i32[cap, I/128];
-            // small n <= 20 fallback uses at most 20 rows of f32/bf16 (-40 MiB/node vs 45 MiB FP32 scratch).
-            sh_g_b = align256(@max(cap * sf.w1.n, 20 * sf.w1.n * 4));
-            sh_u_b = align256(@max(2 * align256(cap * (sf.w1.n / 128) * 4), 20 * sf.w3.n * 4));
-            sh_h_b = align256(20 * sf.w1.n * 2);
+            // small n <= 32 fallback uses at most 32 rows of f32/bf16 (-40 MiB/node vs 45 MiB FP32 scratch).
+            sh_g_b = align256(@max(cap * sf.w1.n, 32 * sf.w1.n * 4));
+            sh_u_b = align256(@max(2 * align256(cap * (sf.w1.n / 128) * 4), 32 * sf.w3.n * 4));
+            sh_h_b = align256(32 * sf.w1.n * 2);
         } else {
             sh_g_b = align256(cap * sf.w1.n * 4);
             sh_u_b = align256(cap * sf.w3.n * 4);
@@ -820,6 +831,7 @@ pub fn allocSharedScratchFor(e: *const Engine, a: *Arena, cap: usize, tokens: us
         // sh.keys (128 MiB) aliases sh.o inside eph (keys/score is 100% dead before sparseAttn writes o).
         sh.keys = eph + q_bytes;
         sh.score = sh.keys;
+        sh.score_bytes = @max(o_bytes, keys_bytes);
         sh.tmax = try a.take(((2 * ke) / tri_index.tile + cap) * 8);
         sh.ktop = try a.take(cap * c.index_topk * 8);
         sh.cidxp = try a.take(cap * (c.index_topk + 16) * 8);
@@ -949,7 +961,7 @@ pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights
     }
     // High-CU fused BN=32 KSplit=8 decode for BF16 pairs sharing input x (e.g. wq_a + wkv: 56 WGs across 40 CUs),
     // including kv-source layers where comp_wkv (+ comp_wgate) follow in ls[2..] (dispatched via dense.gemvMulti).
-    if (ls.len >= 2 and m <= 16 and types[0] == .bf16 and types[1] == .bf16 and xs[0] == xs[1] and ldxs[0] == ldxs[1]) {
+    if (ls.len >= 2 and m <= 24 and types[0] == .bf16 and types[1] == .bf16 and xs[0] == xs[1] and ldxs[0] == ldxs[1]) {
         if (ch.fql) |fsc| {
             if (fitq_linear.canFusePairSmallBf16(e.fql, ls[0], ls[1], fsc, m)) {
                 try fitq_linear.pairSmallBf16(e.fql.?, e.s, ls[0], ls[1], fsc, xs[0], ldxs[0], outs[0], ldos[0], outs[1], ldos[1], m);
@@ -1307,7 +1319,7 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     } else {
         try grouped(e, ch, n, &.{ lay.wq_a, lay.wkv }, &.{ ch.x, ch.x }, &.{ c.hidden, c.hidden }, &.{ ch.qa, ch.y }, &.{ lay.wq_a.n, hd }, &.{ .bf16, .bf16 });
     }
-    const fused_qnorm = e.hin_tap == null and fitq_linear.canFuseRmsnormRot256(e.fql, lay.wq_b, lay.wq_a.n);
+    const fused_qnorm = e.hin_tap == null and ch.fql != null and n <= ch.fql.?.cap and fitq_linear.canFuseRmsnormRot256(e.fql, lay.wq_b, lay.wq_a.n);
     const fused_q_rope = fused_qnorm and fitq_linear.canFuseRope(e.fql, lay.wq_b, n, hd, rd);
     if (fused_qnorm) {
         const fql = e.fql.?;
@@ -1628,7 +1640,8 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
             return;
         }
     }
-    const elem_cap: usize = if (f32_pruned) 2 * key_elems else key_elems;
+    const score_cap_b: usize = if (ch.score_bytes != 0) ch.score_bytes else key_elems * 8;
+    const elem_cap: usize = @min(if (f32_pruned) 2 * key_elems else key_elems, score_cap_b / (if (f32_pruned) @as(usize, 4) else @as(usize, 8)));
     // Rows in blocks so [rows, n_comp] fits in the 128 MiB key/score buffer (2x rows when storing 4B fp32 scores),
     // rounded down to a multiple of aux_index's RT=8 workgroup height when splitting to eliminate idle tail waves.
     const raw_rb = @min(n, elem_cap / @max(n_comp_end, 1));
@@ -1702,7 +1715,7 @@ fn runApprox2StageIndexer(
     pool_b: usize,
     m_blks: usize,
 ) !void {
-    const cap_bytes: usize = key_elems * 8; // 128 MiB ch.score/ch.keys buffer
+    const cap_bytes: usize = if (ch.score_bytes != 0) ch.score_bytes else key_elems * 8;
     const n_p = (n_comp + pool_b - 1) / pool_b;
     const base = ch.score;
     var off: usize = 0;
@@ -1842,7 +1855,7 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
         try fitq_experts.decode(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
     } else {
         if (lay.shared) |sh| {
-            if (e.hin_tap == null and ch.sh_g != 0 and ch.sh_u != 0 and n > 20 and fex.gu_sign_in_hash != 0 and
+            if (e.hin_tap == null and ch.sh_g != 0 and ch.sh_u != 0 and n > 32 and fex.gu_sign_in_hash != 0 and
                 sh.w1.fitq != null and sh.w1.fitq.?.sign_in_hash == fex.gu_sign_in_hash)
             {
                 if (ch.fql) |fql_sc| {
@@ -1890,13 +1903,13 @@ pub fn sharedExpert(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x
     const iw: usize = sh.w1.n;
     const dk = e.dk orelse return error.NoDenseKernels;
     const has_fused_sh = sh.w1.fp8_scales != 0 and sh.w3.fp8_scales != 0 and dk.fp8_shared_swiglu_wmma_ks8 != null;
-    if (window and n <= 16) {
+    if (e.hin_tap == null and n <= 32) {
         if (ch.fql) |fsc| {
             if (fitq_linear.canFuseSharedSwiglu(e.fql, sh.w1, sh.w3, sh.w2, fsc, n)) {
                 return fitq_linear.sharedSwigluFused(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, fsc, x, d, out, d, n, e.c.swiglu_limit);
             }
         }
-    } else if (n > 16 and b.g != 0 and b.u != 0) {
+    } else if (e.hin_tap == null and n > 32 and b.g != 0 and b.u != 0) {
         if (ch.fql) |fsc| {
             if (fitq_linear.canFuseSharedSwigluPre(e.fql, sh.w1, sh.w3, sh.w2, fsc, n)) {
                 return fitq_linear.sharedSwigluPreFused(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, fsc, b.g, b.u, x, d, out, d, n, e.c.swiglu_limit);
