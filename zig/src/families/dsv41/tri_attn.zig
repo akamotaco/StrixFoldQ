@@ -4,10 +4,13 @@ const std = @import("std");
 const gpu = @import("gpu");
 const tri = @import("tri.zig");
 const tri_aux = @import("tri_aux.zig");
+const decode_common = @import("decode_common.zig");
 const aot = gpu.aot;
 const Tri = tri.Tri;
 const u = tri.u;
 const p = aot.ptr;
+const ci = tri.ci;
+const cb = tri.cb;
 
 /// kernels.ATTN_SPLITS: the key splits of a decode / verify window's rows.
 pub const attn_splits = 8;
@@ -15,7 +18,7 @@ pub const attn_splits = 8;
 /// Phase 3B (TF_DS_ATTN_SPLITS_PAR4=0|draft|1): halve decode/draft attention splits (8 -> 4) when `rows >= par4_min_rows`
 /// (40..96 WGs saturate all 40 CUs while cutting `po` FP32 partial DRAM traffic 2x: -336 MB/round @ R=16).
 /// `.draft` applies only to the DSpark drafter (0-bit exact Target, KLD = 0); `.all` applies to Target + Draft.
-pub const Par4Splits = enum { off, draft, all };
+pub const Par4Splits = decode_common.Scope3;
 pub var attn_splits_par4: Par4Splits = .off;
 pub const par4_min_rows: usize = 10;
 
@@ -26,14 +29,6 @@ pub fn decodeSplits(rows: usize, is_draft: bool) usize {
         .all => true,
     };
     return if (on and rows >= par4_min_rows) 4 else attn_splits;
-}
-
-fn ci(name: []const u8, v: usize) aot.Const {
-    return aot.ci(name, @intCast(v));
-}
-
-fn cb(name: []const u8, v: bool) aot.Const {
-    return aot.ci(name, @intFromBool(v));
 }
 
 /// sparse_attn's compressed keys: none, bf16 rows [N, HD], or a packed FP4 pair (codes u8 [N, HD/2], scales u8 [N, HD/16]).

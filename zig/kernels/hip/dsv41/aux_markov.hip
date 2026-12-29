@@ -55,8 +55,7 @@ __device__ inline float gumbel(uint64_t bits) {
 // _score's order (kernels.py _better, torch.argmax's): a NaN above everything, then the larger value, ties (and a NaN
 // against a NaN) to the lower token
 __device__ inline bool better(float v, int i, float bv, int bi) {
-    const bool n1 = v != v, n2 = bv != bv;
-    return (n1 && (!n2 || i < bi)) || (!n1 && !n2 && (v > bv || (v == bv && i < bi)));
+    return tf_ds_better_f32_i32(v, i, bv, bi);
 }
 }  // namespace
 
@@ -192,6 +191,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_markov_bias(tf_ds_au
 
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
+    if (a.n_rows <= 0 || a.n_rows > 16) return;
     const int lane = tid & 31;
     const int l16 = lane & 15;
     const int hi = lane >> 4;
@@ -520,9 +520,34 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_markov_pack_i8(tf_ds
     if (lane == 0) gp<float>(a.head_scale)[row] = scale;
 }
 
+namespace {
+// Shared per-row symmetric INT8 quantizer for missed BF16 Markov embedding rows (rank=256) into LDS sE[r][0..63].
+__device__ __forceinline__ void markov_quant_emb_row(
+    uint64_t emb_addr, int64_t tok, uint32_t* dst_e, float* dst_sc, int lane) {
+    const uint4 raw = *reinterpret_cast<const TF_GLOBAL uint4*>(
+        gp<const uint16_t>(emb_addr) + tok * 256 + lane * 8);
+    const uint32_t rw[4] = {raw.x, raw.y, raw.z, raw.w};
+    float v[8];
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        v[2 * i]     = __uint_as_float(rw[i] << 16);
+        v[2 * i + 1] = __uint_as_float(rw[i] & 0xFFFF0000u);
+        amax = fmaxf(amax, fmaxf(fabsf(v[2 * i]), fabsf(v[2 * i + 1])));
+    }
+    amax = tf_ds_wave_max(amax);
+    const float esc = fmaxf(amax, 1e-8f) * (1.0f / 127.0f);
+    const float inv = 1.0f / esc;
+    dst_e[lane * 2]     = pack_s8x4_f32(v[0], v[1], v[2], v[3], inv);
+    dst_e[lane * 2 + 1] = pack_s8x4_f32(v[4], v[5], v[6], v[7], inv);
+    if (lane == 0) *dst_sc = esc;
+}
+}  // namespace
+
 /* Stage 5b: MALL-resident INT8 Markov bias for missed tokens (rank=256, segs=1, 0 spills, 4.3 KiB LDS).
  * Grid (ceil(n_cols / 64), 1, 1), block 256 (8 waves x 8 cols/wave = 64 cols/WG; 16 lanes/col = 1 uint4 load/col). */
 extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_markov_bias_i8(tf_ds_aux_markov_bias_i8_args a) {
+    if (a.n_rows <= 0 || a.n_rows > 16) return;
     __shared__ __attribute__((aligned(16))) uint32_t sE[16][64];  // 4,096 B: up to 16 missed rows x 256 int8
     __shared__ float sEsc[16];
     __shared__ int64_t sTok[16];
@@ -559,23 +584,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_markov_bias_i8(tf_ds
     // Quantize missed embedding rows E[r, 0..255] bf16 -> per-row symmetric int8 in LDS (8 waves handle rows 0..15).
     for (int r = wave; r < 16; r += 8) {
         if (((miss_mask >> r) & 1u) == 0u) continue;
-        const uint4 raw = *reinterpret_cast<const TF_GLOBAL uint4*>(
-            gp<const uint16_t>(a.emb) + sTok[r] * 256 + lane * 8);
-        const uint32_t rw[4] = {raw.x, raw.y, raw.z, raw.w};
-        float v[8];
-        float amax = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            v[2 * i]     = __uint_as_float(rw[i] << 16);
-            v[2 * i + 1] = __uint_as_float(rw[i] & 0xFFFF0000u);
-            amax = fmaxf(amax, fmaxf(fabsf(v[2 * i]), fabsf(v[2 * i + 1])));
-        }
-        amax = tf_ds_wave_max(amax);
-        const float esc = fmaxf(amax, 1e-8f) * (1.0f / 127.0f);
-        const float inv = 1.0f / esc;
-        sE[r][lane * 2]     = pack_s8x4_f32(v[0], v[1], v[2], v[3], inv);
-        sE[r][lane * 2 + 1] = pack_s8x4_f32(v[4], v[5], v[6], v[7], inv);
-        if (lane == 0) sEsc[r] = esc;
+        markov_quant_emb_row(a.emb, sTok[r], sE[r], &sEsc[r], lane);
     }
     tf_ds_lds_sync();
 
@@ -687,6 +696,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_markov_fused_i8(tf_d
 
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
+    if (a.n_rows <= 0 || a.n_rows > 16) return;
     const int lane = tid & 31;
     const int t = blockIdx.x;
     const int c_blk = t * 256;
@@ -773,23 +783,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_markov_fused_i8(tf_d
     // Quantize missed embedding rows E[r, 0..255] bf16 -> per-row symmetric int8 in LDS.
     for (int m = wave; m < n_miss; m += 8) {
         const int r = static_cast<int>(sMissIdx[m]);
-        const uint4 raw = *reinterpret_cast<const TF_GLOBAL uint4*>(
-            gp<const uint16_t>(a.emb) + sTok[r] * 256 + lane * 8);
-        const uint32_t rw[4] = {raw.x, raw.y, raw.z, raw.w};
-        float v[8];
-        float amax = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            v[2 * i]     = __uint_as_float(rw[i] << 16);
-            v[2 * i + 1] = __uint_as_float(rw[i] & 0xFFFF0000u);
-            amax = fmaxf(amax, fmaxf(fabsf(v[2 * i]), fabsf(v[2 * i + 1])));
-        }
-        amax = tf_ds_wave_max(amax);
-        const float esc = fmaxf(amax, 1e-8f) * (1.0f / 127.0f);
-        const float inv = 1.0f / esc;
-        sE[r][lane * 2]     = pack_s8x4_f32(v[0], v[1], v[2], v[3], inv);
-        sE[r][lane * 2 + 1] = pack_s8x4_f32(v[4], v[5], v[6], v[7], inv);
-        if (lane == 0) sEsc[r] = esc;
+        markov_quant_emb_row(a.emb, sTok[r], sE[r], &sEsc[r], lane);
     }
     tf_ds_lds_sync();
 

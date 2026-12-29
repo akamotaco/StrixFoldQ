@@ -31,6 +31,7 @@ const tri_aux = @import("tri_aux.zig");
 const tri_attn = @import("tri_attn.zig");
 const tri_hc = @import("tri_hc.zig");
 const link = @import("link.zig");
+const dc = @import("decode_common.zig");
 
 /// What a served request may carry: text, or text with images when the vision tower is opened.
 pub const Modalities = enum { text, text_image };
@@ -195,7 +196,6 @@ pub const Model = struct {
     tables: ?engram_io.Tables = null,
     epool: ?*engram_io.Pool = null,
     aio: ?*engram_aio.Aio = null,
-    paio: ?*engram_aio.Aio = null, // the prompt chunks' Engram reads, on a ring of their own
     engram_cache: ?*engram_cache.EngramCache = null,
     eh: ?prompt.EngramHost = null,
     host_pos: []i64,
@@ -303,7 +303,6 @@ pub const Model = struct {
         m.tables = null;
         m.epool = null;
         m.aio = null;
-        m.paio = null;
         m.engram_cache = null;
         m.eh = null;
         m.graphs = null;
@@ -319,32 +318,10 @@ pub const Model = struct {
             break :blk val;
         } else chunk_rows;
         if (m.prefill_chunk > chunk_rows and m.split_min == 0) return error.BadSetting;
-        m.decode_direct = if (std.c.getenv("TF_DS_DECODE_DIRECT")) |v| blk: {
-            const s = std.mem.span(v);
-            if (s.len == 0 or std.mem.eql(u8, s, "1")) break :blk true;
-            if (std.mem.eql(u8, s, "0")) break :blk false;
-            return error.BadSetting;
-        } else true;
-        m.decode_fp16_gather = if (std.c.getenv("TF_DS_DECODE_FP16_GATHER")) |v| blk: {
-            const s = std.mem.span(v);
-            if (s.len == 0 or std.mem.eql(u8, s, "0")) break :blk .off;
-            if (std.mem.eql(u8, s, "draft")) break :blk .draft;
-            if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "all")) break :blk .all;
-            return error.BadSetting;
-        } else .off;
-        tri_attn.attn_splits_par4 = if (std.c.getenv("TF_DS_ATTN_SPLITS_PAR4")) |v| blk: {
-            const s = std.mem.span(v);
-            if (s.len == 0 or std.mem.eql(u8, s, "0")) break :blk .off;
-            if (std.mem.eql(u8, s, "draft")) break :blk .draft;
-            if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "all")) break :blk .all;
-            return error.BadSetting;
-        } else .off;
-        fitq_experts.prefill_down_bf16 = if (std.c.getenv("TF_DS_MOE_PREFILL_BF16")) |v| blk: {
-            const s = std.mem.span(v);
-            if (s.len == 0 or std.mem.eql(u8, s, "0")) break :blk false;
-            if (std.mem.eql(u8, s, "1")) break :blk true;
-            return error.BadSetting;
-        } else false;
+        m.decode_direct = try dc.parseBoolEnv(dc.envSlice("TF_DS_DECODE_DIRECT"), true);
+        m.decode_fp16_gather = try dc.parseScope3(dc.envSlice("TF_DS_DECODE_FP16_GATHER"));
+        tri_attn.attn_splits_par4 = try dc.parseScope3(dc.envSlice("TF_DS_ATTN_SPLITS_PAR4"));
+        fitq_experts.prefill_down_bf16 = try dc.parseBoolEnv(dc.envSlice("TF_DS_MOE_PREFILL_BF16"), false);
         prompt.index_approx_mode = if (std.c.getenv("TF_DS_INDEX_APPROX")) |v| blk: {
             const s = std.mem.span(v);
             if (s.len == 0 or std.mem.eql(u8, s, "0")) break :blk 0;
@@ -575,14 +552,10 @@ pub const Model = struct {
             m.coll.direct_engram_base != 0 and m.coll.direct_engram_bytes >= engram_direct_need;
         var all_engram_fused_add = use_direct_engram;
         if (all_engram_fused_add) {
-            const has_fq2_add = m.fql != null and m.fql.?.fq2_pre128_plain8_add_bf16 != null;
             for (m.w.layers) |lay| if (lay.engram_wkv) |ew| {
-                const fq2_ok = has_fq2_add and if (ew.fitq) |fl|
-                    (fl.kind == .plain8_b128 and fl.rot_in == 128 and fl.rot_out == 128 and
-                        ew.k > 0 and ew.k <= 5120 and ew.k % 128 == 0 and (ew.n / 2) > 0 and (ew.n / 2) % 128 == 0)
-                else
-                    false;
-                if (!fq2_ok) {
+                var ew_half = ew;
+                ew_half.n = ew.n / 2;
+                if (!fitq_linear.canGemmAddBf16Shape(m.eng.fql, ew_half)) {
                     all_engram_fused_add = false;
                     break;
                 }
@@ -771,7 +744,6 @@ pub const Model = struct {
         errdefer if (m.tables) |*t| t.close();
         errdefer if (m.epool) |p| p.deinit(gpa);
         errdefer if (m.aio) |x| x.deinit();
-        errdefer if (m.paio) |x| x.deinit();
 
         // a vision checkpoint's image routing bias (loaded eagerly; img_buf allocated lazily on first image request, -320 MiB/node on text)
         if (c.vision and o.modalities == .text_image) {
@@ -813,7 +785,6 @@ pub const Model = struct {
                 // Fault and mlock EngramHost + AIO rings BEFORE hostMemInfo so headroom reflects true physical RAM.
                 host_locked_bytes += eh.lockMemory();
                 if (m.aio) |x| host_locked_bytes += x.lockMemory();
-                if (m.paio) |x| host_locked_bytes += x.lockMemory();
             }
             var req_cache_mib: usize = 0;
             var rank_env_buf: [48]u8 = undefined;
@@ -946,9 +917,8 @@ pub const Model = struct {
             m.gpa.destroy(t);
         }
         m.rd.deinit(&m.eng);
-        if (m.dr) |*dr| dr.dropPrefetch();
+        if (m.dr) |*dr| dr.deinit();
         if (m.aio) |x| x.deinit();
-        if (m.paio) |x| x.deinit();
         if (m.engram_cache) |x| {
             const st = x.stats();
             if (st.lookups > 0) {
@@ -1784,6 +1754,7 @@ pub const Model = struct {
     /// Kick a single-block async NVMe read at the end of a prompt chunk (while head + drafter absorb run) so NVMe
     /// APST has already woken up before decode round 0's Layer 1 Engram read.
     fn wakeEngramNvme(m: *Model) void {
+        if (m.ahead != null) return; // background read-ahead thread is already keeping NVMe active
         const eh = if (m.eh) |*x| x else return;
         if (!eh.apst_keep) return;
         const aio = eh.aio orelse return;
@@ -1792,7 +1763,7 @@ pub const Model = struct {
         const tbl = eh.tables.layers.get(ls[0]) orelse return;
         const cmap = eh.colsMap();
         if (cmap.len == 0) return;
-        aio.touchOne(tbl, eh.hasher.offsets[0][cmap[0]]) catch {};
+        aio.tryTouchOne(tbl, eh.hasher.offsets[0][cmap[0]]) catch {};
     }
 
     /// TF_DS_WINDOW_LOGITS=DIR: before the head, every row the chunk took through the decoder (the replay window) gets
@@ -1817,7 +1788,7 @@ pub const Model = struct {
         defer m.gpa.free(blk);
         var r0: usize = 0;
         while (r0 < n) : (r0 += 16) {
-            const rows = @min(16, n - r0);
+            const rows: usize = @min(@as(usize, 16), n - r0);
             try prompt.windowLogits(e, ch, r0, rows, try m.window_l.?.at(0), try m.window_g.?.at(0));
             try m.stream.synchronize();
             try gpu.copyD2H(d, std.mem.sliceAsBytes(blk[0 .. world * rows * hn]), try m.window_g.?.at(0));

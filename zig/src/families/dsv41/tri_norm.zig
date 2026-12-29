@@ -8,6 +8,8 @@ const aot = gpu.aot;
 const Tri = tri.Tri;
 const u = tri.u;
 const p = aot.ptr;
+const ci = tri.ci;
+const cb = tri.cb;
 
 /// kernels.ROWMM2_ROWS: rowmm2's own kernel up to this many rows.
 pub const rowmm2_rows = 2;
@@ -15,14 +17,6 @@ pub const rowmm2_rows = 2;
 pub const rowmm_rb = 16;
 /// kernels.ROWMM_PARTS_MIN (TF_DS_ROWMM_PARTS_MIN unset in the served lane): rowmm_gate's chunk sums from this many rows.
 pub const rowmm_parts_min = 1;
-
-fn ci(name: []const u8, v: usize) aot.Const {
-    return aot.ci(name, @intCast(v));
-}
-
-fn cb(name: []const u8, v: bool) aot.Const {
-    return aot.ci(name, @intFromBool(v));
-}
 
 /// kv_norm_rope: the window KV out [R, D] = RMSNorm(y), RoPE on its last rd dims, FP8 quant-dequant, also into ring row slots[r].
 pub fn kvNormRope(t: Tri, y: u64, w: u64, cos: u64, sin: u64, pos: u64, ring: u64, ring_rows: usize, slots: u64, eps: f32, quant: bool, rd: usize, out: u64, rows: usize, d: usize) !void {
@@ -166,14 +160,14 @@ pub fn rowmmGateHip(t: Tri, x: u64, xs: usize, w: u64, out: u64, rows: usize, k:
 
 /// rowmm_gate: the gate's logits as chunk sums out [R, K / 256, N] fp32 (decode windows) or rowmm2's [R, N]; returns route()'s kc (0: plain).
 pub fn rowmmGate(t: Tri, x: u64, xs: usize, w: u64, out: u64, rows: usize, k: usize, n: usize) !usize {
+    const hip_kc = try rowmmGateHip(t, x, xs, w, out, rows, k, n);
+    if (hip_kc != 0) return hip_kc;
     const tile = rpTile(rows);
     const kc = gateParts(rows, k, n);
     if (kc == 0) {
         try rowmm2(t, x, xs, w, out, rows, k, n);
         return 0;
     }
-    const hip_kc = try rowmmGateHip(t, x, xs, w, out, rows, k, n);
-    if (hip_kc != 0) return hip_kc;
     const args = [_]aot.Arg{ p("X", "*bf16", x), aot.int("xs", @intCast(xs)), p("W", "*fp16", w), p("S", "*fp32", out), aot.int("rows", @intCast(rows)) };
     const consts = [_]aot.Const{ ci("K", k), ci("N", n), ci("BN", tile.bn), ci("BK", 256), ci("CPG", tile.cpg), ci("RB", rows), t.pdlConst() };
     try t.run("_rowmm_parts", .{ tri.cdiv(n, tile.bn), u(kc / tile.cpg), 1 }, &args, &consts);

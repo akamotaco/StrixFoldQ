@@ -9,6 +9,8 @@ const aot = gpu.aot;
 const Tri = tri.Tri;
 const u = tri.u;
 const p = aot.ptr;
+const ci = tri.ci;
+const int = tri.int;
 const tri_aux = @import("tri_aux.zig");
 const sampling = @import("sampling.zig");
 
@@ -22,14 +24,6 @@ pub const bc = 1024;
 pub const np = 16;
 /// markov.CACHE_ROWS: the cached bias rows (TF_DS_MARKOV_CACHE unset in the served lane: 256).
 pub const cache_rows = 256;
-
-fn ci(name: []const u8, v: usize) aot.Const {
-    return aot.ci(name, @intCast(v));
-}
-
-fn int(name: []const u8, v: usize) aot.Arg {
-    return aot.int(name, @intCast(v));
-}
 
 /// Markov._scratch(N): pv fp32 and pi int32 [N, n_part], send fp32 [N, 4] (zeroed), the staging rows fp16 [N, cols].
 pub const Scratch = struct { pv: u64, pi: u64, send: u64, stage: u64, send_alt: u64 = 0 };
@@ -201,54 +195,63 @@ pub const Markov = struct {
         m.slot = slot;
     }
 
+    /// Shared 40-CU fused INT8 bias + greedy (`keys == 0`) or Gumbel-race (`keys != 0`) tiled argmax.
+    fn tryFusedI8Best(m: Markov, t: Tri, lg: u64, out: u64, ts: usize, n: usize, block: usize, i: usize, sc: Scratch, keys: u64, do_send: bool) !bool {
+        const nc = m.n_cols;
+        if (m.head_i8 == 0 or m.head_scale == 0 or m.segs != 1 or m.rank_dim != tri_aux.markov_bias_rank or
+            bc != 1024 or nc < 1024 or (m.emb | m.head_i8) % 16 != 0)
+        {
+            return false;
+        }
+        const ax = t.aux orelse return false;
+        const f_fused = ax.markov_fused_i8 orelse return false;
+        const f_fin = ax.markov_finish orelse return false;
+        const n_part_f = tri.cdiv(nc, 256);
+        const pv_bytes = std.mem.alignForward(usize, n * n_part_f * 4, 16);
+        const pv_f = sc.stage;
+        const pi_f = sc.stage + pv_bytes;
+        try t.runHipBlock("aux.markov_fused_i8", f_fused, .{ u(n_part_f), 1, 1 }, tri_aux.markov_fused_i8_block, tri_aux.MarkovFusedI8Args{
+            .lg = lg + 4 * i * nc,
+            .tok = out + 8 * i,
+            .slot = m.slot,
+            .cache = m.cache,
+            .emb = m.emb,
+            .head_i8 = m.head_i8,
+            .head_scale = m.head_scale,
+            .keys = keys,
+            .pv = pv_f,
+            .pi = pi_f,
+            .l_row = @intCast(block * nc),
+            .t_stride = @intCast(ts),
+            .c_row = @intCast(m.cols),
+            .n_rows = @intCast(n),
+            .n_cols = @intCast(nc),
+            .id0 = @intCast(m.seg0 * nc),
+            .step = @intCast(i),
+            .n_part = @intCast(n_part_f),
+        });
+        try t.runHipBlock("aux.markov_finish", f_fin, .{ u(n), 1, 1 }, tri_aux.markov_finish_block, tri_aux.MarkovFinishArgs{
+            .pv = pv_f,
+            .pi = pi_f,
+            .out = out + 8 * (i + 1),
+            .send_buf = sc.send,
+            .o_stride = @intCast(ts),
+            .n_rows = @intCast(n),
+            .n_part = @intCast(n_part_f),
+            .do_send = @intFromBool(do_send),
+        });
+        return true;
+    }
+
     /// Markov.local_best: step i of out [N, steps + 1] int64 (row stride ts) on this rank's columns: out[:, i + 1], or the returned send [N, 4] (split).
     pub fn localBest(m: Markov, t: Tri, lg: u64, out: u64, ts: usize, n: usize, block: usize, i: usize, sc: Scratch) !?u64 {
         if (n > np) return error.TooManyRows;
+        if (try m.tryFusedI8Best(t, lg, out, ts, n, block, i, sc, 0, m.split)) {
+            return if (m.split) sc.send else null;
+        }
         const nc = m.n_cols;
         const l_seg = n * block * nc; // a segment's offset in logits [segs, rows, n_cols]
         const tok = out + 8 * i;
-        // Fused 40-CU INT8 bias + greedy tiled argmax (256 cols/WG -> 253 WGs across 40 CUs, partials in unused sc.stage).
-        if (m.head_i8 != 0 and m.head_scale != 0 and m.segs == 1 and m.rank_dim == tri_aux.markov_bias_rank and
-            bc == 1024 and nc >= 1024 and (m.emb | m.head_i8) % 16 == 0)
-        {
-            if (t.aux) |ax| if (ax.markov_fused_i8 != null and ax.markov_finish != null) {
-                const n_part_f = tri.cdiv(nc, 256);
-                const pv_bytes = std.mem.alignForward(usize, n * n_part_f * 4, 16);
-                const pv_f = sc.stage;
-                const pi_f = sc.stage + pv_bytes;
-                try t.runHipBlock("aux.markov_fused_i8", ax.markov_fused_i8.?, .{ u(n_part_f), 1, 1 }, tri_aux.markov_fused_i8_block, tri_aux.MarkovFusedI8Args{
-                    .lg = lg + 4 * i * nc,
-                    .tok = tok,
-                    .slot = m.slot,
-                    .cache = m.cache,
-                    .emb = m.emb,
-                    .head_i8 = m.head_i8,
-                    .head_scale = m.head_scale,
-                    .keys = 0,
-                    .pv = pv_f,
-                    .pi = pi_f,
-                    .l_row = @intCast(block * nc),
-                    .t_stride = @intCast(ts),
-                    .c_row = @intCast(m.cols),
-                    .n_rows = @intCast(n),
-                    .n_cols = @intCast(nc),
-                    .id0 = @intCast(m.seg0 * nc),
-                    .step = @intCast(i),
-                    .n_part = @intCast(n_part_f),
-                });
-                try t.runHipBlock("aux.markov_finish", ax.markov_finish.?, .{ u(n), 1, 1 }, tri_aux.markov_finish_block, tri_aux.MarkovFinishArgs{
-                    .pv = pv_f,
-                    .pi = pi_f,
-                    .out = out + 8 * (i + 1),
-                    .send_buf = sc.send,
-                    .o_stride = @intCast(ts),
-                    .n_rows = @intCast(n),
-                    .n_part = @intCast(n_part_f),
-                    .do_send = @intFromBool(m.split),
-                });
-                return if (m.split) sc.send else null;
-            };
-        }
         try m.bias(t, tok, ts, m.slot, sc.stage, m.cols, n);
         if (t.aux != null and t.aux.?.markov_score != null and bc == 1024) {
             try t.runHipBlock("aux.markov_score", t.aux.?.markov_score.?, .{ u(m.s_tiles), u(m.segs), 1 }, tri_aux.markov_score_block, tri_aux.MarkovScoreArgs{
@@ -306,50 +309,11 @@ pub const Markov = struct {
     pub fn raceBest(m: Markov, t: Tri, rc: Race, lg: u64, out: u64, ts: usize, n: usize, block: usize, i: usize, sc: Scratch) !u64 {
         if (n > np) return error.TooManyRows;
         if (!m.races()) return error.BadDraftPass;
+        if (try m.tryFusedI8Best(t, lg, out, ts, n, block, i, sc, rc.keys, true)) {
+            return sc.send;
+        }
         const nc = m.n_cols;
         const tok = out + 8 * i;
-        // Fused 40-CU INT8 bias + Gumbel race tiled argmax (256 cols/WG -> 253 WGs across 40 CUs, partials in unused sc.stage).
-        if (m.head_i8 != 0 and m.head_scale != 0 and m.segs == 1 and m.rank_dim == tri_aux.markov_bias_rank and
-            bc == 1024 and nc >= 1024 and (m.emb | m.head_i8) % 16 == 0)
-        {
-            if (t.aux) |ax| if (ax.markov_fused_i8 != null and ax.markov_finish != null) {
-                const n_part_f = tri.cdiv(nc, 256);
-                const pv_bytes = std.mem.alignForward(usize, n * n_part_f * 4, 16);
-                const pv_f = sc.stage;
-                const pi_f = sc.stage + pv_bytes;
-                try t.runHipBlock("aux.markov_fused_i8", ax.markov_fused_i8.?, .{ u(n_part_f), 1, 1 }, tri_aux.markov_fused_i8_block, tri_aux.MarkovFusedI8Args{
-                    .lg = lg + 4 * i * nc,
-                    .tok = tok,
-                    .slot = m.slot,
-                    .cache = m.cache,
-                    .emb = m.emb,
-                    .head_i8 = m.head_i8,
-                    .head_scale = m.head_scale,
-                    .keys = rc.keys,
-                    .pv = pv_f,
-                    .pi = pi_f,
-                    .l_row = @intCast(block * nc),
-                    .t_stride = @intCast(ts),
-                    .c_row = @intCast(m.cols),
-                    .n_rows = @intCast(n),
-                    .n_cols = @intCast(nc),
-                    .id0 = @intCast(m.seg0 * nc),
-                    .step = @intCast(i),
-                    .n_part = @intCast(n_part_f),
-                });
-                try t.runHipBlock("aux.markov_finish", ax.markov_finish.?, .{ u(n), 1, 1 }, tri_aux.markov_finish_block, tri_aux.MarkovFinishArgs{
-                    .pv = pv_f,
-                    .pi = pi_f,
-                    .out = out + 8 * (i + 1),
-                    .send_buf = sc.send,
-                    .o_stride = @intCast(ts),
-                    .n_rows = @intCast(n),
-                    .n_part = @intCast(n_part_f),
-                    .do_send = 1,
-                });
-                return sc.send;
-            };
-        }
         try m.bias(t, tok, ts, m.slot, sc.stage, m.cols, n);
         try race(t, rc.f, .{
             .lg = lg + 4 * i * nc,          .tok = tok,                  .slot = m.slot,              .cache = m.cache,

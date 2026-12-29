@@ -67,7 +67,8 @@ pub const Core = struct {
         var last_tx_bytes: u64 = 0;
         var direct_hist: [16]DirectUse = @splat(.{});
         var recv_pending: usize = 0;
-        const tx_window: u64 = @max(@as(u64, 1), @min(@as(u64, k.nslot), 16));
+        const staged_tx_window: u64 = @max(@as(u64, 1), @min(@as(u64, k.nslot), 16));
+        const direct_tx_window: u64 = 16;
         // one completion per poll on cq_recv: peer's write of q + 1 belongs to the next turn
         var wc: [1]vabi.Wc = undefined;
         var wc_tx: [16]vabi.Wc = undefined;
@@ -103,8 +104,8 @@ pub const Core = struct {
             const site: u32 = @truncate(k.shared.slot[slot].site);
             const direct_dev: u64 = k.shared.slot[slot].pad[0];
             const base: usize = slot * @as(usize, @intCast(k.slot_bytes));
-            // Avoid 2x vDSO clock_gettime per fast-path gather (188 calls/round); waitRecv samples lazily every 256 spins.
-            const t0: u64 = 0;
+            // Sample monotonicNs up front only when slow-exchange warnings are enabled; fast path samples lazily on wait.
+            const t0: u64 = if (k.warn_ns != 0) wire.monotonicNs() else 0;
             const is_direct = direct_dev != 0;
             var dir_off: u64 = 0;
             var direct_lo: u64 = 0;
@@ -132,6 +133,7 @@ pub const Core = struct {
                 is_direct_extra = k.direct_bytes > 0 and direct_lo >= std_end;
             }
             // Ensure previous bulk TX, overlapping direct buffer, or window-tail slot has completed TX DMA before posting.
+            const tx_window: u64 = if (is_direct) direct_tx_window else staged_tx_window;
             const need_ack = needTxAck(q, tx_acked, tx_window, bytes, last_tx_bytes, direct_lo, direct_hi, &direct_hist);
             if (need_ack > tx_acked) {
                 const dr = k.drainSend(q - 1, site, bytes, t0, &wc_tx, &tx_acked);
@@ -201,8 +203,27 @@ pub const Core = struct {
                 if (tx_out != 0) return tx_out;
                 if (k.stop.load(.acquire) != 0) return 0;
             }
+            // Before waking the GPU for gather q, ensure gather q - 1's local TX DMA has completed:
+            // once `done = q` is published, the GPU immediately proceeds to compute and write the alternating
+            // buffer (ga/gm, Markov +0/+4096, or nslot=2 tx[(q+1)%2]) that belonged to gather q - 1.
+            // Steady-state cost is 0 (q - 1's TX ACK already arrived during the previous layer; non-blocking drain).
+            if (q > 1 and tx_acked < q - 1) {
+                const dr_pre = k.drainSend(q - 1, site, bytes, t0, &wc_tx, &tx_acked);
+                if (dr_pre != 0) return dr_pre;
+                if (tx_acked < q - 1) {
+                    const tx_pre = k.waitSend(q - 1, site, bytes, t0, &wc_tx, &tx_acked);
+                    if (tx_pre != 0) return tx_pre;
+                    if (k.stop.load(.acquire) != 0) return 0;
+                }
+            }
             @atomicStore(u64, &k.shared.slot[slot].done, q, .release);
             _ = k.exchanged.fetchAdd(1, .monotonic);
+            if (k.warn_ns != 0 and t0 != 0) {
+                const dt = wire.monotonicNs() -| t0;
+                if (dt > k.warn_ns) {
+                    k.logExchange(q, site, bytes, t0, "slow exchange (exceeded TF_COLL_GPU_WARN_S)");
+                }
+            }
             if (k.stop.load(.acquire) != 0) return 0;
             // Batch RQ replenishment every 16 gathers (recv_depth=256 keeps >= 240 pre-posted).
             recv_pending += 1;
@@ -344,11 +365,11 @@ pub const Core = struct {
                 if (last == 0) {
                     last = now;
                 } else if (now -| last > k.progress_ns) {
-                    k.logExchange(q, site, bytes, t0, "no write from the peer within the progress deadline (Timeout)");
+                    k.logExchange(q, site, bytes, if (t0 != 0) t0 else last, "no write from the peer within the progress deadline (Timeout)");
                     return k.fail(2);
                 }
                 if (k.peer_fd >= 0 and spins % 4096 == 0 and peerGone(k.peer_fd)) {
-                    k.logExchange(q, site, bytes, t0, "the peer closed its control socket (PeerLost)");
+                    k.logExchange(q, site, bytes, if (t0 != 0) t0 else last, "the peer closed its control socket (PeerLost)");
                     return k.fail(1);
                 }
             }
@@ -378,11 +399,11 @@ pub const Core = struct {
                 if (last == 0) {
                     last = now;
                 } else if (now -| last > k.progress_ns) {
-                    k.logExchange(target_q, site, bytes, t0, "no send completion within the progress deadline (Timeout)");
+                    k.logExchange(target_q, site, bytes, if (t0 != 0) t0 else last, "no send completion within the progress deadline (Timeout)");
                     return k.fail(2);
                 }
                 if (k.peer_fd >= 0 and spins % 4096 == 0 and peerGone(k.peer_fd)) {
-                    k.logExchange(target_q, site, bytes, t0, "the peer closed its control socket (PeerLost)");
+                    k.logExchange(target_q, site, bytes, if (t0 != 0) t0 else last, "the peer closed its control socket (PeerLost)");
                     return k.fail(1);
                 }
             }

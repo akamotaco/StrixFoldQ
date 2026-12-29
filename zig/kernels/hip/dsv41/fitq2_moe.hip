@@ -182,10 +182,11 @@ static __device__ __forceinline__ Fq2Raw2 Fq2FetchRawC(
     }
 }
 
-static __device__ __forceinline__ void Fq2MoeDecodeFromRaw(
+static __device__ __forceinline__ void Fq2MoeDecodeFromRawSlow(
     uint32_t code, Fq2Raw2 raw, Fq2CodePlan plan, int r, int half_base, uint32_t q_out[4]);
 
-/* Compile-time specialized 16x16 FITQ 2.0 tile decoder (Code=0 falls back to generic mixed-code decoder). */
+/* Compile-time specialized 16x16 FITQ 2.0 tile decoder (all callers switch on kMoeFq3p5/3/4/2 before
+ * falling through to Code=0, which delegates directly to Fq2MoeDecodeFromRawSlow for fq0p75..fq2p5). */
 template <uint32_t Code>
 static __device__ __forceinline__ void Fq2MoeDecodeFromRawC(
     uint32_t code, Fq2Raw2 raw, Fq2CodePlan plan, int r, int half_base, uint32_t q_out[4]) {
@@ -226,54 +227,13 @@ static __device__ __forceinline__ void Fq2MoeDecodeFromRawC(
         q_out[3] = Fq2Q3Phase(raw.w0, 3);
         return;
     } else {
-        Fq2MoeDecodeFromRaw(code, raw, plan, r, half_base, q_out);
+        Fq2MoeDecodeFromRawSlow(code, raw, plan, r, half_base, q_out);
     }
 }
 
-/* Wave-uniform 16x16 FITQ 2.0 tile decoder from pre-fetched Fq2Raw2 (zero DRAM loads, zero modulo!).
- * Factored common shuffle/align path minimizes instruction footprint and VGPR pressure. */
-static __device__ __forceinline__ void Fq2MoeDecodeFromRaw(
+/* Wave-uniform 16x16 FITQ 2.0 tile decoder for non-specialized low-bit codes (fq0p75..fq2p5). */
+static __device__ __forceinline__ void Fq2MoeDecodeFromRawSlow(
     uint32_t code, Fq2Raw2 raw, Fq2CodePlan plan, int r, int half_base, uint32_t q_out[4]) {
-    if (code == kMoeFq3p5) {
-        const uint32_t pk = plan.sh012_rsh;
-        const uint32_t u0 = __shfl(raw.w0, half_base | static_cast<int>(pk & 15u), 32);
-        const uint32_t u1 = __shfl(raw.w0, half_base | static_cast<int>((pk >> 8) & 15u), 32);
-        const uint32_t u2 = __shfl(raw.w0, half_base | static_cast<int>((pk >> 16) & 15u), 32);
-        const uint32_t rsh = pk >> 24;
-        const uint32_t hi = Fq2Align(u0, u1, rsh);
-        const uint32_t lo = Fq2Align(u1, u2, rsh);
-        q_out[0] = Fq2Q2Word(hi >> 8, kFq2K0[0]) + ((raw.w1 << 2) & 0x0C0C0C0Cu);
-        q_out[1] = Fq2Q2Word((hi >> 2) & 0xFFFFFFu, kFq2K0[1]) + (raw.w1 & 0x0C0C0C0Cu);
-        q_out[2] = Fq2Q2Word(Fq2AlignC<28>(hi, lo) & 0xFFFFFFu, kFq2K0[2]) + ((raw.w1 >> 2) & 0x0C0C0C0Cu);
-        q_out[3] = Fq2Q2Word(Fq2AlignC<22>(hi, lo) & 0xFFFFFFu, kFq2K0[3]) + ((raw.w1 >> 4) & 0x0C0C0C0Cu);
-        return;
-    }
-    if (code == kMoeFq3) {
-        const uint32_t wm1 = __shfl(raw.w0, half_base | ((r + 15) & 15), 32);
-        const uint32_t wf = __shfl(raw.w1, half_base | (r >> 1), 32);
-        const uint32_t wf_r = (r & 1) ? (wf >> 4) : wf;
-        q_out[0] = Fq2Q2Word(Fq2AlignC<24>(wm1, raw.w0), kFq2K0[0]) + ((wf_r & 0x01010101u) << 3);
-        q_out[1] = Fq2Q2Word(Fq2AlignC<16>(wm1, raw.w0), kFq2K0[1]) + (((wf_r >> 1) & 0x01010101u) << 3);
-        q_out[2] = Fq2Q2Word(Fq2AlignC<8>(wm1, raw.w0), kFq2K0[2])  + (((wf_r >> 2) & 0x01010101u) << 3);
-        q_out[3] = Fq2Q2Word(raw.w0, kFq2K0[3])                      + (((wf_r >> 3) & 0x01010101u) << 3);
-        return;
-    }
-    if (code == kMoeFq4) {
-        const uint32_t wm1 = __shfl(raw.w0, half_base | ((r + 15) & 15), 32);
-        q_out[0] = Fq2Q3Phase(Fq2AlignC<24>(wm1, raw.w0), 0) + ((raw.w1 << 2) & 0x0C0C0C0Cu);
-        q_out[1] = Fq2Q3Phase(Fq2AlignC<16>(wm1, raw.w0), 1) + (raw.w1 & 0x0C0C0C0Cu);
-        q_out[2] = Fq2Q3Phase(Fq2AlignC<8>(wm1, raw.w0), 2)  + ((raw.w1 >> 2) & 0x0C0C0C0Cu);
-        q_out[3] = Fq2Q3Phase(raw.w0, 3)                      + ((raw.w1 >> 4) & 0x0C0C0C0Cu);
-        return;
-    }
-    if (code == kMoeFq2) {
-        const uint32_t wm1 = __shfl(raw.w0, half_base | ((r + 15) & 15), 32);
-        q_out[0] = Fq2Q3Phase(Fq2AlignC<24>(wm1, raw.w0), 0);
-        q_out[1] = Fq2Q3Phase(Fq2AlignC<16>(wm1, raw.w0), 1);
-        q_out[2] = Fq2Q3Phase(Fq2AlignC<8>(wm1, raw.w0), 2);
-        q_out[3] = Fq2Q3Phase(raw.w0, 3);
-        return;
-    }
     const uint32_t pk = plan.sh012_rsh;
     const uint32_t wi = pk & 31u;
     const uint32_t wi1 = (pk >> 8) & 31u;
@@ -343,20 +303,7 @@ static __device__ __forceinline__ void Fq2MoeDecodeFromRaw(
 static __device__ __forceinline__ void UnrotateOut128Reg(
     const float* __restrict__ y, tf_ds_cgptr_t<uint32_t> out_signs,
     uint32_t row_base, int lane, float v[4], int swz = 0) {
-    constexpr float kInvSqrt128 = 0.08838834764831844f;
-    const float4 fv = reinterpret_cast<const float4*>(y)[lane ^ swz];
-    v[0] = fv.x;
-    v[1] = fv.y;
-    v[2] = fv.z;
-    v[3] = fv.w;
-    tf_ds_wht128(v);
-    const uint32_t idx0 = row_base + static_cast<uint32_t>(lane) * 4u;
-    const uint32_t sw = out_signs[idx0 >> 5];
-    const uint32_t sb = idx0 & 31u;
-    v[0] *= ((sw >> (sb + 0u)) & 1u) ? -kInvSqrt128 : kInvSqrt128;
-    v[1] *= ((sw >> (sb + 1u)) & 1u) ? -kInvSqrt128 : kInvSqrt128;
-    v[2] *= ((sw >> (sb + 2u)) & 1u) ? -kInvSqrt128 : kInvSqrt128;
-    v[3] *= ((sw >> (sb + 3u)) & 1u) ? -kInvSqrt128 : kInvSqrt128;
+    tf_ds_unrotate_out128_reg(y, out_signs, row_base, lane, v, swz);
 }
 
 static __device__ __forceinline__ tf_ds_u32x2_t PackBf16x4(float v0, float v1, float v2, float v3) {
@@ -401,6 +348,7 @@ static __device__ __forceinline__ void Fq2RouteBlock(
     s_cnt[tid] = 0u;
     __syncthreads();
 
+    if (a.e_local > 512u) return;
     for (uint32_t s = static_cast<uint32_t>(tid); s < total_slots; s += 512u) {
         slot_to_pos[s] = -1;
         const uint32_t r = s / a.top_k;
@@ -854,7 +802,7 @@ static __device__ __forceinline__ void Fq2CombineBody(tf_ds_fitq2_moe_args a) {
         }
         const tf_ds_u32x2_t packed = tf_ds_pack_f16x4(acc[0], acc[1], acc[2], acc[3]);
         tf_ds_gptr_t<tf_ds_u32x2_t> dst16 = tf_ds_gmut<tf_ds_u32x2_t>(a.out) + static_cast<uint64_t>(r) * (a.ldo >> 2) + col4;
-        if constexpr (NT) __builtin_nontemporal_store(packed, dst16);
+        if constexpr (NT) tf_ds_nt_store(packed, dst16);
         else *dst16 = packed;
     } else {
         tf_ds_gptr_t<tf_ds_f32x4_t> dst = out + static_cast<uint64_t>(r) * (a.ldo >> 2) + col4;
@@ -865,7 +813,7 @@ static __device__ __forceinline__ void Fq2CombineBody(tf_ds_fitq2_moe_args a) {
             acc[2] = cur[2] + acc[2];
             acc[3] = cur[3] + acc[3];
         }
-        if constexpr (NT) __builtin_nontemporal_store(acc, dst);
+        if constexpr (NT) tf_ds_nt_store(acc, dst);
         else *dst = acc;
     }
 }
@@ -1021,6 +969,7 @@ static __device__ __forceinline__ void Fq2DownPreBody(tf_ds_fitq2_moe_args a) {
         case kMoeFq3p5: run_loop.template operator()<kMoeFq3p5>(); break;
         case kMoeFq3:   run_loop.template operator()<kMoeFq3>();   break;
         case kMoeFq4:   run_loop.template operator()<kMoeFq4>();   break;
+        case kMoeFq2:   run_loop.template operator()<kMoeFq2>();   break;
         default:        run_loop.template operator()<0u>();        break;
     }
     tf_ds_lds_sync();
@@ -1172,6 +1121,7 @@ static __device__ __forceinline__ void Fq2MoeGateupDecBody(tf_ds_fitq2_moe_args 
     const uint32_t le = __builtin_amdgcn_readfirstlane(grp.x & 0xFFFFu);
     const int m = static_cast<int>(__builtin_amdgcn_readfirstlane(grp.x >> 16));
     const uint32_t start = __builtin_amdgcn_readfirstlane(grp.y);
+    if (m <= 0 || m > kMaxGroup) return;
 
     const tf_ds_fq2_expert_desc dsc = tf_ds_gconst<tf_ds_fq2_expert_desc>(a.desc)[le];
     const uint32_t code = (FixedCode != 0u) ? FixedCode : __builtin_amdgcn_readfirstlane(dsc.gu_code);
@@ -1294,6 +1244,7 @@ static __device__ __forceinline__ void Fq2MoeDownDecBody(tf_ds_fitq2_moe_args a)
     const uint32_t le = __builtin_amdgcn_readfirstlane(grp.x & 0xFFFFu);
     const int m = static_cast<int>(__builtin_amdgcn_readfirstlane(grp.x >> 16));
     const uint32_t start = __builtin_amdgcn_readfirstlane(grp.y);
+    if (m <= 0 || m > kMaxGroup) return;
 
     const tf_ds_fq2_expert_desc dsc = tf_ds_gconst<tf_ds_fq2_expert_desc>(a.desc)[le];
     const uint32_t code = (FixedCode != 0u) ? FixedCode : __builtin_amdgcn_readfirstlane(dsc.dn_code);
@@ -1550,6 +1501,7 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
         case kMoeFq3p5: run_loop.template operator()<kMoeFq3p5>(); break;
         case kMoeFq3:   run_loop.template operator()<kMoeFq3>();   break;
         case kMoeFq4:   run_loop.template operator()<kMoeFq4>();   break;
+        case kMoeFq2:   run_loop.template operator()<kMoeFq2>();   break;
         default:        run_loop.template operator()<0u>();        break;
     }
 

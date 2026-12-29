@@ -724,7 +724,7 @@ tf_ds_vision_linear_add_wmma(const uint16_t* __restrict__ x, const uint16_t* __r
 
 // attention_wmma v3: bidirectional FlashAttention for ViT (HD=64, scale=0.125), 8 waves (256 threads), QT=128, KB=64.
 // <=192 VGPRs (amdgpu_waves_per_eu(8, 8), 0 spills, 4 WGs/WGP), conflict-free sVt & sP XOR-swizzled LDS (32 KiB),
-// double-buffered global K/V fetch overlapped with PV WMMA, DPP-packed ds_store_b32 for sP and coalesced 32-bit epilogue.
+// single-buffered global K/V fetch (stays within 192-VGPR ceiling), DPP-packed ds_store_b32 for sP and coalesced 32-bit epilogue.
 // Grid: x = (N + 127) / 128, y = heads (16); block = 256.
 extern "C" __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
 tf_ds_vision_attention_wmma(const uint16_t* __restrict__ qkv, uint16_t* __restrict__ attn, int32_t N, int32_t D) {
@@ -819,8 +819,8 @@ tf_ds_vision_attention_wmma(const uint16_t* __restrict__ qkv, uint16_t* __restri
     };
 
     for (int j0 = 0; j0 < N; j0 += kKB) {
-        fetch_kv(j0);
         if (j0 > 0) tf_ds_v_lds_sync();  // previous iteration's K/V reads done before overwrite
+        fetch_kv(j0);
 
         // Stage K (swizzled row-major) and V (conflict-free swizzled transposed [d][key], 8x packed ds_store_b32).
         *reinterpret_cast<uint4*>(&sK[r0][sK_col0]) = nk0;

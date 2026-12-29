@@ -378,32 +378,9 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fq2_rmsnorm_rot_q_b128(
  *    3c: fused sparse-attn split merge + inverse RoPE (decode wo_a, 288 B LDS vs 16.5 KB!)
  * Grid: (rows, groups, 1), Block: 256 (8 waves, 4 blocks/wave).
  * ============================================================================ */
-extern "C" __global__ void __launch_bounds__(256) tf_ds_fq2_woa_rot_q_b128(
-    const uint16_t* __restrict__ x, const uint32_t* __restrict__ sign_in,
-    int8_t* __restrict__ act_i8, float* __restrict__ act_scale, int32_t* __restrict__ act_sum,
-    int32_t rows, int32_t groups, int64_t ldx) {
-    const uint32_t row = blockIdx.x;
-    const uint32_t g = blockIdx.y;
-    if (row >= static_cast<uint32_t>(rows) || g >= static_cast<uint32_t>(groups)) return;
-    const int wave = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const uint32_t slot = g * static_cast<uint32_t>(rows) + row;
-    const uint16_t* x_row = x + static_cast<uint64_t>(row) * ldx + static_cast<uint64_t>(g) * 4096ULL;
-    uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(act_i8 + static_cast<uint64_t>(slot) * 4096ULL);
-    float* sc_row = act_scale + static_cast<uint64_t>(slot) * 32ULL;
-    int32_t* sm_row = act_sum + static_cast<uint64_t>(slot) * 32ULL;
-
-#pragma unroll
-    for (uint32_t it = 0; it < 4u; ++it) {
-        const uint32_t b = it * 8u + static_cast<uint32_t>(wave);
-        const uint32_t col0 = b * 128u + static_cast<uint32_t>(lane) * 4u;
-        float v[4];
-        tf_ds_load_bf16x4(x_row + col0, v);
-        Fq2WaveRotQuantBlock128(v, sign_in, col0, dst_u32 + b * 32u, sc_row + b, sm_row + b, lane);
-    }
-}
-
-extern "C" __global__ void __launch_bounds__(256) tf_ds_fq2_woa_rot_q_b128_rope(
+namespace {
+template <bool DoRope>
+static __device__ __forceinline__ void Fq2WoaRotQBody(
     const uint16_t* __restrict__ x, const uint32_t* __restrict__ sign_in,
     const float* __restrict__ cos_t, const float* __restrict__ sin_t, const int64_t* __restrict__ pos,
     int8_t* __restrict__ act_i8, float* __restrict__ act_scale, int32_t* __restrict__ act_sum,
@@ -419,17 +396,20 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fq2_woa_rot_q_b128_rope(
     float* sc_row = act_scale + static_cast<uint64_t>(slot) * 32ULL;
     int32_t* sm_row = act_sum + static_cast<uint64_t>(slot) * 32ULL;
 
-    const int64_t p_row = pos[row];
-    const uint32_t rope_start = 512u - static_cast<uint32_t>(rd);
-    // Each head is 512 dims = 4 blocks of 128: wave & 3 selects the 128-dim quarter inside the head!
-    const uint32_t d0 = (static_cast<uint32_t>(wave) & 3u) * 128u + static_cast<uint32_t>(lane) * 4u;
-    const bool do_rope = (d0 >= rope_start);
+    bool do_rope = false;
     float c0 = 0.0f, c1 = 0.0f, s0 = 0.0f, s1 = 0.0f;
-    if (do_rope) {
-        const uint32_t pair0 = (d0 - rope_start) >> 1;
-        const uint64_t roff = static_cast<uint64_t>(p_row) * static_cast<uint64_t>(rd >> 1) + pair0;
-        c0 = cos_t[roff];      c1 = cos_t[roff + 1];
-        s0 = -sin_t[roff];     s1 = -sin_t[roff + 1];
+    if constexpr (DoRope) {
+        const int64_t p_row = pos[row];
+        const uint32_t rope_start = 512u - static_cast<uint32_t>(rd);
+        // Each head is 512 dims = 4 blocks of 128: wave & 3 selects the 128-dim quarter inside the head!
+        const uint32_t d0 = (static_cast<uint32_t>(wave) & 3u) * 128u + static_cast<uint32_t>(lane) * 4u;
+        do_rope = (d0 >= rope_start);
+        if (do_rope) {
+            const uint32_t pair0 = (d0 - rope_start) >> 1;
+            const uint64_t roff = static_cast<uint64_t>(p_row) * static_cast<uint64_t>(rd >> 1) + pair0;
+            c0 = cos_t[roff];      c1 = cos_t[roff + 1];
+            s0 = -sin_t[roff];     s1 = -sin_t[roff + 1];
+        }
     }
 
 #pragma unroll
@@ -438,18 +418,36 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fq2_woa_rot_q_b128_rope(
         const uint32_t col0 = b * 128u + static_cast<uint32_t>(lane) * 4u;
         float v[4];
         tf_ds_load_bf16x4(x_row + col0, v);
-        if (do_rope) {
-            const float re0 = fmaf(v[0], c0, -(v[1] * s0));
-            const float im0 = fmaf(v[1], c0, v[0] * s0);
-            const float re1 = fmaf(v[2], c1, -(v[3] * s1));
-            const float im1 = fmaf(v[3], c1, v[2] * s1);
-            v[0] = tf_ds_bf16_round_f32(re0);
-            v[1] = tf_ds_bf16_round_f32(im0);
-            v[2] = tf_ds_bf16_round_f32(re1);
-            v[3] = tf_ds_bf16_round_f32(im1);
+        if constexpr (DoRope) {
+            if (do_rope) {
+                const float re0 = fmaf(v[0], c0, -(v[1] * s0));
+                const float im0 = fmaf(v[1], c0, v[0] * s0);
+                const float re1 = fmaf(v[2], c1, -(v[3] * s1));
+                const float im1 = fmaf(v[3], c1, v[2] * s1);
+                v[0] = tf_ds_bf16_round_f32(re0);
+                v[1] = tf_ds_bf16_round_f32(im0);
+                v[2] = tf_ds_bf16_round_f32(re1);
+                v[3] = tf_ds_bf16_round_f32(im1);
+            }
         }
         Fq2WaveRotQuantBlock128(v, sign_in, col0, dst_u32 + b * 32u, sc_row + b, sm_row + b, lane);
     }
+}
+} // namespace
+
+extern "C" __global__ void __launch_bounds__(256) tf_ds_fq2_woa_rot_q_b128(
+    const uint16_t* __restrict__ x, const uint32_t* __restrict__ sign_in,
+    int8_t* __restrict__ act_i8, float* __restrict__ act_scale, int32_t* __restrict__ act_sum,
+    int32_t rows, int32_t groups, int64_t ldx) {
+    Fq2WoaRotQBody<false>(x, sign_in, nullptr, nullptr, nullptr, act_i8, act_scale, act_sum, rows, groups, 0, ldx);
+}
+
+extern "C" __global__ void __launch_bounds__(256) tf_ds_fq2_woa_rot_q_b128_rope(
+    const uint16_t* __restrict__ x, const uint32_t* __restrict__ sign_in,
+    const float* __restrict__ cos_t, const float* __restrict__ sin_t, const int64_t* __restrict__ pos,
+    int8_t* __restrict__ act_i8, float* __restrict__ act_scale, int32_t* __restrict__ act_sum,
+    int32_t rows, int32_t groups, int32_t rd, int64_t ldx) {
+    Fq2WoaRotQBody<true>(x, sign_in, cos_t, sin_t, pos, act_i8, act_scale, act_sum, rows, groups, rd, ldx);
 }
 
 /* Phase 2C: 4x higher CU occupancy fused split-merge + inverse RoPE + Block-128 rot+A8 quant.
@@ -481,6 +479,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fq2_attn_merge_rope_rot_
     tf_ds_gptr_t<int32_t> act_sum = tf_ds_gmut<int32_t>(a.act_sum);
 
     const uint32_t splits = static_cast<uint32_t>(a.splits);
+    if (splits == 0u || splits > 8u) return;
     const uint32_t h_base = g * 8u + sg * 2u;
     if (tid < 2) {
         const uint32_t h = h_base + static_cast<uint32_t>(tid);

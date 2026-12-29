@@ -646,20 +646,19 @@ pub const Aux = struct {
     markov_pick: ?gpu.Function = null, // DSpark Markov multi-rank pick (replacing Triton _pick)
 };
 
-/// aux.index_rows' grid: groups of 8 rows by key-tile ranges (240 WGs baseline; up to 600 WGs when each split
-/// still holds >= 32 tiles, choosing splits that maximize 60-WG full-wave occupancy on gfx1151).
-pub fn indexGrid(rows: usize, nt: usize) [3]u32 {
-    const groups = (rows + index_rows_wg - 1) / index_rows_wg;
-    const lo = @max(@as(usize, 1), @min(nt, index_target_wgs / groups));
-    const hi = @max(lo, @min(nt / index_wide_min_tiles, index_wide_target_wgs / groups));
+/// Shared wave-occupancy split chooser for `aux.index_rows*` and `aux.index_s1_iu4`.
+fn bestSplitGrid(rows: usize, nt: usize, rows_wg: usize, lo_target: usize, hi_target: usize, min_tiles: usize, wave_wgs: usize) [3]u32 {
+    const groups = (rows + rows_wg - 1) / rows_wg;
+    const lo = @max(@as(usize, 1), @min(nt, lo_target / groups));
+    const hi = @max(lo, @min(nt / min_tiles, hi_target / groups));
     var best_s = lo;
     var best_num: usize = 0;
     var best_den: usize = 1;
     var s = lo;
     while (s <= hi) : (s += 1) {
         const wgs = groups * s;
-        const waves = (wgs + 59) / 60;
-        const den = waves * 60;
+        const waves = (wgs + wave_wgs - 1) / wave_wgs;
+        const den = waves * wave_wgs;
         if (wgs * 1000 * best_den > (best_num * 1000 + 5 * best_den) * den or
             (wgs * 1000 * best_den + 2 * best_den * den >= best_num * 1000 * den and wgs * 100 >= 96 * den and wgs > groups * best_s))
         {
@@ -669,6 +668,12 @@ pub fn indexGrid(rows: usize, nt: usize) [3]u32 {
         }
     }
     return .{ @intCast(groups), @intCast(best_s), 1 };
+}
+
+/// aux.index_rows' grid: groups of 8 rows by key-tile ranges (240 WGs baseline; up to 600 WGs when each split
+/// still holds >= 32 tiles, choosing splits that maximize 60-WG full-wave occupancy on gfx1151).
+pub fn indexGrid(rows: usize, nt: usize) [3]u32 {
+    return bestSplitGrid(rows, nt, index_rows_wg, index_target_wgs, index_wide_target_wgs, index_wide_min_tiles, 60);
 }
 
 /// aux.index_dec's grid: 1 row a workgroup by key-tile ranges, about 240 workgroups in all.
@@ -679,26 +684,7 @@ pub fn indexDecGrid(rows: usize, nt: usize) [3]u32 {
 
 /// aux.index_s1_iu4's grid: RT=16 (512T = 16 waves/WG, 2 WGs/WGP = 40 WGs/wave on gfx1151).
 pub fn indexApproxS1Grid(rows: usize, nt: usize) [3]u32 {
-    const groups = (rows + 15) / 16;
-    const lo = @max(@as(usize, 1), @min(nt, 160 / groups));
-    const hi = @max(lo, @min(nt / 32, 400 / groups));
-    var best_s = lo;
-    var best_num: usize = 0;
-    var best_den: usize = 1;
-    var s = lo;
-    while (s <= hi) : (s += 1) {
-        const wgs = groups * s;
-        const waves = (wgs + 39) / 40;
-        const den = waves * 40;
-        if (wgs * 1000 * best_den > (best_num * 1000 + 5 * best_den) * den or
-            (wgs * 1000 * best_den + 2 * best_den * den >= best_num * 1000 * den and wgs * 100 >= 96 * den and wgs > groups * best_s))
-        {
-            best_s = s;
-            best_num = wgs;
-            best_den = den;
-        }
-    }
-    return .{ @intCast(groups), @intCast(best_s), 1 };
+    return bestSplitGrid(rows, nt, 16, 160, 400, 32, 40);
 }
 
 /// aux.topk_pruned_f32's grid: 1 row per 1024-thread workgroup.

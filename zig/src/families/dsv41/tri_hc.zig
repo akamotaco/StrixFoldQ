@@ -8,6 +8,7 @@ const aot = gpu.aot;
 const Tri = tri.Tri;
 const u = tri.u;
 const p = aot.ptr;
+const ci = tri.ci;
 const hc_blocks = @import("tri_basic.zig").hc_blocks;
 
 /// kernels.HC_PF_RB: hc_mix_pf's rows a program (TF_DS_HC_PF_RB is unset in the served build).
@@ -15,10 +16,6 @@ pub const hc_pf_rb = 8;
 
 /// kernels.HC_RB: _hc_mix_part's rows a program for windows of 1 to 8 rows.
 const hc_rb = [_]usize{ 1, 2, 3, 2, 3, 2, 4, 4 };
-
-fn ci(name: []const u8, v: usize) aot.Const {
-    return aot.ci(name, @intCast(v));
-}
 
 /// _hc_rb: _hc_mix_part's rows a program (switch "hc_rb" on and TF_DS_HC_RB unset in the served build).
 fn hcRb(rows: usize) usize {
@@ -118,6 +115,48 @@ fn mixPart(t: Tri, x: u64, posted: ?Posted, post: u64, comb: u64, fn_w: u64, par
     }, &(consts ++ [_]aot.Const{ ci("WORLD", 1), ci("POSTED", 0), ci("XPF", 0) }), rows);
 }
 
+/// Shared dispatch for `aux.hc_finish_{c,dec}_rot_q{1,2}` (returns true if a fused rotation kernel ran).
+fn tryFinishRot(
+    t: Tri,
+    fin: tri_aux.HcFinishArgs,
+    grid: [3]u32,
+    block: u32,
+    rot: ?FinishRot,
+    q1_id: []const u8,
+    q1_fn: ?gpu.Function,
+    q2_id: []const u8,
+    q2_fn: ?gpu.Function,
+) !bool {
+    const r = rot orelse return false;
+    switch (r) {
+        .q1 => |q| if (q1_fn) |kf| {
+            try t.runHipBlock(q1_id, kf, grid, block, tri_aux.HcFinishRotArgs{
+                .base = fin,
+                .sign_in1 = q.sign_in,
+                .act_i8_1 = q.act_i8,
+                .act_scale_1 = q.act_scale,
+                .act_sum_1 = q.act_sum,
+                .rot_flags = if (q.skip_out) 1 else 0,
+            });
+            return true;
+        },
+        .q2 => |q| if (q2_fn) |kf| {
+            try t.runHipBlock(q2_id, kf, grid, block, tri_aux.HcFinishRotArgs{
+                .base = fin,
+                .sign_in1 = q.sign_in1,
+                .act_i8_1 = q.act_i8_1,
+                .act_scale_1 = q.act_scale_1,
+                .sign_in2 = q.sign_in2,
+                .act_i8_2 = q.act_i8_2,
+                .act_scale_2 = q.act_scale_2,
+                .rot_flags = if (q.skip_out) 1 else 0,
+            });
+            return true;
+        },
+    }
+    return false;
+}
+
 /// _hc_finish_s (switch "hc_split" on, served): (r, 0) the Sinkhorn unless `deferred`, (r, 1) the collapse + RMSNorm.
 /// Dispatches native HIP `aux.hc_finish_dec` (or fused `aux.hc_finish_dec_rot_q{1,2}` when `rot` is supplied) if bound.
 fn finishSplitRot(t: Tri, x: u64, part: u64, base: u64, scale: u64, pre_in: u64, norm_w: u64, out: u64, pre_out: u64, post: u64, comb: u64, eps: f32, hc_eps: f32, iters: usize, deferred: bool, rot: ?FinishRot, rows: usize, d: usize) !bool {
@@ -128,32 +167,9 @@ fn finishSplitRot(t: Tri, x: u64, part: u64, base: u64, scale: u64, pre_in: u64,
             .eps = eps, .hc_eps = hc_eps, .rows = @intCast(rows), .iters = @intCast(iters), .flags = @intFromBool(deferred),
         };
         const gy: u32 = if (deferred) 1 else 2;
-        if (rot) |r| switch (r) {
-            .q1 => |q| if (ax.hc_finish_dec_rot_q1) |kf| {
-                try t.runHipBlock("aux.hc_finish_dec_rot_q1", kf, .{ u(rows), gy, 1 }, tri_aux.hc_finish_dec_block, tri_aux.HcFinishRotArgs{
-                    .base = fin,
-                    .sign_in1 = q.sign_in,
-                    .act_i8_1 = q.act_i8,
-                    .act_scale_1 = q.act_scale,
-                    .act_sum_1 = q.act_sum,
-                    .rot_flags = if (q.skip_out) 1 else 0,
-                });
-                return true;
-            },
-            .q2 => |q| if (ax.hc_finish_dec_rot_q2) |kf| {
-                try t.runHipBlock("aux.hc_finish_dec_rot_q2", kf, .{ u(rows), gy, 1 }, tri_aux.hc_finish_dec_block, tri_aux.HcFinishRotArgs{
-                    .base = fin,
-                    .sign_in1 = q.sign_in1,
-                    .act_i8_1 = q.act_i8_1,
-                    .act_scale_1 = q.act_scale_1,
-                    .sign_in2 = q.sign_in2,
-                    .act_i8_2 = q.act_i8_2,
-                    .act_scale_2 = q.act_scale_2,
-                    .rot_flags = if (q.skip_out) 1 else 0,
-                });
-                return true;
-            },
-        };
+        if (try tryFinishRot(t, fin, .{ u(rows), gy, 1 }, tri_aux.hc_finish_dec_block, rot, "aux.hc_finish_dec_rot_q1", ax.hc_finish_dec_rot_q1, "aux.hc_finish_dec_rot_q2", ax.hc_finish_dec_rot_q2)) {
+            return true;
+        }
         if (ax.hc_finish_dec) |kf| {
             try t.runHipBlock("aux.hc_finish_dec", kf, .{ u(rows), gy, 1 }, tri_aux.hc_finish_dec_block, fin);
             return false;
@@ -256,7 +272,7 @@ pub const HcPrePfResult = struct {
 
 /// hc_pre_pf with optional fused Block-128 rotated A8 output in aux.hc_finish_c_rot_q{1,2}.
 pub fn hcPrePfRot(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, norm_w: u64, eps: f32, hc_eps: f32, iters: usize, out: u64, pre_out: u64, post: u64, comb: u64, part: u64, posted: ?Posted, rot: ?FinishRot, rows: usize, d: usize) !HcPrePfResult {
-    if (t.aux) |ax| if (ax.hc_mix_c != null and ax.hc_finish_c != null and d == tri_aux.hc_d and hc_blocks == tri_aux.hc_nb and iters >= 1 and (h | norm_w | out) % 16 == 0 and out != h and (if (posted) |ps| ps.world <= 2 and ps.h_out % 16 == 0 and out != ps.h_out else true)) {
+    if (t.aux) |ax| if (ax.hc_mix_c != null and ax.hc_finish_c != null and d == tri_aux.hc_d and hc_blocks == tri_aux.hc_nb and iters >= 1 and (h | fn_w | norm_w | out) % 16 == 0 and out != h and (if (posted) |ps| !ps.g_f16 and ps.world <= 2 and (ps.h_out | ps.gathered) % 16 == 0 and out != ps.h_out else true)) {
         // Pack D2: compute exact pre-collapsed c = bf16(sum_s pre_in[s]*xo[s]) into `out` while xo[0..3] are in registers,
         // then run slim hc_finish_c (or Stage 5 fused hc_finish_c_rot_q{1,2}) reading 1 stream (out) instead of 4 streams (xo) (0-bit exact).
         var a: tri_aux.HcMixCArgs = .{ .x = h, .xo = h, .g = h, .post = part, .comb = part, .@"fn" = fn_w, .part = part, .pre_in = pre_in, .c_out = out, .rs = 0, .rows = @intCast(rows), .world = 1, .flags = 0 };
@@ -271,32 +287,9 @@ pub fn hcPrePfRot(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64,
             .out = out, .pre_out = pre_out, .post = post, .comb = comb,
             .eps = eps, .hc_eps = hc_eps, .rows = @intCast(rows), .iters = @intCast(iters), .flags = 0,
         };
-        if (rot) |r| switch (r) {
-            .q1 => |q| if (ax.hc_finish_c_rot_q1) |kf| {
-                try t.runHipBlock("aux.hc_finish_c_rot_q1", kf, .{ u(rows), 1, 1 }, tri_aux.hc_finish_block, tri_aux.HcFinishRotArgs{
-                    .base = fin,
-                    .sign_in1 = q.sign_in,
-                    .act_i8_1 = q.act_i8,
-                    .act_scale_1 = q.act_scale,
-                    .act_sum_1 = q.act_sum,
-                    .rot_flags = if (q.skip_out) 1 else 0,
-                });
-                return .{ .src = src, .rotated = true };
-            },
-            .q2 => |q| if (ax.hc_finish_c_rot_q2) |kf| {
-                try t.runHipBlock("aux.hc_finish_c_rot_q2", kf, .{ u(rows), 1, 1 }, tri_aux.hc_finish_block, tri_aux.HcFinishRotArgs{
-                    .base = fin,
-                    .sign_in1 = q.sign_in1,
-                    .act_i8_1 = q.act_i8_1,
-                    .act_scale_1 = q.act_scale_1,
-                    .sign_in2 = q.sign_in2,
-                    .act_i8_2 = q.act_i8_2,
-                    .act_scale_2 = q.act_scale_2,
-                    .rot_flags = if (q.skip_out) 1 else 0,
-                });
-                return .{ .src = src, .rotated = true };
-            },
-        };
+        if (try tryFinishRot(t, fin, .{ u(rows), 1, 1 }, tri_aux.hc_finish_block, rot, "aux.hc_finish_c_rot_q1", ax.hc_finish_c_rot_q1, "aux.hc_finish_c_rot_q2", ax.hc_finish_c_rot_q2)) {
+            return .{ .src = src, .rotated = true };
+        }
         try t.runHipBlock("aux.hc_finish_c", ax.hc_finish_c.?, .{ u(rows), 1, 1 }, tri_aux.hc_finish_block, fin);
         return .{ .src = src, .rotated = false };
     };

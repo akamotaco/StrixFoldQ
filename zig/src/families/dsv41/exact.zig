@@ -4,11 +4,7 @@
 //! head weights and the DSpark taps' mean over the streams.
 const std = @import("std");
 const gpu = @import("gpu");
-
-/// launch_shape.h's tf_launch_blocks: a block a `threads` elements, at most 65535.
-fn blocks(count: usize, threads: usize) u32 {
-    return @intCast(@min((count + threads - 1) / threads, 65535));
-}
+const blocks = @import("ops.zig").blocks;
 
 fn lastPow2(n: usize) usize {
     return if (n == 0) 0 else @as(usize, 1) << @intCast(std.math.log2_int(usize, n));

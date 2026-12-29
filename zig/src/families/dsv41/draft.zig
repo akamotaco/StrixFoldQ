@@ -27,6 +27,10 @@ const fitq_linear = @import("fitq_linear.zig");
 const ops_mod = @import("ops.zig");
 const markov_tokens = @import("markov_tokens.zig");
 pub const scheduler_costs = @import("scheduler_costs.zig");
+const dc = @import("decode_common.zig");
+const PendingGather = dc.PendingGather;
+const linearBytes = dc.linearBytes;
+const hcFnBytes = dc.hcFnBytes;
 
 const Engine = prompt.Engine;
 const Chunk = prompt.Chunk;
@@ -249,10 +253,10 @@ pub const Drafter = struct {
     // Phase 2B: pre-rotated MoE+shared A8 state fused into FFN aux.hc_finish_dec_rot_q1 (intra-stage only).
     ffn_rot_ready: bool = false,
     // Paced L2 prefetch stream for hiding next-stage MTP weights + draft_head behind RDMA AllGather waits.
-    pf: ?gpu.Stream = null,
-    pf_fork: ?gpu.Event = null,
-    pf_join: ?gpu.Event = null,
-    pf_out: bool = false,
+    pf: dc.Prefetcher = .{},
+    // Pinned host readback buffer + event for single-sync async D2H of `dr.out` and `dr.conf` in `pass()`.
+    pass_host: ?gpu.HostBuffer = null,
+    pass_ev: ?gpu.Event = null,
     // the pass's graphs (BatchDraftGraph: one a streams and steps; null: eager)
     graphs: ?*PassGraphs = null,
     // the last pass on the host: each stream's drafts and confidences (`steps` of them)
@@ -275,7 +279,7 @@ pub const Drafter = struct {
 
     /// Even row stride for `dr.rows` (each i64 row starts 16-byte aligned even when `stream_cap * block` is odd).
     fn rowStride(r: usize) usize {
-        return (r + 1) & ~@as(usize, 1);
+        return dc.evenRows(r);
     }
 
     pub const DirectBufs = struct { ga: u64 = 0, gm: u64 = 0, mg: u64 = 0, eph_base: u64 = 0, eph_bytes: usize = 0 };
@@ -307,10 +311,9 @@ pub const Drafter = struct {
         dr.steps = 0;
         dr.attn_rot_ready = false;
         dr.ffn_rot_ready = false;
-        dr.pf = null;
-        dr.pf_fork = null;
-        dr.pf_join = null;
-        dr.pf_out = false;
+        dr.pf = .{};
+        dr.pass_host = null;
+        dr.pass_ev = null;
         dr.graphs = null;
         var eph: prompt.Arena.EphAlloc = .{ .base = direct.eph_base, .cap = direct.eph_bytes, .fallback = a };
         const s_cap: usize = @max(@as(usize, 1), @min(@as(usize, max_streams), stream_cap));
@@ -598,14 +601,25 @@ pub const Drafter = struct {
         for (0..N) |i| ho[i * ts] = tokens[i];
         try prompt.upload(e, dr.out, &ho, N * ts * 8);
         if (dr.graphs != null and probe == null) try dr.graphs.?.run(dr, e, ch, pool, N, steps, race) else try dr.body(e, ch, pool, N, steps, race, probe);
-        // one host read: the drafts and the confidences
-        try e.s.synchronize();
-        var hc: [max_streams * max_block]f32 = undefined;
-        try gpu.copyD2H(e.d, std.mem.sliceAsBytes(ho[0 .. N * ts]), dr.out);
-        try gpu.copyD2H(e.d, std.mem.sliceAsBytes(hc[0 .. N * steps]), dr.conf);
+        // Single-sync pinned async D2H of drafts (`dr.out`) and confidences (`dr.conf`).
+        const out_bytes = N * ts * @sizeOf(i64);
+        const conf_off = std.mem.alignForward(usize, max_streams * (max_block + 1) * @sizeOf(i64), 16);
+        const conf_bytes = N * steps * @sizeOf(f32);
+        const total_host = conf_off + max_streams * max_block * @sizeOf(f32);
+        if (dr.pass_host == null) dr.pass_host = try gpu.HostBuffer.alloc(e.d, total_host);
+        if (dr.pass_ev == null) dr.pass_ev = try gpu.Event.init(e.d, false);
+        const hb_bytes = dr.pass_host.?.bytes;
+        const out_view: gpu.DeviceBuffer = .{ .d = e.d, .ptr = dr.out, .len = out_bytes };
+        const conf_view: gpu.DeviceBuffer = .{ .d = e.d, .ptr = dr.conf, .len = conf_bytes };
+        try out_view.downloadAsync(0, hb_bytes[0..out_bytes], e.s.handle);
+        try conf_view.downloadAsync(0, hb_bytes[conf_off..][0..conf_bytes], e.s.handle);
+        try dr.pass_ev.?.record(e.s);
+        try dr.pass_ev.?.synchronize();
+        const ho_res: []const i64 = std.mem.bytesAsSlice(i64, @as([]align(@alignOf(i64)) const u8, @alignCast(hb_bytes[0..out_bytes])));
+        const hc_res: []const f32 = std.mem.bytesAsSlice(f32, @as([]align(@alignOf(f32)) const u8, @alignCast(hb_bytes[conf_off..][0..conf_bytes])));
         for (0..N) |i| for (0..steps) |j| {
-            dr.drafts[i][j] = ho[i * ts + 1 + j];
-            dr.confs[i][j] = hc[i * steps + j];
+            dr.drafts[i][j] = ho_res[i * ts + 1 + j];
+            dr.confs[i][j] = hc_res[i * steps + j];
         };
         dr.streams = N;
         dr.steps = steps;
@@ -613,64 +627,27 @@ pub const Drafter = struct {
 
     /// Enables async L2 weight prefetch on a dedicated stream (mirrors `round.Round.usePrefetch`, HIP-graph capturable).
     pub fn usePrefetch(dr: *Drafter, e: *const Engine) !void {
-        if (dr.pf != null) return;
-        var s = try gpu.Stream.init(e.d, true);
-        errdefer s.deinit();
-        dr.pf_fork = try gpu.Event.init(e.d, false);
-        dr.pf_join = try gpu.Event.init(e.d, false);
-        dr.pf = s;
+        try dr.pf.enable(e);
     }
 
     pub fn dropPrefetch(dr: *Drafter) void {
-        if (dr.pf_fork) |*x| x.deinit();
-        if (dr.pf_join) |*x| x.deinit();
-        if (dr.pf) |*s| s.deinit();
-        dr.pf_fork = null;
-        dr.pf_join = null;
-        dr.pf = null;
-        dr.pf_out = false;
+        dr.pf.deinit();
     }
 
-    fn prefetch(dr: *Drafter, e: *const Engine, ranges: []const [2]u64, budget: u64) !void {
-        const s = dr.pf orelse return;
-        if (budget == 0) return;
-        var a: ops_mod.Prefetch = .{};
-        var left = budget;
-        for (ranges) |r| {
-            if (r[1] == 0 or a.n == 16 or left == 0) continue;
-            const take = @min(r[1], left);
-            a.ptr[@intCast(a.n)] = r[0];
-            a.bytes[@intCast(a.n)] = take;
-            a.n += 1;
-            left -= take;
-        }
-        if (a.n == 0) return;
-        try dr.pf_fork.?.record(e.s);
-        try s.wait(dr.pf_fork.?);
-        try e.ops.l2Prefetch(s, a);
-        try dr.pf_join.?.record(s);
-        dr.pf_out = true;
+    pub fn deinit(dr: *Drafter) void {
+        dr.dropPrefetch();
+        if (dr.pass_ev) |*ev| ev.deinit();
+        if (dr.pass_host) |*hb| hb.free();
+        dr.pass_ev = null;
+        dr.pass_host = null;
+    }
+
+    fn prefetch(dr: *Drafter, e: *const Engine, ranges: []const [2]u64, cap_bytes: u64) !void {
+        try dr.pf.issue(e, ranges, cap_bytes);
     }
 
     fn joinPrefetch(dr: *Drafter, e: *const Engine) !void {
-        if (!dr.pf_out) return;
-        try e.s.wait(dr.pf_join.?);
-        dr.pf_out = false;
-    }
-
-    fn linearBytes(l: weights.Linear) [2]u64 {
-        if (l.fitq) |fl| return .{ fl.streams, fl.stream_bytes };
-        if (l.dense != 0) return .{ l.dense, @as(u64, l.k) * l.n * 2 };
-        return .{ 0, 0 };
-    }
-
-    const PendingGather = struct { ptr: u64, f16: bool };
-
-    fn canDecodeF16Gather(e: *const Engine, R: usize, probe: ?Probe) bool {
-        if (e.decode_fp16_gather == .off or probe != null or e.world > 2) return false;
-        const ax = e.t.aux orelse return false;
-        return ax.hc_mix_dec != null and ax.hc_post != null and
-            e.c.hidden == tri_aux.hc_d and R <= tri_aux.hc_dec_max_rows;
+        try dr.pf.wait(e);
     }
 
     /// The pass's device work for N streams of `steps` drafts, from the rows' embeddings to the confidence head (its
@@ -681,10 +658,10 @@ pub const Drafter = struct {
         const n = dr.n;
         const R = N * n;
         const d = c.hidden;
-        const hc_fn_bytes: u64 = @as(u64, 24) * 4 * d * 4;
+        const hc_fn_bytes: u64 = hcFnBytes(c);
         const gate_bytes: u64 = @as(u64, c.draft_experts) * d * 2;
         const head_w = dr.ds.draft_head orelse e.w.head;
-        const f16_ok = canDecodeF16Gather(e, R, probe);
+        const f16_ok = dc.canDecodeF16Gather(e, R, true, probe != null);
         // the streams: every row's token embedding in each stream, pre (1, 0, 0, 0)
         try prompt.embedInit(e, dr.row(0), dr.h, dr.pre, R);
         // _stages_fused
@@ -730,18 +707,7 @@ pub const Drafter = struct {
             try Probe.check(probe, .attn_gather, j, dr.ga);
             pending = .{ .ptr = dr.ga, .f16 = attn_f16 };
             dr.ffn_rot_ready = false;
-            const ffn_rot: ?tri_hc.FinishRot = if (lay.fitq_experts) |fex| blk: {
-                if (R < fitq_experts.prefill_min_rows and fex.d == d and fex.gu_sign_in != 0 and R <= dr.q4_sc.cap) {
-                    break :blk .{ .q1 = .{
-                        .sign_in = fex.gu_sign_in,
-                        .act_i8 = dr.q4_sc.act_i8,
-                        .act_scale = dr.q4_sc.act_scale,
-                        .act_sum = dr.q4_sc.act_sum,
-                        .skip_out = false, // rowmmGate still reads BF16 dr.x
-                    } };
-                }
-                break :blk null;
-            } else null;
+            const ffn_rot = dc.buildFfnRot(lay.fitq_experts, dr.q4_sc, d, R);
             const ffn_mix = try dr.mixRot(e, h, &spare, &pending, lay.hc_ffn, dr.pre_a, lay.ffn_norm, pre_f, ffn_rot, R);
             h = ffn_mix.src;
             dr.ffn_rot_ready = ffn_mix.rotated;
@@ -764,13 +730,7 @@ pub const Drafter = struct {
             pending = .{ .ptr = dr.gm, .f16 = moe_f16 };
             std.mem.swap(u64, &pre, &pre_f);
         }
-        if (pending) |gp| {
-            if (gp.f16) {
-                try tri_basic.hcPostF16(t, gp.ptr, h, dr.post, dr.comb, h, e.world, R, d);
-            } else {
-                try tri_basic.hcPost(t, gp.ptr, h, dr.post, dr.comb, h, e.world, R, d);
-            }
-        }
+        try dc.postPending(e, pending, h, dr.post, dr.comb, R);
         const S = dr.ds.blocks.len;
         try Probe.check(probe, .stages_h, S, h);
         try Probe.check(probe, .stages_pre, S, pre);
@@ -983,34 +943,14 @@ pub const Drafter = struct {
         const ffn_pre_rot = dr.ffn_rot_ready;
         dr.ffn_rot_ready = false;
         if (lay.fitq_experts) |fex| {
-            const fuse_fq2_shared = R < fitq_experts.prefill_min_rows and lay.shared != null and ch.fql != null and
-                (fk.rot_in_route != null or ffn_pre_rot) and fk.combine_add != null and
-                fex.gu_sign_in_hash != 0 and
-                lay.shared.?.w1.fitq != null and lay.shared.?.w1.fitq.?.sign_in_hash == fex.gu_sign_in_hash and
-                fitq_linear.canFuseSharedSwiglu(e.fql, lay.shared.?.w1, lay.shared.?.w3, lay.shared.?.w2, ch.fql.?, R);
-            const use_f16 = want_f16 and fuse_fq2_shared and fk.combine_add_out_f16 != null and
-                (lay.wq_b.n * 2 >= c.hidden * 4);
-            if (fuse_fq2_shared) {
-                const sh = lay.shared.?;
-                const pm = if (use_f16) e.sendOf(dr.pm, dr.gm, R * c.hidden * 2) else pm_f32;
-                if (ffn_pre_rot) {
-                    try fitq_experts.decodeFq2RouteOnly(fk, e.s, fex, dr.q4_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm, c.hidden, R, dr.topk, c.swiglu_limit);
-                } else {
-                    try fitq_experts.decodeFq2Prep(fk, e.s, fex, dr.q4_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm, c.hidden, R, dr.topk, c.swiglu_limit);
-                }
-                const sh_out = if (use_f16) dr.o else pm;
-                try fitq_linear.sharedSwigluFusedWithIn(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, ch.fql.?, .{
-                    .act_i8 = dr.q4_sc.act_i8,
-                    .act_scale = dr.q4_sc.act_scale,
-                    .act_sum = dr.q4_sc.act_sum,
-                }, sh_out, c.hidden, R, c.swiglu_limit, false);
-                if (use_f16) {
-                    try fitq_experts.decodeFq2RunPreppedF16(fk, e.s, fex, dr.q4_sc, dr.o, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm, c.hidden, R, dr.topk, c.swiglu_limit, true);
-                } else {
-                    try fitq_experts.decodeFq2RunPrepped(fk, e.s, fex, dr.q4_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm, c.hidden, R, dr.topk, c.swiglu_limit, true);
-                }
-                return use_f16;
-            }
+            const pm_f16 = e.sendOf(dr.pm, dr.gm, R * c.hidden * 2);
+            const fused = try dc.tryDecodeMoeFused(
+                e, fk, fex, dr.q4_sc, ch.fql, lay.shared,
+                dr.x, dr.pick, dr.mw, dr.slots_moe, dr.topk,
+                dr.o, lay.wq_b.n * 2 >= c.hidden * 4,
+                pm_f32, pm_f16, R, ffn_pre_rot, want_f16,
+            );
+            if (fused.ran) return fused.used_f16;
             if (R >= fitq_experts.prefill_min_rows) {
                 try fitq_experts.prompt(fk, e.s, fex, dr.q4_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm_f32, c.hidden, R, dr.topk, c.swiglu_limit);
             } else if (ffn_pre_rot) {

@@ -27,11 +27,16 @@ const fitq_linear = @import("fitq_linear.zig");
 const engram = @import("engram.zig");
 const exact = @import("exact.zig");
 const ops_mod = @import("ops.zig");
+const dc = @import("decode_common.zig");
 
 const Engine = prompt.Engine;
 const Chunk = prompt.Chunk;
 const Caches = prompt.Caches;
 const notPorted = prompt.notPorted;
+const PendingGather = dc.PendingGather;
+const evenRows = dc.evenRows;
+const linearBytes = dc.linearBytes;
+const hcFnBytes = dc.hcFnBytes;
 
 /// kernels.ROUND_ROWS (TF_DS_ROUND_ROWS unset: TF_DS_DECODE_ROWS, 16): a round's rows at most.
 pub const max_rows = 48; // the most rows any round-row setting (Engine.round_rows) gives a round
@@ -116,11 +121,6 @@ pub const Window = struct { row: usize, n: usize, seq: []const i32 };
 /// The index tensors rounds.py's _ix makes from a round's inputs, by row (int64 [R] each, gi [R, 2]).
 const Glue = enum(u8) { wslot, wbase, cbase1, ctarget1, gpos1, vis1, cbase2, ctarget2, gpos2, vis2, rslot, gi };
 const glue_n = @as(usize, @backingInt(Glue.gi)) + 2; // gi (the last) takes two
-
-/// R rounded up to even: a row of R int64 at that stride starts 16-byte aligned.
-fn evenRows(r: usize) usize {
-    return (r + 1) & ~@as(usize, 1);
-}
 
 /// How the round's final head gathers logits across TP ranks (Phase 9B D1.3/D3.2):
 /// - full: full vocab gather -> rd.logits [R, world * hn] (grammar, round_sha, trace_rounds>=2, Probe, layer_main)
@@ -230,10 +230,7 @@ pub const Round = struct {
     join: ?gpu.Event = null,
     side_out: bool = false,
     // the paced L2 prefetch (usePrefetch): the next kernels' weights touched into L2 on a stream of its own
-    pf: ?gpu.Stream = null,
-    pf_fork: ?gpu.Event = null,
-    pf_join: ?gpu.Event = null,
-    pf_out: bool = false,
+    pf: dc.Prefetcher = .{},
     timer: ?*PhaseTimer = null, // eager rounds' GPU time by phase (a profile)
     // a profile's GPU clocks a round (Model.useClock): at the forward's start, then before and after each stretch
     // a profile's kernel launches by the phase they end in (eager rounds: in a graph only its capture launches)
@@ -405,10 +402,7 @@ pub const Round = struct {
         rd.side = null;
         rd.join = null;
         rd.side_out = false;
-        rd.pf = null;
-        rd.pf_fork = null;
-        rd.pf_join = null;
-        rd.pf_out = false;
+        rd.pf = .{};
         rd.timer = null;
         return rd;
     }
@@ -438,21 +432,11 @@ pub const Round = struct {
     /// touching the next kernels' weights into L2 while the current ones run (after the q/kv linears: wo_a and wo_b;
     /// after wo_b: the router; after the experts: the next layer's input linears). It writes nothing.
     pub fn usePrefetch(rd: *Round, e: *const Engine) !void {
-        if (rd.pf != null) return;
-        var s = try gpu.Stream.init(e.d, true);
-        errdefer s.deinit();
-        rd.pf_fork = try gpu.Event.init(e.d, false);
-        rd.pf_join = try gpu.Event.init(e.d, false);
-        rd.pf = s;
+        try rd.pf.enable(e);
     }
 
     pub fn dropPrefetch(rd: *Round) void {
-        if (rd.pf_fork) |*x| x.deinit();
-        if (rd.pf_join) |*x| x.deinit();
-        if (rd.pf) |*s| s.deinit();
-        rd.pf_fork = null;
-        rd.pf_join = null;
-        rd.pf = null;
+        rd.pf.deinit();
     }
 
     pub fn deinit(rd: *Round, e: *const Engine) void {
@@ -461,35 +445,14 @@ pub const Round = struct {
         rd.sink.fork.deinit();
     }
 
-    /// These ranges touched into L2 behind the work queued so far, on the prefetch stream.
-    /// One paced L2 prefetch launch on its stream: `ranges` in order, the last one cut where the launch reaches `budget`
-    /// bytes (the served launches move at most 16 MiB, 8 MiB behind wo_b).
-    fn prefetch(rd: *Round, e: *const Engine, ranges: []const [2]u64, budget: u64) !void {
-        const s = rd.pf orelse return;
-        if (budget == 0) return;
-        var a: ops_mod.Prefetch = .{};
-        var left = budget;
-        for (ranges) |r| {
-            if (r[1] == 0 or a.n == 16 or left == 0) continue;
-            const take = @min(r[1], left);
-            a.ptr[@intCast(a.n)] = r[0];
-            a.bytes[@intCast(a.n)] = take;
-            a.n += 1;
-            left -= take;
-        }
-        if (a.n == 0) return;
-        try rd.pf_fork.?.record(e.s);
-        try s.wait(rd.pf_fork.?);
-        try e.ops.l2Prefetch(s, a);
-        try rd.pf_join.?.record(s);
-        rd.pf_out = true;
+    /// One paced L2 prefetch launch on its stream, capped at `cap_bytes` and cached `TF_DS_L2_PREFETCH_MIB`.
+    fn prefetch(rd: *Round, e: *const Engine, ranges: []const [2]u64, cap_bytes: u64) !void {
+        try rd.pf.issue(e, ranges, cap_bytes);
     }
 
     /// The main stream waits for the prefetches forked so far (a stretch ends joined: its graph's every stream).
     fn joinPrefetch(rd: *Round, e: *const Engine) !void {
-        if (!rd.pf_out) return;
-        try e.s.wait(rd.pf_join.?);
-        rd.pf_out = false;
+        try rd.pf.wait(e);
     }
 
     pub const max_clocks = 1024;
@@ -581,15 +544,6 @@ fn setGlue(e: *const Engine, rd: *Round, rows: Rows) !void {
 /// The layer's RoPE table rows (model.py _cs: the compressed table for a compressed layer).
 fn ropeOf(e: *const Engine, lay: weights.Layer) prompt.Rope {
     return if (lay.ratio != 0) e.compressed else e.plain;
-}
-
-const PendingGather = struct { ptr: u64, f16: bool };
-
-fn canDecodeF16Gather(e: *const Engine, R: usize, probe: ?Probe) bool {
-    if (e.decode_fp16_gather != .all or probe != null or e.world > 2) return false;
-    const ax = e.t.aux orelse return false;
-    return ax.hc_mix_dec != null and ax.hc_post != null and
-        e.c.hidden == tri_aux.hc_d and R <= tri_aux.hc_dec_max_rows;
 }
 
 /// _attention2 with _kv_idx (kv_done: q_kv_norm wrote the window KV), the served switches, xh none (hc_rot off): the
@@ -717,7 +671,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         var r: [5][2]u64 = @splat(.{ 0, 0 });
         for (lay.wo_a[0..lay.groups], 0..) |wo, j| r[j] = linearBytes(wo);
         r[4] = linearBytes(lay.wo_b);
-        try rd.prefetch(e, &r, prefetchBudget());
+        try rd.prefetch(e, &r, rd.pf.budget_bytes);
     }
     try rd.mark(e, .a_q);
     // _kv_idx: the compressor's caches (a kv source) and the indexer's selection
@@ -913,7 +867,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     const sh_g = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w1) else [2]u64{ 0, 0 };
     const sh_u = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w3) else [2]u64{ 0, 0 };
     const sh_d = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w2) else [2]u64{ 0, 0 };
-    try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, sh_g, sh_u, sh_d }, prefetchBudget());
+    try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, sh_g, sh_u, sh_d }, rd.pf.budget_bytes);
     return out_f16;
 }
 
@@ -932,38 +886,13 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, want_f16: bool
     const fsc = ch.fitq orelse return error.NoFitqScratch;
     const ffn_pre_rot = rd.ffn_rot_ready;
     rd.ffn_rot_ready = false;
-    const fuse_fq2_shared = lay.shared != null and ch.fql != null and
-        (fk.rot_in_route != null or ffn_pre_rot) and fk.combine_add != null and
-        fex.gu_sign_in_hash != 0 and
-        lay.shared.?.w1.fitq != null and lay.shared.?.w1.fitq.?.sign_in_hash == fex.gu_sign_in_hash and
-        fitq_linear.canFuseSharedSwiglu(e.fql, lay.shared.?.w1, lay.shared.?.w3, lay.shared.?.w2, ch.fql.?, R);
-    const use_f16 = want_f16 and fuse_fq2_shared and fk.combine_add_out_f16 != null and
-        (e.heads() * c.head_dim * 2 >= c.hidden * 4);
-    if (fuse_fq2_shared) {
-        const sh = lay.shared.?;
-        const fql_sc = ch.fql.?;
-        const moe_out = if (use_f16) rd.moeOutF16(e) else rd.moeOut(e);
-        // 1. Decode route only when FFN hc_finish_dec_rot_q1 already rotated fsc.act_*; else fused rot_in+route.
-        if (ffn_pre_rot) {
-            try fitq_experts.decodeFq2RouteOnly(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, moe_out, c.hidden, R, c.top_k, c.swiglu_limit);
-        } else {
-            try fitq_experts.decodeFq2Prep(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, moe_out, c.hidden, R, c.top_k, c.swiglu_limit);
-        }
-        // 2. Shared expert FIRST (accumulate=false) reading fsc.act_* directly while shared.{w1,w3,w2} are warm in MALL.
-        //    In Phase 3A FP16 mode, write FP32 shared output to dead `rd.o` so combine_add_out_f16 sums in FP32 -> FP16.
-        const sh_out = if (use_f16) rd.o else moe_out;
-        try fitq_linear.sharedSwigluFusedWithIn(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, fql_sc, .{
-            .act_i8 = fsc.act_i8,
-            .act_scale = fsc.act_scale,
-            .act_sum = fsc.act_sum,
-        }, sh_out, c.hidden, R, c.swiglu_limit, false);
-        // 3. FITQ 2.0 mixed-code routed MoE accumulating onto shared output (fsc.act_* untouched by step 2).
-        if (use_f16) {
-            try fitq_experts.decodeFq2RunPreppedF16(fk, e.s, fex, fsc, rd.o, c.hidden, rd.pick, rd.mw, sl, moe_out, c.hidden, R, c.top_k, c.swiglu_limit, true);
-        } else {
-            try fitq_experts.decodeFq2RunPrepped(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, moe_out, c.hidden, R, c.top_k, c.swiglu_limit, true);
-        }
-    } else {
+    const fused = try dc.tryDecodeMoeFused(
+        e, fk, fex, fsc, ch.fql, lay.shared,
+        rd.x, rd.pick, rd.mw, sl, c.top_k,
+        rd.o, e.heads() * c.head_dim * 2 >= c.hidden * 4,
+        rd.moeOut(e), rd.moeOutF16(e), R, ffn_pre_rot, want_f16,
+    );
+    if (!fused.ran) {
         if (ffn_pre_rot) {
             try fitq_experts.decodeFq2RouteOnly(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit);
             try fitq_experts.decodeFq2RunPrepped(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit, false);
@@ -974,39 +903,16 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, want_f16: bool
     }
     // the prefetch behind the experts: the next layer's attention mix and input linears (an Engram layer: the first
     // 4 MiB of its wkv), after the last layer the head
+    const pb = rd.pf.budget_bytes;
     if (li + 1 < e.w.layers.len) {
         const nx = e.w.layers[li + 1];
-        const pb = prefetchBudget();
         if (nx.engram_wkv) |ew| {
             try rd.prefetch(e, &.{linearBytes(ew)}, pb / 4);
         } else {
             try rd.prefetch(e, &.{ .{ nx.hc_attn[0], hcFnBytes(c) }, linearBytes(nx.wq_a), linearBytes(nx.wkv), if (nx.comp_wkv) |x| linearBytes(x) else .{ 0, 0 }, if (nx.comp_wgate) |x| linearBytes(x) else .{ 0, 0 }, linearBytes(nx.wq_b) }, pb);
         }
-    } else try rd.prefetch(e, &.{linearBytes(e.w.head)}, prefetchBudget());
-    return use_f16;
-}
-
-/// A FITQ 2.0 native stream buffer or a dense BF16 weight (first byte and length).
-fn linearBytes(l: weights.Linear) [2]u64 {
-    if (l.fitq) |fl| return .{ fl.streams, fl.stream_bytes };
-    if (l.dense != 0) return .{ l.dense, @as(u64, l.k) * l.n * 2 };
-    return .{ 0, 0 };
-}
-
-/// A paced prefetch launch's most bytes (the served launch trace: 16 MiB; 8 MiB behind wo_b, 4 MiB before an Engram
-/// layer).
-const prefetch_budget: u64 = 16 << 20;
-
-/// Optional runtime override `TF_DS_L2_PREFETCH_MIB` (0 disables; default 16 MiB).
-fn prefetchBudget() u64 {
-    const raw = std.c.getenv("TF_DS_L2_PREFETCH_MIB") orelse return prefetch_budget;
-    const mib = std.fmt.parseInt(u64, std.mem.span(raw), 10) catch return prefetch_budget;
-    return mib << 20;
-}
-
-/// An mHC mix's weights hc_*_fn: fp32 [24, hc * d].
-fn hcFnBytes(c: anytype) u64 {
-    return 24 * @as(u64, c.hc) * c.hidden * 4;
+    } else try rd.prefetch(e, &.{linearBytes(e.w.head)}, pb);
+    return fused.used_f16;
 }
 
 /// A round's GPU time by phase (tf-dsv41-lanes --profile 2): a timing event on the main stream at each phase's end,
@@ -1187,8 +1093,10 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
         var end = li + 1;
         while (end < w.layers.len and w.layers[end].engram_wkv == null) end += 1;
         if (w.layers[li].engram_wkv != null) {
-            if (!ahead) try engramAhead(e, eh orelse return error.NoEngramTables, seq, rows, &ah);
-            ahead = true;
+            if (!ahead) {
+                try engramAhead(e, eh orelse return error.NoEngramTables, seq, rows, &ah);
+                ahead = true;
+            }
             try engramLand(e, rd, eh orelse return error.NoEngramTables, &ah, li);
         }
         try rd.clock(e, Round.clock_wait);
@@ -1200,8 +1108,6 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
             if (graphs) |g| g.eager += 1;
         }
         try rd.clock(e, Round.clock_tail);
-        if (!ahead) try engramAhead(e, eh orelse return error.NoEngramTables, seq, rows, &ah);
-        ahead = true;
         li = end;
     }
     if (graphs != null and !eager) {
@@ -1230,7 +1136,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     var pre_f = cy.pre_f;
     var ntap = cy.ntap;
     var pending: ?PendingGather = null;
-    const f16_ok = canDecodeF16Gather(e, R, probe);
+    const f16_ok = dc.canDecodeF16Gather(e, R, false, probe != null);
     for (li..end) |l| {
         const lay = w.layers[l];
         rd.cur_ratio = lay.ratio;
@@ -1319,20 +1225,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         try Probe.check(probe, .attn_gather, l, rd.ga);
         pending = .{ .ptr = rd.ga, .f16 = attn_f16 };
         rd.ffn_rot_ready = false;
-        const ffn_rot: ?tri_hc.FinishRot = if (ch.fitq) |fsc| blk: {
-            if (lay.fitq_experts) |fex| {
-                if (fex.d == d and fex.gu_sign_in != 0 and R <= fsc.cap) {
-                    break :blk .{ .q1 = .{
-                        .sign_in = fex.gu_sign_in,
-                        .act_i8 = fsc.act_i8,
-                        .act_scale = fsc.act_scale,
-                        .act_sum = fsc.act_sum,
-                        .skip_out = false, // rowmmGate still reads BF16 rd.x
-                    } };
-                }
-            }
-            break :blk null;
-        } else null;
+        const ffn_rot: ?tri_hc.FinishRot = if (ch.fitq) |fsc| dc.buildFfnRot(lay.fitq_experts, fsc, d, R) else null;
         const fmres = try mixRot(e, rd, h, &spare, &pending, lay.hc_ffn, rd.pre_a, lay.ffn_norm, pre_f, ffn_rot, R);
         h = fmres.src;
         rd.ffn_rot_ready = fmres.rotated;
@@ -1357,13 +1250,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     }
     try rd.joinSide(e); // (a stretch ends joined: the post reads the side work's post and comb)
     try rd.joinPrefetch(e);
-    if (pending) |gp| {
-        if (gp.f16) {
-            try tri_basic.hcPostF16(t, gp.ptr, h, rd.post, rd.comb, h, e.world, R, d);
-        } else {
-            try tri_basic.hcPost(t, gp.ptr, h, rd.post, rd.comb, h, e.world, R, d);
-        }
-    }
+    try dc.postPending(e, pending, h, rd.post, rd.comb, R);
     try rd.mark(e, .post);
     cy.* = .{ .h = h, .spare = spare, .pre = pre, .pre_f = pre_f, .ntap = ntap, .sh = sh, .kk = rd.kk, .has_cand = rd.has_cand, .has_cblk = rd.has_cblk };
     if (end < w.layers.len) return;

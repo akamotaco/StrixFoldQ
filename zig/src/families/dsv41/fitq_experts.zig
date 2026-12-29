@@ -173,10 +173,16 @@ fn makeFq2Args(ex: weights.FitqExperts, sc: Scratch, x: u64, ldx: usize, pick: u
     };
 }
 
+fn validateFq2Shape(ex: weights.FitqExperts, sc: Scratch, rows: usize, top_k: usize, ldo: usize) !void {
+    if (ex.desc == 0 or rows > sc.cap or top_k > sc.top_k or ex.d != 5120 or (ex.inter != 1152 and ex.inter != 2304) or ex.e_local > 512 or (ldo & 3) != 0) {
+        return error.UnsupportedShape;
+    }
+}
+
 /// FITQ 2.0 mixed-code Block-128 routed MoE decode prep (1 launch: WHT128 A8 into `sc.act_*` + decode routing).
 pub fn decodeFq2Prep(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, sc: Scratch, x: u64, ldx: usize, pick: u64, wts: u64, pick_stride: usize, out: u64, ldo: usize, rows: usize, top_k: usize, limit: f32) !void {
     if (rows == 0) return;
-    if (ex.desc == 0 or rows > sc.cap or top_k > sc.top_k or ex.d != 5120 or (ex.inter != 1152 and ex.inter != 2304) or ex.e_local > 512 or (ldo & 3) != 0) return error.UnsupportedShape;
+    try validateFq2Shape(ex, sc, rows, top_k, ldo);
     const args = makeFq2Args(ex, sc, x, ldx, pick, wts, pick_stride, out, ldo, rows, top_k, 8, limit);
     if (k.rot_in_route) |f| {
         try launchOne(f, s, @intCast(rows + 1), 1, 512, args);
@@ -189,38 +195,36 @@ pub fn decodeFq2Prep(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, 
 /// Phase 2B: decode routing only (1 WG) when `sc.act_*` was already populated by `aux.hc_finish_dec_rot_q1` (0-bit exact).
 pub fn decodeFq2RouteOnly(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, sc: Scratch, x: u64, ldx: usize, pick: u64, wts: u64, pick_stride: usize, out: u64, ldo: usize, rows: usize, top_k: usize, limit: f32) !void {
     if (rows == 0) return;
-    if (ex.desc == 0 or rows > sc.cap or top_k > sc.top_k or ex.d != 5120 or (ex.inter != 1152 and ex.inter != 2304) or ex.e_local > 512 or (ldo & 3) != 0) return error.UnsupportedShape;
+    try validateFq2Shape(ex, sc, rows, top_k, ldo);
     const args = makeFq2Args(ex, sc, x, ldx, pick, wts, pick_stride, out, ldo, rows, top_k, 8, limit);
     try launchOne(k.dec_route, s, 1, 1, 512, args);
 }
 
-/// Runs FITQ 2.0 routed MoE decode compute + combine after `decodeFq2Prep`; `accumulate=true` adds onto `out`.
-pub fn decodeFq2RunPrepped(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, sc: Scratch, x: u64, ldx: usize, pick: u64, wts: u64, pick_stride: usize, out: u64, ldo: usize, rows: usize, top_k: usize, limit: f32, accumulate: bool) !void {
+fn decodeFq2RunPreppedOut(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, sc: Scratch, x_or_shared: u64, ldx: usize, pick: u64, wts: u64, pick_stride: usize, out: u64, ldo: usize, rows: usize, top_k: usize, limit: f32, accumulate: bool, out_f16: bool) !void {
     if (rows == 0) return;
-    if (ex.desc == 0 or rows > sc.cap or top_k > sc.top_k or ex.d != 5120 or (ex.inter != 1152 and ex.inter != 2304) or ex.e_local > 512 or (ldo & 3) != 0) return error.UnsupportedShape;
-    const args = makeFq2Args(ex, sc, x, ldx, pick, wts, pick_stride, out, ldo, rows, top_k, 8, limit);
+    try validateFq2Shape(ex, sc, rows, top_k, ldo);
+    const args = makeFq2Args(ex, sc, x_or_shared, ldx, pick, wts, pick_stride, out, ldo, rows, top_k, 8, limit);
     const slots: u32 = @intCast(rows * top_k);
-    const comb = if (accumulate) (k.combine_add orelse return error.MissingKernel) else k.combine;
+    const comb = if (out_f16)
+        (if (accumulate) (k.combine_add_out_f16 orelse return error.MissingKernel) else (k.combine_out_f16 orelse return error.MissingKernel))
+    else
+        (if (accumulate) (k.combine_add orelse return error.MissingKernel) else k.combine);
     const gu_fn = if (ex.all_fq2) (k.gateup_dec_fq2 orelse k.gateup_dec) else k.gateup_dec;
     const dn_fn = if (ex.all_fq2) (k.down_dec_fq2 orelse k.down_dec) else k.down_dec;
     try launchOne(gu_fn, s, ex.inter / 128, slots, 512, args);
     try launchOne(dn_fn, s, ex.d / 128, slots, 384, args);
     try launchOne(comb, s, ((ex.d / 4) + 255) / 256, @intCast(rows), 256, args);
+}
+
+/// Runs FITQ 2.0 routed MoE decode compute + combine after `decodeFq2Prep`; `accumulate=true` adds onto `out`.
+pub fn decodeFq2RunPrepped(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, sc: Scratch, x: u64, ldx: usize, pick: u64, wts: u64, pick_stride: usize, out: u64, ldo: usize, rows: usize, top_k: usize, limit: f32, accumulate: bool) !void {
+    return decodeFq2RunPreppedOut(k, s, ex, sc, x, ldx, pick, wts, pick_stride, out, ldo, rows, top_k, limit, accumulate, false);
 }
 
 /// Phase 3A: same as `decodeFq2RunPrepped`, writing FP16 directly into `out_f16` (for 2-byte FP16 RDMA AllGather).
 /// When `accumulate=true`, reads FP32 shared-expert output from `shared_f32` (via `args.x`), sums in FP32, and rounds to FP16.
 pub fn decodeFq2RunPreppedF16(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, sc: Scratch, shared_f32: u64, ldx: usize, pick: u64, wts: u64, pick_stride: usize, out_f16: u64, ldo: usize, rows: usize, top_k: usize, limit: f32, accumulate: bool) !void {
-    if (rows == 0) return;
-    if (ex.desc == 0 or rows > sc.cap or top_k > sc.top_k or ex.d != 5120 or (ex.inter != 1152 and ex.inter != 2304) or ex.e_local > 512 or (ldo & 3) != 0) return error.UnsupportedShape;
-    const args = makeFq2Args(ex, sc, shared_f32, ldx, pick, wts, pick_stride, out_f16, ldo, rows, top_k, 8, limit);
-    const slots: u32 = @intCast(rows * top_k);
-    const comb = if (accumulate) (k.combine_add_out_f16 orelse return error.MissingKernel) else (k.combine_out_f16 orelse return error.MissingKernel);
-    const gu_fn = if (ex.all_fq2) (k.gateup_dec_fq2 orelse k.gateup_dec) else k.gateup_dec;
-    const dn_fn = if (ex.all_fq2) (k.down_dec_fq2 orelse k.down_dec) else k.down_dec;
-    try launchOne(gu_fn, s, ex.inter / 128, slots, 512, args);
-    try launchOne(dn_fn, s, ex.d / 128, slots, 384, args);
-    try launchOne(comb, s, ((ex.d / 4) + 255) / 256, @intCast(rows), 256, args);
+    return decodeFq2RunPreppedOut(k, s, ex, sc, shared_f32, ldx, pick, wts, pick_stride, out_f16, ldo, rows, top_k, limit, accumulate, true);
 }
 
 /// FITQ 2.0 mixed-code Block-128 routed MoE decode path (1..63 rows, zero host sync, HIP-graph capturable).
@@ -232,7 +236,7 @@ pub fn decode(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, sc: Scr
 /// FITQ 2.0 mixed-code Block-128 prefill input rotation into `sc.act_*` (shareable with shared_experts when gu_sign_in matches).
 pub fn promptFq2Prep(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, sc: Scratch, x: u64, ldx: usize, pick: u64, wts: u64, pick_stride: usize, out: u64, ldo: usize, rows: usize, top_k: usize, limit: f32) !void {
     if (rows == 0) return;
-    if (ex.desc == 0 or rows > sc.cap or top_k > sc.top_k or ex.d != 5120 or (ex.inter != 1152 and ex.inter != 2304) or ex.e_local > 512 or (ldo & 3) != 0) return error.UnsupportedShape;
+    try validateFq2Shape(ex, sc, rows, top_k, ldo);
     const args = makeFq2Args(ex, sc, x, ldx, pick, wts, pick_stride, out, ldo, rows, top_k, 64, limit);
     try launchOne(k.rot_in, s, @intCast(rows), 1, 256, args);
 }
@@ -240,7 +244,7 @@ pub fn promptFq2Prep(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, 
 /// FITQ 2.0 mixed-code Block-128 prefill route + fused WMMA(BM=64) gate_up+rot_mid + WMMA(BM=64) down + combine.
 pub fn promptFq2RunPrepped(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, sc: Scratch, x: u64, ldx: usize, pick: u64, wts: u64, pick_stride: usize, out: u64, ldo: usize, rows: usize, top_k: usize, limit: f32) !void {
     if (rows == 0) return;
-    if (ex.desc == 0 or rows > sc.cap or top_k > sc.top_k or ex.d != 5120 or (ex.inter != 1152 and ex.inter != 2304) or ex.e_local > 512 or (ldo & 3) != 0) return error.UnsupportedShape;
+    try validateFq2Shape(ex, sc, rows, top_k, ldo);
     const use_dn_bf16 = prefill_down_bf16 and k.down_pre_bf16 != null and k.combine_bf16 != null;
     const args = makeFq2Args(ex, sc, x, ldx, pick, wts, pick_stride, out, ldo, rows, top_k, 64, limit);
     const slots: u32 = @intCast(rows * top_k);

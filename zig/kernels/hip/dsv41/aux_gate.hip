@@ -313,14 +313,7 @@ namespace {
 __device__ __forceinline__ float lo_bf16_u(uint32_t u) { return __uint_as_float(u << 16); }
 __device__ __forceinline__ float hi_bf16_u(uint32_t u) { return __uint_as_float(u & 0xFFFF0000u); }
 
-__device__ __forceinline__ float wave_red_dpp_triton(float v) {
-    v = v + __uint_as_float(__builtin_amdgcn_update_dpp(0u, __float_as_uint(v), 0x118, 0xf, 0xf, true));
-    v = v + __uint_as_float(__builtin_amdgcn_update_dpp(0u, __float_as_uint(v), 0x114, 0xf, 0xf, true));
-    v = v + __uint_as_float(__builtin_amdgcn_update_dpp(0u, __float_as_uint(v), 0x112, 0xf, 0xf, true));
-    v = v + __uint_as_float(__builtin_amdgcn_update_dpp(0u, __float_as_uint(v), 0x111, 0xf, 0xf, true));
-    v = v + __uint_as_float(__builtin_amdgcn_permlanex16(__float_as_uint(v), __float_as_uint(v), 0xffffffffu, 0xffffffffu, false, false));
-    return v;
-}
+__device__ __forceinline__ float wave_red_dpp_triton(float v) { return tf_ds_wave_red_dpp_triton(v); }
 
 __device__ __forceinline__ float dot8_triton_raw(const float w[8], tf_u32x4 xr) {
     const float p0 = fmaf(w[0], lo_bf16_u(xr.x), w[1] * hi_bf16_u(xr.x));
@@ -347,6 +340,7 @@ __device__ inline void rowmm_parts_impl(const tf_ds_aux_rowmm_parts_args& a) {
     const int nb = blockIdx.y;
     const int e_base = nb * EWG + wave * EPW;
     const int rows = a.rows;
+    if (rows <= 0 || rows > 24) return;
     const int k_off = c * 256 + lane * 8;
     const int64_t k_stride = a.k;
 

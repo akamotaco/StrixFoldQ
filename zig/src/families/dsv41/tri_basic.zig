@@ -8,13 +8,10 @@ const aot = gpu.aot;
 const Tri = tri.Tri;
 const u = tri.u;
 const p = aot.ptr;
+const ci = tri.ci;
 
 /// kernels.HC_BLOCKS: the mHC mixing dots' fixed K split.
 pub const hc_blocks = 40;
-
-fn ci(name: []const u8, v: usize) aot.Const {
-    return aot.ci(name, @intCast(v));
-}
 
 /// hc_pre: h [R, 4, D] bf16 -> out [R, D] = RMSNorm(sum_j pre_in[j] h_j); pre_out / post / comb from h's own mixes.
 pub fn hcPre(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, norm_w: u64, eps: f32, hc_eps: f32, iters: usize, out: u64, pre_out: u64, post: u64, comb: u64, part: u64, rows: usize, d: usize) !void {

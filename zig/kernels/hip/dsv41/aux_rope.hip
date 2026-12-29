@@ -109,22 +109,9 @@ __device__ __forceinline__ float e2m1_mag(uint32_t idx) {
          : (idx == 4u ? 2.0f : (idx == 5u ? 3.0f : (idx == 6u ? 4.0f : 6.0f)));
 }
 
-// Exact Triton RDNA3 wave32 reduction tree (row_shr:8,4,2,1 + permlanex16); final sum is in lane 31.
-__device__ __forceinline__ float wave_red_dpp_triton(float v) {
-    v = v + __uint_as_float(__builtin_amdgcn_update_dpp(0u, __float_as_uint(v), 0x118, 0xf, 0xf, true));
-    v = v + __uint_as_float(__builtin_amdgcn_update_dpp(0u, __float_as_uint(v), 0x114, 0xf, 0xf, true));
-    v = v + __uint_as_float(__builtin_amdgcn_update_dpp(0u, __float_as_uint(v), 0x112, 0xf, 0xf, true));
-    v = v + __uint_as_float(__builtin_amdgcn_update_dpp(0u, __float_as_uint(v), 0x111, 0xf, 0xf, true));
-    v = v + __uint_as_float(__builtin_amdgcn_permlanex16(__float_as_uint(v), __float_as_uint(v), 0xffffffffu, 0xffffffffu, false, false));
-    return v;
-}
+__device__ __forceinline__ float wave_red_dpp_triton(float v) { return tf_ds_wave_red_dpp_triton(v); }
 
-// Raw hardware v_sqrt_f32, matching Triton tl.sqrt() (avoids OCML Newton-Raphson 1-ULP divergence).
-__device__ __forceinline__ float hw_sqrt_f32(float x) {
-    float r;
-    asm("v_sqrt_f32 %0, %1" : "=v"(r) : "v"(x));
-    return r;
-}
+__device__ __forceinline__ float hw_sqrt_f32(float x) { return tf_ds_triton_sqrtf(x); }
 }  // namespace
 
 /* Fused window KV RMSNorm + RoPE + E4M3 quant-dequant + ring scatter for D = 512 (0-bit exact to Triton _kv_norm_rope).

@@ -34,6 +34,7 @@ const dense = @import("dense.zig");
 const fitq_experts = @import("fitq_experts.zig");
 const fitq_linear = @import("fitq_linear.zig");
 const hin_tap = @import("hin_tap.zig");
+const decode_common = @import("decode_common.zig");
 
 /// Output dtype for grouped linear calls.
 pub const DType = enum { bf16, f32 };
@@ -157,7 +158,7 @@ pub const Engine = struct {
     decode_fp16_gather: GatherScope = .off,
 
     /// Phase 3A scope (`TF_DS_DECODE_FP16_GATHER=0|draft|1`): `.draft` guarantees 0-bit exact Target (KLD=0).
-    pub const GatherScope = enum { off, draft, all };
+    pub const GatherScope = decode_common.Scope3;
 
     /// A decode-size all-gather of `count` fp32 a rank into `dst`, rank after rank, at `site`.
     pub fn gatherF32(e: *const Engine, src: u64, dst: u64, count: usize, site: coll.Site) !void {
@@ -1670,10 +1671,10 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
     const score_cap_b: usize = if (ch.score_bytes != 0) ch.score_bytes else key_elems * 8;
     const elem_cap: usize = @min(if (f32_pruned) 2 * key_elems else key_elems, score_cap_b / (if (f32_pruned) @as(usize, 4) else @as(usize, 8)));
     // Rows in blocks so [rows, n_comp] fits in the 128 MiB key/score buffer (2x rows when storing 4B fp32 scores),
-    // rounded down to a multiple of aux_index's RT=8 workgroup height when splitting to eliminate idle tail waves.
+    // rounded down to a multiple of aux_index's RT=8 workgroup height when splitting (without exceeding raw_rb).
     const raw_rb = @min(n, elem_cap / @max(n_comp_end, 1));
-    const rb = if (raw_rb < n) @max(@as(usize, 16), raw_rb & ~@as(usize, 7)) else @max(@as(usize, 16), raw_rb);
-    if (rb * n_comp_end > elem_cap) return error.ChunkTooLong;
+    const rb = if (raw_rb < n and raw_rb >= 16) raw_rb & ~@as(usize, 7) else raw_rb;
+    if (rb == 0 or rb * n_comp_end > elem_cap) return error.ChunkTooLong;
     const torch_topk: tri_index.TopK = .{ .top = ch.ktop, .ctx = @ptrCast(@constCast(e)), .run = torchTopk };
     const uses_fused_pruned = f32_pruned;
     if (keyed and tri_index.prunes(n_comp_end, kk) and !uses_fused_pruned and (rb > pruned_rows or ch.pbufs.cand == 0)) return error.ChunkTooLong;
@@ -1726,10 +1727,6 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
     sh.kk = kk;
 }
 
-fn alignUp256(x: usize) usize {
-    return (x + 255) & ~@as(usize, 255);
-}
-
 /// 2-stage IU4 coarse-to-fine indexer reusing ch.score (128 MiB) with ZERO extra arena VRAM.
 fn runApprox2StageIndexer(
     e: *const Engine,
@@ -1747,17 +1744,17 @@ fn runApprox2StageIndexer(
     const base = ch.score;
     var off: usize = 0;
     const k_i4 = base + off;
-    off += alignUp256(n_p * 64);
+    off += std.mem.alignForward(usize, n_p * 64, 256);
     const k_sc0 = base + off;
-    off += alignUp256(n_p * 4);
+    off += std.mem.alignForward(usize, n_p * 4, 256);
     const q_i4 = base + off;
-    off += alignUp256(n * tri_aux.index_heads * 64);
+    off += std.mem.alignForward(usize, n * tri_aux.index_heads * 64, 256);
     const w_eff = base + off;
-    off += alignUp256(n * tri_aux.index_heads * 4);
+    off += std.mem.alignForward(usize, n * tri_aux.index_heads * 4, 256);
     const vis_p = base + off;
-    off += alignUp256(n * 8);
+    off += std.mem.alignForward(usize, n * 8, 256);
     const every = base + off;
-    off += alignUp256(n * 8);
+    off += std.mem.alignForward(usize, n * 8, 256);
     if (off >= cap_bytes) return error.ChunkTooLong;
 
     // Pack K (once for whole chunk) and Q + vis_p + every (once for whole chunk)
@@ -1769,12 +1766,12 @@ fn runApprox2StageIndexer(
     const per_row_work = @max(n_blks * 4, m_blks * 8 * 8);
     const per_row_tot = m_blks * 12 + per_row_work + 64;
     const raw_rb = @min(n, avail / @max(per_row_tot, 1));
-    const rb = if (raw_rb < n) @max(@as(usize, 16), raw_rb & ~@as(usize, 15)) else raw_rb;
+    const rb = if (raw_rb < n and raw_rb >= 16) raw_rb & ~@as(usize, 15) else raw_rb;
     if (rb == 0) return error.ChunkTooLong;
 
     const pidx64 = base + off;
-    const cand32 = pidx64 + alignUp256(rb * m_blks * 8);
-    const work = cand32 + alignUp256(rb * m_blks * 4);
+    const cand32 = pidx64 + std.mem.alignForward(usize, rb * m_blks * 8, 256);
+    const work = cand32 + std.mem.alignForward(usize, rb * m_blks * 4, 256);
     if (work + rb * per_row_work > base + cap_bytes) return error.ChunkTooLong;
 
     var r0: usize = 0;
@@ -2733,7 +2730,8 @@ pub fn tap(e: *const Engine, ch: *Chunk, j: usize) !void {
         try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, ch.n, c.hidden);
         ch.pending = false;
     }
-    try e.exact.hcMean4(e.s, ch.h, ch.taps + j * ch.cap * c.hidden * 2, c.hidden, ch.n, c.hidden);
+    // 0-bit identical to exact.hcMean4 (same left-associative FP32 sum * 0.25 -> bf16_rne), using 16B vectorized `aux.hc_tap`.
+    try tri_basic.tap(e.t, ch.h, ch.taps + j * ch.cap * c.hidden * 2, c.hidden, ch.n, c.hidden);
 }
 
 /// Tap j's rows (bf16 [n, D]).

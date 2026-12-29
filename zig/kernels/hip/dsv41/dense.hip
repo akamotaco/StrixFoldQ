@@ -209,9 +209,21 @@ static __device__ __forceinline__ void tf_ds_dense_gemm_wmma_body(
             tf_ds_bf16x16_t a_frag[WM];
             tf_ds_bf16x16_t b_frag[WN];
 #pragma unroll
-            for (int mi = 0; mi < WM; ++mi) a_frag[mi] = *reinterpret_cast<const tf_ds_bf16x16_t*>(&sX[wm * WaveM + mi * 16 + l16][ks * 16]);
+            for (int mi = 0; mi < WM; ++mi) {
+                const uint16_t* sp = &sX[wm * WaveM + mi * 16 + l16][ks * 16];
+                const uint4 lo = *reinterpret_cast<const uint4*>(sp);
+                const uint4 hi = *reinterpret_cast<const uint4*>(sp + 8);
+                uint32_t words[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+                __builtin_memcpy(&a_frag[mi], words, 32);
+            }
 #pragma unroll
-            for (int ni = 0; ni < WN; ++ni) b_frag[ni] = *reinterpret_cast<const tf_ds_bf16x16_t*>(&sW[wn * WaveN + ni * 16 + l16][ks * 16]);
+            for (int ni = 0; ni < WN; ++ni) {
+                const uint16_t* sp = &sW[wn * WaveN + ni * 16 + l16][ks * 16];
+                const uint4 lo = *reinterpret_cast<const uint4*>(sp);
+                const uint4 hi = *reinterpret_cast<const uint4*>(sp + 8);
+                uint32_t words[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+                __builtin_memcpy(&b_frag[ni], words, 32);
+            }
 #pragma unroll
             for (int mi = 0; mi < WM; ++mi)
 #pragma unroll

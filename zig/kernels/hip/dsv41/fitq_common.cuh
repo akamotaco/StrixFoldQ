@@ -249,6 +249,144 @@ static __device__ __forceinline__ float tf_ds_f16_hi(uint32_t w) {
     return __half2float(h);
 }
 
+/* Anti-tail-merge non-temporal store: prevents LLVM from merging NT and cached store tails and dropping `slc`. */
+template <typename T, typename Ptr>
+static __device__ __forceinline__ void tf_ds_nt_store(T val, Ptr ptr) {
+    __builtin_nontemporal_store(val, ptr);
+    asm volatile("" ::: "memory");
+}
+
+/* Hardware 1-cycle exp matching Triton tl.exp (v_mul_f32(x, log2e) + v_exp_f32 + subnormal guard). */
+static __device__ __forceinline__ float tf_ds_triton_expf(float x) {
+    const float kLog2e = __uint_as_float(0x3fb8aa3bu);
+    const float prod = x * kLog2e;
+    const bool sub = prod < -126.0f;
+    const float arg = sub ? fmaf(kLog2e, x, 64.0f) : prod;
+    float r;
+    asm volatile("v_exp_f32 %0, %1" : "=v"(r) : "v"(arg));
+    return sub ? ldexpf(r, -64) : r;
+}
+
+/* Hardware 1-cycle sqrt matching Triton tl.sqrt (raw v_sqrt_f32 without OCML Newton-Raphson refinement). */
+static __device__ __forceinline__ float tf_ds_triton_sqrtf(float x) {
+    float r;
+    asm volatile("v_sqrt_f32 %0, %1" : "=v"(r) : "v"(x));
+    return r;
+}
+
+/* Exact Triton RDNA3 wave32 reduction tree (row_shr:8,4,2,1 + permlanex16); final sum lands in lane 31. */
+static __device__ __forceinline__ float tf_ds_wave_red_dpp_triton(float v) {
+    v = v + __uint_as_float(__builtin_amdgcn_update_dpp(0u, __float_as_uint(v), 0x118, 0xf, 0xf, true));
+    v = v + __uint_as_float(__builtin_amdgcn_update_dpp(0u, __float_as_uint(v), 0x114, 0xf, 0xf, true));
+    v = v + __uint_as_float(__builtin_amdgcn_update_dpp(0u, __float_as_uint(v), 0x112, 0xf, 0xf, true));
+    v = v + __uint_as_float(__builtin_amdgcn_update_dpp(0u, __float_as_uint(v), 0x111, 0xf, 0xf, true));
+    v = v + __uint_as_float(__builtin_amdgcn_permlanex16(__float_as_uint(v), __float_as_uint(v), 0xffffffffu, 0xffffffffu, false, false));
+    return v;
+}
+
+/* Shared E2M1 FP4 nibble decode (0-bit exact). */
+static __device__ __forceinline__ float tf_ds_e2m1_decode(uint32_t c) {
+    const uint32_t m = c & 7u;
+    const uint32_t bits = m >= 2u ? ((((m >> 1) + 126u) << 23) | ((m & 1u) << 22)) : (m == 1u ? 0x3F000000u : 0u);
+    return __uint_as_float(bits | ((c & 8u) << 28));
+}
+
+/* Indexer total-order score key: unsigned order (sign-flipped) or signed int64 order. */
+static __device__ __forceinline__ uint64_t tf_ds_score_key_u64(float x, int32_t j) {
+    uint32_t bits = __float_as_uint(x);
+    if (bits == 0x80000000u) bits = 0u;
+    const int32_t sb = static_cast<int32_t>(bits);
+    const int32_t ordered = sb < 0 ? (sb ^ 0x7FFFFFFF) : sb;
+    const uint64_t key = (static_cast<uint64_t>(static_cast<int64_t>(ordered)) << 32) |
+                         static_cast<uint64_t>(0xFFFFFFFFu - static_cast<uint32_t>(j));
+    return key ^ 0x8000000000000000ull;
+}
+
+static __device__ __forceinline__ int64_t tf_ds_score_key_i64(float x, int32_t j) {
+    return static_cast<int64_t>(tf_ds_score_key_u64(x, j) ^ 0x8000000000000000ull);
+}
+
+/* NaN-aware deterministic argmax comparator: NaN > finite, larger value wins, ties go to lower index. */
+static __device__ __forceinline__ bool tf_ds_better_f32_i32(float v, int i, float bv, int bi) {
+    const bool n1 = (v != v);
+    const bool n2 = (bv != bv);
+    return (n1 && (!n2 || i < bi)) || (!n1 && !n2 && (v > bv || (v == bv && i < bi)));
+}
+
+/* Shared Block-128 output WHT128 + out_signs unrotate from swizzled LDS row into 4 FP32 registers. */
+template <typename SignPtr>
+static __device__ __forceinline__ void tf_ds_unrotate_out128_reg(
+    const float* __restrict__ y, SignPtr out_signs,
+    uint32_t row_base, int lane, float v[4], int swz = 0) {
+    constexpr float kInvSqrt128 = 0.08838834764831844f;
+    const float4 fv = reinterpret_cast<const float4*>(y)[lane ^ swz];
+    v[0] = fv.x;
+    v[1] = fv.y;
+    v[2] = fv.z;
+    v[3] = fv.w;
+    tf_ds_wht128(v);
+    const uint32_t idx0 = row_base + static_cast<uint32_t>(lane) * 4u;
+    const uint32_t sw = out_signs[idx0 >> 5];
+    const uint32_t sb = idx0 & 31u;
+    v[0] *= ((sw >> (sb + 0u)) & 1u) ? -kInvSqrt128 : kInvSqrt128;
+    v[1] *= ((sw >> (sb + 1u)) & 1u) ? -kInvSqrt128 : kInvSqrt128;
+    v[2] *= ((sw >> (sb + 2u)) & 1u) ? -kInvSqrt128 : kInvSqrt128;
+    v[3] *= ((sw >> (sb + 3u)) & 1u) ? -kInvSqrt128 : kInvSqrt128;
+}
+
+/* Warp-shuffle bitonic sort ascending for arr[0..k), 1 <= k <= 512 (arr must have 512 entries). */
+static __device__ __forceinline__ void tf_ds_bitonic_sort_u32(uint32_t* arr, int k) {
+    int p = 32;
+    while (p < k) p <<= 1;
+    const int tid = threadIdx.x;
+    uint32_t val = (tid < k) ? arr[tid] : 0xFFFFFFFFu;
+    if (tid < p) {
+        const int lane = tid & 31;
+        const bool wave_asc = (p == 32) ? true : ((tid & 32) == 0);
+#pragma unroll
+        for (int size = 2; size <= 32; size <<= 1) {
+            const bool dir = (size < 32) ? ((lane & size) == 0) : wave_asc;
+#pragma unroll
+            for (int stride = size >> 1; stride > 0; stride >>= 1) {
+                const uint32_t other = __shfl_xor(val, stride, 32);
+                const bool take_min = (((lane & stride) == 0) == dir);
+                val = take_min ? (val < other ? val : other) : (val > other ? val : other);
+            }
+        }
+        arr[tid] = val;
+    }
+    __syncthreads();
+    for (int size = 64; size <= p; size <<= 1) {
+        for (int stride = size >> 1; stride >= 32; stride >>= 1) {
+            if (tid < (p >> 1)) {
+                const int mask = stride - 1;
+                const int i = ((tid & ~mask) << 1) | (tid & mask);
+                const int j = i + stride;
+                const bool up = (i & size) == 0;
+                const uint32_t a = arr[i], b = arr[j];
+                if ((a > b) == up) {
+                    arr[i] = b;
+                    arr[j] = a;
+                }
+            }
+            __syncthreads();
+        }
+        if (tid < p) {
+            uint32_t v = arr[tid];
+            const bool dir = ((tid & size) == 0);
+            const int lane = tid & 31;
+#pragma unroll
+            for (int stride = 16; stride > 0; stride >>= 1) {
+                const uint32_t other = __shfl_xor(v, stride, 32);
+                const bool take_min = (((lane & stride) == 0) == dir);
+                v = take_min ? (v < other ? v : other) : (v > other ? v : other);
+            }
+            arr[tid] = v;
+        }
+        __syncthreads();
+    }
+}
+
 /* Shared FITQ 2.0 trellis LCG constants & gfx11 bit-extract/unpack primitives. */
 static constexpr uint32_t kFq2K0[4] = {
     0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};

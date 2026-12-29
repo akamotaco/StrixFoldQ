@@ -8,6 +8,9 @@ const aot = gpu.aot;
 const Tri = tri.Tri;
 const u = tri.u;
 const p = aot.ptr;
+const ci = tri.ci;
+const cb = tri.cb;
+const int = tri.int;
 
 /// The score kernels' key tile: index_score's bn and TOPK_PRUNE_BN (the tile maxima's).
 pub const tile = 64;
@@ -17,18 +20,6 @@ pub const topk_fused_max = 4096;
 const idx_rb = 1;
 /// What topk_select_pruned's `every` holds in each row: a visible count past every tile position.
 pub const every_vis: i64 = 1 << 40;
-
-fn ci(name: []const u8, v: usize) aot.Const {
-    return aot.ci(name, @intCast(v));
-}
-
-fn cb(name: []const u8, v: bool) aot.Const {
-    return aot.ci(name, @intFromBool(v));
-}
-
-fn int(name: []const u8, v: usize) aot.Arg {
-    return aot.int(name, @intCast(v));
-}
 
 /// kernels._pow2.
 fn pow2(n: usize) bool {

@@ -265,9 +265,9 @@ pub const Disk = struct {
         const st = d.tier.readState(key, k, keys, slot_bytes);
         if (st != .ok) return st;
         if (!std.mem.eql(u8, std.mem.sliceAsBytes(keys), std.mem.sliceAsBytes(d.chain.items[0..k]))) return error.KeysDiffer;
-        const group = 32;
+        const group: u32 = 32;
         const per = pd.sum(d.plane_bytes);
-        const data = try gpa.alloc(u8, @min(k, group) * per);
+        const data = try gpa.alloc(u8, @as(usize, @min(k, group)) * per);
         defer gpa.free(data);
         const file = try gpa.alloc(u8, pd.head_bytes + per);
         defer gpa.free(file);

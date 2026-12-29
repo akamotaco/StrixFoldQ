@@ -379,6 +379,15 @@ pub const Aio = struct {
         _ = try a.submitLocked(t, &one, null, null, false);
     }
 
+    /// Non-blocking APST keep-awake touch: if another thread (e.g. background `engramReadAheadAll`) holds `a.mutex`,
+    /// the NVMe drive is already active so returning immediately avoids stalling the caller thread.
+    pub fn tryTouchOne(a: *Aio, t: engram_io.Table, row_id: i64) !void {
+        if (!a.mutex.tryLock()) return;
+        defer a.mutex.unlock(a.io);
+        const one = [_]i64{row_id};
+        _ = try a.submitLocked(t, &one, null, null, false);
+    }
+
     /// Reap (polling) until batch `id`'s rows are all in; error.ReadFailed when one failed. A batch is waited for once.
     pub fn wait(a: *Aio, id: u64) !void {
         if (id == 0) return;

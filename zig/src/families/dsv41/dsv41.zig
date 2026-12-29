@@ -28,6 +28,7 @@ pub const prompt = @import("prompt.zig");
 pub const exact = @import("exact.zig");
 pub const text = @import("text.zig");
 pub const round = @import("round.zig");
+pub const decode_common = @import("decode_common.zig");
 pub const markov_tokens = @import("markov_tokens.zig");
 pub const draft = @import("draft.zig");
 pub const scheduler_costs = @import("scheduler_costs.zig");
@@ -72,6 +73,7 @@ test {
     refAll(exact);
     refAll(text);
     refAll(round);
+    refAll(decode_common);
     refAll(markov_tokens);
     refAll(draft);
     refAll(scheduler_costs);

@@ -460,15 +460,16 @@ pub fn aux(kit: *const gpu.Kit, which: tri_aux.Which) !tri_aux.Aux {
         .kv_norm_rope = if (which.rope) try optional(kit, "aux.kv_norm_rope", p.AuxKvNormRope) else null,
         .rmsnorm_rope_fp4_store = if (which.rope) try optional(kit, "aux.rmsnorm_rope_fp4_store", p.AuxRmsnormRopeFp4Store) else null,
         .rope_fp4qd_p2 = if (which.rope) try optional(kit, "aux.rope_fp4qd_p2", p.AuxRopeFp4QdP2) else null,
-        // a kit without it (an older one) drafts every stream greedily
+        // a kit without it (an older one) drafts every stream greedily; bind Markov HIP kernels whenever
+        // aux HIP is not globally forced to pure Triton (avoids silent fallback to spilling Triton `tri._bias`).
         .markov_race = try optional(kit, "aux.markov_race", p.AuxMarkovRace),
-        .markov_bias = if (which.gate) try optional(kit, "aux.markov_bias", p.AuxMarkovBias) else null,
-        .markov_pack_i8 = if (which.gate) try optional(kit, "aux.markov_pack_i8", p.AuxMarkovPackI8) else null,
-        .markov_bias_i8 = if (which.gate) try optional(kit, "aux.markov_bias_i8", p.AuxMarkovBiasI8) else null,
-        .markov_fused_i8 = if (which.gate) try optional(kit, "aux.markov_fused_i8", p.AuxMarkovFusedI8) else null,
-        .markov_score = if (which.gate) try optional(kit, "aux.markov_score", p.AuxMarkovScore) else null,
-        .markov_finish = if (which.gate) try optional(kit, "aux.markov_finish", p.AuxMarkovFinish) else null,
-        .markov_pick = if (which.gate) try optional(kit, "aux.markov_pick", p.AuxMarkovPick) else null,
+        .markov_bias = if (!std.meta.eql(which, tri_aux.Which.triton)) try optional(kit, "aux.markov_bias", p.AuxMarkovBias) else null,
+        .markov_pack_i8 = if (!std.meta.eql(which, tri_aux.Which.triton)) try optional(kit, "aux.markov_pack_i8", p.AuxMarkovPackI8) else null,
+        .markov_bias_i8 = if (!std.meta.eql(which, tri_aux.Which.triton)) try optional(kit, "aux.markov_bias_i8", p.AuxMarkovBiasI8) else null,
+        .markov_fused_i8 = if (!std.meta.eql(which, tri_aux.Which.triton)) try optional(kit, "aux.markov_fused_i8", p.AuxMarkovFusedI8) else null,
+        .markov_score = if (!std.meta.eql(which, tri_aux.Which.triton)) try optional(kit, "aux.markov_score", p.AuxMarkovScore) else null,
+        .markov_finish = if (!std.meta.eql(which, tri_aux.Which.triton)) try optional(kit, "aux.markov_finish", p.AuxMarkovFinish) else null,
+        .markov_pick = if (!std.meta.eql(which, tri_aux.Which.triton)) try optional(kit, "aux.markov_pick", p.AuxMarkovPick) else null,
     };
 }
 
@@ -527,6 +528,7 @@ test "the aux kernels' specs are registry.json's" {
         .{ "aux.markov_bias", &aux_specs.rope, tri_aux.markov_bias_block },
         .{ "aux.markov_pack_i8", &aux_specs.rope, tri_aux.markov_pack_i8_block },
         .{ "aux.markov_bias_i8", &aux_specs.rope, tri_aux.markov_bias_i8_block },
+        .{ "aux.markov_fused_i8", &aux_specs.rope, tri_aux.markov_fused_i8_block },
         .{ "aux.markov_score", &aux_specs.rope, tri_aux.markov_score_block },
         .{ "aux.markov_finish", &aux_specs.rope, tri_aux.markov_finish_block },
         .{ "aux.markov_pick", &aux_specs.rope, tri_aux.markov_pick_block },

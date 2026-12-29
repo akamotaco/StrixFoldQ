@@ -55,6 +55,18 @@ pub fn pow2(n: usize) usize {
     return std.math.ceilPowerOfTwo(usize, @max(n, 1)) catch unreachable;
 }
 
+pub fn ci(name: []const u8, v: usize) aot.Const {
+    return aot.ci(name, @intCast(v));
+}
+
+pub fn cb(name: []const u8, v: bool) aot.Const {
+    return aot.ci(name, @intFromBool(v));
+}
+
+pub fn int(name: []const u8, v: usize) aot.Arg {
+    return aot.int(name, @intCast(v));
+}
+
 /// A test log of launches: each one's function, grid, arguments and constexprs, copied.
 pub const Log = struct {
     gpa: std.mem.Allocator,
@@ -178,7 +190,7 @@ pub fn conform(fn_name: []const u8, call: *const fn (Tri, Case) anyerror!void) !
 
 fn conformCases(fn_name: []const u8, call: *const fn (Tri, Case) anyerror!void, cases: []const std.json.Value) !void {
     const a = std.testing.allocator;
-    for (cases, 0..) |cv, ci| {
+    for (cases, 0..) |cv, case_i| {
         const c: Case = .{ .v = cv.object };
         var log: Log = .{ .gpa = a };
         defer log.deinit();
@@ -186,10 +198,10 @@ fn conformCases(fn_name: []const u8, call: *const fn (Tri, Case) anyerror!void, 
         const k = for (log.items.items) |k| {
             if (std.mem.eql(u8, k.name, fn_name)) break k;
         } else {
-            std.debug.print("case {d}: the wrapper launched no {s}\n", .{ ci, fn_name });
+            std.debug.print("case {d}: the wrapper launched no {s}\n", .{ case_i, fn_name });
             return error.TestUnexpectedResult;
         };
-        errdefer std.debug.print("{s} case {d} (phase {s})\n", .{ fn_name, ci, c.v.get("phase").?.string });
+        errdefer std.debug.print("{s} case {d} (phase {s})\n", .{ fn_name, case_i, c.v.get("phase").?.string });
         try std.testing.expectEqual(c.grid(), k.grid);
         var consts = c.v.get("consts").?.object.iterator();
         recorded: while (consts.next()) |e| {

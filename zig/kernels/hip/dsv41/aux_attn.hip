@@ -490,15 +490,7 @@ void tf_ds_aux_sparse_attn_h32_d512_rot_b128(tf_ds_aux_attn_rot1024_args a) {
  * Uses hardware v_exp_f32 (log2e=0x3fb8aa3b + subnormal guard) matching Triton tl.exp bit-for-bit.
  * Grid (rows, heads, 1), block 128 (4 dims/thread across HD=512; 160..640 WGs saturating all 40 CUs). */
 namespace {
-__device__ __forceinline__ float attn_triton_expf(float x) {
-    const float kLog2e = __uint_as_float(0x3fb8aa3bu);
-    const float prod = x * kLog2e;
-    const bool sub = prod < -126.0f;
-    const float arg = sub ? fmaf(kLog2e, x, 64.0f) : prod;
-    float r;
-    asm volatile("v_exp_f32 %0, %1" : "=v"(r) : "v"(arg));
-    return sub ? ldexpf(r, -64) : r;
-}
+__device__ __forceinline__ float attn_triton_expf(float x) { return tf_ds_triton_expf(x); }
 }  // namespace
 
 extern "C" __global__ __launch_bounds__(128) void tf_ds_aux_sparse_attn_merge(tf_ds_aux_attn_merge_args a) {

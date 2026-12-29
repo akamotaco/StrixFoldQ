@@ -8,7 +8,7 @@ const std = @import("std");
 const gpu = @import("gpu");
 
 /// launch_shape.h's tf_launch_blocks: a block a `threads` elements, at most 65535.
-fn blocks(count: usize, threads: usize) u32 {
+pub fn blocks(count: usize, threads: usize) u32 {
     return @intCast(@min((count + threads - 1) / threads, 65535));
 }
 

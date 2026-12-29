@@ -31,11 +31,7 @@ template <class T> __device__ inline TF_GLOBAL T* gp(uint64_t a) { return (TF_GL
 
 __device__ inline void lds_sync() { tf_ds_lds_sync(); }
 
-__device__ inline float e2m1(uint32_t c) {
-    const uint32_t m = c & 7u;
-    const uint32_t bits = m >= 2u ? ((((m >> 1) + 126u) << 23) | ((m & 1u) << 22)) : (m == 1u ? 0x3F000000u : 0u);
-    return __uint_as_float(bits | ((c & 8u) << 28));
-}
+__device__ inline float e2m1(uint32_t c) { return tf_ds_e2m1_decode(c); }
 
 // bf16 bits of a float whose low 16 bits are zero (an E2M1 value times a power of two), by truncation
 __device__ inline uint32_t bf16_exact(float v) { return __float_as_uint(v) >> 16; }
@@ -112,11 +108,7 @@ __device__ inline uint32_t score_ord_u(float s) {
 
 // topk_indices' int64 key of score s at column t
 __device__ inline int64_t score_key(float s, int64_t t) {
-    uint32_t bits = __float_as_uint(s);
-    if (s == 0.f) bits = 0u;                                   // -0 as +0 (score + 0.0)
-    const int32_t sb = (int32_t)bits;
-    const uint32_t ord = (uint32_t)(sb < 0 ? (sb ^ 0x7FFFFFFF) : sb);
-    return (int64_t)(((uint64_t)ord << 32) | (uint64_t)(~(uint32_t)t));
+    return tf_ds_score_key_i64(s, static_cast<int32_t>(t));
 }
 
 template <int M>
@@ -1080,20 +1072,7 @@ void tf_ds_aux_index_s2_finish(tf_ds_aux_index_approx_args a) {
     }
     cols[tid] = col;
     __syncthreads();
-    for (int sz = 2; sz <= 512; sz <<= 1) {
-        for (int st = sz >> 1; st > 0; st >>= 1) {
-            const int ixj = tid ^ st;
-            if (ixj > tid) {
-                const uint32_t v0 = cols[tid], v1 = cols[ixj];
-                const bool asc = ((tid & sz) == 0);
-                if ((asc && v0 > v1) || (!asc && v0 < v1)) {
-                    cols[tid] = v1;
-                    cols[ixj] = v0;
-                }
-            }
-            __syncthreads();
-        }
-    }
+    tf_ds_bitonic_sort_u32(cols, kk);
     if (tid < kk) {
         const int64_t v = gp<const int64_t>(a.vis)[r];
         const uint32_t c = cols[tid];

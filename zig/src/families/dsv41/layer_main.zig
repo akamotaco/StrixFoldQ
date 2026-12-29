@@ -1058,9 +1058,12 @@ fn runRounds(run: *Run, eng: *const prompt.Engine, ch: *prompt.Chunk, caches: *c
     // side) absorbed into slot 0's rings from the taps' first position (Drafter.absorb after the prompt's last chunk)
     var pool: draft_mod.Pool = undefined;
     var dr: draft_mod.Drafter = undefined;
+    var dr_init = false;
+    defer if (dr_init) dr.deinit();
     if (drafts > 0) {
         pool = try draft_mod.Pool.init(eng, arena, draft_mod.default_streams);
         dr = try draft_mod.Drafter.init(eng, arena, sp);
+        dr_init = true;
         const d = c.hidden;
         for (0..c.dspark_taps.slice().len) |j| try eng.ops.copyRows(eng.s, prompt.tapRows(eng, ch, j), d * 2, dr.at + j * d * 2, dr.taps_w * 2, d * 2, ch.n);
         if (fx.find(after, "Drafter.absorb", null, "in3")) |ap| {
@@ -1532,6 +1535,7 @@ fn runDrafted(run: *Run, eng: *const prompt.Engine, ch: *prompt.Chunk, caches: *
     defer rd.dropPrefetch();
     var pool = try draft_mod.Pool.init(eng, arena, draft_mod.default_streams);
     var dr = try draft_mod.Drafter.init(eng, arena, sp);
+    defer dr.deinit();
     var streams: std.ArrayList(DStream) = .empty;
     const host_pos = try a.alloc(i64, chunk_rows);
     const ids64 = try a.alloc(i64, chunk_rows);

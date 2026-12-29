@@ -387,22 +387,39 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_hc_mix_dec_d5120(tf_
 }
 
 namespace {
-// Hardware 1-cycle exp matching Triton tl.exp (v_mul_f32(x, log2e) + v_exp_f32 + subnormal guard).
-__device__ __forceinline__ float hc_triton_expf(float x) {
-    const float kLog2e = __uint_as_float(0x3fb8aa3bu);
-    const float prod = x * kLog2e;
-    const bool sub = prod < -126.0f;
-    const float arg = sub ? fmaf(kLog2e, x, 64.0f) : prod;
-    float r;
-    asm volatile("v_exp_f32 %0, %1" : "=v"(r) : "v"(arg));
-    return sub ? ldexpf(r, -64) : r;
-}
+__device__ __forceinline__ float hc_triton_expf(float x) { return tf_ds_triton_expf(x); }
+__device__ __forceinline__ float hc_triton_sqrtf(float x) { return tf_ds_triton_sqrtf(x); }
 
-// Hardware 1-cycle sqrt matching Triton tl.sqrt (raw v_sqrt_f32 without software refinement).
-__device__ __forceinline__ float hc_triton_sqrtf(float x) {
-    float r;
-    asm volatile("v_sqrt_f32 %0, %1" : "=v"(r) : "v"(x));
-    return r;
+// Shared Stage 5/OPT-F7 Block-128 rotated A8 quantizer over one wave's 256-col bf16 staging row.
+template <int RotMode>
+__device__ __forceinline__ void hc_emit_rot_stage(
+    uint16_t* wave_stage, tf_u32x4 packed, const tf_ds_aux_hc_finish_rot_args* rot,
+    int r, uint32_t blk_base, int lane) {
+    *reinterpret_cast<tf_u32x4*>(wave_stage + lane * 8) = packed;
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    const uint32_t n_blocks = static_cast<uint32_t>(D) >> 7;
+    tf_ds_cgptr_t<uint32_t> sig1 = tf_ds_gconst<uint32_t>(rot->sign_in1);
+    tf_ds_gptr_t<uint32_t> dst1 = tf_ds_gmut<uint32_t>(rot->act_i8_1) + static_cast<uint64_t>(r) * (D >> 2);
+    tf_ds_gptr_t<float> sc1 = tf_ds_gmut<float>(rot->act_scale_1) + static_cast<uint64_t>(r) * n_blocks;
+    tf_ds_gptr_t<int32_t> sm1 = (RotMode == 1) ? (tf_ds_gmut<int32_t>(rot->act_sum_1) + static_cast<uint64_t>(r) * n_blocks)
+                                               : static_cast<tf_ds_gptr_t<int32_t>>(nullptr);
+    tf_ds_cgptr_t<uint32_t> sig2 = (RotMode == 2) ? tf_ds_gconst<uint32_t>(rot->sign_in2) : static_cast<tf_ds_cgptr_t<uint32_t>>(nullptr);
+    tf_ds_gptr_t<uint32_t> dst2 = (RotMode == 2) ? (tf_ds_gmut<uint32_t>(rot->act_i8_2) + static_cast<uint64_t>(r) * (D >> 2)) : static_cast<tf_ds_gptr_t<uint32_t>>(nullptr);
+    tf_ds_gptr_t<float> sc2 = (RotMode == 2) ? (tf_ds_gmut<float>(rot->act_scale_2) + static_cast<uint64_t>(r) * n_blocks) : static_cast<tf_ds_gptr_t<float>>(nullptr);
+#pragma unroll
+    for (int sub = 0; sub < 2; ++sub) {
+        const uint32_t b = blk_base + static_cast<uint32_t>(sub);
+        const uint32_t col_b = b * 128u + static_cast<uint32_t>(lane) * 4u;
+        const tf_u32x2 bp = *reinterpret_cast<const tf_u32x2*>(wave_stage + sub * 128 + lane * 4);
+        float v1[4] = {lo_f(bp.x), hi_f(bp.x), lo_f(bp.y), hi_f(bp.y)};
+        if constexpr (RotMode == 2) {
+            float v2[4] = {v1[0], v1[1], v1[2], v1[3]};
+            tf_ds_wave_rot_quant_b128<false>(v1, sig1, col_b, dst1 + b * 32u, sc1 + b, static_cast<tf_ds_gptr_t<int32_t>>(nullptr), lane);
+            tf_ds_wave_rot_quant_b128<false>(v2, sig2, col_b, dst2 + b * 32u, sc2 + b, static_cast<tf_ds_gptr_t<int32_t>>(nullptr), lane);
+        } else {
+            tf_ds_wave_rot_quant_b128<true>(v1, sig1, col_b, dst1 + b * 32u, sc1 + b, sm1 + b, lane);
+        }
+    }
 }
 
 // Unified wave-0 Sinkhorn core (0-bit exact: TritonExact=false for prefill, true for decode/standalone).
@@ -524,14 +541,6 @@ __device__ __forceinline__ void hc_finish_c_body(const tf_ds_aux_hc_finish_args&
     const float rinv = 1.0f / sqrtf(total_ss / static_cast<float>(D) + base.eps);
 
     const bool write_out = (RotMode == 0) ? true : ((rot->rot_flags & 1u) == 0u);
-    const uint32_t n_blocks = static_cast<uint32_t>(D) >> 7;
-    tf_ds_cgptr_t<uint32_t> sig1 = (RotMode > 0) ? tf_ds_gconst<uint32_t>(rot->sign_in1) : static_cast<tf_ds_cgptr_t<uint32_t>>(nullptr);
-    tf_ds_gptr_t<uint32_t> dst1 = (RotMode > 0) ? (tf_ds_gmut<uint32_t>(rot->act_i8_1) + static_cast<uint64_t>(r) * (D >> 2)) : static_cast<tf_ds_gptr_t<uint32_t>>(nullptr);
-    tf_ds_gptr_t<float> sc1 = (RotMode > 0) ? (tf_ds_gmut<float>(rot->act_scale_1) + static_cast<uint64_t>(r) * n_blocks) : static_cast<tf_ds_gptr_t<float>>(nullptr);
-    tf_ds_gptr_t<int32_t> sm1 = (RotMode == 1) ? (tf_ds_gmut<int32_t>(rot->act_sum_1) + static_cast<uint64_t>(r) * n_blocks) : static_cast<tf_ds_gptr_t<int32_t>>(nullptr);
-    tf_ds_cgptr_t<uint32_t> sig2 = (RotMode == 2) ? tf_ds_gconst<uint32_t>(rot->sign_in2) : static_cast<tf_ds_cgptr_t<uint32_t>>(nullptr);
-    tf_ds_gptr_t<uint32_t> dst2 = (RotMode == 2) ? (tf_ds_gmut<uint32_t>(rot->act_i8_2) + static_cast<uint64_t>(r) * (D >> 2)) : static_cast<tf_ds_gptr_t<uint32_t>>(nullptr);
-    tf_ds_gptr_t<float> sc2 = (RotMode == 2) ? (tf_ds_gmut<float>(rot->act_scale_2) + static_cast<uint64_t>(r) * n_blocks) : static_cast<tf_ds_gptr_t<float>>(nullptr);
 
 #pragma unroll
     for (int k = 0; k < 2; ++k) {
@@ -550,22 +559,7 @@ __device__ __forceinline__ void hc_finish_c_body(const tf_ds_aux_hc_finish_args&
             __builtin_nontemporal_store(packed, reinterpret_cast<TF_GLOBAL tf_u32x4*>(out + col));
         }
         if constexpr (RotMode > 0) {
-            *reinterpret_cast<tf_u32x4*>(&stage.bf16[wave][lane * 8]) = packed;
-            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-#pragma unroll
-            for (int sub = 0; sub < 2; ++sub) {
-                const uint32_t b = static_cast<uint32_t>(k * 20 + wave * 2 + sub);
-                const uint32_t col_b = b * 128u + static_cast<uint32_t>(lane) * 4u;
-                const tf_u32x2 bp = *reinterpret_cast<const tf_u32x2*>(&stage.bf16[wave][sub * 128 + lane * 4]);
-                float v1[4] = {lo_f(bp.x), hi_f(bp.x), lo_f(bp.y), hi_f(bp.y)};
-                if constexpr (RotMode == 2) {
-                    float v2[4] = {v1[0], v1[1], v1[2], v1[3]};
-                    tf_ds_wave_rot_quant_b128<false>(v1, sig1, col_b, dst1 + b * 32u, sc1 + b, static_cast<tf_ds_gptr_t<int32_t>>(nullptr), lane);
-                    tf_ds_wave_rot_quant_b128<false>(v2, sig2, col_b, dst2 + b * 32u, sc2 + b, static_cast<tf_ds_gptr_t<int32_t>>(nullptr), lane);
-                } else {
-                    tf_ds_wave_rot_quant_b128<true>(v1, sig1, col_b, dst1 + b * 32u, sc1 + b, sm1 + b, lane);
-                }
-            }
+            hc_emit_rot_stage<RotMode>(stage.bf16[wave], packed, rot, r, static_cast<uint32_t>(k * 20 + wave * 2), lane);
         }
     }
 
@@ -681,7 +675,7 @@ __device__ __forceinline__ void engram_gate_body(tf_ds_aux_engram_gate_args a) {
             }
             TF_GLOBAL tf_u32x4* po = reinterpret_cast<TF_GLOBAL tf_u32x4*>(out_row + s * D + col);
             const tf_u32x4 res = {ow[0], ow[1], ow[2], ow[3]};
-            if constexpr (NT) __builtin_nontemporal_store(res, po);
+            if constexpr (NT) tf_ds_nt_store(res, po);
             else *po = res;
         }
         if (s < HC - 1) lds_sync();
@@ -768,33 +762,7 @@ __device__ __forceinline__ void hc_finish_dec_body(const tf_ds_aux_hc_finish_arg
         *reinterpret_cast<TF_GLOBAL tf_u32x4*>(gp<uint16_t>(base.out) + (int64_t)r * D + col) = packed;
     }
     if constexpr (RotMode > 0) {
-        *reinterpret_cast<tf_u32x4*>(&stage.bf16[wave][lane * 8]) = packed;
-        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-
-        const uint32_t n_blocks = static_cast<uint32_t>(D) >> 7;
-        tf_ds_cgptr_t<uint32_t> sig1 = tf_ds_gconst<uint32_t>(rot->sign_in1);
-        tf_ds_gptr_t<uint32_t> dst1 = tf_ds_gmut<uint32_t>(rot->act_i8_1) + static_cast<uint64_t>(r) * (D >> 2);
-        tf_ds_gptr_t<float> sc1 = tf_ds_gmut<float>(rot->act_scale_1) + static_cast<uint64_t>(r) * n_blocks;
-        tf_ds_gptr_t<int32_t> sm1 = (RotMode == 1) ? (tf_ds_gmut<int32_t>(rot->act_sum_1) + static_cast<uint64_t>(r) * n_blocks)
-                                                   : static_cast<tf_ds_gptr_t<int32_t>>(nullptr);
-        tf_ds_cgptr_t<uint32_t> sig2 = (RotMode == 2) ? tf_ds_gconst<uint32_t>(rot->sign_in2) : static_cast<tf_ds_cgptr_t<uint32_t>>(nullptr);
-        tf_ds_gptr_t<uint32_t> dst2 = (RotMode == 2) ? (tf_ds_gmut<uint32_t>(rot->act_i8_2) + static_cast<uint64_t>(r) * (D >> 2)) : static_cast<tf_ds_gptr_t<uint32_t>>(nullptr);
-        tf_ds_gptr_t<float> sc2 = (RotMode == 2) ? (tf_ds_gmut<float>(rot->act_scale_2) + static_cast<uint64_t>(r) * n_blocks) : static_cast<tf_ds_gptr_t<float>>(nullptr);
-
-#pragma unroll
-        for (int sub = 0; sub < 2; ++sub) {
-            const uint32_t b = static_cast<uint32_t>(wave * 2 + sub);
-            const uint32_t col_b = b * 128u + static_cast<uint32_t>(lane) * 4u;
-            const tf_u32x2 bp = *reinterpret_cast<const tf_u32x2*>(&stage.bf16[wave][sub * 128 + lane * 4]);
-            float vf1[4] = {lo_f(bp.x), hi_f(bp.x), lo_f(bp.y), hi_f(bp.y)};
-            if constexpr (RotMode == 2) {
-                float vf2[4] = {vf1[0], vf1[1], vf1[2], vf1[3]};
-                tf_ds_wave_rot_quant_b128<false>(vf1, sig1, col_b, dst1 + b * 32u, sc1 + b, static_cast<tf_ds_gptr_t<int32_t>>(nullptr), lane);
-                tf_ds_wave_rot_quant_b128<false>(vf2, sig2, col_b, dst2 + b * 32u, sc2 + b, static_cast<tf_ds_gptr_t<int32_t>>(nullptr), lane);
-            } else {
-                tf_ds_wave_rot_quant_b128<true>(vf1, sig1, col_b, dst1 + b * 32u, sc1 + b, sm1 + b, lane);
-            }
-        }
+        hc_emit_rot_stage<RotMode>(stage.bf16[wave], packed, rot, r, static_cast<uint32_t>(wave * 2), lane);
     }
 }
 }  // namespace
@@ -908,7 +876,7 @@ __device__ __forceinline__ void hc_post_body(const tf_ds_aux_hc_post_args& a) {
         }
         TF_GLOBAL tf_u32x4* po = reinterpret_cast<TF_GLOBAL tf_u32x4*>(xo + (int64_t)s * d);
         const tf_u32x4 res = {ow[0], ow[1], ow[2], ow[3]};
-        if constexpr (NT) __builtin_nontemporal_store(res, po);
+        if constexpr (NT) tf_ds_nt_store(res, po);
         else *po = res;
     }
 }
