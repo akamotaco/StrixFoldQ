@@ -3,7 +3,7 @@
 #
 # 사용법:
 #   ~/llm.sh                                                                                    (대화형 제어판 — DeepSeek / Mistral 5 Flash 양자 택일)
-#   ~/llm.sh start [deepseek] [524k|1m|wide|16k] [--stock|--unbound|--fitq15|--fitq15-unbound] [--prefill-chunk=8192|4096|2048] [--thermal=MODE] [...] (DeepSeek-V4.1-Flash FITQ 1.0 / 1.5 Pro, StrixFold)
+#   ~/llm.sh start [deepseek] [524k|1m|wide|16k] [--fitq2|--fitq2-unbound|--fitq15|--fitq15-unbound|--fitq10|--fitq10-unbound] [--prefill-chunk=8192|4096|2048] [--thermal=MODE] [...] (DeepSeek-V4.1-Flash Pure FITQ 2.0 / 1.5 / 1.0, StrixFold)
 #   ~/llm.sh start mistral5 [--orig|--ablit] [--mtp|--no-mtp|--draft-k=N] [--spec-ngram] [--draft-nvfp4] [--ctx=32k|64k|131k] [--slots=1|2|4] [--chunk=512|1024] [--rdma|--tcp] [--temp=X] [--thinking-budget=N] [--reserve-answer=N] [--thermal=MODE]  (Mistral 5 Flash 422B FITQ 2.0 TP=2, WarpGrid)
 #   ~/llm.sh start [stock|unbound] [524k|1m|wide|16k]                                           (기존 순서도 호환)
 #   ~/llm.sh stop                                                   (안전 종료 — 실행 중인 DeepSeek/Mistral5 자동 감지)
@@ -737,6 +737,8 @@ build_profile_conf() {
   upsert_conf_key "$out_conf" "MOE_PREFILL_BF16" "1"
   upsert_conf_key "$out_conf" "INDEX_APPROX" "$DEFAULT_INDEX_APPROX"
   if [ "$is_fitq2" = "1" ]; then
+    upsert_conf_key "$out_conf" "DECODE_FP16_GATHER" "draft"
+    upsert_conf_key "$out_conf" "ATTN_SPLITS_PAR4" "draft"
     upsert_conf_key "$out_conf" "MAX_IMAGES" "1024"
     upsert_conf_key "$out_conf" "MAX_IMAGE_TOKENS" "32768"
     upsert_conf_key "$out_conf" "MEMORY_LIMIT_GB" "118"
