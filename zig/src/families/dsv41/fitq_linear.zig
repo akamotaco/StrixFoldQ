@@ -102,29 +102,44 @@ pub const Kernels = struct {
     fq2_pre128_fq3p5_bf16: ?gpu.Function = null,
     fq2_pre128_fq4_f32: ?gpu.Function = null,
     fq2_pre128_fq4_bf16: ?gpu.Function = null,
+    fq2_pre256_fq4_f32: ?gpu.Function = null,
+    fq2_pre256_fq4_bf16: ?gpu.Function = null,
     fq2_pre128_fq5_f32: ?gpu.Function = null,
     fq2_pre128_fq5_bf16: ?gpu.Function = null,
+    fq2_pre256_fq5_f32: ?gpu.Function = null,
+    fq2_pre256_fq5_bf16: ?gpu.Function = null,
     fq2_pre128_fq5p5_f32: ?gpu.Function = null,
     fq2_pre128_fq5p5_bf16: ?gpu.Function = null,
+    fq2_pre256_fq5p5_f32: ?gpu.Function = null,
     fq2_pre128_fq6_f32: ?gpu.Function = null,
     fq2_pre128_fq6_bf16: ?gpu.Function = null,
     fq2_pre256_fq6_f32: ?gpu.Function = null,
+    fq2_pre256_fq6_bf16: ?gpu.Function = null,
     fq2_pre128_plain8_f32: ?gpu.Function = null,
     fq2_pre128_plain8_bf16: ?gpu.Function = null,
+    fq2_pre256_plain8_f32: ?gpu.Function = null,
+    fq2_pre256_plain8_bf16: ?gpu.Function = null,
     fq2_pre128_plain8_add_bf16: ?gpu.Function = null,
+    fq2_pre256_plain8_add_bf16: ?gpu.Function = null,
     fq2_pre128_fq3p5_bf16_rope: ?gpu.Function = null,
     fq2_pre128_fq4_bf16_rope: ?gpu.Function = null,
+    fq2_pre256_fq4_bf16_rope: ?gpu.Function = null,
     fq2_pre128_fq5p5_bf16_rope: ?gpu.Function = null,
+    fq2_pre256_fq5p5_bf16_rope: ?gpu.Function = null,
     fq2_pre128_fq6_bf16_rope: ?gpu.Function = null,
+    fq2_pre256_fq6_bf16_rope: ?gpu.Function = null,
     fq2_pre128_plain8_bf16_rope: ?gpu.Function = null,
+    fq2_pre256_plain8_bf16_rope: ?gpu.Function = null,
     fq2_woa_pre128_fq3p5_bf16: ?gpu.Function = null,
     fq2_woa_pre128_fq4_bf16: ?gpu.Function = null,
     fq2_woa_pre256_fq4_bf16: ?gpu.Function = null,
     fq2_woa_pre128_plain8_bf16: ?gpu.Function = null,
+    fq2_woa_pre256_plain8_bf16: ?gpu.Function = null,
     fq2_woa_pre128_fq3p5_rot_q_b128: ?gpu.Function = null,
     fq2_woa_pre128_fq4_rot_q_b128: ?gpu.Function = null,
     fq2_woa_pre256_fq4_rot_q_b128: ?gpu.Function = null,
     fq2_woa_pre128_plain8_rot_q_b128: ?gpu.Function = null,
+    fq2_woa_pre256_plain8_rot_q_b128: ?gpu.Function = null,
     fq2_shared_swiglu_rot_q_pre128_fq4: ?gpu.Function = null,
 };
 
@@ -226,7 +241,11 @@ fn fq2Pre128Kernel(k: *const Kernels, kind: weights.FitqLinearKind, out_bf16: bo
 
 fn fq2Pre256Kernel(k: *const Kernels, kind: weights.FitqLinearKind, out_bf16: bool) ?gpu.Function {
     return switch (kind) {
-        .fq6_b128 => if (!out_bf16) k.fq2_pre256_fq6_f32 else null,
+        .fq4_b128 => if (out_bf16) k.fq2_pre256_fq4_bf16 else k.fq2_pre256_fq4_f32,
+        .fq5_b128 => if (out_bf16) k.fq2_pre256_fq5_bf16 else k.fq2_pre256_fq5_f32,
+        .fq5p5_b128 => if (!out_bf16) k.fq2_pre256_fq5p5_f32 else null,
+        .fq6_b128 => if (out_bf16) k.fq2_pre256_fq6_bf16 else k.fq2_pre256_fq6_f32,
+        .plain8_b128 => if (out_bf16) k.fq2_pre256_plain8_bf16 else k.fq2_pre256_plain8_f32,
         else => null,
     };
 }
@@ -253,6 +272,16 @@ fn fq2RopePre128Kernel(k: *const Kernels, kind: weights.FitqLinearKind) ?gpu.Fun
     };
 }
 
+fn fq2RopePre256Kernel(k: *const Kernels, kind: weights.FitqLinearKind) ?gpu.Function {
+    return switch (kind) {
+        .fq4_b128 => k.fq2_pre256_fq4_bf16_rope,
+        .fq5p5_b128 => k.fq2_pre256_fq5p5_bf16_rope,
+        .fq6_b128 => k.fq2_pre256_fq6_bf16_rope,
+        .plain8_b128 => k.fq2_pre256_plain8_bf16_rope,
+        else => null,
+    };
+}
+
 fn fq2WoaKernel(k: *const Kernels, kind: weights.FitqLinearKind, is_decode: bool) ?gpu.Function {
     return switch (kind) {
         .fq3p5_b128 => if (is_decode) k.fq2_woa_dec_fq3p5_bf16 else k.fq2_woa_pre_fq3p5_bf16,
@@ -266,7 +295,7 @@ fn fq2WoaWideKernel(k: *const Kernels, kind: weights.FitqLinearKind, bm: usize) 
     return switch (kind) {
         .fq3p5_b128 => if (bm == 128) k.fq2_woa_pre128_fq3p5_bf16 else null,
         .fq4_b128 => if (bm == 256) k.fq2_woa_pre256_fq4_bf16 else k.fq2_woa_pre128_fq4_bf16,
-        .plain8_b128 => if (bm == 128) k.fq2_woa_pre128_plain8_bf16 else null,
+        .plain8_b128 => if (bm == 256) k.fq2_woa_pre256_plain8_bf16 else k.fq2_woa_pre128_plain8_bf16,
         else => null,
     };
 }
@@ -283,7 +312,7 @@ fn fq2WoaRotQKernel(k: *const Kernels, kind: weights.FitqLinearKind, bm: usize) 
     return switch (kind) {
         .fq3p5_b128 => if (bm == 128) k.fq2_woa_pre128_fq3p5_rot_q_b128 else null,
         .fq4_b128 => if (bm == 256) k.fq2_woa_pre256_fq4_rot_q_b128 else k.fq2_woa_pre128_fq4_rot_q_b128,
-        .plain8_b128 => if (bm == 128) k.fq2_woa_pre128_plain8_rot_q_b128 else null,
+        .plain8_b128 => if (bm == 256) k.fq2_woa_pre256_plain8_rot_q_b128 else k.fq2_woa_pre128_plain8_rot_q_b128,
         else => null,
     };
 }
@@ -324,9 +353,11 @@ pub fn gemmAddBf16(
     {
         return error.UnsupportedShape;
     }
-    const f = k.fq2_pre128_plain8_add_bf16 orelse return error.MissingKernel;
+    const blocks256: u32 = ((@as(u32, @intCast(rows)) + 255) / 256) * (l.n / 128);
+    const use_256 = rows >= 256 and blocks256 >= 40 and k.fq2_pre256_plain8_add_bf16 != null;
+    const f = if (use_256) k.fq2_pre256_plain8_add_bf16.? else (k.fq2_pre128_plain8_add_bf16 orelse return error.MissingKernel);
     try rotQuantB128(k, s, fl.sign_in, sc, x, ldx, rows, l.k);
-    const blocks: u32 = ((@as(u32, @intCast(rows)) + 127) / 128) * (l.n / 128);
+    const blocks: u32 = if (use_256) blocks256 else (((@as(u32, @intCast(rows)) + 127) / 128) * (l.n / 128));
     var a: gpu.Args = .{};
     a.add(fl.streams);
     a.add(fl.s_row);
@@ -478,7 +509,7 @@ fn launchFq2Out(
         try gpu.launch.launch(f, .{ .grid = .{ .x = gx }, .block = .{ .x = 512 } }, s, &a);
     } else {
         const blocks256: u32 = ((@as(u32, @intCast(rows)) + 255) / 256) * (l.n / 128);
-        const fn256 = if (rows >= 256 and blocks256 >= 64) fq2Pre256Kernel(k, fl.kind, out_bf16) else null;
+        const fn256 = if (rows >= 256 and blocks256 >= 40) fq2Pre256Kernel(k, fl.kind, out_bf16) else null;
         const fn128 = if (fn256 == null and rows > 64) fq2Pre128Kernel(k, fl.kind, out_bf16) else null;
         var a: gpu.Args = .{};
         packFq2Common(&a, fl, sc, y);
@@ -728,7 +759,9 @@ pub fn linearPreRotatedRope(
         a.add(fl.c_shift);
         try gpu.launch.launch(f, .{ .grid = .{ .x = l.n / 128 }, .block = .{ .x = 512 } }, s, &a);
     } else {
-        const fn128 = if (rows > 64) fq2RopePre128Kernel(k, fl.kind) else null;
+        const blocks256: u32 = ((@as(u32, @intCast(rows)) + 255) / 256) * (l.n / 128);
+        const fn256 = if (rows >= 256 and blocks256 >= 40) fq2RopePre256Kernel(k, fl.kind) else null;
+        const fn128 = if (fn256 == null and rows > 64) fq2RopePre128Kernel(k, fl.kind) else null;
         a.add(@as(i32, @intCast(rows)));
         a.add(@as(i32, @intCast(l.n)));
         a.add(@as(i32, @intCast(l.k)));
@@ -736,7 +769,9 @@ pub fn linearPreRotatedRope(
         a.add(@as(i64, @intCast(ldy)));
         a.add(fl.unit);
         a.add(fl.c_shift);
-        if (fn128) |f| {
+        if (fn256) |f| {
+            try gpu.launch.launch(f, .{ .grid = .{ .x = blocks256 }, .block = .{ .x = 512 } }, s, &a);
+        } else if (fn128) |f| {
             const blocks: u32 = ((@as(u32, @intCast(rows)) + 127) / 128) * (l.n / 128);
             try gpu.launch.launch(f, .{ .grid = .{ .x = blocks }, .block = .{ .x = 512 } }, s, &a);
         } else {
@@ -885,7 +920,7 @@ fn launchWoa(
     if (rows <= 16) {
         const f = fq2WoaKernel(k, fl0.kind, true) orelse return error.MissingKernel;
         try gpu.launch.launch(f, .{ .grid = .{ .x = n_group / 128, .y = @intCast(ws.len) }, .block = .{ .x = 512 } }, s, &a);
-    } else if (rows >= 256 and fq2WoaWideKernel(k, fl0.kind, 256) != null and (((@as(u32, @intCast(rows)) + 255) / 256) * (n_group / 128) * @as(u32, @intCast(ws.len)) >= 64)) {
+    } else if (rows >= 256 and fq2WoaWideKernel(k, fl0.kind, 256) != null and (((@as(u32, @intCast(rows)) + 255) / 256) * (n_group / 128) * @as(u32, @intCast(ws.len)) >= 40)) {
         const blocks: u32 = ((@as(u32, @intCast(rows)) + 255) / 256) * (n_group / 128);
         try gpu.launch.launch(fq2WoaWideKernel(k, fl0.kind, 256).?, .{ .grid = .{ .x = blocks, .y = @intCast(ws.len) }, .block = .{ .x = 512 } }, s, &a);
     } else if (rows > 64 and fq2WoaWideKernel(k, fl0.kind, 128) != null) {
@@ -1652,7 +1687,7 @@ pub fn woaWobPreFused(
     try packWoaRotQArgs(&a, ws, fl0, flb, sc, sc_wob, rows, uw);
 
     const use_256 = rows >= 256 and fq2WoaRotQKernel(k, fl0.kind, 256) != null and
-        (((@as(u32, @intCast(rows)) + 255) / 256) * (n_group / 128) * @as(u32, @intCast(ws.len)) >= 64);
+        (((@as(u32, @intCast(rows)) + 255) / 256) * (n_group / 128) * @as(u32, @intCast(ws.len)) >= 40);
     if (use_256) {
         const blocks: u32 = ((@as(u32, @intCast(rows)) + 255) / 256) * (n_group / 128);
         try gpu.launch.launch(fq2WoaRotQKernel(k, fl0.kind, 256).?, .{ .grid = .{ .x = blocks, .y = @intCast(ws.len) }, .block = .{ .x = 512 } }, s, &a);

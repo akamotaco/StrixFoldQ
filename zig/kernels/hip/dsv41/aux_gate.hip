@@ -147,6 +147,7 @@ __device__ inline void gate_logits(const tf_ds_aux_gate_args& a) {
         lds_sync();
     }
     // D layout: lane l holds expert 16 j + l % 16, rows 2 v + l / 16 of tile (i, j)
+    const bool bf16_scale = (a.flags & 1) != 0;
 #pragma unroll
     for (int i = 0; i < TM; ++i)
 #pragma unroll
@@ -154,8 +155,14 @@ __device__ inline void gate_logits(const tf_ds_aux_gate_args& a) {
             const int r = r0 + 16 * (TM * wm + i) + 2 * v + hi;
             if (r >= rows) continue;
 #pragma unroll
-            for (int j = 0; j < TN; ++j)
-                gp<float>(a.out)[(int64_t)r * ne + e0 + 16 * (TN * wn + j) + l16] = acc[i][j][v];
+            for (int j = 0; j < TN; ++j) {
+                const int64_t oidx = (int64_t)r * ne + e0 + 16 * (TN * wn + j) + l16;
+                if (bf16_scale) {
+                    gp<uint16_t>(a.out)[oidx] = tf_ds_bf16_rne_u16(tf_ds_bf16_round_f32(acc[i][j][v]) * a.scale);
+                } else {
+                    gp<float>(a.out)[oidx] = acc[i][j][v];
+                }
+            }
         }
 }
 

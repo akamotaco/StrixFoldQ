@@ -12,6 +12,8 @@ pub const Kernels = struct {
     gemv_bf16: ?gpu.Function = null,
     gemm_wmma_128_f32: ?gpu.Function = null,
     gemm_wmma_64_f32: ?gpu.Function = null,
+    gemm_wmma_128_bf16: ?gpu.Function = null,
+    gemm_wmma_64_bf16: ?gpu.Function = null,
 };
 
 /// Output columns a WCols=1 GEMV block owns (8 waves of 1).
@@ -46,7 +48,7 @@ pub fn gemvBf16(k: *const Kernels, s: gpu.Stream, l: weights.Linear, x: u64, ldx
     return gemvImpl(true, k, s, l, x, ldx, y, ldy, rows, false);
 }
 
-fn packWmmaArgs(l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows: usize, accumulate: bool) gpu.Args {
+fn packWmmaArgs(l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows: usize, accumulate: bool, out_bf16: bool) gpu.Args {
     var a: gpu.Args = .{};
     a.add(l.dense);
     a.add(x);
@@ -56,30 +58,34 @@ fn packWmmaArgs(l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows:
     a.add(@as(i32, @intCast(l.k)));
     a.add(@as(i64, @intCast(ldx)));
     a.add(@as(i64, @intCast(ldy)));
-    a.add(@as(i32, @intFromBool(accumulate)));
+    if (!out_bf16) a.add(@as(i32, @intFromBool(accumulate)));
     return a;
 }
 
-/// Prompt-chunk dense GEMM: native gfx1151 WMMA BF16->FP32 when out_bf16 is false and aligned, else hipBLAS GemmEx.
+/// Prompt-chunk dense GEMM: native gfx1151 WMMA BF16->FP32/BF16 when aligned (no hipBLAS fallback on prefill).
 pub fn gemmOut(dk: ?*const Kernels, s: gpu.Stream, b: *const blas.Blas, l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows: usize, accumulate: bool, out_bf16: bool) !void {
     if (l.dense == 0) return error.NotDense;
     if (rows == 0) return;
     if (l.k == 0 or l.n == 0 or ldx < l.k or ldy < l.n) return error.UnsupportedShape;
     if (comptime gpu.backend == .hip) {
         const aligned = l.k % 32 == 0 and ldx % 8 == 0 and l.dense % 16 == 0 and x % 16 == 0;
-        if (!out_bf16 and aligned) {
+        if (aligned and (!out_bf16 or !accumulate)) {
             if (dk) |k| {
                 const g128 = ((rows + 127) / 128) * ((l.n + 127) / 128);
                 const want_64 = g128 < 32 or (rows <= 64 and l.n < 8192);
                 const g64 = ((rows + 63) / 64) * ((l.n + 63) / 64);
-                const picked: ?struct { f: gpu.Function, gx: usize, bx: u32 } = if (want_64 and k.gemm_wmma_64_f32 != null)
-                    .{ .f = k.gemm_wmma_64_f32.?, .gx = g64, .bx = 128 }
-                else if (k.gemm_wmma_128_f32) |fn128|
-                    .{ .f = fn128, .gx = g128, .bx = 256 }
+                const fn64 = if (out_bf16) k.gemm_wmma_64_bf16 else k.gemm_wmma_64_f32;
+                const fn128 = if (out_bf16) k.gemm_wmma_128_bf16 else k.gemm_wmma_128_f32;
+                const picked: ?struct { f: gpu.Function, gx: usize, bx: u32 } = if (want_64 and fn64 != null)
+                    .{ .f = fn64.?, .gx = g64, .bx = 128 }
+                else if (fn128) |fn_128|
+                    .{ .f = fn_128, .gx = g128, .bx = 256 }
+                else if (fn64) |fn_64|
+                    .{ .f = fn_64, .gx = g64, .bx = 128 }
                 else
                     null;
                 if (picked) |p| {
-                    var a = packWmmaArgs(l, x, ldx, y, ldy, rows, accumulate);
+                    var a = packWmmaArgs(l, x, ldx, y, ldy, rows, accumulate, out_bf16);
                     return gpu.launch.launch(p.f, .{ .grid = .{ .x = @intCast(p.gx) }, .block = .{ .x = p.bx } }, s, &a);
                 }
             }

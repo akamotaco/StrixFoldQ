@@ -1640,14 +1640,17 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
         // switch "idx": fp4_qd's bytes in one launch
         try tri_attn.fp4QdP2(e.t, ch.iq, ch.iq4, n * ih * id);
     }
+    const idx_sc = exact.indexScale(id, ih);
     if (n <= tri.decode_rows) {
-        // a decode-sized chunk: the row-invariant matmul of the fp16 projection (rowmm2)
-        try tri_norm.rowmm2(e.t, ch.x, c.hidden, lay.idx_proj_h, ch.wl, n, c.hidden, ih);
-    } else if (!try tri_norm.gateLogits(e.t, ch.x, lay.idx_proj_h, ch.wl, n, c.hidden, ih)) {
-        try e.ops.toF32(e.s, ch.x, ch.xf, n * c.hidden);
-        try e.blas.xwT(ch.xf, lay.idx_proj, ch.wl, n, c.hidden, ih);
+        // a decode-sized chunk: fused row-invariant matmul + bf16_scale (0-bit exact to rowmm2 + bf16Scale)
+        try tri_norm.rowmmWts(e.t, ch.x, c.hidden, lay.idx_proj_h, idx_sc, ch.iw, n, c.hidden, ih);
+    } else if (!try tri_norm.gateLogitsBf16Scale(e.t, ch.x, lay.idx_proj_h, ch.iw, idx_sc, n, c.hidden, ih)) {
+        if (!try tri_norm.gateLogits(e.t, ch.x, lay.idx_proj_h, ch.wl, n, c.hidden, ih)) {
+            try e.ops.toF32(e.s, ch.x, ch.xf, n * c.hidden);
+            try e.blas.xwT(ch.xf, lay.idx_proj, ch.wl, n, c.hidden, ih);
+        }
+        try e.exact.bf16Scale(e.s, ch.wl, ch.iw, n * ih, idx_sc);
     }
-    try e.exact.bf16Scale(e.s, ch.wl, ch.iw, n * ih, exact.indexScale(id, ih));
     const kk = @min(c.index_topk, n_comp_end);
     const keyed = li != c.candidate_source and !(c.candidate_source < li) and kk & (kk - 1) == 0;
     const k: tri_index.IndexK = .{ .fp4 = .{ .codes = cs.idx_codes[src], .scales = cs.idx_scales[src] } };

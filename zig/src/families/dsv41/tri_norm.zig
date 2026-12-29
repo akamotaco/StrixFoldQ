@@ -111,6 +111,18 @@ pub fn gateLogits(t: Tri, x: u64, w: u64, out: u64, rows: usize, k: usize, n: us
     return true;
 }
 
+/// Fused indexer head weights GEMM + bf16_scale: out bf16 [R, 32] = bf16(bf16(x @ w^T) * scale) via aux.gate_logits
+/// (flags bit 0 = BF16_SCALE), eliminating ch.wl DRAM write+read and aux.bf16_scale launch (-16 launches/8K chunk).
+pub fn gateLogitsBf16Scale(t: Tri, x: u64, w: u64, out: u64, scale: f32, rows: usize, k: usize, n: usize) !bool {
+    const ax = t.aux orelse return false;
+    if (k != tri_aux.gate_d or n != tri_aux.gate32_ne or (x | w) % 16 != 0) return false;
+    const f = ax.gate32 orelse return false;
+    try t.runHipBlock("aux.gate_logits", f, tri_aux.gateGrid(rows, n), tri_aux.gate32_block, tri_aux.GateArgs{
+        .x = x, .w = w, .out = out, .rows = @intCast(rows), .ne = @intCast(n), .flags = 1, .scale = scale,
+    });
+    return true;
+}
+
 /// rowmm_wts: out [R, N] bf16 = (rowmm(x, w).to(bf16) * scale).to(bf16) in one launch (the indexer's weights).
 pub fn rowmmWts(t: Tri, x: u64, xs: usize, w: u64, scale: f32, out: u64, rows: usize, k: usize, n: usize) !void {
     if (t.aux) |ax| if (ax.rowmm2) |f| if (k >= 256 and k <= 8192 and k % 256 == 0 and (x | w) % 16 == 0 and xs % 8 == 0) {
@@ -340,6 +352,8 @@ test "gateLogits: the router build past 64-wide expert sets, the n32 build for 3
     try std.testing.expectEqual([3]u32{ 8, 6, 1 }, log.items.items[2].grid);
     try std.testing.expectEqual(tri_aux.GateArgs{ .x = 0x1000, .w = 0x2000, .out = 0x3000, .rows = 1024, .ne = 384 }, log.hipArgs(tri_aux.GateArgs, 2));
     try std.testing.expectEqual(tri_aux.GateArgs{ .x = 0x1000 + 1024 * 5120 * 2, .w = 0x2000, .out = 0x3000 + 1024 * 384 * 4, .rows = 1024, .ne = 384 }, log.hipArgs(tri_aux.GateArgs, 3));
+    try std.testing.expect(try gateLogitsBf16Scale(t, 0x1000, 0x2000, 0x3000, 0.015625, 1024, 5120, 32));
+    try std.testing.expectEqual(tri_aux.GateArgs{ .x = 0x1000, .w = 0x2000, .out = 0x3000, .rows = 1024, .ne = 32, .flags = 1, .scale = 0.015625 }, log.hipArgs(tri_aux.GateArgs, 4));
 }
 
 test "route (logits) launches _route as recorded" {

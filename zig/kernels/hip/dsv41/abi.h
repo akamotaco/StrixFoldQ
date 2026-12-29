@@ -569,13 +569,15 @@ TF_DS_ASSERT(offsetof(tf_ds_coll_shared, pad1) == 80, "pad1");
 TF_DS_ASSERT(offsetof(tf_ds_coll_shared, slot) == 128, "slot");
 
 /* w-tri: the MoE router gate's logits of a prompt chunk (aux_gate.hip, tf_ds_aux_gate_logits_d5120). Device addresses:
- * x bf16 [rows, 5120]; w fp16 [ne, 5120] (the weight as stored); out fp32 [rows, ne] = x . w^T; flags 0. Two builds:
- * tf_ds_aux_gate_logits_d5120 for ne a multiple of 128 (384 routed experts, the drafter's 128): grid (ceil(rows / 64),
- * ne / 128, 1), block 256; tf_ds_aux_gate_logits_n32_d5120 for ne = 32 (the indexer's weights_proj): grid
+ * x bf16 [rows, 5120]; w fp16 [ne, 5120] (the weight as stored); out fp32 [rows, ne] = x . w^T (or bf16 [rows, ne] =
+ * bf16(bf16(x . w^T) * scale) when flags bit 0 is set, fusing aux.bf16_scale for ne = 32). Two builds:
+ * tf_ds_aux_gate_logits_d5120 for ne a multiple of 64 (384 routed experts, the drafter's 128): grid (ceil(rows / 128),
+ * ne / 64, 1), block 256; tf_ds_aux_gate_logits_n32_d5120 for ne = 32 (the indexer's weights_proj): grid
  * (ceil(rows / 32), 1, 1), block 128. */
 typedef struct {
     uint64_t x, w, out;
-    int32_t rows, ne, flags, pad0;
+    int32_t rows, ne, flags;
+    float scale;
 } tf_ds_aux_gate_args;
 TF_DS_ASSERT(sizeof(tf_ds_aux_gate_args) == 40, "tf_ds_aux_gate_args size");
 TF_DS_ASSERT(offsetof(tf_ds_aux_gate_args, x) == 0, "x");
@@ -584,7 +586,7 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_gate_args, out) == 16, "out");
 TF_DS_ASSERT(offsetof(tf_ds_aux_gate_args, rows) == 24, "rows");
 TF_DS_ASSERT(offsetof(tf_ds_aux_gate_args, ne) == 28, "ne");
 TF_DS_ASSERT(offsetof(tf_ds_aux_gate_args, flags) == 32, "flags");
-TF_DS_ASSERT(offsetof(tf_ds_aux_gate_args, pad0) == 36, "pad0");
+TF_DS_ASSERT(offsetof(tf_ds_aux_gate_args, scale) == 36, "scale");
 
 /* w-tri: the attention heads' RoPE (aux_rope.hip, tf_ds_aux_rope_heads), _rope_heads' bits. Device addresses: x bf16
  * [rows, h, hd] (rotated in place: the last rd dims of each head as pairs); cos, sin fp32 [positions, rd / 2]; pos

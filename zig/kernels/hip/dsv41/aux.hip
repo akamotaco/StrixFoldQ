@@ -103,7 +103,7 @@ __device__ inline void topk_bin_wide(const unsigned int* hist, unsigned int wave
         if (lane >= o) incl += t;
     }
     if (lane == 31) wave_sums[w] = incl;
-    __syncthreads();
+    tf_ds_lds_sync();
     __shared__ int win_w_s, res_b_s, res_a_s, res_c_s;
     __shared__ unsigned int win_base_s;
     if (w == 0) {
@@ -122,7 +122,7 @@ __device__ inline void topk_bin_wide(const unsigned int* hist, unsigned int wave
             win_base_s = wexcl;
         }
     }
-    __syncthreads();
+    tf_ds_lds_sync();
     if (w == win_w_s) {
         const unsigned int tot_incl = win_base_s + incl;
         const unsigned int tot_excl = tot_incl - s;
@@ -146,7 +146,7 @@ __device__ inline void topk_bin_wide(const unsigned int* hist, unsigned int wave
             res_c_s = (int)cnt;
         }
     }
-    __syncthreads();
+    tf_ds_lds_sync();
     out_bin = res_b_s;
     out_above = res_a_s;
     out_cnt = res_c_s;
@@ -171,16 +171,16 @@ __device__ inline void radix_select_from_prefix(uint32_t ubin0, int rest0, int k
         want_s = rest0;
         done_s = 0;
     }
-    __syncthreads();
+    tf_ds_lds_sync();
     for (int sh = SHIFT0 - 8; sh >= 0; sh -= 8) {
         if (tid < 256) hist256[tid] = 0;
-        __syncthreads();
+        tf_ds_lds_sync();
         if (done_s) break;
         const uint64_t prefix = prefix_s, mask = mask_s;
         for_each_key([&](uint64_t u) {
             if ((u & mask) == prefix) atomicAdd(&hist256[(u >> sh) & 0xff], 1u);
         });
-        __syncthreads();
+        tf_ds_lds_sync();
         if (tid < 32) {
             const int want = want_s;
             int b, above;
@@ -193,19 +193,19 @@ __device__ inline void radix_select_from_prefix(uint32_t ubin0, int rest0, int k
                 done_s = (int)hist256[b] == rest;
             }
         }
-        __syncthreads();
+        tf_ds_lds_sync();
     }
     if constexpr ((SHIFT0 % 8) != 0) {
         if (!done_s) {
             constexpr int REM = SHIFT0 % 8;
             constexpr uint64_t RMASK = (1ull << REM) - 1ull;
             if (tid < 256) hist256[tid] = 0;
-            __syncthreads();
+            tf_ds_lds_sync();
             const uint64_t prefix = prefix_s, mask = mask_s;
             for_each_key([&](uint64_t u) {
                 if ((u & mask) == prefix) atomicAdd(&hist256[u & RMASK], 1u);
             });
-            __syncthreads();
+            tf_ds_lds_sync();
             if (tid < 32) {
                 const int want = want_s;
                 int b, above;
@@ -216,7 +216,7 @@ __device__ inline void radix_select_from_prefix(uint32_t ubin0, int rest0, int k
                     mask_s = ~0ull;
                 }
             }
-            __syncthreads();
+            tf_ds_lds_sync();
         }
     }
     const uint64_t prefix = prefix_s, mask = mask_s;
@@ -227,7 +227,7 @@ __device__ inline void radix_select_from_prefix(uint32_t ubin0, int rest0, int k
             else out_ptr[at] = ~(uint32_t)u;
         }
     });
-    __syncthreads();
+    tf_ds_lds_sync();
     for_each_key([&](uint64_t u) {
         if ((u & mask) == prefix) {
             const int at = atomicAdd(&count_s, 1);
@@ -237,7 +237,7 @@ __device__ inline void radix_select_from_prefix(uint32_t ubin0, int rest0, int k
             }
         }
     });
-    __syncthreads();
+    tf_ds_lds_sync();
 }
 
 // Complete radix select over LDS-compacted Pass-0 boundary survivors surv[0..sn).
@@ -267,10 +267,10 @@ __device__ inline void stage1_tmax_stream(const TF_GLOBAL int64_t* trow, int32_t
     }
     unsigned int* histW = reinterpret_cast<unsigned int*>(scratch_lds);
     for (int i = tid; i < BINS; i += 1024) histW[i] = 0;
-    __syncthreads();
+    tf_ds_lds_sync();
     for (int i = tid; i < nt; i += 1024)
         atomicAdd(&histW[(uint32_t)(((uint64_t)trow[i] ^ TOPK_SIGN_BIT) >> SHIFT0)], 1u);
-    __syncthreads();
+    tf_ds_lds_sync();
     int bin0, above0, cnt0;
     topk_bin_wide<BINS>(histW, wave_sums, k, bin0, above0, cnt0);
     const int rest0 = k - above0;
@@ -283,7 +283,7 @@ __device__ inline void stage1_tmax_stream(const TF_GLOBAL int64_t* trow, int32_t
                 if (at < k) tpos_s[at] = ~(uint32_t)u;
             }
         }
-        __syncthreads();
+        tf_ds_lds_sync();
         return;
     }
     if (cnt0 <= SURV_CAP) {
@@ -294,7 +294,7 @@ __device__ inline void stage1_tmax_stream(const TF_GLOBAL int64_t* trow, int32_t
             if (b > ubin0) tpos_s[atomicAdd(&count_s, 1)] = ~(uint32_t)u;
             else if (b == ubin0) surv[atomicAdd(&surv_n_s, 1)] = u;
         }
-        __syncthreads();
+        tf_ds_lds_sync();
         finish_surv_lds<SHIFT0, false>(surv, surv_n_s, ubin0, rest0, k, tpos_s, count_s, hist256);
         return;
     }
@@ -332,7 +332,7 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(1024, 1024
         count_s = 0;
         surv_n_s = 0;
     }
-    __syncthreads();
+    tf_ds_lds_sync();
 
     uint64_t kr[I64_REG];
     if (regs) {
@@ -384,7 +384,7 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(1024, 1024
         for (int i = tid; i < n; i += 1024)
             atomicAdd(&histW[(uint32_t)(((uint64_t)row[i] ^ TOPK_SIGN_BIT) >> SHIFT0)], 1u);
     }
-    __syncthreads();
+    tf_ds_lds_sync();
 
     int bin0, above0, cnt0;
     topk_bin_wide<BINS>(histW, wave_sums, k, bin0, above0, cnt0);
@@ -443,7 +443,7 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(1024, 1024
                 else if (b == ubin0) surv[atomicAdd(&surv_n_s, 1)] = u;
             }
         }
-        __syncthreads();
+        tf_ds_lds_sync();
         finish_surv_lds<SHIFT0, true>(surv, surv_n_s, ubin0, rest0, k, out, count_s, hist256);
         return;
     }
@@ -498,7 +498,7 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ds_aux_topk_pruned_f32(tf_
         count_s = 0;
         surv_n_s = 0;
     }
-    __syncthreads();
+    tf_ds_lds_sync();
 
     uint64_t kr[TOPK_REG];
     const TF_GLOBAL float* srow = reinterpret_cast<const TF_GLOBAL float*>((uintptr_t)a.keys) + (int64_t)r * a.ks;
@@ -558,7 +558,7 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ds_aux_topk_pruned_f32(tf_
             }
         }
     }
-    __syncthreads();
+    tf_ds_lds_sync();
 
     int bin0, above0, cnt0;
     topk_bin_wide<BINS>(histW, wave_sums, k, bin0, above0, cnt0);
@@ -579,7 +579,7 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ds_aux_topk_pruned_f32(tf_
                 }
             }
         }
-        __syncthreads();
+        tf_ds_lds_sync();
     } else if (cnt0 <= SURV_CAP) {
         uint64_t* surv = reinterpret_cast<uint64_t*>(scratch_lds);
 #pragma unroll
@@ -595,7 +595,7 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ds_aux_topk_pruned_f32(tf_
                 else if (b1 == ubin0) surv[atomicAdd(&surv_n_s, 1)] = u1;
             }
         }
-        __syncthreads();
+        tf_ds_lds_sync();
         finish_surv_lds<SHIFT0, false>(surv, surv_n_s, ubin0, rest0, k, cols_s, count_s, hist256);
     } else {
         radix_select_from_prefix<SHIFT0, false>(ubin0, rest0, k, cols_s, count_s, hist256, [&](auto&& fn) {
@@ -975,7 +975,7 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_aux_topk_sel(tf_ds_aux_t
 
     if (k == n) {
         if (tid < k) cols_s[tid] = ~(uint32_t)(uint64_t)row[tid];
-        __syncthreads();
+        tf_ds_lds_sync();
     } else {
         unsigned int* histW = reinterpret_cast<unsigned int*>(scratch_lds);
         for (int i = tid; i < BINS; i += 512) histW[i] = 0;
@@ -983,7 +983,7 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_aux_topk_sel(tf_ds_aux_t
             count_s = 0;
             surv_n_s = 0;
         }
-        __syncthreads();
+        tf_ds_lds_sync();
 
         uint64_t kr[8];
         const bool aligned16 = ((((uint64_t)(uintptr_t)row) & 15ull) == 0ull);
@@ -1031,7 +1031,7 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_aux_topk_sel(tf_ds_aux_t
                 }
             }
         }
-        __syncthreads();
+        tf_ds_lds_sync();
 
         int bin0, above0, cnt0;
         topk_bin_wide<BINS, 16>(histW, wave_sums, k, bin0, above0, cnt0);
@@ -1051,7 +1051,7 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_aux_topk_sel(tf_ds_aux_t
                     if (at < k) cols_s[at] = ~(uint32_t)kr[2 * p + 1];
                 }
             }
-            __syncthreads();
+            tf_ds_lds_sync();
         } else if (cnt0 <= SURV_CAP) {
             uint64_t* surv = reinterpret_cast<uint64_t*>(scratch_lds);
 #pragma unroll
@@ -1070,7 +1070,7 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_aux_topk_sel(tf_ds_aux_t
                     else if (b1 == ubin0) surv[atomicAdd(&surv_n_s, 1)] = u1;
                 }
             }
-            __syncthreads();
+            tf_ds_lds_sync();
             finish_surv_lds<SHIFT0, false, 512>(surv, surv_n_s, ubin0, rest0, k, cols_s, count_s, hist256);
         } else {
             radix_select_from_prefix<SHIFT0, false>(ubin0, rest0, k, cols_s, count_s, hist256, [&](auto&& fn) {
@@ -1104,7 +1104,7 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_aux_topk_finish(tf_ds_au
     const int tid = threadIdx.x;
     const TF_GLOBAL int64_t* top = reinterpret_cast<const TF_GLOBAL int64_t*>((uintptr_t)a.keys) + (int64_t)r * k;
     if (tid < k) cols_s[tid] = ~(uint32_t)(uint64_t)top[tid];
-    __syncthreads();
+    tf_ds_lds_sync();
     bitonic_sort_u32_fast(cols_s, k);
     const int64_t v = reinterpret_cast<const TF_GLOBAL int64_t*>((uintptr_t)a.vis)[r];
     TF_GLOBAL int64_t* orow = reinterpret_cast<TF_GLOBAL int64_t*>((uintptr_t)a.out) + (int64_t)r * k;
@@ -1164,7 +1164,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_aux_score_keys(tf_ds_aux
     }
     __shared__ int64_t s_wmax[8];
     if (lane == 0) s_wmax[wave] = (int64_t)(((uint64_t)hi << 32) | lo);
-    __syncthreads();
+    tf_ds_lds_sync();
     if (tid < 4) {
         const int tile_id = blockIdx.y * 4 + tid;
         if (tile_id < a.nt) {

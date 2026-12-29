@@ -133,14 +133,15 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_dense_gemv_bf16(const ui
     tf_ds_dense_gemv_body<true>(w, x, y, k, n, rows, ldx, ldy, 0);
 }
 
-// Native gfx1151 WMMA BF16->FP32 prefill GEMM: y [m, n] fp32 (+)= x [m, k] bf16 . w [n, k]^T bf16.
+// Native gfx1151 WMMA BF16->FP32/BF16 prefill GEMM: y [m, n] (+)= x [m, k] bf16 . w [n, k]^T bf16.
+// Double-buffered XOR-swizzled LDS (32 KiB for 128x128, 16 KiB for 64x64 -> 1 tf_ds_lds_sync()/K-tile, 0 bank conflicts).
 // k must be a positive multiple of 32; w and x's rows 16-byte aligned (ldx multiple of 8).
 using tf_ds_bf16x16_t = __attribute__((__vector_size__(16 * sizeof(short)))) short;
 using tf_ds_f32x8_t   = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
-template <int BM, int BN, int WavesM, int WavesN>
+template <int BM, int BN, int WavesM, int WavesN, bool OutBf16>
 static __device__ __forceinline__ void tf_ds_dense_gemm_wmma_body(
-    const uint16_t* __restrict__ w, const uint16_t* __restrict__ x, float* __restrict__ y,
+    const uint16_t* __restrict__ w, const uint16_t* __restrict__ x, void* __restrict__ y,
     int32_t m, int32_t n, int32_t k, int64_t ldx, int64_t ldy, int32_t accumulate) {
     constexpr int HalfM = BM / 2;
     constexpr int HalfN = BN / 2;
@@ -164,8 +165,8 @@ static __device__ __forceinline__ void tf_ds_dense_gemm_wmma_body(
     const int bm = tile_m * BM;
     const int bn = tile_n * BN;
 
-    __shared__ uint16_t sX[BM][40];
-    __shared__ uint16_t sW[BN][40];
+    __shared__ __attribute__((aligned(16))) uint16_t sX[2][BM][32];
+    __shared__ __attribute__((aligned(16))) uint16_t sW[2][BN][32];
 
     tf_ds_f32x8_t acc[WM][WN];
 #pragma unroll
@@ -177,50 +178,60 @@ static __device__ __forceinline__ void tf_ds_dense_gemm_wmma_body(
     const int k_tiles = k >> 5;
     const int k_start = (bid * 5) % k_tiles;
     const int lr = tid >> 2;
-    const int lc = (tid & 3) * 8;
+    const int c4 = tid & 3;
+    const int lc = c4 * 8;
+    const int sw_lr0 = c4 ^ ((lr >> 1) & 3);
+    const int sw_lr1m = c4 ^ (((lr + HalfM) >> 1) & 3);
+    const int sw_lr1n = c4 ^ (((lr + HalfN) >> 1) & 3);
 
-    int kt0 = k_start;
-    const int k0 = kt0 << 5;
-    uint4 rx0 = (bm + lr         < m) ? *reinterpret_cast<const uint4*>(x + int64_t(bm + lr)         * ldx + k0 + lc) : make_uint4(0, 0, 0, 0);
-    uint4 rx1 = (bm + lr + HalfM < m) ? *reinterpret_cast<const uint4*>(x + int64_t(bm + lr + HalfM) * ldx + k0 + lc) : make_uint4(0, 0, 0, 0);
-    uint4 rw0 = (bn + lr         < n) ? *reinterpret_cast<const uint4*>(w + int64_t(bn + lr)         * k   + k0 + lc) : make_uint4(0, 0, 0, 0);
-    uint4 rw1 = (bn + lr + HalfN < n) ? *reinterpret_cast<const uint4*>(w + int64_t(bn + lr + HalfN) * k   + k0 + lc) : make_uint4(0, 0, 0, 0);
+    auto fetch_tile = [&](int kt, uint4& rx0, uint4& rx1, uint4& rw0, uint4& rw1) {
+        const int kk = kt << 5;
+        rx0 = (bm + lr         < m) ? *reinterpret_cast<const uint4*>(x + int64_t(bm + lr)         * ldx + kk + lc) : make_uint4(0, 0, 0, 0);
+        rx1 = (bm + lr + HalfM < m) ? *reinterpret_cast<const uint4*>(x + int64_t(bm + lr + HalfM) * ldx + kk + lc) : make_uint4(0, 0, 0, 0);
+        rw0 = (bn + lr         < n) ? *reinterpret_cast<const uint4*>(w + int64_t(bn + lr)         * k   + kk + lc) : make_uint4(0, 0, 0, 0);
+        rw1 = (bn + lr + HalfN < n) ? *reinterpret_cast<const uint4*>(w + int64_t(bn + lr + HalfN) * k   + kk + lc) : make_uint4(0, 0, 0, 0);
+    };
+    auto store_tile = [&](int buf, uint4 rx0, uint4 rx1, uint4 rw0, uint4 rw1) {
+        reinterpret_cast<uint4*>(&sX[buf][lr][0])[sw_lr0]         = rx0;
+        reinterpret_cast<uint4*>(&sX[buf][lr + HalfM][0])[sw_lr1m] = rx1;
+        reinterpret_cast<uint4*>(&sW[buf][lr][0])[sw_lr0]         = rw0;
+        reinterpret_cast<uint4*>(&sW[buf][lr + HalfN][0])[sw_lr1n] = rw1;
+    };
+
+    int kt = k_start;
+    uint4 rx0, rx1, rw0, rw1;
+    fetch_tile(kt, rx0, rx1, rw0, rw1);
+    store_tile(0, rx0, rx1, rw0, rw1);
+    if (1 < k_tiles) {
+        kt += 1;
+        if (kt >= k_tiles) kt -= k_tiles;
+        fetch_tile(kt, rx0, rx1, rw0, rw1);
+    }
+    tf_ds_lds_sync();
 
     for (int step = 0; step < k_tiles; ++step) {
-        *reinterpret_cast<uint4*>(&sX[lr][lc])         = rx0;
-        *reinterpret_cast<uint4*>(&sX[lr + HalfM][lc]) = rx1;
-        *reinterpret_cast<uint4*>(&sW[lr][lc])         = rw0;
-        *reinterpret_cast<uint4*>(&sW[lr + HalfN][lc]) = rw1;
-        __syncthreads();
-
-        if (step + 1 < k_tiles) {
-            int ktn = kt0 + 1;
-            if (ktn >= k_tiles) ktn -= k_tiles;
-            kt0 = ktn;
-            const int kn = ktn << 5;
-            rx0 = (bm + lr         < m) ? *reinterpret_cast<const uint4*>(x + int64_t(bm + lr)         * ldx + kn + lc) : make_uint4(0, 0, 0, 0);
-            rx1 = (bm + lr + HalfM < m) ? *reinterpret_cast<const uint4*>(x + int64_t(bm + lr + HalfM) * ldx + kn + lc) : make_uint4(0, 0, 0, 0);
-            rw0 = (bn + lr         < n) ? *reinterpret_cast<const uint4*>(w + int64_t(bn + lr)         * k   + kn + lc) : make_uint4(0, 0, 0, 0);
-            rw1 = (bn + lr + HalfN < n) ? *reinterpret_cast<const uint4*>(w + int64_t(bn + lr + HalfN) * k   + kn + lc) : make_uint4(0, 0, 0, 0);
-        }
-
+        const int buf = step & 1;
 #pragma unroll
         for (int ks = 0; ks < 2; ++ks) {
             tf_ds_bf16x16_t a_frag[WM];
             tf_ds_bf16x16_t b_frag[WN];
 #pragma unroll
             for (int mi = 0; mi < WM; ++mi) {
-                const uint16_t* sp = &sX[wm * WaveM + mi * 16 + l16][ks * 16];
-                const uint4 lo = *reinterpret_cast<const uint4*>(sp);
-                const uint4 hi = *reinterpret_cast<const uint4*>(sp + 8);
+                const int rr = wm * WaveM + mi * 16 + l16;
+                const int sw = (rr >> 1) & 3;
+                const uint4* sp = reinterpret_cast<const uint4*>(&sX[buf][rr][0]);
+                const uint4 lo = sp[(2 * ks) ^ sw];
+                const uint4 hi = sp[(2 * ks + 1) ^ sw];
                 uint32_t words[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
                 __builtin_memcpy(&a_frag[mi], words, 32);
             }
 #pragma unroll
             for (int ni = 0; ni < WN; ++ni) {
-                const uint16_t* sp = &sW[wn * WaveN + ni * 16 + l16][ks * 16];
-                const uint4 lo = *reinterpret_cast<const uint4*>(sp);
-                const uint4 hi = *reinterpret_cast<const uint4*>(sp + 8);
+                const int rr = wn * WaveN + ni * 16 + l16;
+                const int sw = (rr >> 1) & 3;
+                const uint4* sp = reinterpret_cast<const uint4*>(&sW[buf][rr][0]);
+                const uint4 lo = sp[(2 * ks) ^ sw];
+                const uint4 hi = sp[(2 * ks + 1) ^ sw];
                 uint32_t words[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
                 __builtin_memcpy(&b_frag[ni], words, 32);
             }
@@ -230,7 +241,16 @@ static __device__ __forceinline__ void tf_ds_dense_gemm_wmma_body(
                 for (int ni = 0; ni < WN; ++ni)
                     acc[mi][ni] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_frag[mi], b_frag[ni], acc[mi][ni]);
         }
-        __syncthreads();
+
+        if (step + 1 < k_tiles) {
+            store_tile(buf ^ 1, rx0, rx1, rw0, rw1);
+            if (step + 2 < k_tiles) {
+                kt += 1;
+                if (kt >= k_tiles) kt -= k_tiles;
+                fetch_tile(kt, rx0, rx1, rw0, rw1);
+            }
+            tf_ds_lds_sync();
+        }
     }
 
     const int l_hi = lane >> 4;
@@ -244,8 +264,12 @@ static __device__ __forceinline__ void tf_ds_dense_gemm_wmma_body(
             for (int i = 0; i < 8; ++i) {
                 const int row = bm + wm * WaveM + mi * 16 + i * 2 + l_hi;
                 if (row < m) {
-                    float* dst = y + int64_t(row) * ldy + col;
-                    *dst = accumulate ? (*dst + acc[mi][ni][i]) : acc[mi][ni][i];
+                    if constexpr (OutBf16) {
+                        reinterpret_cast<uint16_t*>(y)[int64_t(row) * ldy + col] = tf_ds_bf16_rne_u16(acc[mi][ni][i]);
+                    } else {
+                        float* dst = reinterpret_cast<float*>(y) + int64_t(row) * ldy + col;
+                        *dst = accumulate ? (*dst + acc[mi][ni][i]) : acc[mi][ni][i];
+                    }
                 }
             }
         }
@@ -256,14 +280,27 @@ static __device__ __forceinline__ void tf_ds_dense_gemm_wmma_body(
 extern "C" __global__ void __launch_bounds__(256) tf_ds_dense_gemm_wmma_128_f32(
     const uint16_t* __restrict__ w, const uint16_t* __restrict__ x, float* __restrict__ y,
     int32_t m, int32_t n, int32_t k, int64_t ldx, int64_t ldy, int32_t accumulate) {
-    tf_ds_dense_gemm_wmma_body<128, 128, 2, 4>(w, x, y, m, n, k, ldx, ldy, accumulate);
+    tf_ds_dense_gemm_wmma_body<128, 128, 2, 4, false>(w, x, y, m, n, k, ldx, ldy, accumulate);
 }
 
 // BM=64, BN=64, BK=32, 4 waves (128 threads): 2x2 wave grid, each wave 32x32 (2x2 WMMA).
 extern "C" __global__ void __launch_bounds__(128) tf_ds_dense_gemm_wmma_64_f32(
     const uint16_t* __restrict__ w, const uint16_t* __restrict__ x, float* __restrict__ y,
     int32_t m, int32_t n, int32_t k, int64_t ldx, int64_t ldy, int32_t accumulate) {
-    tf_ds_dense_gemm_wmma_body<64, 64, 2, 2>(w, x, y, m, n, k, ldx, ldy, accumulate);
+    tf_ds_dense_gemm_wmma_body<64, 64, 2, 2, false>(w, x, y, m, n, k, ldx, ldy, accumulate);
+}
+
+// Wave 4C: BF16-output native WMMA prefill GEMMs (replaces all remaining hipBLAS GemmEx calls in comp_wkv / idx_wk).
+extern "C" __global__ void __launch_bounds__(256) tf_ds_dense_gemm_wmma_128_bf16(
+    const uint16_t* __restrict__ w, const uint16_t* __restrict__ x, __hip_bfloat16* __restrict__ y,
+    int32_t m, int32_t n, int32_t k, int64_t ldx, int64_t ldy) {
+    tf_ds_dense_gemm_wmma_body<128, 128, 2, 4, true>(w, x, y, m, n, k, ldx, ldy, 0);
+}
+
+extern "C" __global__ void __launch_bounds__(128) tf_ds_dense_gemm_wmma_64_bf16(
+    const uint16_t* __restrict__ w, const uint16_t* __restrict__ x, __hip_bfloat16* __restrict__ y,
+    int32_t m, int32_t n, int32_t k, int64_t ldx, int64_t ldy) {
+    tf_ds_dense_gemm_wmma_body<64, 64, 2, 2, true>(w, x, y, m, n, k, ldx, ldy, 0);
 }
 
 // h [rows, width] bf16 (rows ldh apart) = silu(min(g, limit)) * clamp(u, -limit, limit) of g, u fp32 [rows, width]

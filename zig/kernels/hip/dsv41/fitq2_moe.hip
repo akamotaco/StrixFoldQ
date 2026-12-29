@@ -1015,6 +1015,22 @@ static __device__ __forceinline__ void Fq2DownPreBody(tf_ds_fitq2_moe_args a) {
                     for (int in = 0; in < 2; ++in) blk_acc[im][in] = {0, 0, 0, 0, 0, 0, 0, 0};
             }
 
+            // Wave 4C: hoist act_sc/act_sm loads BEFORE d=0..1 WMMAs on (step & 3) == 3 to hide DRAM latency!
+            float sc_cur[2] = {0.0f, 0.0f};
+            int32_t sm_cur[2] = {0, 0};
+            if ((step & 3u) == 3u) {
+                const uint32_t b = step >> 2;
+#pragma unroll
+                for (int im = 0; im < 2; ++im) {
+                    const int ml = wm * 32 + im * 16 + sub_lane;
+                    if (ml < m_rows) {
+                        const uint64_t bidx = static_cast<uint64_t>(row0 + ml) * n_blk + b;
+                        sc_cur[im] = act_sc[bidx];
+                        sm_cur[im] = act_sm[bidx];
+                    }
+                }
+            }
+
             if (my_tiles > 0) {
 #pragma unroll
                 for (uint32_t d = 0; d < 2u; ++d) {
@@ -1034,20 +1050,15 @@ static __device__ __forceinline__ void Fq2DownPreBody(tf_ds_fitq2_moe_args a) {
                 }
             }
             if ((step & 3u) == 3u) {
-                const uint32_t b = step >> 2;
 #pragma unroll
                 for (int im = 0; im < 2; ++im) {
-                    const int ml = wm * 32 + im * 16 + sub_lane;
-                    if (ml < m_rows) {
-                        const uint64_t bidx = static_cast<uint64_t>(row0 + ml) * n_blk + b;
-                        const float sc = act_sc[bidx];
-                        sum_sc[im] = fmaf(sc, static_cast<float>(act_sm[bidx]), sum_sc[im]);
+                    const float sc = sc_cur[im];
+                    sum_sc[im] = fmaf(sc, static_cast<float>(sm_cur[im]), sum_sc[im]);
 #pragma unroll
-                        for (int in = 0; in < 2; ++in) {
+                    for (int in = 0; in < 2; ++in) {
 #pragma unroll
-                            for (int l = 0; l < 8; ++l) {
-                                f_acc[im][in][l] = fmaf(sc, static_cast<float>(blk_acc[im][in][l]), f_acc[im][in][l]);
-                            }
+                        for (int l = 0; l < 8; ++l) {
+                            f_acc[im][in][l] = fmaf(sc, static_cast<float>(blk_acc[im][in][l]), f_acc[im][in][l]);
                         }
                     }
                 }
@@ -1450,8 +1461,8 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
 
     __shared__ union {
         struct {
-            int32x4_t b[8][4][16];    // 8,192 B: full BM=64 x BK=128 activations (shared by Gate & Up!)
-            int32x4_t a[2][4][8][16]; // 16,384 B: double-buffered BN=128 x BK=64 weights (cuts 8 -> 5 barriers/Block-128!)
+            int32x4_t b[2][8][4][16]; // 16,384 B: double-buffered BM=64 x BK=128 activations (cuts 5->4 barriers/B128!)
+            int32x4_t a[2][4][8][16]; // 16,384 B: double-buffered BN=128 x BK=64 weights (total 34,048 B -> 3 WGs/WGP!)
         } k;
         struct {
             float g[16][128];         // 8,192 B
@@ -1496,15 +1507,15 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
     const int live_tok_tiles = (m_rows + 15) >> 4;
     const int my_tiles = min(2, max(0, live_tok_tiles - wm * 2));
 
-    auto run_half_wmma = [&](uint32_t d_off, uint32_t a_buf, int32x8_t acc[2]) {
+    auto run_half_wmma = [&](uint32_t d_off, uint32_t a_buf, uint32_t b_buf, int32x8_t acc[2]) {
         if (my_tiles > 0) {
 #pragma unroll
             for (uint32_t d = 0; d < 4u; ++d) {
                 const uint32_t db = d_off + d;
                 const uint32_t sl = static_cast<uint32_t>(sub_lane) ^ db;
                 const int32x4_t a_v = sh.k.a[a_buf][d][wn][sub_lane];
-                const int32x4_t b0 = sh.k.b[db][jb + 0][sl];
-                const int32x4_t b1 = (my_tiles > 1) ? sh.k.b[db][jb + 1][sl] : int32x4_t{0, 0, 0, 0};
+                const int32x4_t b0 = sh.k.b[b_buf][db][jb + 0][sl];
+                const int32x4_t b1 = (my_tiles > 1) ? sh.k.b[b_buf][db][jb + 1][sl] : int32x4_t{0, 0, 0, 0};
                 __builtin_amdgcn_sched_barrier(0);
                 acc[0] = tf_ds_wmma_i8(a_v, b0, acc[0]);
                 if (my_tiles > 1) acc[1] = tf_ds_wmma_i8(a_v, b1, acc[1]);
@@ -1528,14 +1539,15 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
 #pragma clang loop unroll(disable)
         for (uint32_t hs = 0; hs < n_halves; ++hs) {
             const uint32_t b = hs >> 1;
+            const uint32_t b_buf = b & 1u;
             const uint32_t gu = hs & 1u;
             const uint32_t tj0 = b << 3;
             const uint64_t half_off = gu ? up_off : 0ULL;
             if (gu == 0u) {
-                sh.k.b[dt_b][m_ld >> 4][(m_ld & 15u) ^ dt_b] = rx;
+                sh.k.b[b_buf][dt_b][m_ld >> 4][(m_ld & 15u) ^ dt_b] = rx;
             }
 
-            // Half 0 -> sh.k.a[0] (double-buffered sh.k.a eliminates barrier between half 0 and half 1!)
+            // Half 0 -> sh.k.a[0]
             uint32_t q[4];
             Fq2MoeDecodeFromRawC<Code>(code, rw, plan, sub_lane, half_base, q);
             sh.k.a[0][dec_dt][dec_ti][sub_lane] = {
@@ -1543,9 +1555,9 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
             tf_ds_lds_sync();
             rw = Fq2FetchRawC<Code>(row_g + half_off + static_cast<uint64_t>(tj0 + 4u + dec_dt) * w_tile, sub_lane, plan);
             int32x8_t blk_acc[2] = {{0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0}};
-            run_half_wmma(0u, 0u, blk_acc);
+            run_half_wmma(0u, 0u, b_buf, blk_acc);
 
-            // Half 1 -> sh.k.a[1] (no barrier needed after run_half_wmma(0u, 0u): a[1] is untouched since prev barrier!)
+            // Half 1 -> sh.k.a[1] (no barrier needed after run_half_wmma(0u): a[1] is untouched since prev barrier!)
             Fq2MoeDecodeFromRawC<Code>(code, rw, plan, sub_lane, half_base, q);
             sh.k.a[1][dec_dt][dec_ti][sub_lane] = {
                 static_cast<int>(q[0]), static_cast<int>(q[1]), static_cast<int>(q[2]), static_cast<int>(q[3])};
@@ -1557,7 +1569,7 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
                 rw = Fq2FetchRawC<Code>(row_g + static_cast<uint64_t>(tj_n + dec_dt) * w_tile, sub_lane, plan);
                 rx = v_mld ? act_v4[static_cast<uint64_t>(tok_mld) * nt_k + tj_n + dt_b] : int32x4_t{0, 0, 0, 0};
             }
-            run_half_wmma(4u, 1u, blk_acc);
+            run_half_wmma(4u, 1u, b_buf, blk_acc);
             if (gu == 0u) {
 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
@@ -1583,10 +1595,10 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
                         }
                     }
                 }
-                // Barrier only at end of Up (gu == 1) before next block overwrites sh.k.b or epilogue writes sh.epi.
-                tf_ds_lds_sync();
             }
         }
+        // Single post-loop barrier before epilogue writes sh.epi (eliminates 1 barrier/Block-128 in the hot loop!).
+        tf_ds_lds_sync();
     };
 
     switch (code) {
