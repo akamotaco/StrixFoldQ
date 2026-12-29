@@ -210,6 +210,8 @@ serve_rdma_check() {
     local rc_var="ENGRAM_ROW_CACHE_MIB_R${RANK}"
     engram_mlock_mib=${!rc_var:-${ENGRAM_ROW_CACHE_MIB:-0}}
     [ "${ENGRAM_PIN_SCALES:-0}" = 1 ] && engram_mlock_mib=$(( engram_mlock_mib + 740 ))
+    # EngramHost + prefill_plan + AIO bounce ring (~108 MiB at PREFILL_CHUNK=8192)
+    engram_mlock_mib=$(( engram_mlock_mib + 112 ))
   fi
   need=$(( (2 * nslot * COLL_SLOT_KIB + direct_tot + 1023) / 1024 + engram_mlock_mib ))
   [ "$need" -ge 256 ] || need=256
@@ -238,7 +240,8 @@ serve_env() {
     TF_COLL_STAGING="$COLL_STAGING" TF_COLL_KIND="$COLL_KIND" ${AUX:+"TF_DS_AUX=$AUX"} TF_DS_REPLAY_FLOOR="$REPLAY_FLOOR")
   # TF_DS_AUX only when AUX is set: unset is hip (tri_aux.Which.fromEnv), and an empty value is BadSetting at load
   # the proxy settings serve both slot collectives (tcp_proxy and rdma_proxy); the stripe thread is tcp_proxy's only
-  case $COLL_KIND in proxy|rdma) SERVE_ENV+=(TF_COLL_PROXY_CPU="$COLL_PROXY_CPU" TF_COLL_SLOT_KIB="$COLL_SLOT_KIB");; esac
+  case $COLL_KIND in proxy|rdma) SERVE_ENV+=(TF_COLL_PROXY_CPU="$COLL_PROXY_CPU" TF_COLL_SLOT_KIB="$COLL_SLOT_KIB")
+    [ -n "${COLL_SLOTS:-}" ] && SERVE_ENV+=(TF_COLL_SLOTS="$COLL_SLOTS") ;; esac
   [ "$COLL_KIND" = rdma ] && [ -n "${COLL_DIRECT_KIB:-}" ] && SERVE_ENV+=(TF_COLL_DIRECT_KIB="$COLL_DIRECT_KIB")
   [ "$COLL_KIND" = proxy ] && SERVE_ENV+=(TF_COLL_PROXY_STRIPE_KIB="${COLL_PROXY_STRIPE_KIB:-0}" TF_COLL_PROXY_CPU2="${COLL_PROXY_CPU2:-7}")
   if [ "$TRANSPORT" = rdma ]; then
@@ -277,6 +280,7 @@ serve_env() {
   [ -n "${GRAPHS_EAGER:-}" ] && SERVE_ENV+=(TF_DS_GRAPHS_EAGER="$GRAPHS_EAGER")
   # the prefetch's forked stream overlaps the graph's main branch only with HIP's segment scheduling (a debug variable)
   [ "$L2_PREFETCH" = 1 ] && SERVE_ENV+=(DEBUG_HIP_GRAPH_SEGMENT_SCHEDULING=1)
+  [ -n "${L2_PREFETCH_MIB:-}" ] && SERVE_ENV+=(TF_DS_L2_PREFETCH_MIB="$L2_PREFETCH_MIB")
   # the split doubles Chunk's cap-independent buffers (+474 MB at 16K, +0.62-0.68 GiB per rank at 63,488): serve.conf keeps it on (PREFILL_SPLIT_LARGE=1); LARGE=0 clears it above 16384
   if [ -n "${PREFILL_SPLIT:-}" ] && [ "$PREFILL_SPLIT" != 0 ] && [ "$CONTEXT" -gt 16384 ] && [ "${PREFILL_SPLIT_LARGE:-0}" != 1 ]; then
     echo "serve_lib: PREFILL_SPLIT off at CONTEXT $CONTEXT (> 16384, arena cost unmeasured; PREFILL_SPLIT_LARGE=1 keeps it)" >&2

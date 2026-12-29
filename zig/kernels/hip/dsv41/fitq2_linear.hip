@@ -89,6 +89,14 @@ static __device__ __forceinline__ uint32_t Fq2AlignBitC(uint32_t hi, uint32_t lo
     return tf_ds_alignbit_c<Sh>(hi, lo);
 }
 
+/* Emit two full-rate RDNA3 v_lshl_add_u32 ops for 3*cw + 4*fv instead of quarter-rate v_mad_u64_u32. */
+static __device__ __forceinline__ uint32_t Fq2Mul3Add4(uint32_t cw, uint32_t fv) {
+    uint32_t t, out;
+    asm("v_lshl_add_u32 %0, %1, 1, %1" : "=v"(t) : "v"(cw));
+    asm("v_lshl_add_u32 %0, %1, 2, %2" : "=v"(out) : "v"(fv), "v"(t));
+    return out;
+}
+
 /* Branchless 16x16 V4 tile unpack across a 16-lane half-wave (r = 0..15, half_base = lane & 16).
  * Produces 4 packed signed int8 words q_out[0..3] (16 weights for row r of the 16x16 tile). */
 template <int Code>
@@ -187,7 +195,7 @@ static __device__ __forceinline__ void Fq2UnpackTile(
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             const uint32_t cw = Fq2CoarseQ4(xs[s], s);
-            q_out[s] = (((cw << 1) + cw) + (fv[s] << 2)) ^ 0x80808080u;
+            q_out[s] = Fq2Mul3Add4(cw, fv[s]) ^ 0x80808080u;
         }
     } else if constexpr (Code == kFq5p5) {
         // kFq5p5: Q3 + 4f (L=24, 12 coarse words + 32 fine words; 3 * cw + 4 * f), signed i8 ^ 0x80
@@ -204,22 +212,22 @@ static __device__ __forceinline__ void Fq2UnpackTile(
         {
             const uint32_t cw = Fq2CoarseQ3(hi32 >> 8, 0);
             const uint32_t fv = raw.wf0 & 0x0F0F0F0Fu;
-            q_out[0] = (((cw << 1) + cw) + (fv << 2)) ^ 0x80808080u;
+            q_out[0] = Fq2Mul3Add4(cw, fv) ^ 0x80808080u;
         }
         {
             const uint32_t cw = Fq2CoarseQ3((hi32 >> 2) & 0xFFFFFFu, 1);
             const uint32_t fv = (raw.wf0 >> 4) & 0x0F0F0F0Fu;
-            q_out[1] = (((cw << 1) + cw) + (fv << 2)) ^ 0x80808080u;
+            q_out[1] = Fq2Mul3Add4(cw, fv) ^ 0x80808080u;
         }
         {
             const uint32_t cw = Fq2CoarseQ3(Fq2AlignBitC<28>(hi32, lo32) & 0xFFFFFFu, 2);
             const uint32_t fv = raw.wf1 & 0x0F0F0F0Fu;
-            q_out[2] = (((cw << 1) + cw) + (fv << 2)) ^ 0x80808080u;
+            q_out[2] = Fq2Mul3Add4(cw, fv) ^ 0x80808080u;
         }
         {
             const uint32_t cw = Fq2CoarseQ3(Fq2AlignBitC<22>(hi32, lo32) & 0xFFFFFFu, 3);
             const uint32_t fv = (raw.wf1 >> 4) & 0x0F0F0F0Fu;
-            q_out[3] = (((cw << 1) + cw) + (fv << 2)) ^ 0x80808080u;
+            q_out[3] = Fq2Mul3Add4(cw, fv) ^ 0x80808080u;
         }
     } else if constexpr (Code == kFqPlain4) {
         // kFqPlain4: mid-riser u in [0..15] packed 2 nibbles/byte [N/16, K/16, 32] u32 (c_shift = 7.5)
@@ -334,17 +342,17 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fq2_rmsnorm_rot_q_b128(
 #pragma unroll
         for (int i = 0; i < 4; ++i) local_sq = fmaf(v[i], v[i], local_sq);
     }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) local_sq += __shfl_xor(local_sq, off, 32);
+    local_sq = tf_ds_wave_sum(local_sq);
     if (lane == 0) s_red[wave] = local_sq;
-    __syncthreads();
+    tf_ds_lds_sync();
     if (wave == 0) {
         float t = (lane < 8) ? s_red[lane] : 0.0f;
-#pragma unroll
-        for (int off = 4; off > 0; off >>= 1) t += __shfl_xor(t, off, 32);
+        t += tf_ds_xor_lane_f32<4>(t);
+        t += tf_ds_xor_lane_f32<2>(t);
+        t += tf_ds_xor_lane_f32<1>(t);
         if (lane == 0) s_red[0] = 1.0f / sqrtf(t / static_cast<float>(k) + eps);
     }
-    __syncthreads();
+    tf_ds_lds_sync();
 
     const float rinv = s_red[0];
     uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(act_i8 + static_cast<uint64_t>(row) * k);
@@ -501,7 +509,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fq2_attn_merge_rope_rot_
         }
         s_gl[tid] = gl + expf(sink[h] - gm);
     }
-    __syncthreads();
+    tf_ds_lds_sync();
 
     const uint32_t slot = g * static_cast<uint32_t>(a.rows) + row;
     tf_ds_gptr_t<uint32_t> dst_u32 = reinterpret_cast<tf_ds_gptr_t<uint32_t>>(act_i8 + static_cast<uint64_t>(slot) * 4096ULL);
@@ -730,11 +738,11 @@ static __device__ __forceinline__ void Fq2DecBlock128Loop(
 
 template <bool HasRotOut> struct Fq2DecEp;
 template <> struct Fq2DecEp<false> {
-    float tmp[3][8][128];
+    float tmp[3][8][132];
 };
 template <> struct Fq2DecEp<true> {
-    float tmp[3][8][128];
-    float y[8][128];
+    float tmp[3][8][132];
+    float y[8][132];
 };
 
 /* 1-tile WMMA_I8 (16x16x16) decode accumulator for M = 9..16 (Par4 M=16 & lm_head rows>=9).
@@ -930,6 +938,7 @@ static __device__ __forceinline__ void tf_ds_fq2_dec_body(
     const uint32_t* __restrict__ sign_in_next = nullptr,
     float* __restrict__ out_act_scale = nullptr, int32_t* __restrict__ out_act_sum = nullptr) {
     (void)n;
+    if (rows <= 0) return;
     constexpr uint32_t kW = Fq2TileWords<Code>();
     const int tid = threadIdx.x;
     const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
@@ -978,7 +987,7 @@ static __device__ __forceinline__ void tf_ds_fq2_dec_body(
                         v, sign_in_next, col_out, dst_u32 + b_out * 32u, dst_sc + b_out, dst_sm + b_out, ep_lane2);
                 } else {
                     int ep_lane = lane;
-                    if constexpr (WithRope) asm volatile("" : "+v"(ep_lane));
+                    if constexpr (WithRope || OutF16 || Code == kFq5p5) asm volatile("" : "+v"(ep_lane));
                     void* dst_row = (OutBf16 || OutF16)
                         ? static_cast<void*>(reinterpret_cast<uint16_t*>(y) + row_idx * ldy)
                         : static_cast<void*>(reinterpret_cast<float*>(y) + row_idx * ldy);
@@ -1088,7 +1097,7 @@ static __device__ __forceinline__ void tf_ds_fq2_dec_body(
             if (i < rr) sh.ep.tmp[ks - 1u][i][row_local] = f_acc[i];
         }
     }
-    __syncthreads();
+    tf_ds_lds_sync();
     if constexpr (HasRotOut) {
         if (ks == 0u) {
 #pragma unroll
@@ -1099,7 +1108,7 @@ static __device__ __forceinline__ void tf_ds_fq2_dec_body(
                 }
             }
         }
-        __syncthreads();
+        tf_ds_lds_sync();
         run_epilogue_out(0, 0, rr);
     } else {
         if (ks == 0u) {
@@ -1395,8 +1404,8 @@ tf_ds_fq2_dec_##NAME##_f16(                                                     
 
 DEFINE_FQ2_DEC_F16(fq3p5,  kFq3p5,    16)
 DEFINE_FQ2_DEC_F16(fq4,    kFq4,      16)
-DEFINE_FQ2_DEC_F16(fq5,    kFq5,      12)
-DEFINE_FQ2_DEC_F16(fq5p5,  kFq5p5,    12)
+DEFINE_FQ2_DEC_F16(fq5,    kFq5,      16)
+DEFINE_FQ2_DEC_F16(fq5p5,  kFq5p5,    16)
 DEFINE_FQ2_DEC_F16(fq6,    kFq6,      16)
 DEFINE_FQ2_DEC_F16(plain8, kFqPlain8, 16)
 
@@ -1593,7 +1602,7 @@ tf_ds_fq2_head_plain8_m32_f32(
 
     __shared__ union {
         tf_ds_i32x4_t b[2][8][32];
-        float tmp[3][16][64];
+        float tmp[3][16][66];
     } sh;
 
     const uint32_t ti0 = blk_id * 4u + static_cast<uint32_t>(wn);
@@ -1724,7 +1733,7 @@ tf_ds_fq2_head_plain4_m32_f32(
 
     __shared__ union {
         tf_ds_i32x4_t b[2][8][32]; // 8,192 B
-        float tmp[16][128];        // 8,192 B
+        float tmp[16][132];        // 8,448 B (padded stride 132 -> 4-bank step, 16B aligned)
     } sh;
 
     const uint32_t ti0 = blk_id * 8u + static_cast<uint32_t>(wn);
@@ -1870,6 +1879,7 @@ static __device__ __forceinline__ void tf_ds_fq2_dec_m32_body(
     const uint32_t* __restrict__ sign_in_next = nullptr,
     float* __restrict__ out_act_scale = nullptr, int32_t* __restrict__ out_act_sum = nullptr) {
     (void)n;
+    if (rows <= 0) return;
     constexpr uint32_t kW = Fq2TileWords<Code>();
     const int tid = threadIdx.x;
     const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
@@ -1885,7 +1895,7 @@ static __device__ __forceinline__ void tf_ds_fq2_dec_m32_body(
 
     __shared__ union {
         tf_ds_i32x4_t b[2][8][32]; // 8,192 B ping-pong BM=32 x BK=128 activations
-        float tmp[16][128];        // 8,192 B KSplit=2 reduction + zero-conflict WHT128 epilogue
+        float tmp[16][132];        // 8,448 B KSplit=2 reduction + padded stride 132 (16B aligned)
     } sh;
 
     const uint32_t ti0 = blk_id * 8u + static_cast<uint32_t>(wn);
@@ -1978,7 +1988,7 @@ static __device__ __forceinline__ void tf_ds_fq2_dec_m32_body(
             if (sub_lane < rr) {
                 const uint64_t idx0 = static_cast<uint64_t>(r0 + sub_lane) * n_blk + b;
                 const float sc0 = act_scale[idx0];
-                const float sm0 = (ks == 0u) ? (c_shift * static_cast<float>(act_sum[idx0])) : 0.0f;
+                const float sm0 = (Code != kFqPlain8 && ks == 0u) ? (c_shift * static_cast<float>(act_sum[idx0])) : 0.0f;
 #pragma unroll
                 for (int l = 0; l < 8; ++l)
                     f_w0[l] = fmaf(static_cast<float>(i0[l]) - sm0, sc0, f_w0[l]);
@@ -1986,7 +1996,7 @@ static __device__ __forceinline__ void tf_ds_fq2_dec_m32_body(
             if (16 + sub_lane < rr) {
                 const uint64_t idx1 = static_cast<uint64_t>(r0 + 16 + sub_lane) * n_blk + b;
                 const float sc1 = act_scale[idx1];
-                const float sm1 = (ks == 0u) ? (c_shift * static_cast<float>(act_sum[idx1])) : 0.0f;
+                const float sm1 = (Code != kFqPlain8 && ks == 0u) ? (c_shift * static_cast<float>(act_sum[idx1])) : 0.0f;
 #pragma unroll
                 for (int l = 0; l < 8; ++l)
                     f_w1[l] = fmaf(static_cast<float>(i1[l]) - sm1, sc1, f_w1[l]);
@@ -2281,7 +2291,7 @@ static __device__ __forceinline__ void tf_ds_fq2_dec_small2_body(
     const uint32_t n_blk = static_cast<uint32_t>(k) >> 7;
     __shared__ union {
         tf_ds_i32x4_t b[2][8][16]; // 4,096 B ping-pong BM=16 x BK=128 activations
-        float tmp[7][8][32];       // 7,168 B KSplit=8 reduction
+        float tmp[7][8][36];       // 8,064 B KSplit=8 reduction (padded stride 36 -> 0 bank conflicts)
     } sh;
 
     const uint32_t blk_start = (blk32 * 3u) % n_blk;
@@ -2317,7 +2327,7 @@ static __device__ __forceinline__ void tf_ds_fq2_dec_small2_body(
             for (uint32_t s = 0; s < n_blk; ++s) {
                 const int buf = static_cast<int>(s & 1u);
                 if (act_ld) sh.b[buf][tk][rm ^ tk] = rx;
-                __syncthreads();
+                tf_ds_lds_sync();
                 const bool has_next = (s + 1u < n_blk);
                 const uint32_t bn = (b + 1u == n_blk) ? 0u : (b + 1u);
                 const tf_ds_i32x4_t b0 = sh.b[buf][ks][static_cast<uint32_t>(sub_lane) ^ ks];
@@ -2369,7 +2379,7 @@ static __device__ __forceinline__ void tf_ds_fq2_dec_small2_body(
                 }
                 b = bn;
             }
-            __syncthreads();
+            tf_ds_lds_sync();
 #pragma clang loop unroll(disable)
             for (int pass = 0; pass < 2; ++pass) {
                 const int sub = pass * 8;
@@ -2384,7 +2394,7 @@ static __device__ __forceinline__ void tf_ds_fq2_dec_small2_body(
                         for (int l = 0; l < 8; ++l)
                             sh.tmp[ks - 1u][loc_r][in * 16 + 2 * l + half_id] = f_w[in][l];
                 }
-                __syncthreads();
+                tf_ds_lds_sync();
                 if (ks == 0u && in_pass) {
 #pragma unroll
                     for (int in = 0; in < 2; ++in) {
@@ -2399,14 +2409,14 @@ static __device__ __forceinline__ void tf_ds_fq2_dec_small2_body(
                         }
                     }
                 }
-                __syncthreads();
+                tf_ds_lds_sync();
                 if (ks < static_cast<uint32_t>(sr_n)) {
                     y_rot[static_cast<uint64_t>(r0 + sub + static_cast<int>(ks)) * n_cur + blk32 * 32u + static_cast<uint32_t>(lane)] =
                         sh.tmp[0][ks][lane];
                 }
-                if (pass == 0 && 8 < rr) __syncthreads();
+                if (pass == 0 && 8 < rr) tf_ds_lds_sync();
             }
-            if (r0 + 16 < rows) __syncthreads();
+            if (r0 + 16 < rows) tf_ds_lds_sync();
         }
         return;
     }
@@ -2433,7 +2443,7 @@ static __device__ __forceinline__ void tf_ds_fq2_dec_small2_body(
             if (i < rr) sh.tmp[ks - 1u][i][lane] = f_acc[i];
         }
     }
-    __syncthreads();
+    tf_ds_lds_sync();
     if (ks == 0u) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -2494,7 +2504,7 @@ tf_ds_fq2_dec_small2_m32_fq4(
     const uint32_t n_blk = static_cast<uint32_t>(k) >> 7;
     __shared__ union {
         tf_ds_i32x4_t b[2][8][32]; // 8,192 B ping-pong BM=32 x BK=128 activations
-        float tmp[7][8][32];       // 7,168 B KSplit=8 reduction
+        float tmp[7][8][36];       // 8,064 B KSplit=8 reduction (padded stride 36 -> 0 bank conflicts)
     } sh;
 
     const uint32_t blk_start = (blk32 * 3u) % n_blk;
@@ -3128,7 +3138,7 @@ static __device__ __forceinline__ void tf_ds_fq2_pre_wide_body(
             }
         }
         tf_ds_lds_sync();
-#pragma unroll
+#pragma clang loop unroll(disable)
         for (int u = 0; u < 4; ++u) {
             const int epi_r = wave * 4 + u;
             const int out_ml = (epi_r >> 4) * WaveM + im * 16 + (epi_r & 15);
@@ -3508,7 +3518,7 @@ tf_ds_fq2_shared_swiglu_rot_q_pre128_fq4(
 
 #pragma unroll
     for (int im = 0; im < 2; ++im) {
-#pragma unroll
+#pragma clang loop unroll(disable)
         for (int wm_hi = 0; wm_hi < 2; ++wm_hi) {
             if ((wm >> 1) == wm_hi) {
                 const int ml = wm * 32 + im * 16 + sub_lane;
@@ -3529,7 +3539,7 @@ tf_ds_fq2_shared_swiglu_rot_q_pre128_fq4(
             }
             tf_ds_lds_sync();
 
-#pragma unroll
+#pragma clang loop unroll(disable)
             for (int u = 0; u < 2; ++u) {
                 const int epi_r = wave * 2 + u;
                 const int out_wm = wm_hi * 2 + (epi_r >> 4);

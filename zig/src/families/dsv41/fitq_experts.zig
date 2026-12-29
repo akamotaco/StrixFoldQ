@@ -128,9 +128,15 @@ pub const Scratch = struct {
 };
 
 fn launchOne(f: gpu.Function, s: gpu.Stream, gx: u32, gy: u32, bx: u32, args: Fq2Args) !void {
+    const cfg: gpu.Config = .{ .grid = .{ .x = gx, .y = gy }, .block = .{ .x = bx } };
+    if (gpu.launch.before == null) {
+        var buf = args;
+        try gpu.launch.launchBuffer(f, cfg, s, @ptrCast(&buf), @sizeOf(Fq2Args));
+        return;
+    }
     var a: gpu.Args = .{};
     a.add(args);
-    try gpu.launch.launch(f, .{ .grid = .{ .x = gx, .y = gy }, .block = .{ .x = bx } }, s, &a);
+    try gpu.launch.launch(f, cfg, s, &a);
 }
 
 fn makeFq2Args(ex: weights.FitqExperts, sc: Scratch, x: u64, ldx: usize, pick: u64, wts: u64, pick_stride: usize, out: u64, ldo: usize, rows: usize, top_k: usize, max_group: u32, limit: f32) Fq2Args {

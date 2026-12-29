@@ -14,6 +14,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "abi.h"
+#include "fitq_common.cuh"
 
 // the slab header: tf_ds_coll_shared / tf_ds_coll_slot, one definition in abi.h (checked against tcp_proxy.zig)
 
@@ -113,11 +114,12 @@ __device__ __forceinline__ int tf_ds_coll_wait_slot_free(tf_ds_coll_shared* s, u
     }
 }
 
+template <bool NeedAcquire = true>
 __device__ __forceinline__ int tf_ds_coll_wait_done(tf_ds_coll_shared* s, uint64_t q, uint32_t slot, uint64_t deadline_ticks, bool check_abort_entry) {
     if (check_abort_entry && tf_ds_coll_aborted(s)) return 0;
     const uint64_t d0 = __hip_atomic_load(&s->slot[slot].done, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     if (d0 == q) {
-        __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+        if constexpr (NeedAcquire) __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
         return 1;
     }
     if (d0 > q) { tf_ds_coll_fail(s); return 0; }
@@ -126,7 +128,7 @@ __device__ __forceinline__ int tf_ds_coll_wait_done(tf_ds_coll_shared* s, uint64
     while (true) {
         const uint64_t d = __hip_atomic_load(&s->slot[slot].done, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
         if (d == q) {
-            __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+            if constexpr (NeedAcquire) __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
             return 1;
         }
         if (d > q) { tf_ds_coll_fail(s); return 0; }
@@ -154,7 +156,7 @@ __device__ __forceinline__ bool tf_ds_coll_stage_phase(
         slot_s = slot;
         go = tf_ds_coll_wait_slot_free(s, q, slot, nslot, deadline_ticks);
     }
-    __syncthreads();
+    tf_ds_lds_sync();
     if (!go) return false;
     const uint64_t q = q_s;
     const uint32_t slot = slot_s;
@@ -163,13 +165,13 @@ __device__ __forceinline__ bool tf_ds_coll_stage_phase(
         const uint64_t off = (uint64_t)slot * slot_bytes;
         if (own != send) tf_ds_coll_copy_stage_dual(tx + off, own, send, bytes);
         else tf_ds_coll_copy(tx + off, send, bytes);
-        // Drain every wave's global stores to GL2 before __syncthreads() so wave 0's release sees all 8 waves' writes.
+        // Drain every wave's global stores to GL2 before lds_sync() so wave 0's release sees all 8 waves' writes.
         __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
     }
-    __syncthreads();
+    tf_ds_lds_sync();
     if (threadIdx.x == 0) {
         const bool last = (gridDim.x == 1u) ||
-            (__hip_atomic_fetch_add(&s->staged, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u == gridDim.x);
+            (__hip_atomic_fetch_add(&s->staged, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT) + 1u == gridDim.x);
         if (last) {
             if (gridDim.x > 1u) __hip_atomic_store(&s->staged, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
             s->slot[slot].bytes = bytes;
@@ -179,10 +181,10 @@ __device__ __forceinline__ bool tf_ds_coll_stage_phase(
             // Single system-scope release publishes all prior copy/metadata writes before Host observes ready == q.
             __hip_atomic_store(&s->slot[slot].ready, q, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
         }
-        if constexpr (WaitDone) go = tf_ds_coll_wait_done(s, q, slot, deadline_ticks, false);
+        if constexpr (WaitDone) go = tf_ds_coll_wait_done<true>(s, q, slot, deadline_ticks, false);
     }
     if constexpr (WaitDone) {
-        __syncthreads();
+        tf_ds_lds_sync();
         if (!go) return false;
     }
     q_out = q;
@@ -196,11 +198,11 @@ __device__ __forceinline__ void tf_ds_coll_collect_copy_release(
     if (rx != nullptr) {
         tf_ds_coll_copy(peer, rx + (uint64_t)slot * slot_bytes, bytes);
         __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-        __syncthreads();
+        tf_ds_lds_sync();
     }
     if (threadIdx.x == 0) {
         const bool last = (gridDim.x == 1u) ||
-            (__hip_atomic_fetch_add(&s->collected, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u == gridDim.x);
+            (__hip_atomic_fetch_add(&s->collected, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT) + 1u == gridDim.x);
         if (last) {
             if (gridDim.x > 1u) __hip_atomic_store(&s->collected, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
             __hip_atomic_store(&s->slot[slot].consumed, q, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
@@ -228,9 +230,9 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_coll_collect(tf_ds_coll_
         const uint32_t slot = tf_ds_coll_slot_of(q, nslot);
         q_s = q;
         slot_s = slot;
-        go = tf_ds_coll_wait_done(s, q, slot, deadline_ticks, true);
+        go = tf_ds_coll_wait_done<true>(s, q, slot, deadline_ticks, true);
     }
-    __syncthreads();
+    tf_ds_lds_sync();
     if (!go) return;
     tf_ds_coll_collect_copy_release(s, rx, peer, bytes, slot_bytes, q_s, slot_s);
 }
@@ -286,7 +288,7 @@ extern "C" __global__ void __launch_bounds__(32) tf_ds_coll_direct_collect(tf_ds
     if (threadIdx.x != 0) return;
     const uint64_t q = __hip_atomic_load(&s->seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     const uint32_t slot = tf_ds_coll_slot_of(q, nslot);
-    if (!tf_ds_coll_wait_done(s, q, slot, deadline_ticks, true)) return;
+    if (!tf_ds_coll_wait_done<false>(s, q, slot, deadline_ticks, true)) return;
     __hip_atomic_store(&s->slot[slot].consumed, q, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
 }
 
@@ -302,6 +304,6 @@ extern "C" __global__ void __launch_bounds__(32) tf_ds_coll_direct_allgather(tf_
     uint64_t q;
     uint32_t slot;
     if (!tf_ds_coll_direct_stage_impl(s, send, bytes, nslot, site, deadline_ticks, q, slot)) return;
-    if (!tf_ds_coll_wait_done(s, q, slot, deadline_ticks, false)) return;
+    if (!tf_ds_coll_wait_done<false>(s, q, slot, deadline_ticks, false)) return;
     __hip_atomic_store(&s->slot[slot].consumed, q, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
 }

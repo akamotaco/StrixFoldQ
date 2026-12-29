@@ -491,7 +491,7 @@ pub const ProxySlab = struct {
         if (ps.allgather) |ag| if (direct or (bytes <= ps.max_payload and bytes <= fused_allgather_max_bytes)) {
             const site_word = (@as(u32, @intFromEnum(site.phase)) << 16) | site.layer;
             const peer: u64 = 1 - rank;
-            const gx: u32 = if (direct) 1 else @min(TcpProxy.blocks(bytes), 16);
+            const gx: u32 = if (direct) 1 else @min(TcpProxy.blocks(bytes), 32);
             const cfg: gpu.Config = .{ .grid = .{ .x = gx, .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
             ag.launch(stream, cfg, .{
                 .s = ps.dev,

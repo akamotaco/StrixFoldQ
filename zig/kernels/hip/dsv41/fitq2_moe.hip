@@ -144,20 +144,27 @@ static __device__ __forceinline__ uint32_t Fq2TileWordsC(uint32_t code) {
     if constexpr (Code == kMoeFq3p5) return 28u;
     else if constexpr (Code == kMoeFq3) return 24u;
     else if constexpr (Code == kMoeFq4) return 32u;
+    else if constexpr (Code == kMoeFq2p5) return 20u;
     else if constexpr (Code == kMoeFq2) return 16u;
+    else if constexpr (Code == kMoeFq1p75) return 14u;
+    else if constexpr (Code == kMoeFq1p5) return 12u;
     else return Fq2MoeTileWords(code);
 }
 
 template <uint32_t Code>
 static __device__ __forceinline__ Fq2CodePlan MakeFq2PlanC(uint32_t code, int r) {
-    if constexpr (Code == kMoeFq3p5) {
+    if constexpr (Code == kMoeFq3p5 || Code == kMoeFq2p5 || Code == kMoeFq1p75 || Code == kMoeFq1p5) {
+        constexpr uint32_t kStride = (Code == kMoeFq3p5) ? 24u : ((Code == kMoeFq2p5) ? 40u : ((Code == kMoeFq1p75) ? 28u : 24u));
+        constexpr uint32_t kBias   = (Code == kMoeFq3p5) ? 366u : ((Code == kMoeFq2p5) ? 618u : ((Code == kMoeFq1p75) ? 423u : 364u));
+        constexpr uint32_t kMod    = (Code == kMoeFq3p5) ? 384u : ((Code == kMoeFq2p5) ? 640u : ((Code == kMoeFq1p75) ? 448u : 384u));
+        constexpr uint32_t kNw     = (Code == kMoeFq3p5) ? 12u : ((Code == kMoeFq2p5) ? 20u : ((Code == kMoeFq1p75) ? 14u : 12u));
         const uint32_t ru = static_cast<uint32_t>(r);
-        uint32_t s0 = ru * 24u + 366u;
-        if (s0 >= 384u) s0 -= 384u;
+        uint32_t s0 = ru * kStride + kBias;
+        if (s0 >= kMod) s0 -= kMod;
         const uint32_t wi = s0 >> 5;
         const uint32_t rsh = (32u - (s0 & 31u)) & 31u;
-        const uint32_t wi1 = (wi + 1u >= 12u) ? (wi - 11u) : (wi + 1u);
-        const uint32_t wi2 = (wi + 2u >= 12u) ? (wi - 10u) : (wi + 2u);
+        const uint32_t wi1 = (wi + 1u >= kNw) ? (wi + 1u - kNw) : (wi + 1u);
+        const uint32_t wi2 = (wi + 2u >= kNw) ? (wi + 2u - kNw) : (wi + 2u);
         return {wi | (wi1 << 8) | (wi2 << 16) | (rsh << 24), 0u};
     } else if constexpr (Code == kMoeFq3 || Code == kMoeFq4 || Code == kMoeFq2) {
         return {0u, 0u};
@@ -175,8 +182,14 @@ static __device__ __forceinline__ Fq2Raw2 Fq2FetchRawC(
         return {tile[r], (r < 8) ? tile[16 + r] : 0u};
     } else if constexpr (Code == kMoeFq4) {
         return {tile[r], tile[16 + r]};
+    } else if constexpr (Code == kMoeFq2p5) {
+        return {tile[r], (r < 4) ? tile[16 + r] : 0u};
     } else if constexpr (Code == kMoeFq2) {
         return {tile[r], 0u};
+    } else if constexpr (Code == kMoeFq1p75) {
+        return {(r < 14) ? tile[r] : 0u, 0u};
+    } else if constexpr (Code == kMoeFq1p5) {
+        return {(r < 12) ? tile[r] : 0u, 0u};
     } else {
         return Fq2FetchRaw(tile, r, plan);
     }
@@ -219,12 +232,64 @@ static __device__ __forceinline__ void Fq2MoeDecodeFromRawC(
         q_out[2] = Fq2Q3Phase(Fq2AlignC<8>(wm1, raw.w0), 2)  + ((raw.w1 >> 2) & 0x0C0C0C0Cu);
         q_out[3] = Fq2Q3Phase(raw.w0, 3)                      + ((raw.w1 >> 4) & 0x0C0C0C0Cu);
         return;
+    } else if constexpr (Code == kMoeFq2p5) {
+        const uint32_t pk = plan.sh012_rsh;
+        const uint32_t wi = pk & 31u;
+        const uint32_t wi1 = (pk >> 8) & 31u;
+        const uint32_t wi2 = (pk >> 16) & 31u;
+        const uint32_t rsh = pk >> 24;
+        auto grab20 = [&](uint32_t idx) -> uint32_t {
+            const uint32_t a = __shfl(raw.w0, half_base | static_cast<int>(idx & 15u), 32);
+            const uint32_t b = __shfl(raw.w1, half_base | static_cast<int>(idx & 3u), 32);
+            return (idx < 16u) ? a : b;
+        };
+        const uint32_t u0 = grab20(wi);
+        const uint32_t u1 = grab20(wi1);
+        const uint32_t u2 = grab20(wi2);
+        const uint32_t hi = Fq2Align(u0, u1, rsh);
+        const uint32_t lo = Fq2Align(u1, u2, rsh);
+        q_out[0] = Fq2Q3Phase(hi, 0);
+        q_out[1] = Fq2Q3Phase(Fq2AlignC<22>(hi, lo), 1);
+        q_out[2] = Fq2Q3Phase(Fq2AlignC<12>(hi, lo), 2);
+        q_out[3] = Fq2Q3Phase(Fq2AlignC<2>(hi, lo), 3);
+        return;
     } else if constexpr (Code == kMoeFq2) {
         const uint32_t wm1 = __shfl(raw.w0, half_base | ((r + 15) & 15), 32);
         q_out[0] = Fq2Q3Phase(Fq2AlignC<24>(wm1, raw.w0), 0);
         q_out[1] = Fq2Q3Phase(Fq2AlignC<16>(wm1, raw.w0), 1);
         q_out[2] = Fq2Q3Phase(Fq2AlignC<8>(wm1, raw.w0), 2);
         q_out[3] = Fq2Q3Phase(raw.w0, 3);
+        return;
+    } else if constexpr (Code == kMoeFq1p75) {
+        const uint32_t pk = plan.sh012_rsh;
+        const uint32_t u0 = __shfl(raw.w0, half_base | static_cast<int>(pk & 15u), 32);
+        const uint32_t u1 = __shfl(raw.w0, half_base | static_cast<int>((pk >> 8) & 15u), 32);
+        const uint32_t u2 = __shfl(raw.w0, half_base | static_cast<int>((pk >> 16) & 15u), 32);
+        const uint32_t rsh = pk >> 24;
+        const uint32_t hi = Fq2Align(u0, u1, rsh);
+        const uint32_t lo = Fq2Align(u1, u2, rsh);
+        q_out[0] = Fq2Q2Word(hi, kFq2K0[0]);
+        q_out[1] = Fq2Q2Word(Fq2AlignC<25>(hi, lo), kFq2K0[1]);
+        q_out[2] = Fq2Q2Word(Fq2AlignC<18>(hi, lo), kFq2K0[2]);
+        q_out[3] = Fq2Q2Word(Fq2AlignC<11>(hi, lo), kFq2K0[3]);
+        return;
+    } else if constexpr (Code == kMoeFq1p5) {
+        const uint32_t pk = plan.sh012_rsh;
+        const uint32_t u0 = __shfl(raw.w0, half_base | static_cast<int>(pk & 15u), 32);
+        const uint32_t u1 = __shfl(raw.w0, half_base | static_cast<int>((pk >> 8) & 15u), 32);
+        const uint32_t u2 = __shfl(raw.w0, half_base | static_cast<int>((pk >> 16) & 15u), 32);
+        const uint32_t rsh = pk >> 24;
+        const uint32_t hi = Fq2Align(u0, u1, rsh);
+        const uint32_t lo = Fq2Align(u1, u2, rsh);
+        const uint32_t s1 = Fq2AlignC<20>(hi, lo);
+        const uint32_t k0_0 = (r & 1) ? kFq2K0[2] : kFq2K0[0];
+        const uint32_t k0_1 = (r & 1) ? kFq2K0[3] : kFq2K0[1];
+        const uint32_t k1_0 = (r & 1) ? kFq2K1[2] : kFq2K1[0];
+        const uint32_t k1_1 = (r & 1) ? kFq2K1[3] : kFq2K1[1];
+        q_out[0] = Fq2Q2Word(hi, k0_0);
+        q_out[1] = Fq2Q2Word(hi, k1_0);
+        q_out[2] = Fq2Q2Word(s1, k0_1);
+        q_out[3] = Fq2Q2Word(s1, k1_1);
         return;
     } else {
         Fq2MoeDecodeFromRawSlow(code, raw, plan, r, half_base, q_out);
@@ -346,7 +411,7 @@ static __device__ __forceinline__ void Fq2RouteBlock(
     tf_ds_gptr_t<uint32_t> counters = tf_ds_gmut<uint32_t>(a.counters);
 
     s_cnt[tid] = 0u;
-    __syncthreads();
+    tf_ds_lds_sync();
 
     if (a.e_local > 512u) return;
     for (uint32_t s = static_cast<uint32_t>(tid); s < total_slots; s += 512u) {
@@ -357,7 +422,7 @@ static __device__ __forceinline__ void Fq2RouteBlock(
         if (le >= 0 && static_cast<uint32_t>(le) < a.e_local)
             atomicAdd(&s_cnt[le], 1u);
     }
-    __syncthreads();
+    tf_ds_lds_sync();
 
     const uint32_t cnt = (static_cast<uint32_t>(tid) < a.e_local) ? s_cnt[tid] : 0u;
     const uint32_t chunk = a.max_group;
@@ -377,7 +442,7 @@ static __device__ __forceinline__ void Fq2RouteBlock(
         s_wave_c[wave] = scan_c;
         s_wave_g[wave] = scan_g;
     }
-    __syncthreads();
+    tf_ds_lds_sync();
 
     if (wave == 0) {
         uint32_t wc = (lane < 16) ? s_wave_c[lane] : 0u;
@@ -396,7 +461,7 @@ static __device__ __forceinline__ void Fq2RouteBlock(
             s_wave_g[lane] = wg;
         }
     }
-    __syncthreads();
+    tf_ds_lds_sync();
 
     const uint32_t c_excl = ((wave > 0) ? s_wave_c[wave - 1] : 0u) + scan_c - cnt;
     const uint32_t g_excl = ((wave > 0) ? s_wave_g[wave - 1] : 0u) + scan_g - ng;
@@ -426,7 +491,7 @@ static __device__ __forceinline__ void Fq2RouteBlock(
             groups[g_excl + k] = {static_cast<uint32_t>(tid) | (m << 16), c_excl + off};
         }
     }
-    __syncthreads();
+    tf_ds_lds_sync();
 
     for (uint32_t s = static_cast<uint32_t>(tid); s < total_slots; s += 512u) {
         const uint32_t r = s / a.top_k;
@@ -673,7 +738,7 @@ static __device__ __forceinline__ void Fq2MoeDecAccum(
     }
 }
 
-template <int KSplit, int MaxGroup, bool ContiguousRows>
+template <int KSplit, int MaxGroup, bool ContiguousRows, bool ExtraCodes = true>
 static __device__ __forceinline__ void Fq2MoeDecAccumDispatch(
     uint32_t code_uni, uint32_t w_uni,
     tf_ds_cgptr_t<uint32_t> e_streams,
@@ -696,9 +761,30 @@ static __device__ __forceinline__ void Fq2MoeDecAccumDispatch(
                 code_uni, 32u, e_streams, act_v4, act_scale, rows_token, start_pos, m, ti, r, half_base, lane, nt_k, n_blk, ks_uni, f_acc);
             break;
         case kMoeFq2:
-            Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, kMoeFq2, true>(
+            Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, kMoeFq2, false>(
                 code_uni, 16u, e_streams, act_v4, act_scale, rows_token, start_pos, m, ti, r, half_base, lane, nt_k, n_blk, ks_uni, f_acc);
             break;
+        case kMoeFq2p5:
+            if constexpr (ExtraCodes) {
+                Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, kMoeFq2p5, false>(
+                    code_uni, 20u, e_streams, act_v4, act_scale, rows_token, start_pos, m, ti, r, half_base, lane, nt_k, n_blk, ks_uni, f_acc);
+                break;
+            }
+            [[fallthrough]];
+        case kMoeFq1p75:
+            if constexpr (ExtraCodes) {
+                Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, kMoeFq1p75, false>(
+                    code_uni, 14u, e_streams, act_v4, act_scale, rows_token, start_pos, m, ti, r, half_base, lane, nt_k, n_blk, ks_uni, f_acc);
+                break;
+            }
+            [[fallthrough]];
+        case kMoeFq1p5:
+            if constexpr (ExtraCodes) {
+                Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, kMoeFq1p5, false>(
+                    code_uni, 12u, e_streams, act_v4, act_scale, rows_token, start_pos, m, ti, r, half_base, lane, nt_k, n_blk, ks_uni, f_acc);
+                break;
+            }
+            [[fallthrough]];
         default:
             Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, 0u, false>(
                 code_uni, w_uni, e_streams, act_v4, act_scale, rows_token, start_pos, m, ti, r, half_base, lane, nt_k, n_blk, ks_uni, f_acc);
@@ -729,24 +815,23 @@ static __device__ __forceinline__ void Fq2CombineBody(tf_ds_fitq2_moe_args a) {
         }
         if constexpr (Bf16In) {
             tf_ds_cgptr_t<tf_ds_u32x2_t> down_out = tf_ds_gconst<tf_ds_u32x2_t>(a.down_out);
-            tf_ds_u32x2_t raw[6];
+            auto ld = [&](int k) -> tf_ds_u32x2_t {
+                if (pos[k] < 0) return tf_ds_u32x2_t{0u, 0u};
+                const uint64_t idx = static_cast<uint64_t>(pos[k]) * d4 + col4;
+                return NT ? __builtin_nontemporal_load(&down_out[idx]) : down_out[idx];
+            };
+            tf_ds_u32x2_t r_cur = ld(0);
 #pragma unroll
             for (int k = 0; k < 6; ++k) {
+                tf_ds_u32x2_t r_nxt;
+                if (k + 1 < 6) r_nxt = ld(k + 1);
                 if (pos[k] >= 0) {
-                    const uint64_t idx = static_cast<uint64_t>(pos[k]) * d4 + col4;
-                    raw[k] = NT ? __builtin_nontemporal_load(&down_out[idx]) : down_out[idx];
-                } else {
-                    raw[k] = tf_ds_u32x2_t{0u, 0u};
+                    acc[0] = fmaf(w[k], __uint_as_float(r_cur.x << 16), acc[0]);
+                    acc[1] = fmaf(w[k], __uint_as_float(r_cur.x & 0xFFFF0000u), acc[1]);
+                    acc[2] = fmaf(w[k], __uint_as_float(r_cur.y << 16), acc[2]);
+                    acc[3] = fmaf(w[k], __uint_as_float(r_cur.y & 0xFFFF0000u), acc[3]);
                 }
-            }
-#pragma unroll
-            for (int k = 0; k < 6; ++k) {
-                if (pos[k] >= 0) {
-                    acc[0] = fmaf(w[k], __uint_as_float(raw[k].x << 16), acc[0]);
-                    acc[1] = fmaf(w[k], __uint_as_float(raw[k].x & 0xFFFF0000u), acc[1]);
-                    acc[2] = fmaf(w[k], __uint_as_float(raw[k].y << 16), acc[2]);
-                    acc[3] = fmaf(w[k], __uint_as_float(raw[k].y & 0xFFFF0000u), acc[3]);
-                }
+                if (k + 1 < 6) r_cur = r_nxt;
             }
         } else {
             tf_ds_cgptr_t<tf_ds_f32x4_t> down_out = tf_ds_gconst<tf_ds_f32x4_t>(a.down_out);
@@ -776,13 +861,17 @@ static __device__ __forceinline__ void Fq2CombineBody(tf_ds_fitq2_moe_args a) {
             if (pos >= 0) {
                 const float w = tf_ds_readfirstlane_f32(wts[r * a.pick_stride + k]);
                 if constexpr (Bf16In) {
-                    const tf_ds_u32x2_t raw = tf_ds_gconst<tf_ds_u32x2_t>(a.down_out)[static_cast<uint64_t>(pos) * d4 + col4];
+                    tf_ds_cgptr_t<tf_ds_u32x2_t> dptr = tf_ds_gconst<tf_ds_u32x2_t>(a.down_out);
+                    const uint64_t idx = static_cast<uint64_t>(pos) * d4 + col4;
+                    const tf_ds_u32x2_t raw = NT ? __builtin_nontemporal_load(&dptr[idx]) : dptr[idx];
                     acc[0] = fmaf(w, __uint_as_float(raw.x << 16), acc[0]);
                     acc[1] = fmaf(w, __uint_as_float(raw.x & 0xFFFF0000u), acc[1]);
                     acc[2] = fmaf(w, __uint_as_float(raw.y << 16), acc[2]);
                     acc[3] = fmaf(w, __uint_as_float(raw.y & 0xFFFF0000u), acc[3]);
                 } else {
-                    const tf_ds_f32x4_t v = tf_ds_gconst<tf_ds_f32x4_t>(a.down_out)[static_cast<uint64_t>(pos) * d4 + col4];
+                    tf_ds_cgptr_t<tf_ds_f32x4_t> dptr = tf_ds_gconst<tf_ds_f32x4_t>(a.down_out);
+                    const uint64_t idx = static_cast<uint64_t>(pos) * d4 + col4;
+                    const tf_ds_f32x4_t v = NT ? __builtin_nontemporal_load(&dptr[idx]) : dptr[idx];
                     acc[0] = fmaf(w, v[0], acc[0]);
                     acc[1] = fmaf(w, v[1], acc[1]);
                     acc[2] = fmaf(w, v[2], acc[2]);
@@ -824,8 +913,9 @@ static __device__ __forceinline__ void Fq2DownPreBody(tf_ds_fitq2_moe_args a) {
 
     const uint32_t blk = blockIdx.x;
     const int32_t tile_code = __builtin_amdgcn_readfirstlane(tf_ds_gconst<int32_t>(a.groups)[blockIdx.y]);
-    const uint32_t le = static_cast<uint32_t>(tile_code & 0xFFFF);
-    const uint32_t t_idx = static_cast<uint32_t>(tile_code >> 16);
+    const uint32_t tile_u = static_cast<uint32_t>(tile_code);
+    const uint32_t le = tile_u & 0xFFFFu;
+    const uint32_t t_idx = tile_u >> 16;
     const int tid = threadIdx.x;
     const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
     const int wm = wave >> 2;   // 0..1 (32 tokens = 2 tok-tiles per M-wave -> BM=64)
@@ -966,11 +1056,12 @@ static __device__ __forceinline__ void Fq2DownPreBody(tf_ds_fitq2_moe_args a) {
     };
 
     switch (code) {
-        case kMoeFq3p5: run_loop.template operator()<kMoeFq3p5>(); break;
-        case kMoeFq3:   run_loop.template operator()<kMoeFq3>();   break;
-        case kMoeFq4:   run_loop.template operator()<kMoeFq4>();   break;
-        case kMoeFq2:   run_loop.template operator()<kMoeFq2>();   break;
-        default:        run_loop.template operator()<0u>();        break;
+        case kMoeFq3p5:  run_loop.template operator()<kMoeFq3p5>();  break;
+        case kMoeFq3:    run_loop.template operator()<kMoeFq3>();    break;
+        case kMoeFq4:    run_loop.template operator()<kMoeFq4>();    break;
+        case kMoeFq2p5:  run_loop.template operator()<kMoeFq2p5>();  break;
+        case kMoeFq2:    run_loop.template operator()<kMoeFq2>();    break;
+        default:         run_loop.template operator()<0u>();         break;
     }
     tf_ds_lds_sync();
 
@@ -987,7 +1078,7 @@ static __device__ __forceinline__ void Fq2DownPreBody(tf_ds_fitq2_moe_args a) {
     tf_ds_cgptr_t<uint32_t> os_e = tf_ds_gconst<uint32_t>(a.down_out_signs) +
                                    static_cast<uint64_t>(le) * ((a.d + 31u) >> 5);
 
-#pragma unroll
+#pragma clang loop unroll(disable)
     for (int wm_p = 0; wm_p < 2; ++wm_p) {
         if (wm_p == 1 && m_rows <= 32) break;
 #pragma unroll
@@ -1162,7 +1253,7 @@ static __device__ __forceinline__ void Fq2MoeGateupDecBody(tf_ds_fitq2_moe_args 
                 code, w_tile, e_streams, act_v4, act_sc,
                 rows_token, start, m, ti, r_in_tile, half_base, lane, nt_k, n_blk, ks, f_acc);
         } else {
-            Fq2MoeDecAccumDispatch<4, kMaxGroup, false>(
+            Fq2MoeDecAccumDispatch<4, kMaxGroup, false, false>(
                 code, w_tile, e_streams, act_v4, act_sc,
                 rows_token, start, m, ti, r_in_tile, half_base, lane, nt_k, n_blk, ks, f_acc);
         }
@@ -1170,7 +1261,7 @@ static __device__ __forceinline__ void Fq2MoeGateupDecBody(tf_ds_fitq2_moe_args 
         if (ks > 0u) {
             for (int i = 0; i < m; ++i) s_tmp[ks - 1u][i][row_local] = f_acc[i];
         }
-        __syncthreads();
+        tf_ds_lds_sync_wg();
         if (ks == 0u) {
             tf_ds_cgptr_t<float> sr_e = tf_ds_gconst<float>(a.gu_s_row) + static_cast<uint64_t>(le) * full_n;
             const float sr = sr_e[(pass ? half_n : 0u) + blk * 128u + static_cast<uint32_t>(row_local)];
@@ -1189,7 +1280,7 @@ static __device__ __forceinline__ void Fq2MoeGateupDecBody(tf_ds_fitq2_moe_args 
                 else s_tmp[0][i][row_local] = val;
             }
         }
-        __syncthreads();
+        tf_ds_lds_sync_wg();
     }
 
     if (wave < m) {
@@ -1276,7 +1367,7 @@ static __device__ __forceinline__ void Fq2MoeDownDecBody(tf_ds_fitq2_moe_args a)
             code, w_tile, e_streams, act_v4, act_sc,
             nullptr, start, m, ti, r_in_tile, half_base, lane, nt_k, n_blk, ks, f_acc);
     } else {
-        Fq2MoeDecAccumDispatch<3, kMaxGroup, true>(
+        Fq2MoeDecAccumDispatch<3, kMaxGroup, true, false>(
             code, w_tile, e_streams, act_v4, act_sc,
             nullptr, start, m, ti, r_in_tile, half_base, lane, nt_k, n_blk, ks, f_acc);
     }
@@ -1284,18 +1375,18 @@ static __device__ __forceinline__ void Fq2MoeDownDecBody(tf_ds_fitq2_moe_args a)
     if (ks > 0u) {
         for (int i = 0; i < m; ++i) s_tmp[ks - 1u][i][row_local] = f_acc[i];
     }
-    __syncthreads();
+    tf_ds_lds_sync();
 
     if (ks == 0u) {
         tf_ds_cgptr_t<float> sr_e = tf_ds_gconst<float>(a.down_s_row) + static_cast<uint64_t>(le) * a.d;
         const float sr = sr_e[blk * 128u + static_cast<uint32_t>(row_local)];
         for (int i = 0; i < m; ++i) {
-            const float ct = centre * Fq2WaveTotSc(act_sc, act_sm, start + static_cast<uint32_t>(i), n_blk, lane);
+            const float ct = tf_ds_readfirstlane_f32(centre * Fq2WaveTotSc(act_sc, act_sm, start + static_cast<uint32_t>(i), n_blk, lane));
             const float tot = f_acc[i] + s_tmp[0][i][row_local] + s_tmp[1][i][row_local];
             s_tmp[0][i][row_local] = (tot - ct) * unit * sr;
         }
     }
-    __syncthreads();
+    tf_ds_lds_sync();
 
     if (wave < m) {
         tf_ds_cgptr_t<uint32_t> os_e = tf_ds_gconst<uint32_t>(a.down_out_signs) +
@@ -1325,8 +1416,9 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
 
     const uint32_t blk = blockIdx.x;
     const int32_t tile_code = __builtin_amdgcn_readfirstlane(tf_ds_gconst<int32_t>(a.groups)[blockIdx.y]);
-    const uint32_t le = static_cast<uint32_t>(tile_code & 0xFFFF);
-    const uint32_t t_idx = static_cast<uint32_t>(tile_code >> 16);
+    const uint32_t tile_u = static_cast<uint32_t>(tile_code);
+    const uint32_t le = tile_u & 0xFFFFu;
+    const uint32_t t_idx = tile_u >> 16;
     const int tid = threadIdx.x;
     const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
     const int wm = wave >> 3;   // 0..1 (32 tokens = 2 tok-tiles per M-wave -> BM=64)
@@ -1498,11 +1590,12 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
     };
 
     switch (code) {
-        case kMoeFq3p5: run_loop.template operator()<kMoeFq3p5>(); break;
-        case kMoeFq3:   run_loop.template operator()<kMoeFq3>();   break;
-        case kMoeFq4:   run_loop.template operator()<kMoeFq4>();   break;
-        case kMoeFq2:   run_loop.template operator()<kMoeFq2>();   break;
-        default:        run_loop.template operator()<0u>();        break;
+        case kMoeFq3p5:  run_loop.template operator()<kMoeFq3p5>();  break;
+        case kMoeFq3:    run_loop.template operator()<kMoeFq3>();    break;
+        case kMoeFq4:    run_loop.template operator()<kMoeFq4>();    break;
+        case kMoeFq2p5:  run_loop.template operator()<kMoeFq2p5>();  break;
+        case kMoeFq2:    run_loop.template operator()<kMoeFq2>();    break;
+        default:         run_loop.template operator()<0u>();         break;
     }
 
     tf_ds_cgptr_t<uint32_t> os_e = tf_ds_gconst<uint32_t>(a.gu_out_signs) +
@@ -1513,7 +1606,7 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
     const uint32_t n_mid_blk = half_n >> 7;
     const uint32_t col0 = blk * 128u + static_cast<uint32_t>(lane) * 4u;
 
-#pragma unroll
+#pragma clang loop unroll(disable)
     for (int wm_p = 0; wm_p < 2; ++wm_p) {
         if (wm_p == 1 && m_rows <= 32) break;
 #pragma unroll

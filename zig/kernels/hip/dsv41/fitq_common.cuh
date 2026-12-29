@@ -134,6 +134,13 @@ static __device__ __forceinline__ void tf_ds_lds_sync() {
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 }
 
+/* Native workgroup release fence + s_barrier: guarantees LDS visibility without emitting buffer_gl0_inv
+ * and without clobbering invariant kernarg loads across barriers in tight-VGPR loops. */
+static __device__ __forceinline__ void tf_ds_lds_sync_wg() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
+    __builtin_amdgcn_s_barrier();
+}
+
 static __device__ __forceinline__ uint32_t tf_ds_bf16_rne(float f) {
     const uint32_t u = __float_as_uint(f);
     if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (u >> 16) | 0x40u;
@@ -155,6 +162,7 @@ static __device__ __forceinline__ float tf_ds_bf16_round_f32(float f) {
 
 static __device__ __forceinline__ bool tf_ds_tile_swizzle(
     int bid, int num_m, int num_n, int group_m, int& tile_m, int& tile_n) {
+    if (bid < 0 || bid >= num_m * num_n) return false;
     const int tiles_per_grp = group_m * num_n;
     const int grp = bid / tiles_per_grp;
     const int first_m = grp * group_m;
@@ -475,15 +483,20 @@ static __device__ __forceinline__ void tf_ds_wave_rot_quant_b128(
         packed |= static_cast<uint32_t>(static_cast<uint8_t>(q)) << (8 * i);
     }
     dst_u32_blk[lane] = packed;
+    constexpr float kInv127 = 1.0f / 127.0f;
     if constexpr (NeedSum) {
         lsum = tf_ds_wave_sum_i32(lsum);
         if (lane == 0) {
-            *dst_scale = amax / 127.0f;
+            const float q127 = amax * kInv127;
+            *dst_scale = fmaf(fmaf(q127, -127.0f, amax), kInv127, q127);
             *dst_sum = lsum;
         }
     } else {
         (void)dst_sum;
-        if (lane == 0) *dst_scale = amax / 127.0f;
+        if (lane == 0) {
+            const float q127 = amax * kInv127;
+            *dst_scale = fmaf(fmaf(q127, -127.0f, amax), kInv127, q127);
+        }
     }
 }
 

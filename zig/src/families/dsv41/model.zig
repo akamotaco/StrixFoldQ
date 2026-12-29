@@ -1855,9 +1855,11 @@ pub const Model = struct {
         const async_meta = !m.prof and (head_mode == .argmax or head_mode == .topk64);
         m.head_meta_ready = false;
         if (async_meta) {
-            const meta_bytes = m.eng.world * R * (if (head_mode == .argmax) @as(usize, 16) else @as(usize, 512));
-            const view: gpu.DeviceBuffer = .{ .d = m.ctx.d, .ptr = m.rd.head_meta, .len = meta_bytes };
-            try view.downloadAsync(0, m.head_meta_pinned.bytes[0..meta_bytes], m.stream.handle);
+            if (m.rank == 0) {
+                const meta_bytes = m.eng.world * R * (if (head_mode == .argmax) @as(usize, 16) else @as(usize, 512));
+                const view: gpu.DeviceBuffer = .{ .d = m.ctx.d, .ptr = m.rd.head_meta, .len = meta_bytes };
+                try view.downloadAsync(0, m.head_meta_pinned.bytes[0..meta_bytes], m.stream.handle);
+            }
             try m.ev_head.record(m.stream);
         }
         const t1 = m.now();
@@ -1989,8 +1991,8 @@ pub const Model = struct {
         const dr = &m.dr.?;
         const pool = &m.dpool.?;
         for (q0, slots) |q, s| pool.absorbed[@intCast(s)] = @intCast(q);
-        try dr.pass(&m.eng, &m.ch, pool, tokens, q0, slots, steps, keys, null);
-        try m.coll.check(); // (the pass read its drafts back: the stream is synchronized)
+        try dr.passWithReadback(&m.eng, &m.ch, pool, tokens, q0, slots, steps, keys, null, m.rank == 0);
+        try m.coll.check();
     }
 };
 

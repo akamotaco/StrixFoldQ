@@ -219,6 +219,8 @@ show_usb4_speeds() {
 
 apply_transport_to_conf() {
   local conf=$1 mode=$2 dev0=${3:-} dev1=${4:-} chunk_opt=${5:-}
+  local prev_tr=""
+  prev_tr=$(awk -F= '/^TRANSPORT=/{print $2; exit}' "$conf" 2>/dev/null || true)
   if [ "$mode" = "rdma" ]; then
     if [ -z "$dev0" ] || [ -z "$dev1" ]; then
       local pair
@@ -248,8 +250,12 @@ apply_transport_to_conf() {
     upsert_conf_key "$conf" "COLL_DIRECT_KIB" "$direct_kib"
     upsert_conf_key "$conf" "COLL_PROXY_STRIPE_KIB" "0"
     upsert_conf_key "$conf" "PREFILL_CHUNK" "$prefill_chunk"
-    upsert_conf_key "$conf" "ROUND_MS" "32.2,39.4,44.8,50.6,55.8,59.5,64.5,70.0,75.5,81.0,86.0,90.5,94.5,98.0,101.0,103.8"
-    upsert_conf_key "$conf" "DRAFT_MS" "3.8"
+    if [ "$prev_tr" != "rdma" ] || ! grep -qE '^ROUND_MS=' "$conf" 2>/dev/null; then
+      upsert_conf_key "$conf" "ROUND_MS" "32.2,39.4,44.8,50.6,55.8,59.5,64.5,70.0,75.5,81.0,86.0,90.5,94.5,98.0,101.0,103.8"
+    fi
+    if [ "$prev_tr" != "rdma" ] || ! grep -qE '^DRAFT_MS=' "$conf" 2>/dev/null; then
+      upsert_conf_key "$conf" "DRAFT_MS" "3.8"
+    fi
   else
     local prefill_chunk="${chunk_opt:-2048}"
     upsert_conf_key "$conf" "RANK0_HOST" "node0"
@@ -267,8 +273,12 @@ apply_transport_to_conf() {
     upsert_conf_key "$conf" "COLL_DIRECT_KIB" ""
     upsert_conf_key "$conf" "COLL_PROXY_STRIPE_KIB" "16"
     upsert_conf_key "$conf" "PREFILL_CHUNK" "$prefill_chunk"
-    upsert_conf_key "$conf" "ROUND_MS" "30.0,37.9,42.4,47.8,52.3,56.6,60.6,64.6,68.6,72.6,76.5,80.2,83.8,87.3,90.8,94.2"
-    upsert_conf_key "$conf" "DRAFT_MS" "5.4"
+    if [ "$prev_tr" != "tcp" ] || ! grep -qE '^ROUND_MS=' "$conf" 2>/dev/null; then
+      upsert_conf_key "$conf" "ROUND_MS" "30.0,37.9,42.4,47.8,52.3,56.6,60.6,64.6,68.6,72.6,76.5,80.2,83.8,87.3,90.8,94.2"
+    fi
+    if [ "$prev_tr" != "tcp" ] || ! grep -qE '^DRAFT_MS=' "$conf" 2>/dev/null; then
+      upsert_conf_key "$conf" "DRAFT_MS" "5.4"
+    fi
   fi
 }
 
@@ -739,6 +749,10 @@ build_profile_conf() {
   if [ "$is_fitq2" = "1" ]; then
     upsert_conf_key "$out_conf" "DECODE_FP16_GATHER" "draft"
     upsert_conf_key "$out_conf" "ATTN_SPLITS_PAR4" "draft"
+    upsert_conf_key "$out_conf" "L2_PREFETCH" "1"
+    upsert_conf_key "$out_conf" "L2_PREFETCH_MIB" "16"
+    upsert_conf_key "$out_conf" "ENGRAM_PIN_SCALES" "1"
+    upsert_conf_key "$out_conf" "DRAFT_TEMPERATURE" "1.0"
     upsert_conf_key "$out_conf" "MAX_IMAGES" "1024"
     upsert_conf_key "$out_conf" "MAX_IMAGE_TOKENS" "32768"
     upsert_conf_key "$out_conf" "MEMORY_LIMIT_GB" "118"
@@ -1795,7 +1809,7 @@ menu_start_deepseek() {
 
   echo ""
   echo "  [시작 3/3] 컨텍스트 · 세션 프로필 선택 (${variant}):"
-  echo "    1) wide (넓게 4세션)  — 524K / 2M 풀 · Vision · 캐시 1.0G         [기본]"
+  echo "    1) wide (넓게 4세션)  — 524K / 2M 풀 · Vision · 캐시 0.5G(FITQ2)/1.0G [기본]"
   echo "    2) 524k (524K 기본)   — 524K / 1M 풀 · Vision · 여유 RAM 최대"
   echo "    3) 1m   (1M 풀스펙)   — 1M   / 2M 풀 · Vision · 초장문 단일 세션"
   echo "    4) 16k  (빠른 테스트) — 16K  / 16K   · 텍스트 전용"

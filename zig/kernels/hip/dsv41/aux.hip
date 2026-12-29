@@ -614,8 +614,9 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ds_aux_topk_pruned_f32(tf_
     TF_GLOBAL int64_t* orow = reinterpret_cast<TF_GLOBAL int64_t*>((uintptr_t)a.out) + (int64_t)r * k;
     const int64_t v = vis[r];
     if (tid < k) {
-        const int64_t idx = (int64_t)cols_s[tid];
-        orow[tid] = idx < v ? idx : -1LL;
+        const uint32_t col = cols_s[tid];
+        const int64_t idx = (int64_t)col;
+        orow[tid] = (col != 0xFFFFFFFFu && idx < v) ? idx : -1LL;
     }
 }
 
@@ -628,6 +629,7 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ds_aux_topk_pruned_f32(tf_
 extern "C" __global__ void __launch_bounds__(1024) tf_ds_aux_topk_indices(const float* score, int64_t ss, int32_t n,
                                                                               int32_t k, const int64_t* vis,
                                                                               int64_t* out) {
+    if (k <= 0 || n <= 0) return;
     __shared__ unsigned int hist[256];
     __shared__ uint64_t prefix_s, mask_s;
     __shared__ int want_s, done_s, count_s;

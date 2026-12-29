@@ -136,8 +136,7 @@ __device__ __forceinline__ void sparse_attn_h32_d512_body(ArgsT a) {
             __attribute__((aligned(16))) float sp[4][2][16][16];
         } attn;
         struct {
-            uint8_t pad[8192];
-            uint16_t s_o[H][HD + 4];
+            uint16_t s_o[H][HD + 16];
         } out_buf;
     } sh;
     __shared__ float m_s[H], l_s[H], al_s[H];
@@ -174,7 +173,7 @@ __device__ __forceinline__ void sparse_attn_h32_d512_body(ArgsT a) {
     tf_f32x8 acc[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) acc[j] = tf_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
-    __syncthreads();
+    lds_sync();
 
     const int sn = tid >> 4, sj = tid & 15;          // the staged key and the piece column of this thread
     // the source of key n of chunk c: window slot row or pool row (-1 none), and its kind
@@ -344,8 +343,8 @@ __device__ __forceinline__ void sparse_attn_h32_d512_body(ArgsT a) {
         if (c + splits < nchunks) {
             // gfx11 s_waitcnt vmcnt(0) (simm16=0x03F7): drain the prior chunk's prefetched loads unconditionally
             // before stage()'s conditional branches so SIInsertWaitcnts never emits a false vmcnt(0) stall between
-            // pk = idx_of(c + 3 * splits) and nxt = load_row(c + 2 * splits).
-            if constexpr (RotB128) __builtin_amdgcn_s_waitcnt(0x03F7);
+            // pk = idx_of(c + 3 * splits) and nxt = load_row(c + 2 * splits) or mid-PV WMMA.
+            __builtin_amdgcn_s_waitcnt(0x03F7);
             stage(it + 1);
             int32_t kind = -1;
             const int64_t row = (c + 2 * splits < nchunks) ? source(c + 2 * splits, sn, kind) : -1;
@@ -409,7 +408,14 @@ __device__ __forceinline__ void sparse_attn_h32_d512_body(ArgsT a) {
             s0 = -sin_g[roff];     s1 = -sin_g[roff + 1];
         }
 
-        // Pure FITQ 2.0 Block-128 epilogue: Zero extra LDS, Zero extra barriers, zero ds_bpermute!
+        // Pure FITQ 2.0 Block-128 epilogue: hoist 4 group-invariant sign_in words (16 -> 4 global loads)
+        // and use conflict-free s_o[H][HD+16] (528 stride) with zero extra LDS/barriers.
+        uint32_t sw_pre[4];
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const uint32_t hg = static_cast<uint32_t>(it * 2) + h_half;
+            sw_pre[it] = sig_g[(hg * 512u + d0) >> 5];
+        }
 #pragma clang loop unroll(disable)
         for (uint32_t g = 0u; g < 4u; ++g) {
             const uint32_t slot = g * static_cast<uint32_t>(a.rows) + static_cast<uint32_t>(r);
@@ -438,7 +444,38 @@ __device__ __forceinline__ void sparse_attn_h32_d512_body(ArgsT a) {
                     v[2] = tf_ds_bf16_round_f32(re1);
                     v[3] = tf_ds_bf16_round_f32(im1);
                 }
-                tf_ds_wave_rot_quant_b128<true>(v, sig_g, col0, dst_u32 + b * 32u, sc_row + b, sm_row + b, lane);
+                const uint32_t sw = sw_pre[it];
+                const uint32_t sb = col0 & 31u;
+                v[0] = ((sw >> (sb + 0u)) & 1u) ? -v[0] : v[0];
+                v[1] = ((sw >> (sb + 1u)) & 1u) ? -v[1] : v[1];
+                v[2] = ((sw >> (sb + 2u)) & 1u) ? -v[2] : v[2];
+                v[3] = ((sw >> (sb + 3u)) & 1u) ? -v[3] : v[3];
+                tf_ds_wht128_lane(v, lane);
+                constexpr float kInvSqrt128 = 0.08838834764831844f;
+                constexpr float kInv127 = 1.0f / 127.0f;
+                float lmax = 0.0f;
+#pragma unroll
+                for (int ii = 0; ii < 4; ++ii) {
+                    v[ii] *= kInvSqrt128;
+                    lmax = fmaxf(lmax, fabsf(v[ii]));
+                }
+                const float amax = fmaxf(tf_ds_wave_max(lmax), 1e-8f);
+                const float inv_s = 127.0f / amax;
+                uint32_t packed = 0u;
+                int32_t lsum = 0;
+#pragma unroll
+                for (int ii = 0; ii < 4; ++ii) {
+                    const int qv = max(-127, min(127, __float2int_rn(v[ii] * inv_s)));
+                    lsum += qv;
+                    packed |= static_cast<uint32_t>(static_cast<uint8_t>(qv)) << (8 * ii);
+                }
+                dst_u32[b * 32u + static_cast<uint32_t>(lane)] = packed;
+                lsum = tf_ds_wave_sum_i32(lsum);
+                if (lane == 0) {
+                    const float q127 = amax * kInv127;
+                    sc_row[b] = fmaf(fmaf(q127, -127.0f, amax), kInv127, q127);
+                    sm_row[b] = lsum;
+                }
             }
         }
         return;

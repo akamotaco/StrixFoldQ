@@ -289,6 +289,7 @@ pub const Round = struct {
         rd.has_cand = false;
         rd.kk = 0;
         rd.attn_rot_ready = false;
+        rd.ffn_rot_ready = false;
         var eph: prompt.Arena.EphAlloc = .{ .base = direct.eph_base, .cap = direct.eph_bytes, .fallback = a };
         rd.glue = try eph.take(glue_n * max_rows * 8); // glue rows at max_rows apart
         rd.inputs = try eph.take(5 * evenRows(R) * 8);
@@ -639,7 +640,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         try tri_basic.rmsnorm(t, rd.qa, lay.wq_a.n, lay.q_norm, rd.qr, lay.wq_a.n, c.eps, R, lay.wq_a.n);
     }
     try tri_norm.kvNormRope(t, rd.ykv, lay.kv_norm, rope.cos, rope.sin, pos, ring, ring_rows, rd.g(.wslot), c.eps, true, rd_dim, rd.kout, R, hd);
-    const fused_q_rope = fused_qnorm and fitq_linear.canFuseDecRope(e.fql, lay.wq_b, R, hd, rd_dim);
+    const fused_q_rope = fused_qnorm and fitq_linear.canFuseRope(e.fql, lay.wq_b, R, hd, rd_dim);
     if (fused_q_rope) {
         try fitq_linear.linearPreRotatedRope(e.fql.?, e.s, lay.wq_b, ch.fql.?, rd.q, lay.wq_b.n, rope.cos, rope.sin, pos, rd_dim, R);
     } else if (fused_qnorm) {

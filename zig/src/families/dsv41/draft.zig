@@ -564,6 +564,10 @@ pub const Drafter = struct {
     /// BatchDraftGraph.run for N streams (tokens at positions q0 in slots): each stream's `steps` drafts and their
     /// confidences into drafts / confs; rings hold positions before q0; `keys` (races()) draw each stream's drafts.
     pub fn pass(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize, keys: ?[]const SampleKey, probe: ?Probe) !void {
+        return dr.passWithReadback(e, ch, pool, tokens, q0, slots, steps, keys, probe, true);
+    }
+
+    pub fn passWithReadback(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize, keys: ?[]const SampleKey, probe: ?Probe, readback: bool) !void {
         const N = tokens.len;
         const n = dr.n;
         const R = N * n;
@@ -601,6 +605,9 @@ pub const Drafter = struct {
         for (0..N) |i| ho[i * ts] = tokens[i];
         try prompt.upload(e, dr.out, &ho, N * ts * 8);
         if (dr.graphs != null and probe == null) try dr.graphs.?.run(dr, e, ch, pool, N, steps, race) else try dr.body(e, ch, pool, N, steps, race, probe);
+        dr.streams = N;
+        dr.steps = steps;
+        if (!readback) return;
         // Single-sync pinned async D2H of drafts (`dr.out`) and confidences (`dr.conf`).
         const out_bytes = N * ts * @sizeOf(i64);
         const conf_off = std.mem.alignForward(usize, max_streams * (max_block + 1) * @sizeOf(i64), 16);

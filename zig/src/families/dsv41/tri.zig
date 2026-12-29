@@ -32,9 +32,15 @@ pub const Tri = struct {
     /// runHip for a kernel built for blocks of `block` threads (registry.json's block).
     pub fn runHipBlock(t: Tri, id: []const u8, f: gpu.Function, grid: [3]u32, block: u32, args: anytype) !void {
         if (t.log) |l| return l.addHip(id, grid, block, std.mem.asBytes(&args));
+        const cfg: gpu.Config = .{ .grid = .{ .x = grid[0], .y = grid[1], .z = grid[2] }, .block = .{ .x = block } };
+        if (gpu.launch.before == null) {
+            var buf = args;
+            try gpu.launch.launchBuffer(f, cfg, t.stream, @ptrCast(&buf), @sizeOf(@TypeOf(args)));
+            return;
+        }
         var a: gpu.Args = .{};
         a.add(args);
-        try gpu.launch.launch(f, .{ .grid = .{ .x = grid[0], .y = grid[1], .z = grid[2] }, .block = .{ .x = block } }, t.stream, &a);
+        try gpu.launch.launch(f, cfg, t.stream, &a);
     }
 
     /// The PDL constexpr a wrapper passes when its kernel takes one (_pdl() in kernels.py).

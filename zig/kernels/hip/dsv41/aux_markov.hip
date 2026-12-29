@@ -74,7 +74,8 @@ extern "C" __global__ __launch_bounds__(1024) void tf_ds_aux_markov_race(tf_ds_a
     const uint64_t h = mix64(mix64(kp->seed + 0x9E3779B97F4A7C15ull) ^ ((kp->position + (uint64_t)a.step) * 0xD1B54A32D192ED03ull));
     float bv = ninf;
     int bi = 0x7fffffff;
-    if ((a.n_cols & 3) == 0 && ((reinterpret_cast<uintptr_t>(lg) | reinterpret_cast<uintptr_t>(bias)) & 7u) == 0u) {
+    if ((a.n_cols & 3) == 0 && (reinterpret_cast<uintptr_t>(lg) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(bias) & 7u) == 0u) {
         const int n4 = a.n_cols >> 2;
         const TF_GLOBAL float4* lg4 = reinterpret_cast<const TF_GLOBAL float4*>(lg);
         const TF_GLOBAL uint2* bias2 = reinterpret_cast<const TF_GLOBAL uint2*>(bias);
