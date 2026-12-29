@@ -113,8 +113,11 @@ pub const Kernels = struct {
     fq2_shared_swiglu_rot_q_pre128_fq4: ?gpu.Function = null,
 };
 
+/// Maximum input width K supported by single-input Block-128 scratch (`4 * 4096 = 16384`, covers `mtp.0.main_proj` K=15360).
+pub const max_k_dim: usize = 16384;
+
 /// Scratch buffers for up to `cap` rows of activation rotation/quantization (up to 4 groups of K=4096
-/// or 1 group of K=5120 with Block-128 per-block scales/sums) and up to `x_rot_cap` rows for fused dual-output decode.
+/// or 1 linear of K <= 16384 with Block-128 per-block scales/sums) and up to `x_rot_cap` rows for fused dual-output decode.
 pub const Scratch = struct {
     cap: usize,
     x_rot_cap: usize,
@@ -126,9 +129,9 @@ pub const Scratch = struct {
     pub fn sizes(cap: usize, x_rot_cap: usize) [4]usize {
         const slots = 4 * cap;
         return .{
-            slots * 4096, // act_i8: 16384*cap B (covers 4 groups x 4096 AND 1 group x 5120)
-            slots * 32 * 4, // act_scale: 128*cap f32 (covers 4 groups x 32 b128 AND 1 group x 40 b128)
-            slots * 32 * 4, // act_sum:   128*cap i32 (covers 4 groups x 32 b128 AND 1 group x 40 b128)
+            slots * 4096, // act_i8: 16384*cap B (covers 4 groups x 4096 AND 1 linear up to K=16384)
+            slots * 32 * 4, // act_scale: 128*cap f32 (covers 4 groups x 32 b128 AND 1 linear up to 128 b128)
+            slots * 32 * 4, // act_sum:   128*cap i32 (covers 4 groups x 32 b128 AND 1 linear up to 128 b128)
             x_rot_cap * 5120 * 4, // x_rot (fp32 [x_rot_cap, 5120] for pairSmallBf16 / sharedSwigluFusedWithIn)
         };
     }
@@ -364,7 +367,7 @@ pub fn rotQuantB128(
     k_dim: usize,
 ) !void {
     if (rows == 0) return;
-    if (rows > sc.cap or k_dim == 0 or k_dim > 5120 or k_dim % 128 != 0 or ldx < k_dim) {
+    if (rows > sc.cap or k_dim == 0 or k_dim > max_k_dim or k_dim % 128 != 0 or ldx < k_dim) {
         return error.UnsupportedShape;
     }
     var a: gpu.Args = .{};
@@ -441,7 +444,7 @@ pub fn canShareRotB128(k: ?*const Kernels, l1: weights.Linear, l2: weights.Linea
     const fl1 = l1.fitq orelse return false;
     const fl2 = l2.fitq orelse return false;
     return fl1.rot_in == 128 and fl2.rot_in == 128 and
-        l1.k == l2.k and l1.k > 0 and l1.k <= 5120 and l1.k % 128 == 0 and
+        l1.k == l2.k and l1.k > 0 and l1.k <= max_k_dim and l1.k % 128 == 0 and
         fl1.sign_in_hash != 0 and fl1.sign_in_hash == fl2.sign_in_hash;
 }
 
@@ -609,7 +612,7 @@ pub fn linearPreRotated(
 ) !void {
     if (rows == 0) return;
     const fl = l.fitq orelse return error.NotFitqLinear;
-    if (rows > sc.cap or l.k == 0 or l.k > 5120 or l.k % 128 != 0 or l.n == 0 or l.n % 128 != 0 or ldy < l.n or (out_bf16 and ldy % 4 != 0) or (fl.rot_out != 128 and fl.rot_out != 1) or (out_bf16 and accumulate)) {
+    if (rows > sc.cap or l.k == 0 or l.k > max_k_dim or l.k % 128 != 0 or l.n == 0 or l.n % 128 != 0 or ldy < l.n or (out_bf16 and ldy % 4 != 0) or (fl.rot_out != 128 and fl.rot_out != 1) or (out_bf16 and accumulate)) {
         return error.UnsupportedShape;
     }
     return launchFq2(k, s, l, fl, sc, y, ldy, rows, out_bf16, accumulate);
@@ -631,7 +634,7 @@ pub fn linear(
 ) !void {
     if (rows == 0) return;
     const fl = l.fitq orelse return error.NotFitqLinear;
-    if (rows > sc.cap or l.k == 0 or l.k > 5120 or l.k % 128 != 0 or fl.rot_in != 128 or l.n == 0 or l.n % 128 != 0 or ldx < l.k or ldy < l.n or (out_bf16 and ldy % 4 != 0) or (fl.rot_out != 128 and fl.rot_out != 1) or (out_bf16 and accumulate)) {
+    if (rows > sc.cap or l.k == 0 or l.k > max_k_dim or l.k % 128 != 0 or fl.rot_in != 128 or l.n == 0 or l.n % 128 != 0 or ldx < l.k or ldy < l.n or (out_bf16 and ldy % 4 != 0) or (fl.rot_out != 128 and fl.rot_out != 1) or (out_bf16 and accumulate)) {
         return error.UnsupportedShape;
     }
     try rotQuantB128(k, s, fl.sign_in, sc, x, ldx, rows, l.k);
@@ -1517,4 +1520,30 @@ pub fn woaWobPreFused(
         .x_rot = sc.x_rot,
     };
     try launchFq2(k, s, wob, flb, sc_wob, out, ldo, rows, false, false);
+}
+
+test "Scratch.sizes covers K=15360 (mtp.0.main_proj) with zero extra VRAM" {
+    const cap: usize = 128;
+    const k_dim: usize = 15360;
+    const sz = Scratch.sizes(cap, 16);
+    try std.testing.expect(k_dim <= max_k_dim);
+    try std.testing.expect(sz[0] >= cap * k_dim);
+    try std.testing.expect(sz[1] >= cap * (k_dim / 128) * 4);
+    try std.testing.expect(sz[2] >= cap * (k_dim / 128) * 4);
+    const k_dummy: Kernels = undefined;
+    const fl: weights.FitqLinear = .{
+        .kind = .fq4_b128,
+        .streams = 0x1000,
+        .s_row = 0x2000,
+        .sign_in = 0x3000,
+        .out_signs = 0x4000,
+        .rot_in = 128,
+        .rot_out = 128,
+        .unit = 1.0,
+        .c_shift = 28.5,
+        .sign_in_hash = 0xdeadbeef,
+        .stream_bytes = 39_321_600,
+    };
+    const l: weights.Linear = .{ .n = 5120, .k = k_dim, .fitq = fl };
+    try std.testing.expect(canShareRotB128(&k_dummy, l, l));
 }

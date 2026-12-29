@@ -244,6 +244,8 @@ pub const Drafter = struct {
     ao: u64,
     apos: u64,
     arows: u64,
+    // OPT-F6: pre-rotated shared-sign_in wq_a+wkv state fused into aux.hc_finish_dec_rot_q1 (intra-stage only).
+    attn_rot_ready: bool = false,
     // the pass's graphs (BatchDraftGraph: one a streams and steps; null: eager)
     graphs: ?*PassGraphs = null,
     // the last pass on the host: each stream's drafts and confidences (`steps` of them)
@@ -296,6 +298,7 @@ pub const Drafter = struct {
         dr.taps_w = c.dspark_taps.slice().len * d;
         dr.streams = 0;
         dr.steps = 0;
+        dr.attn_rot_ready = false;
         dr.graphs = null;
         var eph: prompt.Arena.EphAlloc = .{ .base = direct.eph_base, .cap = direct.eph_bytes, .fallback = a };
         const s_cap: usize = @max(@as(usize, 1), @min(@as(usize, max_streams), stream_cap));
@@ -589,7 +592,24 @@ pub const Drafter = struct {
         var pending: ?u64 = null;
         for (dr.ds.blocks, 0..) |lay, j| {
             if (try Probe.reanchor(probe, j, h, pre)) pending = null;
-            h = try dr.mix(e, h, &spare, &pending, lay.hc_attn, pre, lay.attn_norm, dr.pre_a, R);
+            const attn_rot: ?tri_hc.FinishRot = if (ch.fql) |fsc| blk: {
+                if (fitq_linear.canFusePairSmallBf16(e.fql, lay.wq_a, lay.wkv, fsc, R) and
+                    fitq_linear.canShareRotB128(e.fql, lay.wq_a, lay.wkv))
+                {
+                    const fl1 = lay.wq_a.fitq.?;
+                    break :blk .{ .q1 = .{
+                        .sign_in = fl1.sign_in,
+                        .act_i8 = fsc.act_i8,
+                        .act_scale = fsc.act_scale,
+                        .act_sum = fsc.act_sum,
+                        .skip_out = (probe == null),
+                    } };
+                }
+                break :blk null;
+            } else null;
+            const attn_mix = try dr.mixRot(e, h, &spare, &pending, lay.hc_attn, pre, lay.attn_norm, dr.pre_a, attn_rot, R);
+            h = attn_mix.src;
+            dr.attn_rot_ready = attn_mix.rotated;
             try Probe.check(probe, .attn_in, j, dr.x);
             try Probe.check(probe, .attn_ring, j, pool.rings[j]);
             try dr.attention(e, ch, pool, j, R);
@@ -657,16 +677,20 @@ pub const Drafter = struct {
     }
 
     /// pre_mix of _stages_fused: hc_pre2 of the streams h with the pending gathered partials posted in (into the spare
-    /// buffer, which becomes the streams; no side stream in the drafter); returns the streams.
-    fn mix(dr: *Drafter, e: *const Engine, h: u64, spare: *u64, pending: *?u64, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize) !u64 {
+    /// buffer, which becomes the streams; no side stream in the drafter); returns the streams (and whether `rot` fused).
+    fn mixRot(dr: *Drafter, e: *const Engine, h: u64, spare: *u64, pending: *?u64, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, rot: ?tri_hc.FinishRot, R: usize) !tri_hc.HcPrePfResult {
         const c = e.c;
         if (pending.*) |gp| {
-            const out = try tri_hc.hcPre2(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, .{ .gathered = gp, .world = e.world, .h_out = spare.* }, null, R, c.hidden);
+            const res = try tri_hc.hcPre2Rot(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, .{ .gathered = gp, .world = e.world, .h_out = spare.* }, null, rot, R, c.hidden);
             pending.* = null;
             spare.* = h;
-            return out;
+            return res;
         }
-        return tri_hc.hcPre2(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, null, null, R, c.hidden);
+        return tri_hc.hcPre2Rot(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, null, null, rot, R, c.hidden);
+    }
+
+    fn mix(dr: *Drafter, e: *const Engine, h: u64, spare: *u64, pending: *?u64, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize) !u64 {
+        return (try dr.mixRot(e, h, spare, pending, params, pre_in, norm, pre_out, null, R)).src;
     }
 
     /// BatchDraftGraph._attention (fused): stage j's attention partial pa [R, D] fp32 from its mixed rows x.
@@ -679,21 +703,51 @@ pub const Drafter = struct {
         const hl = lay.wq_b.n / hd; // the block's heads (TP2's on a 2D node too)
         const rope = e.plain; // a window-only stage (Model._cs: ratio 0)
         const pos = dr.row(1);
-        // attn_in(comp=False): wq_a and wkv, one group
-        try prompt.grouped(e, ch, R, &.{ lay.wq_a, lay.wkv }, &.{ dr.x, dr.x }, &.{ c.hidden, c.hidden }, &.{ dr.qa, dr.ykv }, &.{ lay.wq_a.n, hd }, &.{ .bf16, .bf16 });
-        // q_proj with rope: dense/FP8 runs rmsnorm -> gemv/gemm -> ropeHeads
-        if (lay.wq_b.dense == 0) return notPorted(@src());
-        try tri_basic.rmsnorm(t, dr.qa, lay.wq_a.n, lay.q_norm, dr.qr, lay.wq_a.n, c.eps, R, lay.wq_a.n);
-        if (R <= 20) {
-            try dense.gemvBf16(e.dk orelse return error.NoDenseKernels, e.s, lay.wq_b, dr.qr, lay.wq_a.n, dr.q, lay.wq_b.n, R);
+        // attn_in(comp=False): wq_a and wkv (pre-rotated when fused into aux.hc_finish_dec_rot_q1, else grouped).
+        const pre_rot = dr.attn_rot_ready;
+        dr.attn_rot_ready = false;
+        if (pre_rot) {
+            const fsc = ch.fql.?;
+            try fitq_linear.pairSmallBf16PreRotated(e.fql.?, e.s, lay.wq_a, lay.wkv, fsc, fsc, dr.qa, lay.wq_a.n, dr.ykv, hd, R);
         } else {
-            try dense.gemmOut(e.dk, e.s, e.blas, lay.wq_b, dr.qr, lay.wq_a.n, dr.q, lay.wq_b.n, R, false, true);
+            try prompt.grouped(e, ch, R, &.{ lay.wq_a, lay.wkv }, &.{ dr.x, dr.x }, &.{ c.hidden, c.hidden }, &.{ dr.qa, dr.ykv }, &.{ lay.wq_a.n, hd }, &.{ .bf16, .bf16 });
         }
-        try tri_norm.ropeHeads(t, dr.q, rope.cos, rope.sin, pos, rd, false, R, hl, hd);
+        // q_proj with rope: FITQ 2.0 fuses rmsnorm+rot_q256 and forward RoPE; dense/FP8 runs rmsnorm -> gemv/gemm -> ropeHeads.
+        const fused_qnorm = ch.fql != null and R <= ch.fql.?.cap and fitq_linear.canFuseRmsnormRot256(e.fql, lay.wq_b, lay.wq_a.n);
+        const fused_q_rope = fused_qnorm and fitq_linear.canFuseRope(e.fql, lay.wq_b, R, hd, rd);
+        if (fused_qnorm) {
+            try fitq_linear.rmsnormRot256(e.fql.?, e.s, lay.wq_b, ch.fql.?, dr.qa, lay.wq_a.n, lay.q_norm, dr.qr, lay.wq_a.n, c.eps, R);
+        } else {
+            try tri_basic.rmsnorm(t, dr.qa, lay.wq_a.n, lay.q_norm, dr.qr, lay.wq_a.n, c.eps, R, lay.wq_a.n);
+        }
+        if (fused_q_rope) {
+            try fitq_linear.linearPreRotatedRope(e.fql.?, e.s, lay.wq_b, ch.fql.?, dr.q, lay.wq_b.n, rope.cos, rope.sin, pos, rd, R);
+        } else if (fused_qnorm) {
+            try fitq_linear.linearPreRotated(e.fql.?, e.s, lay.wq_b, ch.fql.?, dr.q, lay.wq_b.n, R, true, false);
+        } else if (lay.wq_b.fitq != null) {
+            const fql = e.fql orelse return error.NoFitqLinearKernels;
+            const fsc = ch.fql orelse return error.NoFitqLinearScratch;
+            try fitq_linear.linear(fql, e.s, lay.wq_b, fsc, dr.qr, lay.wq_a.n, dr.q, lay.wq_b.n, R, true, false);
+        } else if (lay.wq_b.dense != 0) {
+            if (R <= 20) {
+                try dense.gemvBf16(e.dk orelse return error.NoDenseKernels, e.s, lay.wq_b, dr.qr, lay.wq_a.n, dr.q, lay.wq_b.n, R);
+            } else {
+                try dense.gemmOut(e.dk, e.s, e.blas, lay.wq_b, dr.qr, lay.wq_a.n, dr.q, lay.wq_b.n, R, false, true);
+            }
+        } else return notPorted(@src());
+        if (!fused_q_rope) {
+            try tri_norm.ropeHeads(t, dr.q, rope.cos, rope.sin, pos, rd, false, R, hl, hd);
+        }
         // the block rows' keys: normed and roped, stored nowhere (ring row -1)
         const plane_rows = pool.slots * pool.ring;
         try tri_norm.kvNormRope(t, dr.ykv, lay.kv_norm, rope.cos, rope.sin, pos, pool.rings[j], plane_rows, dr.row(5), c.eps, true, rd, dr.kvb, R, hd);
-        // each row sees its stream's 128 newest absorbed positions (to q0 - 1) and every block row of its stream
+        // each row sees its stream's 128 newest absorbed positions (to q0 - 1) and every block row of its stream.
+        const uw = lay.groups * lay.wo_a[0].n;
+        const gw = hl * hd / lay.groups;
+        const fused_woa_parts = ch.fql != null and R <= ch.fql.?.cap and
+            fitq_linear.canFuseWoaAttnParts(e.fql, lay.wo_a[0..lay.groups], R, hl, hd, rd);
+        const fused_woa_inv_rope = !fused_woa_parts and ch.fql != null and R <= ch.fql.?.cap and
+            fitq_linear.canFuseWoaInvRope(e.fql, lay.wo_a[0..lay.groups], hd, rd);
         try tri_attn.sparseAttn(t, .{
             .q = dr.q,
             .out = dr.o,
@@ -715,51 +769,72 @@ pub const Drafter = struct {
             .cbase = dr.row(4),
             .ring_rows = pool.ring,
             .parts = .{ .pm = dr.pm_, .pl = dr.pl_, .po = dr.po_ },
+            .skip_merge = fused_woa_parts,
             .split_max_rows = tri_aux.rowmm_max_rows,
         });
-        try tri_norm.ropeHeads(t, dr.o, rope.cos, rope.sin, pos, rd, true, R, hl, hd);
-        // wo_ab: dense/FP8 runs fused multi-output WMMA GEMV (R<=20) or per-group GEMV/GEMM
-        const uw = lay.groups * lay.wo_a[0].n;
-        const gw = hl * hd / lay.groups;
-        if (lay.wo_a[0].dense == 0 or lay.wo_b.dense == 0) return notPorted(@src());
-        if (R <= 20 and lay.groups >= 2 and lay.groups <= 4) {
-            var xs_wo: [4]u64 = undefined;
-            var ldxs_wo: [4]usize = undefined;
-            var outs_wo: [4]u64 = undefined;
-            var ldos_wo: [4]usize = undefined;
-            const bf16_wo = [4]bool{ true, true, true, true };
-            var col_m: usize = 0;
-            for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
-                xs_wo[gi] = dr.o + gi * gw * 2;
-                ldxs_wo[gi] = hl * hd;
-                outs_wo[gi] = dr.u + col_m * 2;
-                ldos_wo[gi] = uw;
-                col_m += wo.n;
-            }
-            if (dense.canGemvMulti(e.dk, lay.wo_a[0..lay.groups], xs_wo[0..lay.groups], ldxs_wo[0..lay.groups], ldos_wo[0..lay.groups], R)) {
-                try dense.gemvMulti(e.dk.?, e.s, lay.wo_a[0..lay.groups], xs_wo[0..lay.groups], ldxs_wo[0..lay.groups], outs_wo[0..lay.groups], ldos_wo[0..lay.groups], bf16_wo[0..lay.groups], R);
-            } else {
-                for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
-                    try dense.gemvBf16(e.dk orelse return error.NoDenseKernels, e.s, wo, xs_wo[gi], hl * hd, outs_wo[gi], uw, R);
-                }
-            }
-        } else {
-            var col: usize = 0;
-            for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
-                if (R <= 20) {
-                    try dense.gemvBf16(e.dk orelse return error.NoDenseKernels, e.s, wo, dr.o + gi * gw * 2, hl * hd, dr.u + col * 2, uw, R);
-                } else {
-                    try dense.gemmOut(e.dk, e.s, e.blas, wo, dr.o + gi * gw * 2, hl * hd, dr.u + col * 2, uw, R, false, true);
-                }
-                col += wo.n;
-            }
+        if (!fused_woa_parts and !fused_woa_inv_rope) {
+            try tri_norm.ropeHeads(t, dr.o, rope.cos, rope.sin, pos, rd, true, R, hl, hd);
         }
         // (on HIP the attention gather's own block: an in-place gather, Engine.sendOf)
         const pa_out = e.sendOf(dr.pa, dr.ga, R * c.hidden * 4);
-        if (R <= 20) {
-            try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, lay.wo_b, dr.u, uw, pa_out, c.hidden, R, false);
+        const fused_woa_wob = fused_woa_parts and
+            fitq_linear.canFuseWoaWobDec(e.fql, lay.wo_a[0..lay.groups], lay.wo_b, ch.fql.?, R, hl, hd, rd);
+        if (fused_woa_wob) {
+            try fitq_linear.woaWobDecFromAttnParts(e.fql.?, e.s, lay.wo_a[0..lay.groups], lay.wo_b, ch.fql.?, dr.pm_, dr.pl_, dr.po_, lay.sink, rope.cos, rope.sin, pos, tri_attn.attn_splits, rd, dr.u, pa_out, c.hidden, R);
         } else {
-            try dense.gemm(e.dk, e.s, e.blas, lay.wo_b, dr.u, uw, pa_out, c.hidden, R, false);
+            if (fused_woa_parts) {
+                try fitq_linear.woaFromAttnParts(e.fql.?, e.s, lay.wo_a[0..lay.groups], ch.fql.?, dr.pm_, dr.pl_, dr.po_, lay.sink, rope.cos, rope.sin, pos, tri_attn.attn_splits, rd, dr.u, uw, R);
+            } else if (fused_woa_inv_rope) {
+                try fitq_linear.woaInvRope(e.fql.?, e.s, lay.wo_a[0..lay.groups], ch.fql.?, dr.o, hl * hd, rope.cos, rope.sin, pos, rd, dr.u, uw, R);
+            } else if (lay.wo_a[0].fitq != null) {
+                const fql = e.fql orelse return error.NoFitqLinearKernels;
+                const fsc = ch.fql orelse return error.NoFitqLinearScratch;
+                try fitq_linear.woa(fql, e.s, lay.wo_a[0..lay.groups], fsc, dr.o, hl * hd, dr.u, uw, R);
+            } else if (lay.wo_a[0].dense != 0) {
+                if (R <= 20 and lay.groups >= 2 and lay.groups <= 4) {
+                    var xs_wo: [4]u64 = undefined;
+                    var ldxs_wo: [4]usize = undefined;
+                    var outs_wo: [4]u64 = undefined;
+                    var ldos_wo: [4]usize = undefined;
+                    const bf16_wo = [4]bool{ true, true, true, true };
+                    var col_m: usize = 0;
+                    for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
+                        xs_wo[gi] = dr.o + gi * gw * 2;
+                        ldxs_wo[gi] = hl * hd;
+                        outs_wo[gi] = dr.u + col_m * 2;
+                        ldos_wo[gi] = uw;
+                        col_m += wo.n;
+                    }
+                    if (dense.canGemvMulti(e.dk, lay.wo_a[0..lay.groups], xs_wo[0..lay.groups], ldxs_wo[0..lay.groups], ldos_wo[0..lay.groups], R)) {
+                        try dense.gemvMulti(e.dk.?, e.s, lay.wo_a[0..lay.groups], xs_wo[0..lay.groups], ldxs_wo[0..lay.groups], outs_wo[0..lay.groups], ldos_wo[0..lay.groups], bf16_wo[0..lay.groups], R);
+                    } else {
+                        for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
+                            try dense.gemvBf16(e.dk orelse return error.NoDenseKernels, e.s, wo, xs_wo[gi], hl * hd, outs_wo[gi], uw, R);
+                        }
+                    }
+                } else {
+                    var col: usize = 0;
+                    for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
+                        if (R <= 20) {
+                            try dense.gemvBf16(e.dk orelse return error.NoDenseKernels, e.s, wo, dr.o + gi * gw * 2, hl * hd, dr.u + col * 2, uw, R);
+                        } else {
+                            try dense.gemmOut(e.dk, e.s, e.blas, wo, dr.o + gi * gw * 2, hl * hd, dr.u + col * 2, uw, R, false, true);
+                        }
+                        col += wo.n;
+                    }
+                }
+            } else return notPorted(@src());
+            if (lay.wo_b.fitq != null) {
+                const fql = e.fql orelse return error.NoFitqLinearKernels;
+                const fsc = ch.fql orelse return error.NoFitqLinearScratch;
+                try fitq_linear.linear(fql, e.s, lay.wo_b, fsc, dr.u, uw, pa_out, c.hidden, R, false, false);
+            } else if (lay.wo_b.dense != 0) {
+                if (R <= 20) {
+                    try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, lay.wo_b, dr.u, uw, pa_out, c.hidden, R, false);
+                } else {
+                    try dense.gemm(e.dk, e.s, e.blas, lay.wo_b, dr.u, uw, pa_out, c.hidden, R, false);
+                }
+            } else return notPorted(@src());
         }
     }
 

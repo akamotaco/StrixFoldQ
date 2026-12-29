@@ -1896,7 +1896,7 @@ pub fn sharedExpert(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x
                 return fitq_linear.sharedSwigluFused(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, fsc, x, d, out, d, n, e.c.swiglu_limit);
             }
         }
-    } else if (!window and n > 16 and b.g != 0 and b.u != 0) {
+    } else if (n > 16 and b.g != 0 and b.u != 0) {
         if (ch.fql) |fsc| {
             if (fitq_linear.canFuseSharedSwigluPre(e.fql, sh.w1, sh.w3, sh.w2, fsc, n)) {
                 return fitq_linear.sharedSwigluPreFused(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, fsc, b.g, b.u, x, d, out, d, n, e.c.swiglu_limit);
