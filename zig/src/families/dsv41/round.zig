@@ -207,7 +207,7 @@ pub const Round = struct {
     pm: u64, // fp32 [R, D]
     gm: u64, // fp32 [world, R, D]
     // Engram
-    e_in: [2]u64, // bf16 [R, cols * engram_head_dim] per Engram layer (L1, L14): enables 1-graph fast path on cache hits
+    e_in: u64, // bf16 [R, cols * engram_head_dim]: the rows read for this rank's hash columns
     ek: u64, // fp32 [R, engram_wkv.n]
     ekg: u64, // fp32 [world, R, engram_wkv.n]
     ekv: u64, // bf16 [R, engram_wkv.n]
@@ -374,14 +374,13 @@ pub const Round = struct {
             rd.sh_h = try eph.take(R * sh.w1.n * 2);
             break;
         }
-        rd.e_in = .{ 0, 0 };
+        rd.e_in = 0;
         rd.ek = 0;
         rd.ekg = 0;
         rd.ekv = 0;
         for (w.layers) |lay| {
             const ew = lay.engram_wkv orelse continue;
-            rd.e_in[0] = try eph.take(R * ew.k * 2);
-            rd.e_in[1] = try eph.take(R * ew.k * 2);
+            rd.e_in = try eph.take(R * ew.k * 2);
             const en = ew.n;
             rd.ek = 0;
             rd.ekg = if (direct.ekg != 0) direct.ekg else try eph.take(e.world * R * en * 4);
@@ -1097,30 +1096,6 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
     // a forced-eager round (TF_DS_GRAPHS_EAGER): its stretches run as they would without graphs
     const eager = if (graphs) |g| g.eager_every > 0 and g.rounds % g.eager_every == g.eager_every - 1 else false;
     if (graphs) |g| g.rounds += 1;
-    // Wave 4B: 1-graph fast path when all Engram layers hit host RAM cache (zero NVMe waits, zero mid-round launches).
-    if (ah.all_cached and graphs != null and !eager and probe == null) {
-        const h = eh orelse return error.NoEngramTables;
-        const n_el = e.c.engram_layers.slice().len;
-        for (0..n_el) |j| {
-            try engramDecodeUpload(e, rd, h, &ah, j);
-        }
-        if (h.apst_keep and n_el > 0) {
-            if (h.aio) |aio| {
-                const last_j = n_el - 1;
-                const last_li = e.c.engram_layers.slice()[last_j];
-                if (h.tables.layers.get(last_li)) |tbl| {
-                    const cmap = h.colsMap();
-                    if (cmap.len > 0) aio.touchOne(tbl, h.hasher.offsets[last_j][cmap[0]]) catch {};
-                }
-            }
-        }
-        try rd.clock(e, Round.clock_wait);
-        try graphs.?.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = 0xFF, .head_mode = rd.head_mode }, e, rd, ch, cs, rings, &cy, 0, w.layers.len);
-        try rd.clock(e, Round.clock_tail);
-        try Probe.check(probe, .logits, w.layers.len, rd.logits);
-        if (cy.ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
-        return;
-    }
     while (li < w.layers.len) : (sn += 1) {
         var end = li + 1;
         while (end < w.layers.len and w.layers[end].engram_wkv == null) end += 1;
@@ -1174,16 +1149,9 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         rd.cur_ratio = lay.ratio;
         if (try Probe.reanchor(probe, l, h, pre)) pending = null;
         if (lay.engram_wkv) |ew| {
-            if (pending != null) {
-                try rd.joinSide(e);
-                try rd.joinPrefetch(e);
-                try dc.postPending(e, pending, h, rd.post, rd.comb, R);
-                pending = null;
-                try rd.mark(e, .post);
-            }
-            const eslot = engramSlot(c, l);
+            std.debug.assert(pending == null);
             const ek = e.sendOf(rd.ek, rd.ekg, R * ew.n * 4);
-            try prompt.grouped(e, ch, R, &.{ew}, &.{rd.e_in[eslot]}, &.{ew.k}, &.{ek}, &.{ew.n}, &.{.f32});
+            try prompt.grouped(e, ch, R, &.{ew}, &.{rd.e_in}, &.{ew.k}, &.{ek}, &.{ew.n}, &.{.f32});
             try Probe.check(probe, .engram_proj, l, ek);
             const en = ew.n;
             try e.gatherF32(ek, rd.ekg, R * ew.n, .at(.round_engram, l));
@@ -1387,18 +1355,12 @@ fn mixSink(sink: tri_hc.Sink) ?tri_hc.Sink {
 /// keep-awake touch at L14 so NVMe APST never sleeps across >100 ms decode rounds.
 const Ahead = struct {
     ids: [2]u64 = .{ 0, 0 },
-    prepared: [2]bool = .{ false, false },
     submitted: [2]bool = .{ false, false },
     waited: [2]bool = .{ false, false },
     using_cache: [2]bool = .{ false, false },
-    all_cached: bool = false,
     aio: bool = false,
     R: usize = 0,
 };
-
-fn engramSlot(c: anytype, li: usize) usize {
-    return std.mem.indexOfScalar(u16, c.engram_layers.slice(), @intCast(li)) orelse 0;
-}
 
 /// Layer slot j's first row in the Engram host's buffers (a round's rows of each Engram layer apart).
 fn aheadRow(j: usize) usize {
@@ -1419,10 +1381,7 @@ fn submitEngramLayer(e: *const Engine, eh: *prompt.EngramHost, ah: *Ahead, j: us
     const out_s = eh.s[f0 * tbl.row_s ..][0 .. m * tbl.row_s];
     if (eh.cache) |ec| {
         const plan = &ec.decode_plans[j];
-        if (!ah.prepared[j]) {
-            try ec.prepare(j, tbl, ids, out_w, out_s, plan);
-            ah.prepared[j] = true;
-        }
+        try ec.prepare(j, tbl, ids, out_w, out_s, plan);
         ah.using_cache[j] = true;
         ah.ids[j] = if (plan.n_miss > 0) try aio.startOpt(tbl, plan.missIds(), plan.missW(), plan.missS()) else 0;
     } else {
@@ -1452,26 +1411,6 @@ fn engramAhead(e: *const Engine, eh: *prompt.EngramHost, seq: []const i32, rows:
         eh.hasher.hashesColsSplit(w.seq, start, w.n, cmap, layer_outs[0..n_el]);
     }
     ah.* = .{ .aio = eh.aio != null, .R = R };
-    // Pre-check RAM cache across all Engram layers so 100%-hit rounds take the 1-graph fast path.
-    if (eh.cache) |ec| if (n_el > 0) {
-        var all_hit = true;
-        for (0..n_el) |j| {
-            const li = c.engram_layers.slice()[j];
-            const tbl = eh.tables.layers.get(li) orelse return error.MissingEngramTable;
-            const f0 = aheadRow(j) * k;
-            const m = R * k;
-            const plan = &ec.decode_plans[j];
-            try ec.prepare(j, tbl, eh.flat[f0..][0..m], eh.w[f0 * tbl.row_w ..][0 .. m * tbl.row_w], eh.s[f0 * tbl.row_s ..][0 .. m * tbl.row_s], plan);
-            ah.prepared[j] = true;
-            ah.using_cache[j] = true;
-            if (plan.n_miss > 0) all_hit = false;
-        }
-        if (all_hit) {
-            ah.all_cached = true;
-            if (eh.io != null) eh.t_hash += stamp(eh) - t0;
-            return;
-        }
-    };
     if (eh.aio != null and n_el > 0) {
         if (eh.apst_keep) {
             try submitEngramLayer(e, eh, ah, 0);
@@ -1482,33 +1421,8 @@ fn engramAhead(e: *const Engine, eh: *prompt.EngramHost, seq: []const i32, rows:
     if (eh.io != null) eh.t_hash += stamp(eh) - t0;
 }
 
-/// Finish a 100% cache-hit Engram layer (zero I/O), decode FP8->BF16, and async-upload into `rd.e_in[j]`.
-fn engramDecodeUpload(e: *const Engine, rd: *Round, eh: *prompt.EngramHost, ah: *const Ahead, j: usize) !void {
-    const li = e.c.engram_layers.slice()[j];
-    const tbl = eh.tables.layers.get(li) orelse return error.MissingEngramTable;
-    const k = eh.hi - eh.lo;
-    const f0 = aheadRow(j) * k;
-    const m = ah.R * k;
-    const w0 = f0 * tbl.row_w;
-    const s0 = f0 * tbl.row_s;
-    const out_w = eh.w[w0..][0 .. m * tbl.row_w];
-    const out_s = eh.s[s0..][0 .. m * tbl.row_s];
-    const t1 = stamp(eh);
-    eh.cache.?.finish(j, tbl, out_w, out_s, &eh.cache.?.decode_plans[j]);
-    const t2 = stamp(eh);
-    for (0..m) |i| engram.decodeRowFmt(tbl.format, out_w[i * tbl.row_w ..][0..tbl.row_w], out_s[i * tbl.row_s ..][0..tbl.row_s], eh.rows[w0 + i * tbl.row_w ..][0..tbl.row_w]);
-    const t3 = stamp(eh);
-    try prompt.upload(e, rd.e_in[j], eh.rows[w0..].ptr, m * tbl.row_w * 2);
-    if (eh.io != null) {
-        eh.t_read += t2 - t1;
-        eh.t_decode += t3 - t2;
-        eh.t_upload += stamp(eh) - t3;
-        eh.calls += 1;
-    }
-}
-
 /// Layer li's Engram rows of the round's rows (Engram.hashes of each row's stream's ids through the row, this rank's
-/// columns, the tables' FP8 rows decoded to bf16 as Engram._decode does) into rd.e_in[j]: their reads landed (or made
+/// columns, the tables' FP8 rows decoded to bf16 as Engram._decode does) into rd.e_in: their reads landed (or made
 /// now), decoded, uploaded.
 fn engramLand(e: *const Engine, rd: *Round, eh: *prompt.EngramHost, ah: *Ahead, li: usize) !void {
     const c = e.c;
@@ -1538,10 +1452,7 @@ fn engramLand(e: *const Engine, rd: *Round, eh: *prompt.EngramHost, ah: *Ahead, 
         }
     } else if (eh.cache) |ec| {
         const plan = &ec.decode_plans[j];
-        if (!ah.prepared[j]) {
-            try ec.prepare(j, tbl, eh.flat[f0..][0..m], out_w, out_s, plan);
-            ah.prepared[j] = true;
-        }
+        try ec.prepare(j, tbl, eh.flat[f0..][0..m], out_w, out_s, plan);
         if (plan.n_miss > 0) {
             if (eh.pool) |p| try p.gatherOpt(tbl, plan.missIds(), plan.missW(), plan.missS()) else return error.AioUnavailable;
         }
@@ -1550,7 +1461,7 @@ fn engramLand(e: *const Engine, rd: *Round, eh: *prompt.EngramHost, ah: *Ahead, 
     const t2 = stamp(eh);
     for (0..m) |i| engram.decodeRowFmt(tbl.format, out_w[i * tbl.row_w ..][0..tbl.row_w], out_s[i * tbl.row_s ..][0..tbl.row_s], eh.rows[w0 + i * tbl.row_w ..][0..tbl.row_w]);
     const t3 = stamp(eh);
-    try prompt.upload(e, rd.e_in[j], eh.rows[w0..].ptr, m * tbl.row_w * 2);
+    try prompt.upload(e, rd.e_in, eh.rows[w0..].ptr, m * tbl.row_w * 2);
     if (eh.io != null) {
         eh.t_read += t2 - t1;
         eh.t_decode += t3 - t2;
