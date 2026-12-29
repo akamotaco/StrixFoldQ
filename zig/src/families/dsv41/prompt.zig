@@ -819,29 +819,59 @@ pub fn allocSharedScratchFor(e: *const Engine, a: *Arena, cap: usize, tokens: us
         const ih = c.index_heads * c.index_head_dim;
         const max_comp = tokens / min_ratio;
         const ke: usize = @min(cap * max_comp, key_elems);
-        sh.kvc = try a.take(cap * c.head_dim * 4);
-        sh.scc = try a.take(cap * c.head_dim * 4);
-        sh.lat = try a.take(cap * c.head_dim * 2);
-        sh.lat2 = try a.take(cap * c.head_dim * 2);
-        sh.ik = try a.take(cap * c.index_head_dim * 2);
-        sh.iq = try a.take(cap * ih * 2);
+        const o_or_keys = @max(o_bytes, keys_bytes);
+        // Phase B sub-aliasing inside eph + q_bytes (128 MiB @ cap=4096, strictly sequential, 0-bit exact):
+        //   B1 (kvSourceUpdate): kvc + scc + lat + lat2 + ik (25 MiB) -> dead before indexer()
+        //   B2 (indexer step 1): iq (64 MiB) -> dead after tryRopeFp4QdP2 writes iq4, before score/keys
+        //   B3 (indexer step 2): keys/score (128 MiB) -> dead before sparseAttn writes o
+        //   B4 (sparseAttn..wo_a): o (128 MiB)
+        const kvc_b = align256(cap * c.head_dim * 4);
+        const scc_b = align256(cap * c.head_dim * 4);
+        const lat_b = align256(cap * c.head_dim * 2);
+        const lat2_b = align256(cap * c.head_dim * 2);
+        const ik_b = align256(cap * c.index_head_dim * 2);
+        const kv_tmp_b = kvc_b + scc_b + lat_b + lat2_b + ik_b;
+        if (o_or_keys >= kv_tmp_b) {
+            sh.kvc = eph + q_bytes;
+            sh.scc = sh.kvc + kvc_b;
+            sh.lat = sh.scc + scc_b;
+            sh.lat2 = sh.lat + lat_b;
+            sh.ik = sh.lat2 + lat2_b;
+        } else {
+            sh.kvc = try a.take(kvc_b);
+            sh.scc = try a.take(scc_b);
+            sh.lat = try a.take(lat_b);
+            sh.lat2 = try a.take(lat2_b);
+            sh.ik = try a.take(ik_b);
+        }
+        const iq_b = align256(cap * ih * 2);
+        sh.iq = if (o_or_keys >= iq_b) eph + q_bytes else try a.take(iq_b);
         sh.iq4 = try a.take(cap * ih * 2);
         sh.wl = try a.take(cap * c.index_heads * 4);
         sh.iw = try a.take(cap * c.index_heads * 2);
         // sh.keys (128 MiB) aliases sh.o inside eph (keys/score is 100% dead before sparseAttn writes o).
         sh.keys = eph + q_bytes;
         sh.score = sh.keys;
-        sh.score_bytes = @max(o_bytes, keys_bytes);
+        sh.score_bytes = o_or_keys;
         sh.tmax = try a.take(((2 * ke) / tri_index.tile + cap) * 8);
-        sh.ktop = try a.take(cap * c.index_topk * 8);
-        sh.cidxp = try a.take(cap * (c.index_topk + 16) * 8);
+        // 3-way mutually exclusive post/indexer scratch (saves 28 MiB @ cap=4096):
+        //   - ktop (16 MiB): keyed fallback / 2-stage approx indexer only
+        //   - bmax + pidx (12 MiB): !keyed pooled candidate_source only
+        //   - cidxp (16.5 MiB): written only after indexer() returns, for sparseAttn padding
+        const ktop_b = align256(cap * c.index_topk * 8);
+        const cidxp_b = align256(cap * (c.index_topk + 16) * 8);
         const cb = c.candidate_block;
         const pool_ms = (max_comp + cb - 1) / cb;
+        const bmax_b: usize = if (pool_ms > c.candidate_blocks) align256(@max(16 * pool_ms, key_elems / cb + cap) * 4) else 0;
+        const max_pidx_rows = @max(@as(usize, 16), @min(cap, key_elems / (c.candidate_blocks * cb + 1)));
+        const pidx_b: usize = if (pool_ms > c.candidate_blocks) align256(max_pidx_rows * c.candidate_blocks * 8) else 0;
+        const idx_shared_b = @max(cidxp_b, @max(ktop_b, bmax_b + pidx_b));
+        const idx_shared = try a.take(idx_shared_b);
+        sh.cidxp = idx_shared;
+        sh.ktop = idx_shared;
         if (pool_ms > c.candidate_blocks) {
-            sh.bmax = try a.take(@max(16 * pool_ms, key_elems / cb + cap) * 4);
-            // Pooled indexer only runs when !keyed and n_comp_end > candidate_blocks * cb, so rb <= key_elems / (candidate_blocks * cb + 1) (< 1024 -> <= 16 MiB).
-            const max_pidx_rows = @max(@as(usize, 16), @min(cap, key_elems / (c.candidate_blocks * cb + 1)));
-            sh.pidx = try a.take(max_pidx_rows * c.candidate_blocks * 8);
+            sh.bmax = idx_shared;
+            sh.pidx = idx_shared + bmax_b;
         }
         sh.every = try a.take(cap * 8);
         {

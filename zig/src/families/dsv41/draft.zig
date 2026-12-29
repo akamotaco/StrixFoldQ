@@ -448,9 +448,12 @@ pub const Drafter = struct {
         var n: usize = 0;
         var pos: [max_absorb]i64 = undefined;
         var rows: [max_absorb]i64 = undefined;
+        const direct_single = items.len == 1;
         for (items) |it| {
             if (it.slot >= pool.slots or n + it.n > max_absorb) return error.BadAbsorb;
-            try e.ops.copyRows(e.s, it.taps, dr.taps_w * 2, dr.at + n * dr.taps_w * 2, dr.taps_w * 2, dr.taps_w * 2, it.n);
+            if (!direct_single) {
+                try e.ops.copyRows(e.s, it.taps, dr.taps_w * 2, dr.at + n * dr.taps_w * 2, dr.taps_w * 2, dr.taps_w * 2, it.n);
+            }
             for (0..it.n) |r| {
                 const p = it.start + r;
                 pos[n + r] = @intCast(p);
@@ -461,7 +464,8 @@ pub const Drafter = struct {
         if (n == 0) return;
         try prompt.upload(e, dr.apos, &pos, n * 8);
         try prompt.upload(e, dr.arows, &rows, n * 8);
-        try dr.mainKeys(e, ch, dr.at, n);
+        const taps_src = if (direct_single) items[0].taps else dr.at;
+        try dr.mainKeys(e, ch, taps_src, n);
         for (dr.ds.blocks, 0..) |lay, j| {
             try tri_norm.kvNormRope(e.t, dr.ak[j], lay.kv_norm, e.plain.cos, e.plain.sin, dr.apos, pool.rings[j], pool.slots * pool.ring, dr.arows, e.c.eps, true, e.c.rope_dim, dr.ao, n, e.c.head_dim);
         }

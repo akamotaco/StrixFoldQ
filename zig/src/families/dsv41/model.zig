@@ -200,7 +200,10 @@ pub const Model = struct {
     ids64: []i64,
     vocab: usize,
     logits: []f32, // round.max_rows rows of logits on the host
-    head_meta_host: []u32, // world * round.max_rows * 128 u32s (16 KiB): gathered local argmax / Top-64
+    head_meta_pinned: gpu.HostBuffer, // world * round.max_rows * 128 u32s (16 KiB pinned): async D2H of argmax/Top-64
+    head_meta_host: []u32, // slice over head_meta_pinned
+    ev_head: gpu.Event, // recorded right after head_meta async D2H, before dr.absorbMany
+    head_meta_ready: bool = false, // true when verify() already completed async head_meta D2H via ev_head
     amax: u64, // u32 [round.max_rows]: a round's greedy tokens on the device (roundArgmax)
     amax_host: [round.max_rows]u32 = undefined,
     // the stream a fill is running: its slot and its view of the caches (its extent from base)
@@ -857,7 +860,12 @@ pub const Model = struct {
         m.ids64 = try a.alloc(i64, m.prefill_chunk);
         m.vocab = sp.world * m.w.head.n;
         m.logits = if (o.rank == 0) try a.alloc(f32, round.max_rows * m.vocab) else &.{};
-        m.head_meta_host = try a.alloc(u32, sp.world * round.max_rows * 128);
+        m.head_meta_pinned = try gpu.HostBuffer.alloc(d, sp.world * round.max_rows * 128 * @sizeOf(u32));
+        errdefer m.head_meta_pinned.free();
+        m.head_meta_host = m.head_meta_pinned.slice(u32);
+        m.ev_head = try gpu.Event.init(d, false);
+        errdefer m.ev_head.deinit();
+        m.head_meta_ready = false;
         m.hin = try hin_tap.Tap.fromEnv(gpa, io, d, c, o.rank, o.world);
         m.eng.hin_tap = m.hin;
         return m;
@@ -916,6 +924,8 @@ pub const Model = struct {
         m.fan.close();
         m.w.deinit();
         m.kit.deinit();
+        m.ev_head.deinit();
+        m.head_meta_pinned.free();
         m.staging.deinit();
         m.stream.deinit();
         m.host.deinit();
@@ -1795,6 +1805,15 @@ pub const Model = struct {
                 m.clk_rounds += 1;
             }
         }
+        const R = rows.ids.len;
+        const async_meta = !m.prof and (head_mode == .argmax or head_mode == .topk64);
+        m.head_meta_ready = false;
+        if (async_meta) {
+            const meta_bytes = m.eng.world * R * (if (head_mode == .argmax) @as(usize, 16) else @as(usize, 512));
+            const view: gpu.DeviceBuffer = .{ .d = m.ctx.d, .ptr = m.rd.head_meta, .len = meta_bytes };
+            try view.downloadAsync(0, m.head_meta_pinned.bytes[0..meta_bytes], m.stream.handle);
+            try m.ev_head.record(m.stream);
+        }
         const t1 = m.now();
         if (m.dr) |*dr| {
             const wins = rows.windows orelse return error.BadRound;
@@ -1807,7 +1826,13 @@ pub const Model = struct {
             }
             if (n > 0) try dr.absorbMany(e, &m.ch, &m.dpool.?, items[0..n]);
         }
-        try m.stream.synchronize();
+        if (async_meta) {
+            // Wake host right when round.forward + head_meta D2H finish; dr.absorbMany overlaps host sampling, SSE emit, and .pass TCP RTT.
+            try m.ev_head.synchronize();
+            m.head_meta_ready = true;
+        } else {
+            try m.stream.synchronize();
+        }
         // a gather inside the round that gave up (a captured proxy gather past its deadline: its stretch ran on with
         // the peer's half missing) fails the round here, before any of its logits are read
         try m.coll.check();
@@ -1855,7 +1880,10 @@ pub const Model = struct {
     pub fn roundArgmaxMeta(m: *Model, R: usize) ![]const u32 {
         const d = m.ctx.d;
         const n_u32 = m.eng.world * R * 4;
-        try gpu.copyD2H(d, std.mem.sliceAsBytes(m.head_meta_host[0..n_u32]), m.rd.head_meta);
+        if (!m.head_meta_ready) {
+            try gpu.copyD2H(d, std.mem.sliceAsBytes(m.head_meta_host[0..n_u32]), m.rd.head_meta);
+        }
+        m.head_meta_ready = false;
         for (0..R) |r| m.amax_host[r] = @import("sampling.zig").mergeArgmaxMeta(m.head_meta_host[0..n_u32], m.eng.world, R, r);
         return m.amax_host[0..R];
     }
@@ -1864,7 +1892,10 @@ pub const Model = struct {
     pub fn roundTopk64Meta(m: *Model, R: usize) ![]const u32 {
         const d = m.ctx.d;
         const n_u32 = m.eng.world * R * 128;
-        try gpu.copyD2H(d, std.mem.sliceAsBytes(m.head_meta_host[0..n_u32]), m.rd.head_meta);
+        if (!m.head_meta_ready) {
+            try gpu.copyD2H(d, std.mem.sliceAsBytes(m.head_meta_host[0..n_u32]), m.rd.head_meta);
+        }
+        m.head_meta_ready = false;
         return m.head_meta_host[0..n_u32];
     }
 

@@ -244,6 +244,16 @@ pub const Nic = struct {
         return .{ .wr_id = q, .sg_list = @ptrCast(sge), .num_sge = 1, .opcode = vabi.wr_rdma_write_imm, .send_flags = flags, .imm_data = immediate(q), .remote_addr = remote, .rkey = rkey };
     }
 
+    /// Build a single signaled RDMA_WRITE_WITH_IMM work request for a direct zero-copy gather
+    /// (`payload` in `mr_rx` -> `remote_payload` under `rkey`, carrying `imm_data = immediate(q)`).
+    /// Eliminates the 2nd 64B trailer WQE on all direct decode/draft/prefill gathers while keeping
+    /// exact sequence (`imm_data`) and byte-count (`wc.byte_len`) verification on the receiver CQ.
+    pub fn initWriteDirectImmWr(n: *const Nic, payload: []const u8, remote_payload: u64, rkey: u32, q: u64, sge: *vabi.Sge) vabi.SendWr {
+        sge.* = .{ .addr = @intFromPtr(payload.ptr), .length = @intCast(payload.len), .lkey = n.mr_rx.lkey };
+        const flags: c_uint = vabi.send_signaled | (if (n.inline_max >= payload.len) @as(c_uint, vabi.send_inline) else @as(c_uint, 0));
+        return .{ .wr_id = q, .next = null, .sg_list = @ptrCast(sge), .num_sge = 1, .opcode = vabi.wr_rdma_write_imm, .send_flags = flags, .imm_data = immediate(q), .remote_addr = remote_payload, .rkey = rkey };
+    }
+
     /// Build the 2-WR chain for a direct zero-copy gather: WR1 (unsignaled RDMA_WRITE of `payload` from `mr_rx`)
     /// chained to `wr_tr` (signaled RDMA_WRITE_WITH_IMM of 64B `trailer` from `mr_tx` with `imm_data = immediate(q)`).
     pub fn initWriteDirectWrs(n: *const Nic, payload: []const u8, remote_payload: u64, trailer: []const u8, remote_trailer: u64, rkey: u32, q: u64, sge_data: *vabi.Sge, sge_tr: *vabi.Sge, wr_tr: *vabi.SendWr) vabi.SendWr {

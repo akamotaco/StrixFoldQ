@@ -99,7 +99,8 @@ pub const Core = struct {
             const site: u32 = @truncate(k.shared.slot[slot].site);
             const direct_dev: u64 = k.shared.slot[slot].pad[0];
             const base: usize = slot * @as(usize, @intCast(k.slot_bytes));
-            const t0: u64 = if (k.warn_ns > 0) wire.monotonicNs() else 0;
+            // Avoid 2x vDSO clock_gettime per fast-path gather (188 calls/round); waitRecv samples lazily every 256 spins.
+            const t0: u64 = 0;
             // Ensure previous bulk TX, same direct buffer, or window-tail slot has completed TX DMA before posting.
             const need_ack = needTxAck(q, tx_acked, tx_window, bytes, last_tx_bytes, direct_dev, &direct_hist);
             if (need_ack > tx_acked) {
@@ -112,8 +113,9 @@ pub const Core = struct {
                 }
             }
             var expect_rx_len: usize = undefined;
-            var rx_tr_off: usize = undefined;
-            if (direct_dev != 0) {
+            var rx_tr_off: usize = 0;
+            const is_direct = direct_dev != 0;
+            if (is_direct) {
                 if (k.rx_dev_base == 0 or direct_dev < k.rx_dev_base) {
                     std.log.warn("collectives: rank {d} proxy: gather {d} invalid direct addr 0x{x} (rx_dev_base 0x{x})", .{ k.rank, q, direct_dev, k.rx_dev_base });
                     return k.fail(3);
@@ -124,29 +126,20 @@ pub const Core = struct {
                     std.log.warn("collectives: rank {d} proxy: gather {d} direct range [{d}..{d}) outside direct region [{d}..{d})", .{ k.rank, q, dir_off, dir_off + bytes, slot_region, k.rx.len });
                     return k.fail(3);
                 }
-                const tr: *nic.Trailer = @ptrCast(@alignCast(k.tx[base..].ptr));
-                tr.* = .{ .magic = nic.trailer_magic, .epoch = k.epoch, .q = q, .bytes = bytes, .site = site, .rank = k.rank };
                 const off_usize: usize = @intCast(dir_off);
                 const bytes_usize: usize = @intCast(bytes);
                 var sge_data: vabi.Sge = undefined;
-                var sge_tr: vabi.Sge = undefined;
-                var wr_tr: vabi.SendWr = undefined;
-                var wr_data = k.nic.initWriteDirectWrs(
+                var wr_data = k.nic.initWriteDirectImmWr(
                     k.rx[off_usize..][0..bytes_usize],
                     k.peer_rx + dir_off,
-                    k.tx[base..][0..nic.trailer_bytes],
-                    k.peer_rx + base,
                     k.peer_rkey,
                     q,
                     &sge_data,
-                    &sge_tr,
-                    &wr_tr,
                 );
                 const ps_out = k.postSendRetry(&wr_data, q, site, bytes, t0, &wc_tx, &tx_acked, "ibv_post_send (direct)");
                 if (ps_out != 0) return ps_out;
                 if (k.stop.load(.acquire) != 0) return 0;
-                expect_rx_len = nic.trailer_bytes;
-                rx_tr_off = base;
+                expect_rx_len = bytes_usize;
             } else {
                 if (nic.wireLen(bytes) > k.slot_bytes) {
                     std.log.warn("collectives: rank {d} proxy: gather {d} says {d} bytes, more than a slot carries ({d})", .{ k.rank, q, bytes, nic.capacity(k.slot_bytes) });
@@ -167,22 +160,23 @@ pub const Core = struct {
             last_tx_bytes = bytes;
             direct_hist[@intCast(q & 15)] = .{ .dev = direct_dev, .q = q };
             // Wait for peer's RX completion first (polling ONLY cq_recv on the hot path; cq_send is
-            // checked periodically for dead-peer errors), verify trailer and publish `done = q` IMMEDIATELY
+            // checked periodically for dead-peer errors), verify trailer (staged) and publish `done = q` IMMEDIATELY
             // so the GPU wakes up before batched RQ replenishment or non-blocking TX ACK draining.
             const rx_outcome = k.waitRecv(q, site, bytes, expect_rx_len, t0, &wc, &wc_tx, &tx_acked);
             if (rx_outcome != 0) return rx_outcome;
             if (k.stop.load(.acquire) != 0) return 0;
-            const got: *const nic.Trailer = @ptrCast(@alignCast(k.rx[rx_tr_off..].ptr));
-            if (got.magic != nic.trailer_magic or !std.mem.eql(u8, &got.epoch, &k.epoch) or got.q != q or got.bytes != bytes or got.site != site or got.rank != 1 - k.rank) {
-                std.log.warn("collectives: rank {d} proxy trailer mismatch at gather {d}: this rank's site {d}/{d} bytes {d}, the peer's (rank {d}) gather {d} site {d}/{d} bytes {d}{s}", .{
-                    k.rank, q, site >> 16, site & 0xffff, bytes, got.rank, got.q, got.site >> 16, got.site & 0xffff, got.bytes,
-                    if (got.magic != nic.trailer_magic or !std.mem.eql(u8, &got.epoch, &k.epoch)) "; magic or epoch differs" else "",
-                });
-                return k.fail(3);
+            if (!is_direct) {
+                const got: *const nic.Trailer = @ptrCast(@alignCast(k.rx[rx_tr_off..].ptr));
+                if (got.magic != nic.trailer_magic or !std.mem.eql(u8, &got.epoch, &k.epoch) or got.q != q or got.bytes != bytes or got.site != site or got.rank != 1 - k.rank) {
+                    std.log.warn("collectives: rank {d} proxy trailer mismatch at gather {d}: this rank's site {d}/{d} bytes {d}, the peer's (rank {d}) gather {d} site {d}/{d} bytes {d}{s}", .{
+                        k.rank, q, site >> 16, site & 0xffff, bytes, got.rank, got.q, got.site >> 16, got.site & 0xffff, got.bytes,
+                        if (got.magic != nic.trailer_magic or !std.mem.eql(u8, &got.epoch, &k.epoch)) "; magic or epoch differs" else "",
+                    });
+                    return k.fail(3);
+                }
             }
             @atomicStore(u64, &k.shared.slot[slot].done, q, .release);
             _ = k.exchanged.fetchAdd(1, .monotonic);
-            if (k.warn_ns > 0 and wire.monotonicNs() -| t0 > k.warn_ns) k.logExchange(q, site, bytes, t0, "done (this rank's coll.collect waited for it)");
             if (k.stop.load(.acquire) != 0) return 0;
             // Batch RQ replenishment every 16 gathers (recv_depth=256 keeps >= 240 pre-posted).
             recv_pending += 1;
