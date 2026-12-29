@@ -750,6 +750,35 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_i8_args, n_cols) == 68, "n_cols");
 TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_i8_args, seg0) == 72, "seg0");
 TF_DS_ASSERT(offsetof(tf_ds_aux_markov_bias_i8_args, rank) == 76, "rank");
 
+// tf_ds_aux_markov_fused_i8_args (aux_markov.hip, tf_ds_aux_markov_fused_i8): 40-CU fused INT8 Markov bias +
+// greedy/sampled (Gumbel race) tiled argmax (eliminates sc.stage VRAM roundtrip and 1-CU markov_race bottleneck;
+// 0-bit identical to markov_bias_i8 + markov_{score,race}). Grid (n_part, 1, 1), block 256.
+typedef struct {
+    uint64_t lg, tok, slot, cache, emb, head_i8, head_scale, keys, pv, pi;
+    int64_t l_row, t_stride, c_row;
+    int32_t n_rows, n_cols, id0, step, n_part, pad0;
+} tf_ds_aux_markov_fused_i8_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_markov_fused_i8_args) == 128, "tf_ds_aux_markov_fused_i8_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_fused_i8_args, lg) == 0, "lg");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_fused_i8_args, tok) == 8, "tok");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_fused_i8_args, slot) == 16, "slot");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_fused_i8_args, cache) == 24, "cache");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_fused_i8_args, emb) == 32, "emb");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_fused_i8_args, head_i8) == 40, "head_i8");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_fused_i8_args, head_scale) == 48, "head_scale");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_fused_i8_args, keys) == 56, "keys");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_fused_i8_args, pv) == 64, "pv");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_fused_i8_args, pi) == 72, "pi");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_fused_i8_args, l_row) == 80, "l_row");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_fused_i8_args, t_stride) == 88, "t_stride");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_fused_i8_args, c_row) == 96, "c_row");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_fused_i8_args, n_rows) == 104, "n_rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_fused_i8_args, n_cols) == 108, "n_cols");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_fused_i8_args, id0) == 112, "id0");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_fused_i8_args, step) == 116, "step");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_fused_i8_args, n_part) == 120, "n_part");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_fused_i8_args, pad0) == 124, "pad0");
+
 /* OPT-F7: native HIP Markov greedy scoring (replaces Triton _score). Grid (s_tiles, segs, 1), block 256. */
 typedef struct {
     uint64_t lg, tok, slot, cache, stage, pv, pi;

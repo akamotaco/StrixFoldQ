@@ -667,3 +667,223 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_markov_bias_i8(tf_ds
         }
     }
 }
+
+/* Fused 40-CU INT8 Markov bias + greedy/sampled (Gumbel race) tiled argmax (Grid: (ceil(n_cols/256), 1, 1), Block: 256).
+ * 253 WGs saturate all 40 CUs with 0 tail wave. For missed rows, 16 half-waves compute 256 INT8 bias cols into a 2 KiB
+ * LDS sBias[4][256] tile (zero global sc.stage traffic), then all 256 threads score lg + bias + Gumbel at 100% coalesced
+ * 32-lane SIMD efficiency. 0-bit identical to aux.markov_bias_i8 + aux.markov_{score,race}. */
+extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_markov_fused_i8(tf_ds_aux_markov_fused_i8_args a) {
+    __shared__ __attribute__((aligned(16))) uint32_t sE[16][64]; // 4,096 B: missed rows x 256 int8
+    __shared__ uint16_t sBias[4][256];                           // 2,048 B: 4-row x 256-col FP16 bias tile
+    __shared__ float sEsc[16];
+    __shared__ int64_t sTok[16];
+    __shared__ int32_t sSlot[16];
+    __shared__ float sInvT[16];
+    __shared__ uint64_t sHash[16];
+    __shared__ uint8_t sMissIdx[16];
+    __shared__ uint32_t sMissCount;
+    __shared__ float sv[8];
+    __shared__ int32_t si[8];
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int t = blockIdx.x;
+    const int c_blk = t * 256;
+    const float ninf = -__int_as_float(0x7f800000);
+    constexpr int BIG = 1 << 30;
+    const bool has_keys = (a.keys != 0ull);
+
+    if (tid < 32) {
+        const bool active = tid < a.n_rows;
+        const int64_t tk = active ? gp<const int64_t>(a.tok)[(int64_t)tid * a.t_stride] : 0;
+        const int32_t sl = active ? gp<const int32_t>(a.slot)[tk] : 0;
+        const bool miss = active && (sl < 0);
+        if (tid < 16) {
+            sTok[tid] = tk;
+            sSlot[tid] = sl;
+            if (active && has_keys) {
+                const TF_GLOBAL tf_ds_markov_key* kp = gp<const tf_ds_markov_key>(a.keys) + tid;
+                sInvT[tid] = kp->inv_t;
+                sHash[tid] = mix64(mix64(kp->seed + 0x9E3779B97F4A7C15ull) ^
+                                   ((kp->position + (uint64_t)a.step) * 0xD1B54A32D192ED03ull));
+            } else {
+                sInvT[tid] = 0.0f;
+                sHash[tid] = 0ull;
+            }
+        }
+        const uint32_t mask = static_cast<uint32_t>(__ballot(miss)) & 0xFFFFu;
+        if (miss) {
+            const uint32_t pos = static_cast<uint32_t>(__popc(mask & ((1u << tid) - 1u)));
+            sMissIdx[pos] = static_cast<uint8_t>(tid);
+        }
+        if (tid == 0) sMissCount = static_cast<uint32_t>(__popc(mask));
+    }
+    tf_ds_lds_sync();
+
+    const int n_miss = __builtin_amdgcn_readfirstlane(static_cast<int>(sMissCount));
+    const int c_tid = c_blk + tid;
+    const int id_tid = a.id0 + c_tid;
+    const TF_GLOBAL uint16_t* cache = gp<const uint16_t>(a.cache);
+    const TF_GLOBAL float* lg_base = gp<const float>(a.lg);
+
+    auto reduce_256 = [&](int r, float bv, int bi) {
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down(bv, off, 32);
+            const int oi = __shfl_down(bi, off, 32);
+            if (better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) { sv[wave] = bv; si[wave] = bi; }
+        tf_ds_lds_sync();
+        if (wave == 0) {
+            bv = (lane < 8) ? sv[lane] : ninf;
+            bi = (lane < 8) ? si[lane] : BIG;
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                const float ov = __shfl_down(bv, off, 32);
+                const int oi = __shfl_down(bi, off, 32);
+                if (better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+            }
+            if (lane == 0) {
+                gp<float>(a.pv)[(int64_t)r * a.n_part + t] = bv;
+                gp<int32_t>(a.pi)[(int64_t)r * a.n_part + t] = bi;
+            }
+        }
+    };
+
+    // Fast path 1: all rows hit the 256-row FP16 cache (0 INT8 bias work, 256 threads = 1 col/thread coalesced).
+    if (n_miss == 0) {
+        for (int r = 0; r < a.n_rows; ++r) {
+            float bv = ninf;
+            int bi = BIG;
+            if (c_tid < a.n_cols) {
+                const uint16_t b16 = cache[(int64_t)sSlot[r] * a.c_row + c_tid];
+                const float sc = lg_base[(int64_t)r * a.l_row + c_tid] + __half2float(__ushort_as_half(b16));
+                const float inv_t = sInvT[r];
+                bv = (inv_t > 0.0f) ? sc * inv_t + gumbel(mix64(sHash[r] ^ (uint64_t)id_tid)) : sc;
+                bi = id_tid;
+            }
+            reduce_256(r, bv, bi);
+            if (r + 1 < a.n_rows) tf_ds_lds_sync();
+        }
+        return;
+    }
+
+    // Quantize missed embedding rows E[r, 0..255] bf16 -> per-row symmetric int8 in LDS.
+    for (int m = wave; m < n_miss; m += 8) {
+        const int r = static_cast<int>(sMissIdx[m]);
+        const uint4 raw = *reinterpret_cast<const TF_GLOBAL uint4*>(
+            gp<const uint16_t>(a.emb) + sTok[r] * 256 + lane * 8);
+        const uint32_t rw[4] = {raw.x, raw.y, raw.z, raw.w};
+        float v[8];
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            v[2 * i]     = __uint_as_float(rw[i] << 16);
+            v[2 * i + 1] = __uint_as_float(rw[i] & 0xFFFF0000u);
+            amax = fmaxf(amax, fmaxf(fabsf(v[2 * i]), fabsf(v[2 * i + 1])));
+        }
+        amax = tf_ds_wave_max(amax);
+        const float esc = fmaxf(amax, 1e-8f) * (1.0f / 127.0f);
+        const float inv = 1.0f / esc;
+        sE[r][lane * 2]     = pack_s8x4_f32(v[0], v[1], v[2], v[3], inv);
+        sE[r][lane * 2 + 1] = pack_s8x4_f32(v[4], v[5], v[6], v[7], inv);
+        if (lane == 0) sEsc[r] = esc;
+    }
+    tf_ds_lds_sync();
+
+    const int half = lane >> 4;
+    const int l16 = lane & 15;
+    const int hw = wave * 2 + half; // 0..15 (16 half-waves cover 256 cols in 16 pipelined iters)
+    const TF_GLOBAL uint8_t* h_i8 = gp<const uint8_t>(a.head_i8);
+    const TF_GLOBAL float* h_sc = gp<const float>(a.head_scale);
+
+    // Phase A: compute FP16 bias into LDS sBias[0..3][256] for chunks of up to 4 missed rows,
+    // then Phase B: all 256 threads score coalesced lg + sBias + 100% SIMD Gumbel + argmax!
+    for (int m0 = 0; m0 < n_miss; m0 += 4) {
+        const int nm = min(4, n_miss - m0);
+        uint4 ev[4];
+        float escv[4];
+        int rv[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (j < nm) {
+                rv[j] = static_cast<int>(sMissIdx[m0 + j]);
+                ev[j] = *reinterpret_cast<const uint4*>(&sE[rv[j]][l16 * 4]);
+                escv[j] = sEsc[rv[j]];
+            } else {
+                rv[j] = 0;
+                ev[j] = make_uint4(0, 0, 0, 0);
+                escv[j] = 0.0f;
+            }
+        }
+
+        int c_cur = c_blk + hw;
+        uint4 w_cur = make_uint4(0, 0, 0, 0);
+        float hs_cur = 0.0f;
+        if (c_cur < a.n_cols) {
+            w_cur = *reinterpret_cast<const TF_GLOBAL uint4*>(h_i8 + (int64_t)c_cur * 256 + l16 * 16);
+            hs_cur = h_sc[c_cur];
+        }
+
+#pragma clang loop unroll(disable)
+        for (int it = 0; it < 16; ++it) {
+            const int c_nxt = c_cur + 16;
+            uint4 w_nxt = make_uint4(0, 0, 0, 0);
+            float hs_nxt = 0.0f;
+            if (it + 1 < 16 && c_nxt < a.n_cols) {
+                w_nxt = *reinterpret_cast<const TF_GLOBAL uint4*>(h_i8 + (int64_t)c_nxt * 256 + l16 * 16);
+                hs_nxt = h_sc[c_nxt];
+            }
+            const int col_loc = it * 16 + hw;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (j >= nm) break;
+                const int32_t acc = sdot4_16lanes_reduce(w_cur, ev[j]);
+                if (l16 == 0) {
+                    sBias[j][col_loc] = f32_to_f16_bits(static_cast<float>(acc) * (hs_cur * escv[j]));
+                }
+            }
+            c_cur = c_nxt;
+            w_cur = w_nxt;
+            hs_cur = hs_nxt;
+        }
+        tf_ds_lds_sync();
+
+        for (int j = 0; j < nm; ++j) {
+            const int r = rv[j];
+            float bv = ninf;
+            int bi = BIG;
+            if (c_tid < a.n_cols) {
+                const float sc = lg_base[(int64_t)r * a.l_row + c_tid] +
+                                 __half2float(__ushort_as_half(sBias[j][tid]));
+                const float inv_t = sInvT[r];
+                bv = (inv_t > 0.0f) ? sc * inv_t + gumbel(mix64(sHash[r] ^ (uint64_t)id_tid)) : sc;
+                bi = id_tid;
+            }
+            reduce_256(r, bv, bi);
+            if (j + 1 < nm || m0 + 4 < n_miss) tf_ds_lds_sync();
+        }
+    }
+
+    // Score any remaining cached rows (slot >= 0) with 256-thread coalesced scan.
+    if (n_miss < a.n_rows) {
+        tf_ds_lds_sync();
+        for (int r = 0; r < a.n_rows; ++r) {
+            const int32_t sl = sSlot[r];
+            if (sl < 0) continue;
+            float bv = ninf;
+            int bi = BIG;
+            if (c_tid < a.n_cols) {
+                const uint16_t b16 = cache[(int64_t)sl * a.c_row + c_tid];
+                const float sc = lg_base[(int64_t)r * a.l_row + c_tid] + __half2float(__ushort_as_half(b16));
+                const float inv_t = sInvT[r];
+                bv = (inv_t > 0.0f) ? sc * inv_t + gumbel(mix64(sHash[r] ^ (uint64_t)id_tid)) : sc;
+                bi = id_tid;
+            }
+            reduce_256(r, bv, bi);
+            tf_ds_lds_sync();
+        }
+    }
+}

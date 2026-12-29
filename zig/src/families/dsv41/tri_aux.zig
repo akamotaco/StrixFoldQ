@@ -395,6 +395,29 @@ pub const MarkovPackI8Args = extern struct { head_f16: u64, head_i8: u64, head_s
 /// tf_ds_aux_markov_bias_i8_args: MALL-resident INT8 Markov bias rows for missed tokens (v_dot4_i32_i8, 0 spills).
 pub const MarkovBiasI8Args = extern struct { tok: u64, slot: u64, emb: u64, head_i8: u64, head_scale: u64, out: u64, t_stride: i64, o_row: i64, n_rows: i32, n_cols: i32, seg0: i32, rank: i32 };
 
+/// tf_ds_aux_markov_fused_i8_args: 40-CU fused INT8 Markov bias + greedy/sampled tiled argmax (0-bit exact).
+pub const MarkovFusedI8Args = extern struct {
+    lg: u64,
+    tok: u64,
+    slot: u64,
+    cache: u64,
+    emb: u64,
+    head_i8: u64,
+    head_scale: u64,
+    keys: u64,
+    pv: u64,
+    pi: u64,
+    l_row: i64,
+    t_stride: i64,
+    c_row: i64,
+    n_rows: i32,
+    n_cols: i32,
+    id0: i32,
+    step: i32,
+    n_part: i32,
+    pad0: i32 = 0,
+};
+
 /// tf_ds_aux_markov_score_args: native HIP Markov greedy scoring (replaces Triton _score).
 pub const MarkovScoreArgs = extern struct {
     lg: u64,
@@ -445,6 +468,7 @@ pub const markov_bias_rank = 256;
 pub const markov_pack_i8_block = 256;
 pub const markov_bias_i8_block = 256;
 pub const markov_bias_i8_cols = 64;
+pub const markov_fused_i8_block = 256;
 pub const markov_score_block = 256;
 pub const markov_finish_block = 128;
 pub const markov_pick_block = 32;
@@ -612,6 +636,7 @@ pub const Aux = struct {
     markov_bias: ?gpu.Function = null, // DSpark Markov bias rows (0-spill FP16 WMMA replacing Triton _bias)
     markov_pack_i8: ?gpu.Function = null, // startup FP16 -> INT8 quantizer for markov_head slice
     markov_bias_i8: ?gpu.Function = null, // MALL-resident INT8 Markov bias rows (v_dot4_i32_i8)
+    markov_fused_i8: ?gpu.Function = null, // 40-CU fused INT8 Markov bias + greedy/sampled tiled argmax
     markov_score: ?gpu.Function = null, // DSpark Markov greedy scoring (replacing Triton _score)
     markov_finish: ?gpu.Function = null, // DSpark Markov step finish (replacing Triton _finish)
     markov_pick: ?gpu.Function = null, // DSpark Markov multi-rank pick (replacing Triton _pick)

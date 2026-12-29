@@ -73,7 +73,9 @@ pub const Kernels = struct {
     dec_route: gpu.Function,
     pre_route: gpu.Function,
     gateup_dec: gpu.Function,
+    gateup_dec_fq2: ?gpu.Function = null,
     down_dec: gpu.Function,
+    down_dec_fq2: ?gpu.Function = null,
     gateup_pre: gpu.Function,
     down_pre: gpu.Function,
     down_pre_bf16: ?gpu.Function = null,
@@ -189,8 +191,10 @@ pub fn decodeFq2RunPrepped(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExp
     const args = makeFq2Args(ex, sc, x, ldx, pick, wts, pick_stride, out, ldo, rows, top_k, 8, limit);
     const slots: u32 = @intCast(rows * top_k);
     const comb = if (accumulate) (k.combine_add orelse return error.MissingKernel) else k.combine;
-    try launchOne(k.gateup_dec, s, ex.inter / 128, slots, 512, args);
-    try launchOne(k.down_dec, s, ex.d / 128, slots, 384, args);
+    const gu_fn = if (ex.all_fq2) (k.gateup_dec_fq2 orelse k.gateup_dec) else k.gateup_dec;
+    const dn_fn = if (ex.all_fq2) (k.down_dec_fq2 orelse k.down_dec) else k.down_dec;
+    try launchOne(gu_fn, s, ex.inter / 128, slots, 512, args);
+    try launchOne(dn_fn, s, ex.d / 128, slots, 384, args);
     try launchOne(comb, s, ((ex.d / 4) + 255) / 256, @intCast(rows), 256, args);
 }
 

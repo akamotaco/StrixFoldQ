@@ -67,6 +67,7 @@ pub const FitqExperts = struct {
     down_sign_in: u64,
     desc: u64, // FITQ 2.0 tf_ds_fq2_expert_desc[e_local]
     gu_sign_in_hash: u64 = 0, // 64-bit Wyhash over gu_sign_in bytes (shared WHT128 detection)
+    all_fq2: bool = false, // true when every local expert uses canonical code 6 (fq2) for both gateup and down (MTP fast path)
     expert_lo: u32,
     e_local: u32,
     d: u32,
@@ -375,6 +376,16 @@ const Loader = struct {
         const desc_key = try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.desc|None", .{p});
         const desc_bytes = if (ov) |o| try L.readOverride(o, desc_key) else try L.entry(desc_key);
         if (desc_bytes.len != @as(usize, e_local) * 40) return error.BadSize;
+        var all_fq2: bool = e_local > 0;
+        for (0..e_local) |ei| {
+            const off = ei * 40;
+            const gu_code = std.mem.readInt(u32, desc_bytes[off + 32 ..][0..4], .little);
+            const dn_code = std.mem.readInt(u32, desc_bytes[off + 36 ..][0..4], .little);
+            if (gu_code != 6 or dn_code != 6) {
+                all_fq2 = false;
+                break;
+            }
+        }
         const desc = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq2.desc", .{p}), desc_bytes);
         const gu_si_key = try std.fmt.bufPrint(&kb, "{s}.ffn.fitq2.gu_sign_in|None", .{p});
         const gu_si_bytes = if (ov) |o| try L.readOverride(o, gu_si_key) else try L.entry(gu_si_key);
@@ -418,6 +429,7 @@ const Loader = struct {
             .down_sign_in = down_sign_in,
             .desc = desc,
             .gu_sign_in_hash = gu_sign_in_hash,
+            .all_fq2 = all_fq2,
             .expert_lo = expert_lo,
             .e_local = e_local,
             .d = d,

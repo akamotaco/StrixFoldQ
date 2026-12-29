@@ -710,6 +710,7 @@ pub const Model = struct {
             };
             m.dpool = try draft.Pool.init(&m.eng, &m.arena, m.streams);
             m.dr = try draft.Drafter.initMaxWithDirect(&m.eng, &m.arena, sp, m.streams, dr_direct);
+            if (o.prefetch) try m.dr.?.usePrefetch(&m.eng);
             if (o.graphs) {
                 m.pgraphs = draft.PassGraphs.init(gpa);
                 m.dr.?.graphs = &m.pgraphs.?;
@@ -929,6 +930,7 @@ pub const Model = struct {
             m.gpa.destroy(t);
         }
         m.rd.deinit(&m.eng);
+        if (m.dr) |*dr| dr.dropPrefetch();
         if (m.aio) |x| x.deinit();
         if (m.paio) |x| x.deinit();
         if (m.engram_cache) |x| {

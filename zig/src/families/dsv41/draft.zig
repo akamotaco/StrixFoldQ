@@ -24,6 +24,7 @@ const tri_aux = @import("tri_aux.zig");
 const dense = @import("dense.zig");
 const fitq_experts = @import("fitq_experts.zig");
 const fitq_linear = @import("fitq_linear.zig");
+const ops_mod = @import("ops.zig");
 const markov_tokens = @import("markov_tokens.zig");
 pub const scheduler_costs = @import("scheduler_costs.zig");
 
@@ -245,6 +246,11 @@ pub const Drafter = struct {
     arows: u64,
     // OPT-F6: pre-rotated shared-sign_in wq_a+wkv state fused into aux.hc_finish_dec_rot_q1 (intra-stage only).
     attn_rot_ready: bool = false,
+    // Paced L2 prefetch stream for hiding next-stage MTP weights + draft_head behind RDMA AllGather waits.
+    pf: ?gpu.Stream = null,
+    pf_fork: ?gpu.Event = null,
+    pf_join: ?gpu.Event = null,
+    pf_out: bool = false,
     // the pass's graphs (BatchDraftGraph: one a streams and steps; null: eager)
     graphs: ?*PassGraphs = null,
     // the last pass on the host: each stream's drafts and confidences (`steps` of them)
@@ -298,6 +304,10 @@ pub const Drafter = struct {
         dr.streams = 0;
         dr.steps = 0;
         dr.attn_rot_ready = false;
+        dr.pf = null;
+        dr.pf_fork = null;
+        dr.pf_join = null;
+        dr.pf_out = false;
         dr.graphs = null;
         var eph: prompt.Arena.EphAlloc = .{ .base = direct.eph_base, .cap = direct.eph_bytes, .fallback = a };
         const s_cap: usize = @max(@as(usize, 1), @min(@as(usize, max_streams), stream_cap));
@@ -593,6 +603,59 @@ pub const Drafter = struct {
         dr.steps = steps;
     }
 
+    /// Enables async L2 weight prefetch on a dedicated stream (mirrors `round.Round.usePrefetch`, HIP-graph capturable).
+    pub fn usePrefetch(dr: *Drafter, e: *const Engine) !void {
+        if (dr.pf != null) return;
+        var s = try gpu.Stream.init(e.d, true);
+        errdefer s.deinit();
+        dr.pf_fork = try gpu.Event.init(e.d, false);
+        dr.pf_join = try gpu.Event.init(e.d, false);
+        dr.pf = s;
+    }
+
+    pub fn dropPrefetch(dr: *Drafter) void {
+        if (dr.pf_fork) |*x| x.deinit();
+        if (dr.pf_join) |*x| x.deinit();
+        if (dr.pf) |*s| s.deinit();
+        dr.pf_fork = null;
+        dr.pf_join = null;
+        dr.pf = null;
+        dr.pf_out = false;
+    }
+
+    fn prefetch(dr: *Drafter, e: *const Engine, ranges: []const [2]u64, budget: u64) !void {
+        const s = dr.pf orelse return;
+        if (budget == 0) return;
+        var a: ops_mod.Prefetch = .{};
+        var left = budget;
+        for (ranges) |r| {
+            if (r[1] == 0 or a.n == 16 or left == 0) continue;
+            const take = @min(r[1], left);
+            a.ptr[@intCast(a.n)] = r[0];
+            a.bytes[@intCast(a.n)] = take;
+            a.n += 1;
+            left -= take;
+        }
+        if (a.n == 0) return;
+        try dr.pf_fork.?.record(e.s);
+        try s.wait(dr.pf_fork.?);
+        try e.ops.l2Prefetch(s, a);
+        try dr.pf_join.?.record(s);
+        dr.pf_out = true;
+    }
+
+    fn joinPrefetch(dr: *Drafter, e: *const Engine) !void {
+        if (!dr.pf_out) return;
+        try e.s.wait(dr.pf_join.?);
+        dr.pf_out = false;
+    }
+
+    fn linearBytes(l: weights.Linear) [2]u64 {
+        if (l.fitq) |fl| return .{ fl.streams, fl.stream_bytes };
+        if (l.dense != 0) return .{ l.dense, @as(u64, l.k) * l.n * 2 };
+        return .{ 0, 0 };
+    }
+
     /// The pass's device work for N streams of `steps` drafts, from the rows' embeddings to the confidence head (its
     /// inputs uploaded, a sampled pass's keys too): what a pass graph captures; `race` draws the steps with the keys.
     fn body(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, N: usize, steps: usize, race: bool, probe: ?Probe) !void {
@@ -601,6 +664,9 @@ pub const Drafter = struct {
         const n = dr.n;
         const R = N * n;
         const d = c.hidden;
+        const hc_fn_bytes: u64 = @as(u64, 24) * 4 * d * 4;
+        const gate_bytes: u64 = @as(u64, c.draft_experts) * d * 2;
+        const head_w = dr.ds.draft_head orelse e.w.head;
         // the streams: every row's token embedding in each stream, pre (1, 0, 0, 0)
         try prompt.embedInit(e, dr.row(0), dr.h, dr.pre, R);
         // _stages_fused
@@ -633,6 +699,11 @@ pub const Drafter = struct {
             try Probe.check(probe, .attn_ring, j, pool.rings[j]);
             try dr.attention(e, ch, pool, j, R);
             try Probe.check(probe, .attn_out, j, e.sendOf(dr.pa, dr.ga, R * d * 4));
+            // Prefetch this stage's FFN weights into MALL while RDMA attn AllGather (~65-115 us) is in flight.
+            const sh_g = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w1) else [2]u64{ 0, 0 };
+            const sh_u = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w3) else [2]u64{ 0, 0 };
+            const sh_d = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w2) else [2]u64{ 0, 0 };
+            try dr.prefetch(e, &.{ .{ lay.hc_ffn[0], hc_fn_bytes }, .{ lay.gate_w, gate_bytes }, sh_g, sh_u, sh_d }, 12 << 20);
             try e.gatherF32(e.sendOf(dr.pa, dr.ga, R * d * 4), dr.ga, R * d, .at(.draft_attn, j));
             try Probe.check(probe, .attn_gather, j, dr.ga);
             pending = dr.ga;
@@ -640,6 +711,13 @@ pub const Drafter = struct {
             try Probe.check(probe, .moe_in, j, dr.x);
             try dr.moe(e, ch, j, R);
             try Probe.check(probe, .moe_out, j, e.sendOf(dr.pm, dr.gm, R * d * 4));
+            // Prefetch next stage's attention linears (or draft LM head on final stage) during RDMA MoE AllGather.
+            if (j + 1 < dr.ds.blocks.len) {
+                const nx = dr.ds.blocks[j + 1];
+                try dr.prefetch(e, &.{ .{ nx.hc_attn[0], hc_fn_bytes }, linearBytes(nx.wq_a), linearBytes(nx.wkv), linearBytes(nx.wq_b) }, 16 << 20);
+            } else {
+                try dr.prefetch(e, &.{linearBytes(head_w)}, 16 << 20);
+            }
             try e.gatherF32(e.sendOf(dr.pm, dr.gm, R * d * 4), dr.gm, R * d, .at(.draft_moe, j));
             try Probe.check(probe, .moe_gather, j, dr.gm);
             pending = dr.gm;
@@ -660,7 +738,6 @@ pub const Drafter = struct {
         if (compact) {
             try e.ops.copyRows(e.s, dr.xc, n * d * 2, dr.x, steps * d * 2, steps * d * 2, N);
         }
-        const head_w = dr.ds.draft_head orelse e.w.head;
         if (ch.fql != null and head_r <= ch.fql.?.cap and fitq_linear.canFuseRmsnormRot256(e.fql, head_w, d)) {
             try fitq_linear.rmsnormRot256(e.fql.?, e.s, head_w, ch.fql.?, head_src, d, dr.ds.norm, dr.xn, d, c.eps, head_r);
             try fitq_linear.linearPreRotated(e.fql.?, e.s, head_w, ch.fql.?, dr.local, head_w.n, head_r, false, false);
@@ -668,6 +745,7 @@ pub const Drafter = struct {
             try tri_basic.rmsnorm(t, head_src, d, dr.ds.norm, dr.xn, d, c.eps, head_r, d);
             try prompt.grouped(e, ch, head_r, &.{head_w}, &.{dr.xn}, &.{d}, &.{dr.local}, &.{head_w.n}, &.{.f32});
         }
+        try dr.joinPrefetch(e);
         try Probe.check(probe, .local, S, dr.local);
         // the Markov loop: out [N, steps + 1], each stream's last token first.
         // Place send in-place inside dr.mg (direct_bufs[3]) and ping-pong +0/+4096 across odd/even steps so

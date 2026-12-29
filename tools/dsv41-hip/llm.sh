@@ -248,8 +248,8 @@ apply_transport_to_conf() {
     upsert_conf_key "$conf" "COLL_DIRECT_KIB" "$direct_kib"
     upsert_conf_key "$conf" "COLL_PROXY_STRIPE_KIB" "0"
     upsert_conf_key "$conf" "PREFILL_CHUNK" "$prefill_chunk"
-    upsert_conf_key "$conf" "ROUND_MS" "30.1,37.4,42.3,47.1,51.6,53.9,58.1,62.3,66.4,70.5,74.3,77.9,81.4,84.8,88.1,91.4"
-    upsert_conf_key "$conf" "DRAFT_MS" "5.4"
+    upsert_conf_key "$conf" "ROUND_MS" "32.2,39.4,44.8,50.6,55.8,59.5,64.5,70.0,75.5,81.0,86.0,90.5,94.5,98.0,101.0,103.8"
+    upsert_conf_key "$conf" "DRAFT_MS" "3.8"
   else
     local prefill_chunk="${chunk_opt:-2048}"
     upsert_conf_key "$conf" "RANK0_HOST" "node0"

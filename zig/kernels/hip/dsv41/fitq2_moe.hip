@@ -509,14 +509,14 @@ static __device__ __forceinline__ float Fq2WaveTotSc(
  * Each K-split owns every KSplit-th Block-128 (8 tiles of 16 weights = 128 elements).
  * Factored-centre sum_sc is computed once outside the K-loop via Fq2WaveTotSc (-8 VGPRs, zero in-loop act_sum).
  * Passing `rows_token` pointer instead of an 8-element SGPR array eliminates SGPR->VGPR spills on gateup_dec! */
-template <int KSplit, int MaxGroup, bool ContiguousRows, uint32_t Code>
+template <int KSplit, int MaxGroup, bool ContiguousRows, uint32_t Code, bool SpecM34 = false>
 static __device__ __forceinline__ void Fq2MoeDecAccum(
     uint32_t code_uni, uint32_t w_uni_rt,
     tf_ds_cgptr_t<uint32_t> e_streams,
     tf_ds_cgptr_t<tf_ds_u32x4_t> act_v4,
     tf_ds_cgptr_t<float> act_scale,
     tf_ds_cgptr_t<int32_t> rows_token, uint32_t start_pos, int m,
-    uint32_t ti, int r, int half_base, uint32_t nt_k, uint32_t n_blk,
+    uint32_t ti, int r, int half_base, int lane, uint32_t nt_k, uint32_t n_blk,
     uint32_t ks_uni, float f_acc[MaxGroup]) {
 #pragma unroll
     for (int i = 0; i < MaxGroup; ++i) f_acc[i] = 0.0f;
@@ -614,6 +614,78 @@ static __device__ __forceinline__ void Fq2MoeDecAccum(
         return;
     }
 
+    // Cache up to 8 group token row indices across wave lanes 0..7 in 1 VGPR (0 extra SGPRs, 0 extra LDS,
+    // eliminates global rows_token reloads inside the inner dt loop for m >= 3).
+    uint32_t my_tok = 0u;
+    if constexpr (!ContiguousRows) {
+        if (lane < m) my_tok = static_cast<uint32_t>(rows_token[start_pos + static_cast<uint32_t>(lane)]);
+    }
+    auto tokOf = [&](int i) -> uint32_t {
+        if constexpr (ContiguousRows) return start_pos + static_cast<uint32_t>(i);
+        return static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(my_tok), i));
+    };
+
+    if constexpr (SpecM34) {
+        if (m == 3 || m == 4) {
+            const uint32_t t0 = tokOf(0);
+            const uint32_t t1 = tokOf(1);
+            const uint32_t t2 = tokOf(2);
+            const uint32_t t3 = (m == 4) ? tokOf(3) : t2;
+            const uint64_t ar0 = static_cast<uint64_t>(t0) * nt_k;
+            const uint64_t ar1 = static_cast<uint64_t>(t1) * nt_k;
+            const uint64_t ar2 = static_cast<uint64_t>(t2) * nt_k;
+            const uint64_t ar3 = static_cast<uint64_t>(t3) * nt_k;
+            float fa0 = 0.0f, fa1 = 0.0f, fa2 = 0.0f, fa3 = 0.0f;
+#pragma clang loop unroll(disable)
+            for (uint32_t b = ks_uni; b < n_blk; b += static_cast<uint32_t>(KSplit)) {
+                int32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+                const uint32_t tj_base = b << 3;
+                tf_ds_cgptr_t<uint32_t> tptr = e_streams + row_base + static_cast<uint64_t>(tj_base) * w_uni;
+                Fq2Raw2 rw_cur = Fq2FetchRawC<Code>(tptr, r, plan);
+                tf_ds_u32x4_t av0 = act_v4[ar0 + tj_base];
+                tf_ds_u32x4_t av1 = act_v4[ar1 + tj_base];
+                tf_ds_u32x4_t av2 = act_v4[ar2 + tj_base];
+                tf_ds_u32x4_t av3 = (m == 4) ? act_v4[ar3 + tj_base] : av2;
+#pragma clang loop unroll(disable)
+                for (uint32_t dt = 0; dt < 8u; ++dt) {
+                    Fq2Raw2 rw_nxt;
+                    tf_ds_u32x4_t n0, n1, n2, n3;
+                    if (dt + 1u < 8u) {
+                        const uint32_t tjn = tj_base + dt + 1u;
+                        rw_nxt = Fq2FetchRawC<Code>(tptr + static_cast<uint64_t>(dt + 1u) * w_uni, r, plan);
+                        n0 = act_v4[ar0 + tjn];
+                        n1 = act_v4[ar1 + tjn];
+                        n2 = act_v4[ar2 + tjn];
+                        n3 = (m == 4) ? act_v4[ar3 + tjn] : n2;
+                    }
+                    uint32_t q[4];
+                    Fq2MoeDecodeFromRawC<Code>(code_uni, rw_cur, plan, r, half_base, q);
+                    a0 = tf_ds_sdot4(q[0], av0.x, a0); a1 = tf_ds_sdot4(q[0], av1.x, a1);
+                    a2 = tf_ds_sdot4(q[0], av2.x, a2); if (m == 4) a3 = tf_ds_sdot4(q[0], av3.x, a3);
+                    a0 = tf_ds_sdot4(q[1], av0.y, a0); a1 = tf_ds_sdot4(q[1], av1.y, a1);
+                    a2 = tf_ds_sdot4(q[1], av2.y, a2); if (m == 4) a3 = tf_ds_sdot4(q[1], av3.y, a3);
+                    a0 = tf_ds_sdot4(q[2], av0.z, a0); a1 = tf_ds_sdot4(q[2], av1.z, a1);
+                    a2 = tf_ds_sdot4(q[2], av2.z, a2); if (m == 4) a3 = tf_ds_sdot4(q[2], av3.z, a3);
+                    a0 = tf_ds_sdot4(q[3], av0.w, a0); a1 = tf_ds_sdot4(q[3], av1.w, a1);
+                    a2 = tf_ds_sdot4(q[3], av2.w, a2); if (m == 4) a3 = tf_ds_sdot4(q[3], av3.w, a3);
+                    if (dt + 1u < 8u) {
+                        rw_cur = rw_nxt;
+                        av0 = n0; av1 = n1; av2 = n2; av3 = n3;
+                    }
+                }
+                fa0 = fmaf(tf_ds_readfirstlane_f32(act_scale[static_cast<uint64_t>(t0) * n_blk + b]), static_cast<float>(a0), fa0);
+                fa1 = fmaf(tf_ds_readfirstlane_f32(act_scale[static_cast<uint64_t>(t1) * n_blk + b]), static_cast<float>(a1), fa1);
+                fa2 = fmaf(tf_ds_readfirstlane_f32(act_scale[static_cast<uint64_t>(t2) * n_blk + b]), static_cast<float>(a2), fa2);
+                if (m == 4) fa3 = fmaf(tf_ds_readfirstlane_f32(act_scale[static_cast<uint64_t>(t3) * n_blk + b]), static_cast<float>(a3), fa3);
+            }
+            f_acc[0] = fa0;
+            f_acc[1] = fa1;
+            f_acc[2] = fa2;
+            if (m == 4) f_acc[3] = fa3;
+            return;
+        }
+    }
+
 #pragma clang loop unroll(disable)
     for (uint32_t b = ks_uni; b < n_blk; b += static_cast<uint32_t>(KSplit)) {
         int32_t acc[MaxGroup];
@@ -622,6 +694,7 @@ static __device__ __forceinline__ void Fq2MoeDecAccum(
         const uint32_t tj_base = b << 3;
         tf_ds_cgptr_t<uint32_t> tptr = e_streams + row_base + static_cast<uint64_t>(tj_base) * w_uni;
         Fq2Raw2 rw_cur = Fq2FetchRawC<Code>(tptr, r, plan);
+        tf_ds_u32x4_t av_cur = act_v4[static_cast<uint64_t>(tokOf(0)) * nt_k + tj_base];
 #pragma clang loop unroll(disable)
         for (uint32_t dt = 0; dt < 8u; ++dt) {
             Fq2Raw2 rw_nxt;
@@ -630,16 +703,22 @@ static __device__ __forceinline__ void Fq2MoeDecAccum(
             Fq2MoeDecodeFromRawC<Code>(code_uni, rw_cur, plan, r, half_base, q);
             const uint32_t tj = tj_base + dt;
             for (int i = 0; i < m; ++i) {
-                const tf_ds_u32x4_t av = act_v4[static_cast<uint64_t>(rowAt(i)) * nt_k + tj];
-                acc[i] = tf_ds_sdot4(q[0], av.x, acc[i]);
-                acc[i] = tf_ds_sdot4(q[1], av.y, acc[i]);
-                acc[i] = tf_ds_sdot4(q[2], av.z, acc[i]);
-                acc[i] = tf_ds_sdot4(q[3], av.w, acc[i]);
+                tf_ds_u32x4_t av_nxt;
+                if (i + 1 < m) {
+                    av_nxt = act_v4[static_cast<uint64_t>(tokOf(i + 1)) * nt_k + tj];
+                } else if (dt + 1u < 8u) {
+                    av_nxt = act_v4[static_cast<uint64_t>(tokOf(0)) * nt_k + tj + 1u];
+                }
+                acc[i] = tf_ds_sdot4(q[0], av_cur.x, acc[i]);
+                acc[i] = tf_ds_sdot4(q[1], av_cur.y, acc[i]);
+                acc[i] = tf_ds_sdot4(q[2], av_cur.z, acc[i]);
+                acc[i] = tf_ds_sdot4(q[3], av_cur.w, acc[i]);
+                if (i + 1 < m || dt + 1u < 8u) av_cur = av_nxt;
             }
             if (dt + 1u < 8u) rw_cur = rw_nxt;
         }
         for (int i = 0; i < m; ++i) {
-            const uint64_t bidx = static_cast<uint64_t>(rowAt(i)) * n_blk + b;
+            const uint64_t bidx = static_cast<uint64_t>(tokOf(i)) * n_blk + b;
             const float sc = tf_ds_readfirstlane_f32(act_scale[bidx]);
             f_acc[i] = fmaf(sc, static_cast<float>(acc[i]), f_acc[i]);
         }
@@ -653,28 +732,28 @@ static __device__ __forceinline__ void Fq2MoeDecAccumDispatch(
     tf_ds_cgptr_t<tf_ds_u32x4_t> act_v4,
     tf_ds_cgptr_t<float> act_scale,
     tf_ds_cgptr_t<int32_t> rows_token, uint32_t start_pos, int m,
-    uint32_t ti, int r, int half_base, uint32_t nt_k, uint32_t n_blk,
+    uint32_t ti, int r, int half_base, int lane, uint32_t nt_k, uint32_t n_blk,
     uint32_t ks_uni, float f_acc[MaxGroup]) {
     switch (code_uni) {
         case kMoeFq3p5:
             Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, kMoeFq3p5>(
-                code_uni, 28u, e_streams, act_v4, act_scale, rows_token, start_pos, m, ti, r, half_base, nt_k, n_blk, ks_uni, f_acc);
+                code_uni, 28u, e_streams, act_v4, act_scale, rows_token, start_pos, m, ti, r, half_base, lane, nt_k, n_blk, ks_uni, f_acc);
             break;
         case kMoeFq3:
             Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, kMoeFq3>(
-                code_uni, 24u, e_streams, act_v4, act_scale, rows_token, start_pos, m, ti, r, half_base, nt_k, n_blk, ks_uni, f_acc);
+                code_uni, 24u, e_streams, act_v4, act_scale, rows_token, start_pos, m, ti, r, half_base, lane, nt_k, n_blk, ks_uni, f_acc);
             break;
         case kMoeFq4:
             Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, kMoeFq4>(
-                code_uni, 32u, e_streams, act_v4, act_scale, rows_token, start_pos, m, ti, r, half_base, nt_k, n_blk, ks_uni, f_acc);
+                code_uni, 32u, e_streams, act_v4, act_scale, rows_token, start_pos, m, ti, r, half_base, lane, nt_k, n_blk, ks_uni, f_acc);
             break;
         case kMoeFq2:
             Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, kMoeFq2>(
-                code_uni, 16u, e_streams, act_v4, act_scale, rows_token, start_pos, m, ti, r, half_base, nt_k, n_blk, ks_uni, f_acc);
+                code_uni, 16u, e_streams, act_v4, act_scale, rows_token, start_pos, m, ti, r, half_base, lane, nt_k, n_blk, ks_uni, f_acc);
             break;
         default:
             Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, 0u>(
-                code_uni, w_uni, e_streams, act_v4, act_scale, rows_token, start_pos, m, ti, r, half_base, nt_k, n_blk, ks_uni, f_acc);
+                code_uni, w_uni, e_streams, act_v4, act_scale, rows_token, start_pos, m, ti, r, half_base, lane, nt_k, n_blk, ks_uni, f_acc);
             break;
     }
 }
@@ -1063,7 +1142,8 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_fq2_moe_pre_route(tf_ds_
 /* 5. Grouped Decode Gate+Up 128-row KSplit4 2-Pass (FITQ 2.0 mixed-code, Block-128 A8, FP32 s_row).
  * Exact 16,384 B LDS + wave-reduced factored-centre inside ks==0 (zero ct_val/sum_sc live in K-loop) -> 4 WGs/CU (16w/SIMD)!
  * Grid: (inter / 128, max_slots, 1), Block: 512. */
-extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16))) tf_ds_fq2_moe_gateup_dec(tf_ds_fitq2_moe_args a) {
+template <uint32_t FixedCode>
+static __device__ __forceinline__ void Fq2MoeGateupDecBody(tf_ds_fitq2_moe_args a) {
     constexpr int kMaxGroup = 8;
     const uint32_t gidx = blockIdx.y;
     const uint32_t n_groups = __builtin_amdgcn_readfirstlane(tf_ds_gconst<uint32_t>(a.counters)[0]);
@@ -1079,8 +1159,8 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
     const uint32_t start = __builtin_amdgcn_readfirstlane(grp.y);
 
     const tf_ds_fq2_expert_desc dsc = tf_ds_gconst<tf_ds_fq2_expert_desc>(a.desc)[le];
-    const uint32_t code = __builtin_amdgcn_readfirstlane(dsc.gu_code);
-    const uint32_t w_tile = __builtin_amdgcn_readfirstlane(Fq2MoeTileWords(code));
+    const uint32_t code = (FixedCode != 0u) ? FixedCode : __builtin_amdgcn_readfirstlane(dsc.gu_code);
+    const uint32_t w_tile = (FixedCode != 0u) ? Fq2TileWordsC<FixedCode>(FixedCode) : __builtin_amdgcn_readfirstlane(Fq2MoeTileWords(code));
     const float unit = tf_ds_readfirstlane_f32(dsc.gu_unit);
     const float centre = tf_ds_readfirstlane_f32(dsc.gu_centre);
     const uint64_t e_off = dsc.gu_word_off;
@@ -1106,14 +1186,21 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
     const int r_in_tile = row_local & 15;
     const int half_base = lane & 16;
 
-    float ct_cache0 = 0.0f, ct_cache1 = 0.0f;
+    // Cache all m <= 8 factored-centre terms across lanes 0..7 in 1 VGPR (0 extra SGPRs, 0 extra LDS).
+    float my_ct = 0.0f;
 #pragma clang loop unroll(disable)
     for (int pass = 0; pass < 2; ++pass) {
         const uint32_t ti = (pass ? (half_n >> 4) : 0u) + ti_base;
         float f_acc[kMaxGroup];
-        Fq2MoeDecAccumDispatch<4, kMaxGroup, false>(
-            code, w_tile, e_streams, act_v4, act_sc,
-            rows_token, start, m, ti, r_in_tile, half_base, nt_k, n_blk, ks, f_acc);
+        if constexpr (FixedCode != 0u) {
+            Fq2MoeDecAccum<4, kMaxGroup, false, FixedCode, true>(
+                code, w_tile, e_streams, act_v4, act_sc,
+                rows_token, start, m, ti, r_in_tile, half_base, lane, nt_k, n_blk, ks, f_acc);
+        } else {
+            Fq2MoeDecAccumDispatch<4, kMaxGroup, false>(
+                code, w_tile, e_streams, act_v4, act_sc,
+                rows_token, start, m, ti, r_in_tile, half_base, lane, nt_k, n_blk, ks, f_acc);
+        }
 
         if (ks > 0u) {
             for (int i = 0; i < m; ++i) s_tmp[ks - 1u][i][row_local] = f_acc[i];
@@ -1127,15 +1214,9 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
                 if (pass == 0) {
                     const uint32_t tok = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(rows_token[start + static_cast<uint32_t>(i)]));
                     ct = tf_ds_readfirstlane_f32(centre * Fq2WaveTotSc(act_sc, act_sm, tok, n_blk, lane));
-                    if (i == 0) ct_cache0 = ct;
-                    else if (i == 1) ct_cache1 = ct;
-                } else if (i == 0) {
-                    ct = ct_cache0;
-                } else if (i == 1) {
-                    ct = ct_cache1;
+                    if (lane == i) my_ct = ct;
                 } else {
-                    const uint32_t tok = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(rows_token[start + static_cast<uint32_t>(i)]));
-                    ct = centre * Fq2WaveTotSc(act_sc, act_sm, tok, n_blk, lane);
+                    ct = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(my_ct), i));
                 }
                 const float tot = f_acc[i] + s_tmp[0][i][row_local] + s_tmp[1][i][row_local] + s_tmp[2][i][row_local];
                 const float val = (tot - ct) * unit * sr;
@@ -1171,10 +1252,20 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
     }
 }
 
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16))) tf_ds_fq2_moe_gateup_dec(tf_ds_fitq2_moe_args a) {
+    Fq2MoeGateupDecBody<0u>(a);
+}
+
+/* Dedicated lightweight fq2-only Gate+Up decode kernel for DSpark MTP (~3 KiB vs 31 KiB mixed kernel, pipelined m=1..8). */
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16))) tf_ds_fq2_moe_gateup_dec_fq2(tf_ds_fitq2_moe_args a) {
+    Fq2MoeGateupDecBody<kMoeFq2>(a);
+}
+
 /* 6. Grouped Decode Down 128-row KSplit3 (FITQ 2.0 mixed-code, Block-128 A8, FP32 s_row; exact for 9 & 18 blocks).
  * Exact 8,192 B LDS (zero prologue barriers!) + wave-reduced factored-centre inside ks==0.
  * Grid: (d / 128 = 40, max_slots, 1), Block: 384 (3 K-splits x 128 rows). */
-extern "C" __global__ void __launch_bounds__(384) tf_ds_fq2_moe_down_dec(tf_ds_fitq2_moe_args a) {
+template <uint32_t FixedCode>
+static __device__ __forceinline__ void Fq2MoeDownDecBody(tf_ds_fitq2_moe_args a) {
     constexpr int kMaxGroup = 8;
     const uint32_t gidx = blockIdx.y;
     const uint32_t n_groups = __builtin_amdgcn_readfirstlane(tf_ds_gconst<uint32_t>(a.counters)[0]);
@@ -1190,8 +1281,8 @@ extern "C" __global__ void __launch_bounds__(384) tf_ds_fq2_moe_down_dec(tf_ds_f
     const uint32_t start = __builtin_amdgcn_readfirstlane(grp.y);
 
     const tf_ds_fq2_expert_desc dsc = tf_ds_gconst<tf_ds_fq2_expert_desc>(a.desc)[le];
-    const uint32_t code = __builtin_amdgcn_readfirstlane(dsc.dn_code);
-    const uint32_t w_tile = __builtin_amdgcn_readfirstlane(Fq2MoeTileWords(code));
+    const uint32_t code = (FixedCode != 0u) ? FixedCode : __builtin_amdgcn_readfirstlane(dsc.dn_code);
+    const uint32_t w_tile = (FixedCode != 0u) ? Fq2TileWordsC<FixedCode>(FixedCode) : __builtin_amdgcn_readfirstlane(Fq2MoeTileWords(code));
     const float unit = tf_ds_readfirstlane_f32(dsc.dn_unit);
     const float centre = tf_ds_readfirstlane_f32(dsc.dn_centre);
     const uint64_t e_off = dsc.dn_word_off;
@@ -1214,9 +1305,15 @@ extern "C" __global__ void __launch_bounds__(384) tf_ds_fq2_moe_down_dec(tf_ds_f
     const int half_base = lane & 16;
 
     float f_acc[kMaxGroup];
-    Fq2MoeDecAccumDispatch<3, kMaxGroup, true>(
-        code, w_tile, e_streams, act_v4, act_sc,
-        nullptr, start, m, ti, r_in_tile, half_base, nt_k, n_blk, ks, f_acc);
+    if constexpr (FixedCode != 0u) {
+        Fq2MoeDecAccum<3, kMaxGroup, true, FixedCode, true>(
+            code, w_tile, e_streams, act_v4, act_sc,
+            nullptr, start, m, ti, r_in_tile, half_base, lane, nt_k, n_blk, ks, f_acc);
+    } else {
+        Fq2MoeDecAccumDispatch<3, kMaxGroup, true>(
+            code, w_tile, e_streams, act_v4, act_sc,
+            nullptr, start, m, ti, r_in_tile, half_base, lane, nt_k, n_blk, ks, f_acc);
+    }
 
     if (ks > 0u) {
         for (int i = 0; i < m; ++i) s_tmp[ks - 1u][i][row_local] = f_acc[i];
@@ -1243,6 +1340,15 @@ extern "C" __global__ void __launch_bounds__(384) tf_ds_fq2_moe_down_dec(tf_ds_f
         reinterpret_cast<tf_ds_gptr_t<tf_ds_f32x4_t>>(tf_ds_gmut<float>(a.down_out) + out_base)[lane] =
             tf_ds_f32x4_t{v[0], v[1], v[2], v[3]};
     }
+}
+
+extern "C" __global__ void __launch_bounds__(384) tf_ds_fq2_moe_down_dec(tf_ds_fitq2_moe_args a) {
+    Fq2MoeDownDecBody<0u>(a);
+}
+
+/* Dedicated lightweight fq2-only Down decode kernel for DSpark MTP (~3 KiB vs 27 KiB mixed kernel, pipelined m=1..8). */
+extern "C" __global__ void __launch_bounds__(384) tf_ds_fq2_moe_down_dec_fq2(tf_ds_fitq2_moe_args a) {
+    Fq2MoeDownDecBody<kMoeFq2>(a);
 }
 
 /* 7. Prefill Compacted Gate+Up 64-token Tile WMMA (2wm x 8wn, BM=64, BN=128, BK=64, 17,664 B LDS -> 3 WGs/WGP = 12w/SIMD).
