@@ -1519,6 +1519,12 @@ pub const Model = struct {
                 if (p.*) |q| try en.comm.gatherEnd(q, en.s);
                 p.* = try en.comm.gatherBegin(site, src, dst, count, dtype, en.s);
             }
+            fn end(en: *const prompt.Engine, p: *?coll.Coll.Pending) !void {
+                if (p.*) |q| {
+                    try en.comm.gatherEnd(q, en.s);
+                    p.* = null;
+                }
+            }
         };
         const cut = c.layers / 2;
         var tq: [2]u64 = .{ 0, 0 }; // a profile's Engram clocks (engramRows to engramGate)
@@ -1552,13 +1558,15 @@ pub const Model = struct {
                 tq[0] = try prompt.engramRows(e, hs[0], eh, next_li, seq, true, false);
                 const xa0 = prompt.engramXchg(e, hs[0], next_li, 0);
                 try Zip.next(e, &pend, .at(.prompt_engram, next_li), xa0.send, xa0.recv, xa0.count, xa0.dtype);
-                // Step 2 (covers A.p0): B.attnMixes + B.attention -> end A.p0, begin A.ga(li)
+                // Step 2 (covers A.p0): B.attnMixes + B.attention -> end A.p0, A.sum(li+1) [frees ek & ekg_p0], begin A.ga(li)
+                // Running A.sum before staging A.ga guarantees the peer has finished reading shared ekg_p0 before we fire B.p0 after end A.ga.
                 try prompt.attnMixes(e, hs[1], li);
                 if (taps) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, hs[1], j);
                 try prompt.attention(e, hs[1], &m.view, &sh[1], li, m.ring_view[li], 0, false);
-                try Zip.next(e, &pend, .at(.prompt_attn, li), hs[0].attnOut(e), hs[0].ga, hs[0].n * c.hidden, .f32);
-                // Step 3 (covers A.ga(li)): A.sum(li+1) [frees ek & ekg_p0] + B.rows(li+1) [reuses ek & ekg_p0] -> end A.ga(li), begin B.p0
+                try Zip.end(e, &pend);
                 try prompt.engramSum(e, hs[0], next_li);
+                try Zip.next(e, &pend, .at(.prompt_attn, li), hs[0].attnOut(e), hs[0].ga, hs[0].n * c.hidden, .f32);
+                // Step 3 (covers A.ga(li)): B.rows(li+1) [reuses ek & ekg_p0] -> end A.ga(li), begin B.p0
                 tq[1] = try prompt.engramRows(e, hs[1], eh, next_li, seq, true, false);
                 try m.engramAheadNext(next_li, seq, start, n, &ahead);
                 const xb0 = prompt.engramXchg(e, hs[1], next_li, 0);

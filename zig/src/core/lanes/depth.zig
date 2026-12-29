@@ -126,7 +126,7 @@ pub const Rule = struct {
 
     /// The most expected tokens a ms, probing one depth farther every `depth_probe_every` rounds.
     pub fn depth(r: *Rule, who: Who) !i64 {
-        const most = @min(@as(i64, r.most_drafts), @max(1, who.draft_room - 1));
+        const most = @min(@as(i64, r.most_drafts), @max(0, who.draft_room - 1));
         if (most <= 0) return 0;
         const p = try r.rates(who);
         if (r.family_costs.empty()) {
@@ -178,7 +178,7 @@ pub const Rule = struct {
     /// Python `_head_depth`: the next round's head drafts for a stream (0 when forced, 1 with a copy ahead).
     pub fn headDepth(r: *Rule, who: *const Who, budget: ?i64, probe: Probe) !i64 {
         const d: i64 = if (who.finished) 0 else if (budget) |b| b else if (r.node_probabilities)
-            @min(@as(i64, r.most_drafts), @max(1, who.draft_room - 1))
+            @min(@as(i64, r.most_drafts), @max(0, who.draft_room - 1))
         else
             try r.depth(who.*);
         if (who.forced) return 0;
@@ -190,7 +190,7 @@ pub const Rule = struct {
     pub fn budgets(r: *Rule, whos: []Who, probe: Probe, out: []i64) !void {
         if (r.node_probabilities) {
             for (whos, out) |*w, *o| {
-                const base_d: i64 = if (w.finished) 0 else @min(@as(i64, r.most_drafts), @max(1, w.draft_room - 1));
+                const base_d: i64 = if (w.finished) 0 else @min(@as(i64, r.most_drafts), @max(0, w.draft_room - 1));
                 const granted: i64 = if (w.granted) |g| g else r.most_drafts;
                 const d = @min(base_d, granted + r.k.draft_slack);
                 o.* = if (w.forced) 0 else if (d != 0 and probe.copy(probe.ptr, w)) 1 else d;

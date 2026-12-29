@@ -115,11 +115,13 @@ pub const Item = struct { slot: usize, taps: u64, n: usize, start: usize };
 const MarkovGather = struct {
     e: *const Engine,
     dst: u64,
+    dst_alt: u64 = 0,
 
     fn run(ctx: *anyopaque, send: u64, rows: usize, step: usize) anyerror!u64 {
         const g: *MarkovGather = @ptrCast(@alignCast(ctx));
-        try g.e.gatherF32(send, g.dst, rows * 4, .at(.draft_markov, step));
-        return g.dst;
+        const dst = if ((step & 1) == 1 and g.dst_alt != 0) g.dst_alt else g.dst;
+        try g.e.gatherF32(send, dst, rows * 4, .at(.draft_markov, step));
+        return dst;
     }
 };
 
@@ -226,6 +228,7 @@ pub const Drafter = struct {
     mk: tri_markov.Markov,
     msc: tri_markov.Scratch,
     mg: u64, // fp32 [world, max_streams, 4]: a step's gathered bests
+    mg_direct: bool = false, // true when mg points to a Direct RDMA buffer (>= 8 KiB, supports +4096 ping-pong)
     keys: u64, // tri_aux.MarkovKey [max_streams]: a sampled pass's keys (aux.markov_race reads them)
     out: u64, // int64 [max_streams, n + 1]: each stream's last token, then its drafts
     // the confidence head
@@ -392,6 +395,7 @@ pub const Drafter = struct {
         };
         try prompt.fill(e, dr.msc.send, 0, s_cap * 4 * 4);
         dr.mg = if (direct.mg != 0) direct.mg else try eph.take(dr.mk.world * s_cap * 4 * 4);
+        dr.mg_direct = direct.mg != 0;
         dr.keys = try eph.take(s_cap * @sizeOf(SampleKey));
         dr.out = try eph.take(s_cap * (max_block + 1) * 8);
         // the confidence head
@@ -644,11 +648,16 @@ pub const Drafter = struct {
         }
         try Probe.check(probe, .local, S, dr.local);
         // the Markov loop: out [N, steps + 1], each stream's last token first.
-        // Place send in-place inside dr.mg (direct_bufs[3]) so each step uses zero-copy Direct RDMA instead of staged.
+        // Place send in-place inside dr.mg (direct_bufs[3]) and ping-pong +0/+4096 across odd/even steps so
+        // a fast peer's one-sided RDMA WRITE for step i+1 can never overwrite step i before local markov_pick reads it.
         const ts = steps + 1;
-        var g: MarkovGather = .{ .e = e, .dst = dr.mg };
+        const mg_alt: u64 = if (dr.mg_direct) dr.mg + 4096 else 0;
+        var g: MarkovGather = .{ .e = e, .dst = dr.mg, .dst_alt = mg_alt };
         var msc = dr.msc;
-        if (dr.mk.split and e.world > 1) msc.send = e.sendOf(dr.msc.send, dr.mg, N * 4 * 4);
+        if (dr.mk.split and e.world > 1) {
+            msc.send = e.sendOf(dr.msc.send, dr.mg, N * 4 * 4);
+            if (mg_alt != 0) msc.send_alt = e.sendOf(dr.msc.send, mg_alt, N * 4 * 4);
+        }
         const rc: ?tri_markov.Race = if (race) .{ .f = t.aux.?.markov_race.?, .keys = dr.keys } else null;
         try dr.mk.steps(t, dr.local, dr.out, ts, N, mk_block, steps, msc, .{ .ctx = &g, .run = MarkovGather.run }, rc);
         try Probe.check(probe, .markov, S, dr.out);

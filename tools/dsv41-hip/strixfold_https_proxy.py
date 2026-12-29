@@ -12,6 +12,7 @@ import asyncio
 import hmac
 import json
 import signal
+import socket
 import ssl
 import sys
 from pathlib import Path
@@ -31,8 +32,17 @@ from protocol import (  # noqa: E402
     strip_hop_headers,
 )
 
-CHUNK_SIZE = 16384
+CHUNK_SIZE = 262144
 UPSTREAM_TIMEOUT = 1800.0  # allow long 524K prefill waits
+
+
+def _set_nodelay(writer: asyncio.StreamWriter) -> None:
+    sock = writer.get_extra_info("socket")
+    if sock is not None:
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
 
 
 def load_api_keys(key_file: str) -> list[str]:
@@ -74,7 +84,7 @@ async def relay_chunked_body(reader: asyncio.StreamReader, up_writer: asyncio.St
     while True:
         size_line = await reader.readline()
         if not size_line:
-            break
+            raise EOFError("Premature EOF in chunked request body")
         if up_writer.is_closing():
             raise BrokenPipeError("Upstream closed during chunked body")
         up_writer.write(size_line)
@@ -133,6 +143,7 @@ class ProxyServer:
         self.valid_keys = valid_keys
 
     async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        _set_nodelay(writer)
         up_writer: asyncio.StreamWriter | None = None
         sent_headers = False
         try:
@@ -154,10 +165,17 @@ class ProxyServer:
             cl_raw = hdr_map.get("content-length")
             cl_int = 0
             if cl_raw is not None:
+                if "chunked" in te:
+                    await send_json(writer, 400, "Bad Request", {"error": {"message": "Both Transfer-Encoding and Content-Length present"}})
+                    return
                 try:
-                    cl_int = max(0, int(cl_raw.strip()))
+                    cl_int = int(cl_raw.strip())
                 except ValueError:
-                    cl_int = 0
+                    await send_json(writer, 400, "Bad Request", {"error": {"message": "Invalid Content-Length header"}})
+                    return
+                if cl_int < 0:
+                    await send_json(writer, 400, "Bad Request", {"error": {"message": "Negative Content-Length header"}})
+                    return
             has_req_body = ("chunked" in te) or (cl_int > 0)
 
             # CORS preflight
@@ -216,6 +234,7 @@ class ProxyServer:
                 up_reader, up_writer = await asyncio.wait_for(
                     open_upstream(self.upstream_host, self.upstream_port), timeout=10.0
                 )
+                _set_nodelay(up_writer)
             except Exception as e:
                 await send_json(
                     writer,
@@ -299,7 +318,7 @@ class ProxyServer:
                     if not data:
                         break
                     writer.write(data)
-                    await writer.drain()
+                    await asyncio.wait_for(writer.drain(), timeout=60.0)
                     rem -= len(data)
             else:
                 while True:
@@ -307,7 +326,7 @@ class ProxyServer:
                     if not data:
                         break
                     writer.write(data)
-                    await writer.drain()
+                    await asyncio.wait_for(writer.drain(), timeout=60.0)
 
             if not body_complete:
                 await graceful_early_close(reader, writer)

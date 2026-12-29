@@ -265,7 +265,7 @@ pub fn chooseAmong(values: []const f32, ids: []const i64, position: u64, s: Samp
             acc += probs[j];
             if (acc < s.top_p) below += 1;
         }
-        const keep = below + 1;
+        const keep = @min(k, below + 1);
         for (keep..k) |j| score[j] = -std.math.inf(f64);
     }
     if (s.min_p > 0.0) {

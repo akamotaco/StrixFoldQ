@@ -471,7 +471,16 @@ async def race_body_and_response_head(
         resp_head_task = asyncio.create_task(read_http_response_head(up_reader))
         if body_coro is not None:
             body_task = asyncio.create_task(body_coro)
-            done, _ = await asyncio.wait({body_task, resp_head_task}, return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait({body_task, resp_head_task}, timeout=timeout_s, return_when=asyncio.FIRST_COMPLETED)
+            if not done:
+                body_task.cancel()
+                resp_head_task.cancel()
+                for t in (body_task, resp_head_task):
+                    try:
+                        await t
+                    except BaseException:
+                        pass
+                raise asyncio.TimeoutError("Timed out waiting for request body / upstream response head")
             if resp_head_task in done:
                 if not body_task.done():
                     body_task.cancel()

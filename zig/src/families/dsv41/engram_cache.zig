@@ -214,11 +214,16 @@ pub const LayerCache = struct {
         if (c.sets == 0) return 0;
         if (c.locked) return c.bytesUsed();
         var got: usize = 0;
+        var all_ok = true;
         const tb = std.mem.sliceAsBytes(c.tags);
-        if (lockSlice(tb.ptr, tb.len)) got += tb.len;
+        if (lockSlice(tb.ptr, tb.len)) {
+            got += tb.len;
+        } else all_ok = false;
         if (lockSlice(c.w_buf.ptr, c.w_buf.len)) {
             got += c.w_buf.len;
         } else {
+            all_ok = false;
+            std.log.warn("engram_cache: mlock failed for w_buf ({d} MiB); falling back to pre-faulted pages", .{c.w_buf.len >> 20});
             // Even without mlock permission, pre-fault w_buf so NonCmaAvail reflects actual physical RAM.
             @memset(c.w_buf, 0);
         }
@@ -226,11 +231,14 @@ pub const LayerCache = struct {
             if (lockSlice(c.s_buf.ptr, c.s_buf.len)) {
                 got += c.s_buf.len;
             } else {
+                all_ok = false;
                 @memset(c.s_buf, 0);
             }
         }
-        if (lockSlice(c.victim.ptr, c.victim.len)) got += c.victim.len;
-        c.locked = got > 0;
+        if (lockSlice(c.victim.ptr, c.victim.len)) {
+            got += c.victim.len;
+        } else all_ok = false;
+        c.locked = all_ok and got > 0;
         return got;
     }
 

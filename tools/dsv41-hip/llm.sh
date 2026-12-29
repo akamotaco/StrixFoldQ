@@ -1185,10 +1185,10 @@ cmd_start() {
       1m|1M|full|max)                                  profile="1m" ;;
       wide|4s|4session|multi)                          profile="wide" ;;
       16k|fast)                                        profile="16k" ;;
-      unbound-16k)                                     is_fitq15=0; is_unbound=1; profile="16k" ;;
-      stock-16k)                                       is_fitq15=0; is_unbound=0; profile="16k" ;;
-      fitq15-16k|fitq15-stock-16k)                     is_fitq15=1; is_unbound=0; profile="16k" ;;
-      fitq15-unbound-16k)                              is_fitq15=1; is_unbound=1; profile="16k" ;;
+      unbound-16k)                                     is_fitq2=0; is_fitq15=0; is_unbound=1; profile="16k" ;;
+      stock-16k)                                       is_fitq2=0; is_fitq15=0; is_unbound=0; profile="16k" ;;
+      fitq15-16k|fitq15-stock-16k)                     is_fitq2=0; is_fitq15=1; is_unbound=0; profile="16k" ;;
+      fitq15-unbound-16k)                              is_fitq2=0; is_fitq15=1; is_unbound=1; profile="16k" ;;
       --thermal=*)                  thermal_mode="${arg#--thermal=}" ;;
       --balanced|--balanced-120w)   thermal_mode="balanced-120w" ;;
       --thermal|--thermal-on|--boost-140w) thermal_mode="boost-140w" ;;
@@ -1785,8 +1785,8 @@ menu_start_deepseek() {
     2|2.0u|fitq2-unbound|2.0-unbound)  variant="fitq2-unbound" ;;
     3|1.5|fitq15|fitq15-stock)         variant="fitq15" ;;
     4|1.5u|fitq15-unbound|1.5-unbound) variant="fitq15-unbound" ;;
-    5|s|stock)                         variant="stock" ;;
-    6|u|unbound)                       variant="unbound" ;;
+    5|s|stock)                         variant="fitq10-stock" ;;
+    6|u|unbound)                       variant="fitq10-unbound" ;;
     0|q|c)                             return 0 ;;
     *) warn "잘못된 선택입니다: $vchoice"; return 0 ;;
   esac

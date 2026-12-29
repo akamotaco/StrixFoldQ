@@ -709,13 +709,14 @@ pub const Encoder = struct {
         // Re-check rows cache right before encoding: catches duplicate images within the same request.
         if (p.digest) |*d| {
             var do_wake: ?Wake = null;
+            var old_data: []u8 = &.{};
             e.lock();
             const hit = if (e.cache.cap > 0) blk: {
                 const owned = (e.cache.copyAlloc(e.gpa, d, p.want) catch null) orelse break :blk false;
                 p.rows = owned;
                 p.tokens = p.want;
                 p.ready = true;
-                e.gpa.free(p.data);
+                old_data = p.data;
                 p.data = &.{};
                 j.live_rows += p.want;
                 j.live_bytes += owned.len;
@@ -729,13 +730,16 @@ pub const Encoder = struct {
                 break :blk true;
             } else false;
             e.unlock();
-            if (do_wake) |w| w.call(w.ctx);
             if (hit) {
+                // Join any in-flight prefetch thread reading `old_data` BEFORE freeing it.
                 if (pf.take(idx)) |res| {
                     if (res) |buf| e.gpa.free(buf) else |_| {}
                 }
+                if (old_data.len > 0) e.gpa.free(old_data);
+                if (do_wake) |w| w.call(w.ctx);
                 return .go;
             }
+            if (do_wake) |w| w.call(w.ctx);
         }
         const payload = if (p.lazy) blk: {
             if (pf.take(idx)) |res| break :blk try res;

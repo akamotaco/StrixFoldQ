@@ -199,9 +199,19 @@ PY
 # proxy registers is 2 x 8 slots x COLL_SLOT_KIB (plus direct zero-copy buffers when COLL_DIRECT_KIB > 0); memlock must
 # hold at least that, and 256 MiB.
 serve_rdma_check() {
-  local dv=RDMA_DEV$RANK need direct_kib=${COLL_DIRECT_KIB:-0} direct_tot=0 args=()
-  [ "$direct_kib" -gt 0 ] 2>/dev/null && direct_tot=$(( direct_kib * 4 + (direct_kib * 16) / 5 ))
-  need=$(( (2 * 8 * COLL_SLOT_KIB + direct_tot + 1023) / 1024 ))
+  local dv=RDMA_DEV$RANK need direct_kib=${COLL_DIRECT_KIB:-0} direct_tot=0 nslot=8 engram_mlock_mib=0 args=()
+  if [ "$direct_kib" -gt 0 ] 2>/dev/null; then
+    nslot=${COLL_SLOTS:-2}
+    direct_tot=$(( direct_kib * 4 + (direct_kib * 8) / 5 ))
+  else
+    nslot=${COLL_SLOTS:-8}
+  fi
+  if [ "${ENGRAM_MLOCK:-1}" = 1 ]; then
+    local rc_var="ENGRAM_ROW_CACHE_MIB_R${RANK}"
+    engram_mlock_mib=${!rc_var:-${ENGRAM_ROW_CACHE_MIB:-0}}
+    [ "${ENGRAM_PIN_SCALES:-0}" = 1 ] && engram_mlock_mib=$(( engram_mlock_mib + 740 ))
+  fi
+  need=$(( (2 * nslot * COLL_SLOT_KIB + direct_tot + 1023) / 1024 + engram_mlock_mib ))
   [ "$need" -ge 256 ] || need=256
   [ -n "${!dv:-}" ] && args+=(--dev "${!dv}")
   [ -n "$RDMA_IFNAME" ] && args+=(--ifname "$RDMA_IFNAME")

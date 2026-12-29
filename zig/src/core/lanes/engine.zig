@@ -113,7 +113,8 @@ pub const Engine = struct {
             // the head reads the prompt's last row and the first token, and drafts the one after it
             // a stream joining at the bypass load drafts nothing (its first shared round would drop the drafts)
             const bypassed = e.cfg.draft_bypass_at != 0 and e.activeCount() + 1 >= e.cfg.draft_bypass_at;
-            const d: u32 = if (bypassed) 0 else @intCast(try e.rule.depth(win.who(s)));
+            const who = win.who(s);
+            const d: u32 = if (bypassed or who.forced) 0 else @intCast(try e.rule.depth(who));
             asked = d;
             try e.backend.draft(&.{.{ .stream = s, .follow = &.{}, .first = feed, .rows = null, .start = s.prompt_len, .position = position + 1, .depth = d }});
             s.dropHeld(e.gpa);

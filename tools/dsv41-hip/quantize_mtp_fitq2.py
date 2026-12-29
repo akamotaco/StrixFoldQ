@@ -791,13 +791,13 @@ def cmd_repack(args: argparse.Namespace) -> None:
     out = TfdsrkWriter(Path(args.out))
     sc_keys: set[str] = set()
     replaced_linear_bases: set[str] = set()
-    replaces_q4_experts = False
+    replaced_q4_prefixes: set[str] = set()
     for sc in scs:
         for row in sc.entries:
             k = row[0]
             sc_keys.add(k)
             if k.startswith("mtp.") and ".ffn.fitq2." in k:
-                replaces_q4_experts = True
+                replaced_q4_prefixes.add(k.split(".ffn.fitq2.", 1)[0] + ".ffn.q4.")
             if k.endswith("|fitq_meta_i32"):
                 bp = _linear_base_prefix(k)
                 if bp is not None:
@@ -811,7 +811,7 @@ def cmd_repack(args: argparse.Namespace) -> None:
             key = row[0]
             bp = _linear_base_prefix(key)
             if (
-                (replaces_q4_experts and key.startswith("mtp.") and ".ffn.q4." in key)
+                any(key.startswith(pfx) for pfx in replaced_q4_prefixes)
                 or key in sc_keys
                 or (bp is not None and bp in replaced_linear_bases)
             ):

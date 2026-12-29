@@ -32,7 +32,7 @@ fn int(name: []const u8, v: usize) aot.Arg {
 }
 
 /// Markov._scratch(N): pv fp32 and pi int32 [N, n_part], send fp32 [N, 4] (zeroed), the staging rows fp16 [N, cols].
-pub const Scratch = struct { pv: u64, pi: u64, send: u64, stage: u64 };
+pub const Scratch = struct { pv: u64, pi: u64, send: u64, stage: u64, send_alt: u64 = 0 };
 
 /// comm.gather for steps: every rank's (value, index) bests [rows, 4] fp32 gathered at step `step`; returns the
 /// [world, rows, 4] address.
@@ -253,7 +253,9 @@ pub const Markov = struct {
     /// Markov.steps: out [N, count + 1] int64 (out[:, 0] the last tokens) -> out[:, 1:] the drafts, each step's bests gathered over the ranks before its pick; `rc`: raceBest's.
     pub fn steps(m: Markov, t: Tri, lg: u64, out: u64, ts: usize, n: usize, block: usize, count: usize, sc: Scratch, gather: Gather, rc: ?Race) !void {
         for (0..count) |i| {
-            const send = if (rc) |r| try m.raceBest(t, r, lg, out, ts, n, block, i, sc) else (try m.localBest(t, lg, out, ts, n, block, i, sc) orelse continue);
+            var sc_i = sc;
+            if ((i & 1) == 1 and sc.send_alt != 0) sc_i.send = sc.send_alt;
+            const send = if (rc) |r| try m.raceBest(t, r, lg, out, ts, n, block, i, sc_i) else (try m.localBest(t, lg, out, ts, n, block, i, sc_i) orelse continue);
             try m.pick(t, try gather.run(gather.ctx, send, n, i), m.world, out, ts, n, i);
         }
     }

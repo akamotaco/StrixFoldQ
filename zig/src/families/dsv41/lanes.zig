@@ -1430,10 +1430,10 @@ pub const Lanes = struct {
         f.away = false;
     }
 
-    /// A pass that ends without its first token (cancelled, failed, released): rank 1 ends a paused one too.
+    /// A pass that ends without its first token (cancelled, failed, released): rank 1 ends any non-cut-in pass too.
     fn dropFill(self: *Lanes) void {
         const f = self.fill orelse return;
-        if (f.paused) self.send(.fill_end) catch |err| ended(err);
+        if (f.paused or self.held == null) self.send(.fill_end) catch |err| ended(err);
         self.closeFill();
     }
 

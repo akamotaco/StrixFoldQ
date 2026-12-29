@@ -708,9 +708,12 @@ def export_gate_bias_vl_safetensors(ckpt: Fitq2Checkpoint, out_path: Path, n_lay
     blobs: list[bytes] = []
     off = 0
     for tname in bvl_names:
+        rec = ckpt.tensors[tname]
         raw = bytes(ckpt.part_view(tname, "data"))
-        n = len(raw) // 4
-        header[tname] = {"dtype": "F32", "shape": [n], "data_offsets": [off, off + len(raw)]}
+        dt = rec.get("dtype", "F32")
+        elem_sz = {"F32": 4, "BF16": 2, "F16": 2}.get(dt, 4)
+        n = len(raw) // elem_sz
+        header[tname] = {"dtype": dt, "shape": [n], "data_offsets": [off, off + len(raw)]}
         blobs.append(raw)
         off += len(raw)
     hb = json.dumps(header, separators=(",", ":")).encode("utf-8")

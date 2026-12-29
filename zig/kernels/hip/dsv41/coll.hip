@@ -187,6 +187,7 @@ __device__ __forceinline__ void tf_ds_coll_collect_copy_release(
     uint64_t q, uint32_t slot) {
     if (rx != nullptr) {
         tf_ds_coll_copy(peer, rx + (uint64_t)slot * slot_bytes, bytes);
+        __threadfence_system();
         __syncthreads();
     }
     if (threadIdx.x == 0) {

@@ -127,7 +127,7 @@ pub const Ops = struct {
     /// rounds.py _candidates_fast's mask when the pool takes every block: out [rows, nb] u8 (row stride os) = the block
     /// of bsize scores (row stride ss) has a maximum above -inf, or is the row's newest, (vis - 1) // bsize.
     pub fn candFast(o: *const Ops, s: gpu.Stream, score: u64, ss: usize, nb: usize, bsize: usize, vis: u64, out: u64, os: usize, rows: usize) !void {
-        if (rows == 0) return;
+        if (rows == 0 or nb == 0) return;
         var a: gpu.Args = .{};
         a.add(score);
         a.add(@as(c_longlong, @intCast(ss)));
@@ -168,7 +168,7 @@ pub const Ops = struct {
     /// stride os, nb = ceil(width / bsize)) = each block's maximum of the scores [rows, width] (row stride ss; the last
     /// block padded with -inf, a NaN wins), the row's newest block (vis - 1) // bsize pinned to +inf.
     pub fn blockMax(o: *const Ops, s: gpu.Stream, score: u64, ss: usize, width: usize, bsize: usize, vis: u64, out: u64, os: usize, rows: usize) !void {
-        if (rows == 0) return;
+        if (rows == 0 or width == 0 or bsize == 0) return;
         const nb = (width + bsize - 1) / bsize;
         var a: gpu.Args = .{};
         a.add(score);
@@ -202,7 +202,7 @@ pub const Ops = struct {
     /// model.py apply_candidates, in place: -inf at every column of score [rows, width] (row stride ss) whose block of
     /// bsize the row's pool mask (u8, row stride ms) leaves out.
     pub fn applyPool(o: *const Ops, s: gpu.Stream, score: u64, ss: usize, width: usize, bsize: usize, mask: u64, ms: usize, rows: usize) !void {
-        if (rows == 0) return;
+        if (rows == 0 or width == 0) return;
         var a: gpu.Args = .{};
         a.add(score);
         a.add(@as(c_longlong, @intCast(ss)));
@@ -215,7 +215,7 @@ pub const Ops = struct {
 
     /// `rows` rows of `bytes` bytes from src (rows `src_ld` bytes apart) to dst (rows `dst_ld` bytes apart).
     pub fn copyRows(o: *const Ops, s: gpu.Stream, src: u64, src_ld: usize, dst: u64, dst_ld: usize, bytes: usize, rows: usize) !void {
-        if (rows == 0) return;
+        if (rows == 0 or bytes == 0) return;
         if (src_ld < bytes or dst_ld < bytes) return error.Overlap;
         if ((src | dst | src_ld | dst_ld | bytes) % 16 == 0 and rows <= 65535) {
             // 16-byte words, a word a thread (the same bytes)

@@ -320,14 +320,22 @@ pub const Aio = struct {
         }
         a.head += reads;
         var sent: usize = 0;
+        var retries: usize = 0;
         while (sent < reads) {
             const r = ioSubmit(a.ctx, reads - sent, ptrs[sent..].ptr);
             if (r <= 0) {
+                const err_code = -r;
+                if ((err_code == @intFromEnum(std.posix.E.INTR) or err_code == @intFromEnum(std.posix.E.AGAIN)) and retries < 64) {
+                    retries += 1;
+                    _ = a.reap();
+                    continue;
+                }
                 const bp = &a.batches[bidx];
                 bp.left -= reads - sent; // never submitted
                 bp.failed = true;
                 break;
             }
+            retries = 0;
             sent += @intCast(r);
         }
         // finished touches leave the bookkeeping (a waited-for batch leaves in wait)

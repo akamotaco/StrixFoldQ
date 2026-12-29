@@ -1471,9 +1471,14 @@ fn engramLand(e: *const Engine, rd: *Round, eh: *prompt.EngramHost, ah: *Ahead, 
         ah.waited[j] = true;
         try eh.aio.?.wait(ah.ids[j]);
         if (ah.using_cache[j]) eh.cache.?.finish(j, tbl, out_w, out_s, &eh.cache.?.decode_plans[j]);
-        // Start next Engram layer's AIO right now (overlaps 13 layers of Stretch 1).
+        // Start next Engram layer's AIO right now (overlaps 13 layers of Stretch 1); on the last Engram layer
+        // (L14), fire a single-block keep-awake touch when apst_keep is enabled so NVMe never enters APST sleep
+        // across long decode rounds (L14 -> L39 + head + draft).
         if (j + 1 < c.engram_layers.slice().len) {
             if (!ah.submitted[j + 1]) try submitEngramLayer(e, eh, ah, j + 1);
+        } else if (eh.apst_keep) {
+            const cmap = eh.colsMap();
+            if (cmap.len > 0) eh.aio.?.touchOne(tbl, eh.hasher.offsets[j][cmap[0]]) catch {};
         }
     } else if (eh.cache) |ec| {
         const plan = &ec.decode_plans[j];

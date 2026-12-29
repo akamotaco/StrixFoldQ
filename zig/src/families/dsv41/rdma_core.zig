@@ -63,7 +63,7 @@ pub const Core = struct {
         var last_tx_bytes: u64 = 0;
         var direct_hist: [16]DirectUse = @splat(.{});
         var recv_pending: usize = 0;
-        const tx_window: u64 = @max(@as(u64, 1), @min(@as(u64, k.nslot) -| 1, 16));
+        const tx_window: u64 = @max(@as(u64, 1), @min(@as(u64, k.nslot), 16));
         // one completion per poll on cq_recv: peer's write of q + 1 belongs to the next turn
         var wc: [1]vabi.Wc = undefined;
         var wc_tx: [16]vabi.Wc = undefined;
