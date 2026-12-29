@@ -664,10 +664,10 @@ pub const Drafter = struct {
         return .{ 0, 0 };
     }
 
-    const PendingGather = struct { ptr: u64, bf16: bool };
+    const PendingGather = struct { ptr: u64, f16: bool };
 
-    fn canDecodeBf16Gather(e: *const Engine, R: usize, probe: ?Probe) bool {
-        if (!e.decode_bf16_gather or probe != null or e.world > 2) return false;
+    fn canDecodeF16Gather(e: *const Engine, R: usize, probe: ?Probe) bool {
+        if (!e.decode_fp16_gather or probe != null or e.world > 2) return false;
         const ax = e.t.aux orelse return false;
         return ax.hc_mix_dec != null and ax.hc_post != null and
             e.c.hidden == tri_aux.hc_d and R <= tri_aux.hc_dec_max_rows;
@@ -684,7 +684,7 @@ pub const Drafter = struct {
         const hc_fn_bytes: u64 = @as(u64, 24) * 4 * d * 4;
         const gate_bytes: u64 = @as(u64, c.draft_experts) * d * 2;
         const head_w = dr.ds.draft_head orelse e.w.head;
-        const bf16_ok = canDecodeBf16Gather(e, R, probe);
+        const f16_ok = canDecodeF16Gather(e, R, probe);
         // the streams: every row's token embedding in each stream, pre (1, 0, 0, 0)
         try prompt.embedInit(e, dr.row(0), dr.h, dr.pre, R);
         // _stages_fused
@@ -715,20 +715,20 @@ pub const Drafter = struct {
             dr.attn_rot_ready = attn_mix.rotated;
             try Probe.check(probe, .attn_in, j, dr.x);
             try Probe.check(probe, .attn_ring, j, pool.rings[j]);
-            const attn_bf16 = try dr.attention(e, ch, pool, j, R, bf16_ok);
+            const attn_f16 = try dr.attention(e, ch, pool, j, R, f16_ok);
             try Probe.check(probe, .attn_out, j, e.sendOf(dr.pa, dr.ga, R * d * 4));
             // Prefetch this stage's FFN weights into MALL while RDMA attn AllGather (~65-115 us) is in flight.
             const sh_g = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w1) else [2]u64{ 0, 0 };
             const sh_u = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w3) else [2]u64{ 0, 0 };
             const sh_d = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w2) else [2]u64{ 0, 0 };
             try dr.prefetch(e, &.{ .{ lay.hc_ffn[0], hc_fn_bytes }, .{ lay.gate_w, gate_bytes }, sh_g, sh_u, sh_d }, 12 << 20);
-            if (attn_bf16) {
-                try e.gatherBf16(e.sendOf(dr.pa, dr.ga, R * d * 2), dr.ga, R * d, .at(.draft_attn, j));
+            if (attn_f16) {
+                try e.gatherF16(e.sendOf(dr.pa, dr.ga, R * d * 2), dr.ga, R * d, .at(.draft_attn, j));
             } else {
                 try e.gatherF32(e.sendOf(dr.pa, dr.ga, R * d * 4), dr.ga, R * d, .at(.draft_attn, j));
             }
             try Probe.check(probe, .attn_gather, j, dr.ga);
-            pending = .{ .ptr = dr.ga, .bf16 = attn_bf16 };
+            pending = .{ .ptr = dr.ga, .f16 = attn_f16 };
             dr.ffn_rot_ready = false;
             const ffn_rot: ?tri_hc.FinishRot = if (lay.fitq_experts) |fex| blk: {
                 if (R < fitq_experts.prefill_min_rows and fex.d == d and fex.gu_sign_in != 0 and R <= dr.q4_sc.cap) {
@@ -746,7 +746,7 @@ pub const Drafter = struct {
             h = ffn_mix.src;
             dr.ffn_rot_ready = ffn_mix.rotated;
             try Probe.check(probe, .moe_in, j, dr.x);
-            const moe_bf16 = try dr.moe(e, ch, j, R, bf16_ok);
+            const moe_f16 = try dr.moe(e, ch, j, R, f16_ok);
             try Probe.check(probe, .moe_out, j, e.sendOf(dr.pm, dr.gm, R * d * 4));
             // Prefetch next stage's attention linears (or draft LM head on final stage) during RDMA MoE AllGather.
             if (j + 1 < dr.ds.blocks.len) {
@@ -755,18 +755,18 @@ pub const Drafter = struct {
             } else {
                 try dr.prefetch(e, &.{linearBytes(head_w)}, 16 << 20);
             }
-            if (moe_bf16) {
-                try e.gatherBf16(e.sendOf(dr.pm, dr.gm, R * d * 2), dr.gm, R * d, .at(.draft_moe, j));
+            if (moe_f16) {
+                try e.gatherF16(e.sendOf(dr.pm, dr.gm, R * d * 2), dr.gm, R * d, .at(.draft_moe, j));
             } else {
                 try e.gatherF32(e.sendOf(dr.pm, dr.gm, R * d * 4), dr.gm, R * d, .at(.draft_moe, j));
             }
             try Probe.check(probe, .moe_gather, j, dr.gm);
-            pending = .{ .ptr = dr.gm, .bf16 = moe_bf16 };
+            pending = .{ .ptr = dr.gm, .f16 = moe_f16 };
             std.mem.swap(u64, &pre, &pre_f);
         }
         if (pending) |gp| {
-            if (gp.bf16) {
-                try tri_basic.hcPostBf16(t, gp.ptr, h, dr.post, dr.comb, h, e.world, R, d);
+            if (gp.f16) {
+                try tri_basic.hcPostF16(t, gp.ptr, h, dr.post, dr.comb, h, e.world, R, d);
             } else {
                 try tri_basic.hcPost(t, gp.ptr, h, dr.post, dr.comb, h, e.world, R, d);
             }
@@ -817,7 +817,7 @@ pub const Drafter = struct {
     fn mixRot(dr: *Drafter, e: *const Engine, h: u64, spare: *u64, pending: *?PendingGather, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, rot: ?tri_hc.FinishRot, R: usize) !tri_hc.HcPrePfResult {
         const c = e.c;
         if (pending.*) |gp| {
-            const res = try tri_hc.hcPre2Rot(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, .{ .gathered = gp.ptr, .world = e.world, .h_out = spare.*, .g_bf16 = gp.bf16 }, null, rot, R, c.hidden);
+            const res = try tri_hc.hcPre2Rot(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, .{ .gathered = gp.ptr, .world = e.world, .h_out = spare.*, .g_f16 = gp.f16 }, null, rot, R, c.hidden);
             pending.* = null;
             spare.* = h;
             return res;
@@ -829,8 +829,8 @@ pub const Drafter = struct {
         return (try dr.mixRot(e, h, spare, pending, params, pre_in, norm, pre_out, null, R)).src;
     }
 
-    /// BatchDraftGraph._attention (fused): stage j's attention partial pa [R, D] (fp32 or Phase 3A bf16) from its mixed rows x.
-    fn attention(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, j: usize, R: usize, want_bf16: bool) !bool {
+    /// BatchDraftGraph._attention (fused): stage j's attention partial pa [R, D] (fp32 or Phase 3A fp16) from its mixed rows x.
+    fn attention(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, j: usize, R: usize, want_f16: bool) !bool {
         const c = e.c;
         const t = e.t;
         const lay = dr.ds.blocks[j];
@@ -914,12 +914,13 @@ pub const Drafter = struct {
         }
         // (on HIP the attention gather's own block: an in-place gather, Engine.sendOf)
         const sp = tri_attn.decodeSplits(R);
-        const out_bf16 = want_bf16 and lay.wo_b.fitq != null and e.fql != null and ch.fql != null and R <= ch.fql.?.cap;
-        const pa_out = e.sendOf(dr.pa, dr.ga, R * c.hidden * (if (out_bf16) @as(usize, 2) else 4));
+        const out_f16 = want_f16 and ch.fql != null and R <= ch.fql.?.cap and fitq_linear.canDecF16(e.fql, lay.wo_b, R);
+        const out_dt: fitq_linear.OutDType = if (out_f16) .f16 else .f32;
+        const pa_out = e.sendOf(dr.pa, dr.ga, R * c.hidden * (if (out_f16) @as(usize, 2) else 4));
         const fused_woa_wob = fused_woa_parts and
-            fitq_linear.canFuseWoaWobDecOut(e.fql, lay.wo_a[0..lay.groups], lay.wo_b, ch.fql.?, R, hl, hd, rd, out_bf16);
+            fitq_linear.canFuseWoaWobDecOut(e.fql, lay.wo_a[0..lay.groups], lay.wo_b, ch.fql.?, R, hl, hd, rd, out_dt);
         if (fused_woa_wob) {
-            try fitq_linear.woaWobDecFromAttnPartsOut(e.fql.?, e.s, lay.wo_a[0..lay.groups], lay.wo_b, ch.fql.?, dr.pm_, dr.pl_, dr.po_, lay.sink, rope.cos, rope.sin, pos, sp, rd, dr.u, pa_out, c.hidden, R, out_bf16);
+            try fitq_linear.woaWobDecFromAttnPartsOut(e.fql.?, e.s, lay.wo_a[0..lay.groups], lay.wo_b, ch.fql.?, dr.pm_, dr.pl_, dr.po_, lay.sink, rope.cos, rope.sin, pos, sp, rd, dr.u, pa_out, c.hidden, R, out_dt);
         } else {
             if (fused_woa_parts) {
                 try fitq_linear.woaFromAttnParts(e.fql.?, e.s, lay.wo_a[0..lay.groups], ch.fql.?, dr.pm_, dr.pl_, dr.po_, lay.sink, rope.cos, rope.sin, pos, sp, rd, dr.u, uw, R);
@@ -943,7 +944,7 @@ pub const Drafter = struct {
             if (lay.wo_b.fitq != null) {
                 const fql = e.fql orelse return error.NoFitqLinearKernels;
                 const fsc = ch.fql orelse return error.NoFitqLinearScratch;
-                try fitq_linear.linear(fql, e.s, lay.wo_b, fsc, dr.u, uw, pa_out, c.hidden, R, out_bf16, false);
+                try fitq_linear.linearOut(fql, e.s, lay.wo_b, fsc, dr.u, uw, pa_out, c.hidden, R, out_dt, false);
             } else if (lay.wo_b.dense != 0) {
                 if (R <= 20) {
                     try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, lay.wo_b, dr.u, uw, pa_out, c.hidden, R, false);
@@ -952,13 +953,13 @@ pub const Drafter = struct {
                 }
             } else return notPorted(@src());
         }
-        return out_bf16;
+        return out_f16;
     }
 
     /// Model.moe(lay, x, topk) of a pass's rows: the gate's chunk sums (rowmm_gate; past decode_rows rows aux.gate or
     /// fp32 matmul), the routing at the stages' top-k with the shared expert in every row's last slot, and Q4 MoE.
-    /// Returns true if the output was written as BF16 into `dr.gm` send slice (Phase 3A).
-    fn moe(dr: *Drafter, e: *const Engine, ch: *const Chunk, j: usize, R: usize, want_bf16: bool) !bool {
+    /// Returns true if the output was written as FP16 into `dr.gm` send slice (Phase 3A).
+    fn moe(dr: *Drafter, e: *const Engine, ch: *const Chunk, j: usize, R: usize, want_f16: bool) !bool {
         const c = e.c;
         const lay = dr.ds.blocks[j];
         const ne: usize = c.draft_experts;
@@ -986,28 +987,28 @@ pub const Drafter = struct {
                 fex.gu_sign_in_hash != 0 and
                 lay.shared.?.w1.fitq != null and lay.shared.?.w1.fitq.?.sign_in_hash == fex.gu_sign_in_hash and
                 fitq_linear.canFuseSharedSwiglu(e.fql, lay.shared.?.w1, lay.shared.?.w3, lay.shared.?.w2, ch.fql.?, R);
-            const use_bf16 = want_bf16 and fuse_fq2_shared and fk.combine_add_out_bf16 != null and
+            const use_f16 = want_f16 and fuse_fq2_shared and fk.combine_add_out_f16 != null and
                 (lay.wq_b.n * 2 >= c.hidden * 4);
             if (fuse_fq2_shared) {
                 const sh = lay.shared.?;
-                const pm = if (use_bf16) e.sendOf(dr.pm, dr.gm, R * c.hidden * 2) else pm_f32;
+                const pm = if (use_f16) e.sendOf(dr.pm, dr.gm, R * c.hidden * 2) else pm_f32;
                 if (ffn_pre_rot) {
                     try fitq_experts.decodeFq2RouteOnly(fk, e.s, fex, dr.q4_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm, c.hidden, R, dr.topk, c.swiglu_limit);
                 } else {
                     try fitq_experts.decodeFq2Prep(fk, e.s, fex, dr.q4_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm, c.hidden, R, dr.topk, c.swiglu_limit);
                 }
-                const sh_out = if (use_bf16) dr.o else pm;
+                const sh_out = if (use_f16) dr.o else pm;
                 try fitq_linear.sharedSwigluFusedWithIn(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, ch.fql.?, .{
                     .act_i8 = dr.q4_sc.act_i8,
                     .act_scale = dr.q4_sc.act_scale,
                     .act_sum = dr.q4_sc.act_sum,
                 }, sh_out, c.hidden, R, c.swiglu_limit, false);
-                if (use_bf16) {
-                    try fitq_experts.decodeFq2RunPreppedBf16(fk, e.s, fex, dr.q4_sc, dr.o, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm, c.hidden, R, dr.topk, c.swiglu_limit, true);
+                if (use_f16) {
+                    try fitq_experts.decodeFq2RunPreppedF16(fk, e.s, fex, dr.q4_sc, dr.o, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm, c.hidden, R, dr.topk, c.swiglu_limit, true);
                 } else {
                     try fitq_experts.decodeFq2RunPrepped(fk, e.s, fex, dr.q4_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm, c.hidden, R, dr.topk, c.swiglu_limit, true);
                 }
-                return use_bf16;
+                return use_f16;
             }
             if (R >= fitq_experts.prefill_min_rows) {
                 try fitq_experts.prompt(fk, e.s, fex, dr.q4_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm_f32, c.hidden, R, dr.topk, c.swiglu_limit);

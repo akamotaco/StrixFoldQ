@@ -82,8 +82,8 @@ pub const Kernels = struct {
     combine: gpu.Function,
     combine_add: ?gpu.Function = null,
     combine_bf16: ?gpu.Function = null,
-    combine_out_bf16: ?gpu.Function = null,
-    combine_add_out_bf16: ?gpu.Function = null,
+    combine_out_f16: ?gpu.Function = null,
+    combine_add_out_f16: ?gpu.Function = null,
 };
 
 /// Scratch buffers for up to `cap` rows (shared across decode rounds and prompt chunks).
@@ -208,14 +208,14 @@ pub fn decodeFq2RunPrepped(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExp
     try launchOne(comb, s, ((ex.d / 4) + 255) / 256, @intCast(rows), 256, args);
 }
 
-/// Phase 3A: same as `decodeFq2RunPrepped`, writing BF16 directly into `out_bf16` (for BF16 RDMA AllGather).
-/// When `accumulate=true`, reads FP32 shared-expert output from `shared_f32` (via `args.x`), sums in FP32, and rounds to BF16.
-pub fn decodeFq2RunPreppedBf16(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, sc: Scratch, shared_f32: u64, ldx: usize, pick: u64, wts: u64, pick_stride: usize, out_bf16: u64, ldo: usize, rows: usize, top_k: usize, limit: f32, accumulate: bool) !void {
+/// Phase 3A: same as `decodeFq2RunPrepped`, writing FP16 directly into `out_f16` (for 2-byte FP16 RDMA AllGather).
+/// When `accumulate=true`, reads FP32 shared-expert output from `shared_f32` (via `args.x`), sums in FP32, and rounds to FP16.
+pub fn decodeFq2RunPreppedF16(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, sc: Scratch, shared_f32: u64, ldx: usize, pick: u64, wts: u64, pick_stride: usize, out_f16: u64, ldo: usize, rows: usize, top_k: usize, limit: f32, accumulate: bool) !void {
     if (rows == 0) return;
     if (ex.desc == 0 or rows > sc.cap or top_k > sc.top_k or ex.d != 5120 or (ex.inter != 1152 and ex.inter != 2304) or ex.e_local > 512 or (ldo & 3) != 0) return error.UnsupportedShape;
-    const args = makeFq2Args(ex, sc, shared_f32, ldx, pick, wts, pick_stride, out_bf16, ldo, rows, top_k, 8, limit);
+    const args = makeFq2Args(ex, sc, shared_f32, ldx, pick, wts, pick_stride, out_f16, ldo, rows, top_k, 8, limit);
     const slots: u32 = @intCast(rows * top_k);
-    const comb = if (accumulate) (k.combine_add_out_bf16 orelse return error.MissingKernel) else (k.combine_out_bf16 orelse return error.MissingKernel);
+    const comb = if (accumulate) (k.combine_add_out_f16 orelse return error.MissingKernel) else (k.combine_out_f16 orelse return error.MissingKernel);
     const gu_fn = if (ex.all_fq2) (k.gateup_dec_fq2 orelse k.gateup_dec) else k.gateup_dec;
     const dn_fn = if (ex.all_fq2) (k.down_dec_fq2 orelse k.down_dec) else k.down_dec;
     try launchOne(gu_fn, s, ex.inter / 128, slots, 512, args);

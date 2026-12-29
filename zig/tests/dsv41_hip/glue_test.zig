@@ -4247,13 +4247,24 @@ fn phase2DecodeGate0(r: *Receipt, e: *const Env) !void {
     r.note("Phase 2 Decode Gate-0 PASS: hc_mix_dec (0-bit exact R=1/5/16/20 posted+unposted), FFN hc_finish_dec_rot_q1+dec_route (0-bit exact), attn_merge_rope_rot (R,16)!", .{});
 }
 
+fn f32ToF16Clamped(f: f32) u16 {
+    var x = f;
+    if (x > 65504.0) x = 65504.0 else if (x < -65504.0) x = -65504.0;
+    return @bitCast(@as(f16, @floatCast(x)));
+}
+
+fn f16ToF32Val(u: u16) f32 {
+    return @as(f32, @as(f16, @bitCast(u)));
+}
+
 fn phase3DecodeGate0(r: *Receipt, e: *const Env) !void {
     const ax = try hip_load.aux(e.kit, .{ .attn = true, .hc = true });
     const fk = (try hip_load.fitqExperts(e.kit)) orelse return r.expect(false, "fitqExperts missing", .{});
     const flk = (try hip_load.fitqLinear(e.kit)) orelse return r.expect(false, "fitqLinear missing", .{});
     try r.expect(ax.hc_mix_dec != null and ax.hc_post != null and ax.attn != null, "aux kernels bound", .{});
-    try r.expect(fk.combine_out_bf16 != null and fk.combine_add_out_bf16 != null, "combine_*_out_bf16 bound", .{});
-    try r.expect(flk.fq2_dec_m32_fq4_f32 != null and flk.fq2_dec_m32_fq4_bf16 != null, "dec_m32_fq4 f32/bf16 bound", .{});
+    try r.expect(fk.combine_out_f16 != null and fk.combine_add_out_f16 != null, "combine_*_out_f16 bound", .{});
+    try r.expect(flk.fq2_dec_m32_fq4_f32 != null and flk.fq2_dec_m32_fq4_f16 != null, "dec_m32_fq4 f32/f16 bound", .{});
+    try r.expect(flk.fq2_dec_fq6_f16 != null and flk.fq2_dec_plain8_f16 != null and flk.fq2_dec_fq4_f16 != null, "dec_*_f16 bound", .{});
     const tri_ctx: dsv41.tri.Tri = .{ .stream = e.s, .aux = &ax };
 
     var rng = std.Random.DefaultPrng.init(0x5033_BEEF);
@@ -4264,7 +4275,7 @@ fn phase3DecodeGate0(r: *Receipt, e: *const Env) !void {
     const NB: usize = 40;
     const R_max: usize = 20;
 
-    // --- 3A-1 & 3A-2: aux.hc_mix_dec (flags=1|2) and aux.hc_post (flags=1) with BF16 a.g ---
+    // --- 3A-1 & 3A-2: aux.hc_mix_dec (flags=1|2) and aux.hc_post (flags=1) with FP16 a.g ---
     {
         const h_x = try e.gpa.alloc(u16, R_max * WIDE); defer e.gpa.free(h_x);
         const h_g16 = try e.gpa.alloc(u16, 2 * R_max * D); defer e.gpa.free(h_g16);
@@ -4274,9 +4285,9 @@ fn phase3DecodeGate0(r: *Receipt, e: *const Env) !void {
         const h_fn = try e.gpa.alloc(f32, 24 * WIDE); defer e.gpa.free(h_fn);
         for (h_x) |*v| v.* = f32ToBf16((rnd.float(f32) - 0.5) * 2.0);
         for (h_g16, h_g32) |*v16, *v32| {
-            const u = f32ToBf16((rnd.float(f32) - 0.5) * 3.0);
+            const u = f32ToF16Clamped((rnd.float(f32) - 0.5) * 3.0);
             v16.* = u;
-            v32.* = bf16ToF32Val(u);
+            v32.* = f16ToF32Val(u);
         }
         for (h_post) |*v| v.* = 0.2 + rnd.float(f32) * 0.8;
         for (h_comb) |*v| v.* = 0.05 + rnd.float(f32) * 0.4;
@@ -4317,18 +4328,18 @@ fn phase3DecodeGate0(r: *Receipt, e: *const Env) !void {
             try download(e, d_xo2, 0, xo2[0 .. rows * WIDE]);
             try download(e, d_part1, 0, p1[0 .. rows * NB * 32]);
             try download(e, d_part2, 0, p2[0 .. rows * NB * 32]);
-            try r.expect(std.mem.eql(u16, xo1[0 .. rows * WIDE], xo2[0 .. rows * WIDE]), "P3A hc_mix_dec BF16 xo 0-bit match R={d}", .{rows});
-            try r.expect(std.mem.eql(u32, p1[0 .. rows * NB * 32], p2[0 .. rows * NB * 32]), "P3A hc_mix_dec BF16 part 0-bit match R={d}", .{rows});
+            try r.expect(std.mem.eql(u16, xo1[0 .. rows * WIDE], xo2[0 .. rows * WIDE]), "P3A hc_mix_dec FP16 xo 0-bit match R={d}", .{rows});
+            try r.expect(std.mem.eql(u32, p1[0 .. rows * NB * 32], p2[0 .. rows * NB * 32]), "P3A hc_mix_dec FP16 part 0-bit match R={d}", .{rows});
 
             try dsv41.tri_basic.hcPost(tri_ctx, d_g32_r.ptr, d_x.ptr, d_post.ptr, d_comb.ptr, d_xo1.ptr, 2, rows, D);
-            try dsv41.tri_basic.hcPostBf16(tri_ctx, d_g16_r.ptr, d_x.ptr, d_post.ptr, d_comb.ptr, d_xo2.ptr, 2, rows, D);
+            try dsv41.tri_basic.hcPostF16(tri_ctx, d_g16_r.ptr, d_x.ptr, d_post.ptr, d_comb.ptr, d_xo2.ptr, 2, rows, D);
             try download(e, d_xo1, 0, xo1[0 .. rows * WIDE]);
             try download(e, d_xo2, 0, xo2[0 .. rows * WIDE]);
-            try r.expect(std.mem.eql(u16, xo1[0 .. rows * WIDE], xo2[0 .. rows * WIDE]), "P3A hc_post BF16 xo 0-bit match R={d}", .{rows});
+            try r.expect(std.mem.eql(u16, xo1[0 .. rows * WIDE], xo2[0 .. rows * WIDE]), "P3A hc_post FP16 xo 0-bit match R={d}", .{rows});
         }
     }
 
-    // --- 3A-3: fitq2.moe.combine_add_out_bf16 & combine_out_bf16 (top_k=6 Target and top_k=3 Draft) ---
+    // --- 3A-3: fitq2.moe.combine_add_out_f16 & combine_out_f16 (top_k=6 Target and top_k=3 Draft, incl. ±65504 clamp) ---
     {
         for ([_]usize{ 6, 3 }) |TopK| {
             const Stride: usize = TopK + 1;
@@ -4339,6 +4350,9 @@ fn phase3DecodeGate0(r: *Receipt, e: *const Env) !void {
             const h_wts = try e.gpa.alloc(f32, R_max * Stride); defer e.gpa.free(h_wts);
             for (h_dn) |*v| v.* = (rnd.float(f32) - 0.5) * 4.0;
             for (h_sh) |*v| v.* = (rnd.float(f32) - 0.5) * 2.0;
+            // Inject extreme outliers > ±65504 to verify FP16 clamp prevents Inf
+            h_sh[0] = 90000.0;
+            h_sh[1] = -90000.0;
             for (0..R_max) |row| {
                 for (0..TopK) |k| {
                     // Mix present and absent (-1) local experts just like TP=2!
@@ -4352,9 +4366,9 @@ fn phase3DecodeGate0(r: *Receipt, e: *const Env) !void {
             var d_s2p = try upload(e, h_s2p); defer d_s2p.free();
             var d_wts = try upload(e, h_wts); defer d_wts.free();
             var d_out_f32 = try upload(e, h_sh); defer d_out_f32.free();
-            var d_out_bf16 = try gpu.DeviceBuffer.alloc(e.d, R_max * D * 2); defer d_out_bf16.free();
+            var d_out_f16 = try gpu.DeviceBuffer.alloc(e.d, R_max * D * 2); defer d_out_f16.free();
             const got_f32 = try e.gpa.alloc(f32, R_max * D); defer e.gpa.free(got_f32);
-            const got_bf16 = try e.gpa.alloc(u16, R_max * D); defer e.gpa.free(got_bf16);
+            const got_f16 = try e.gpa.alloc(u16, R_max * D); defer e.gpa.free(got_f16);
 
             for ([_]usize{ 1, 5, 16, 20 }) |rows| {
                 // Re-seed d_out_f32 with h_sh
@@ -4373,45 +4387,44 @@ fn phase3DecodeGate0(r: *Receipt, e: *const Env) !void {
                 a1.add(base_args);
                 try gpu.launch.launch(fk.combine_add.?, .{ .grid = .{ .x = gx, .y = @intCast(rows) }, .block = .{ .x = 256 } }, e.s, &a1);
                 var b_args = base_args;
-                b_args.out = d_out_bf16.ptr;
+                b_args.out = d_out_f16.ptr;
                 var a2: gpu.Args = .{};
                 a2.add(b_args);
-                try gpu.launch.launch(fk.combine_add_out_bf16.?, .{ .grid = .{ .x = gx, .y = @intCast(rows) }, .block = .{ .x = 256 } }, e.s, &a2);
+                try gpu.launch.launch(fk.combine_add_out_f16.?, .{ .grid = .{ .x = gx, .y = @intCast(rows) }, .block = .{ .x = 256 } }, e.s, &a2);
                 try download(e, d_out_f32, 0, got_f32[0 .. rows * D]);
-                try download(e, d_out_bf16, 0, got_bf16[0 .. rows * D]);
+                try download(e, d_out_f16, 0, got_f16[0 .. rows * D]);
                 for (0..rows * D) |i| {
-                    const exp_u = f32ToBf16(got_f32[i]);
-                    try r.expect(got_bf16[i] == exp_u, "P3A combine_add_out_bf16 0-bit mismatch tk={d} R={d} idx={d}", .{ TopK, rows, i });
+                    const exp_u = f32ToF16Clamped(got_f32[i]);
+                    try r.expect(got_f16[i] == exp_u, "P3A combine_add_out_f16 0-bit mismatch tk={d} R={d} idx={d}", .{ TopK, rows, i });
                 }
-                // Also verify combine_out_bf16 (no shared accum) vs combine
+                // Also verify combine_out_f16 (no shared accum) vs combine
                 var a3: gpu.Args = .{};
                 a3.add(base_args);
                 try gpu.launch.launch(fk.combine, .{ .grid = .{ .x = gx, .y = @intCast(rows) }, .block = .{ .x = 256 } }, e.s, &a3);
                 var a4: gpu.Args = .{};
                 a4.add(b_args);
-                try gpu.launch.launch(fk.combine_out_bf16.?, .{ .grid = .{ .x = gx, .y = @intCast(rows) }, .block = .{ .x = 256 } }, e.s, &a4);
+                try gpu.launch.launch(fk.combine_out_f16.?, .{ .grid = .{ .x = gx, .y = @intCast(rows) }, .block = .{ .x = 256 } }, e.s, &a4);
                 try download(e, d_out_f32, 0, got_f32[0 .. rows * D]);
-                try download(e, d_out_bf16, 0, got_bf16[0 .. rows * D]);
+                try download(e, d_out_f16, 0, got_f16[0 .. rows * D]);
                 for (0..rows * D) |i| {
-                    const exp_u = f32ToBf16(got_f32[i]);
-                    try r.expect(got_bf16[i] == exp_u, "P3A combine_out_bf16 0-bit mismatch tk={d} R={d} idx={d}", .{ TopK, rows, i });
+                    const exp_u = f32ToF16Clamped(got_f32[i]);
+                    try r.expect(got_f16[i] == exp_u, "P3A combine_out_f16 0-bit mismatch tk={d} R={d} idx={d}", .{ TopK, rows, i });
                 }
             }
         }
     }
 
-    // --- 3A-4: fitq2.lin.dec_m32_fq4_bf16 vs dec_m32_fq4_f32 rounded to BF16 at R=20 ---
+    // --- 3A-4: fitq2.lin.dec_{fq4,fq6,plain8}_f16 (R=16) & dec_m32_fq4_f16 (R=20) vs _f32 rounded to FP16 ---
     {
         const N: usize = 5120;
         const K: usize = 4096;
-        const R: usize = 20;
         const n_tiles = (N / 16) * (K / 16);
-        const h_st = try e.gpa.alloc(u32, n_tiles * 32); defer e.gpa.free(h_st);
+        const h_st = try e.gpa.alloc(u32, n_tiles * 64); defer e.gpa.free(h_st);
         const h_sr = try e.gpa.alloc(f32, N); defer e.gpa.free(h_sr);
         const h_os = try e.gpa.alloc(u32, N / 32); defer e.gpa.free(h_os);
-        const h_ai8 = try e.gpa.alloc(i8, R * K); defer e.gpa.free(h_ai8);
-        const h_asc = try e.gpa.alloc(f32, R * (K / 128)); defer e.gpa.free(h_asc);
-        const h_asm = try e.gpa.alloc(i32, R * (K / 128)); defer e.gpa.free(h_asm);
+        const h_ai8 = try e.gpa.alloc(i8, R_max * K); defer e.gpa.free(h_ai8);
+        const h_asc = try e.gpa.alloc(f32, R_max * (K / 128)); defer e.gpa.free(h_asc);
+        const h_asm = try e.gpa.alloc(i32, R_max * (K / 128)); defer e.gpa.free(h_asm);
         for (h_st) |*v| v.* = rnd.int(u32);
         for (h_sr) |*v| v.* = 0.01 + rnd.float(f32) * 0.05;
         for (h_os) |*v| v.* = rnd.int(u32);
@@ -4424,21 +4437,29 @@ fn phase3DecodeGate0(r: *Receipt, e: *const Env) !void {
         var d_ai8 = try upload(e, h_ai8); defer d_ai8.free();
         var d_asc = try upload(e, h_asc); defer d_asc.free();
         var d_asm = try upload(e, h_asm); defer d_asm.free();
-        var d_yf = try gpu.DeviceBuffer.alloc(e.d, R * N * 4); defer d_yf.free();
-        var d_yb = try gpu.DeviceBuffer.alloc(e.d, R * N * 2); defer d_yb.free();
-        const yf = try e.gpa.alloc(f32, R * N); defer e.gpa.free(yf);
-        const yb = try e.gpa.alloc(u16, R * N); defer e.gpa.free(yb);
-        const l: dsv41.weights.Linear = .{ .n = N, .k = K, .fitq = .{
-            .kind = .fq4_b128, .streams = d_st.ptr, .s_row = d_sr.ptr, .out_signs = d_os.ptr, .sign_in = d_os.ptr,
-            .rot_in = 128, .rot_out = 128, .unit = 0.120, .c_shift = 28.5, .stream_bytes = n_tiles * 32 * 4,
-        } };
-        const sc: dsv41.fitq_linear.Scratch = .{ .cap = R, .x_rot_cap = R, .act_i8 = d_ai8.ptr, .act_scale = d_asc.ptr, .act_sum = d_asm.ptr, .x_rot = d_yf.ptr };
-        try dsv41.fitq_linear.linearPreRotated(&flk, e.s, l, sc, d_yf.ptr, N, R, false, false);
-        try dsv41.fitq_linear.linearPreRotated(&flk, e.s, l, sc, d_yb.ptr, N, R, true, false);
-        try download(e, d_yf, 0, yf);
-        try download(e, d_yb, 0, yb);
-        for (0..R * N) |i| {
-            try r.expect(yb[i] == f32ToBf16(yf[i]), "P3A dec_m32_fq4_bf16 0-bit mismatch idx={d}", .{i});
+        var d_yf = try gpu.DeviceBuffer.alloc(e.d, R_max * N * 4); defer d_yf.free();
+        var d_yh = try gpu.DeviceBuffer.alloc(e.d, R_max * N * 2); defer d_yh.free();
+        const yf = try e.gpa.alloc(f32, R_max * N); defer e.gpa.free(yf);
+        const yh = try e.gpa.alloc(u16, R_max * N); defer e.gpa.free(yh);
+        const cases = [_]struct { kind: dsv41.weights.FitqLinearKind, rows: usize, unit: f32, cs: f32, tw: usize }{
+            .{ .kind = .fq4_b128, .rows = 20, .unit = 0.120, .cs = 28.5, .tw = 32 },
+            .{ .kind = .fq6_b128, .rows = 16, .unit = 0.015, .cs = -8.0, .tw = 48 },
+            .{ .kind = .plain8_b128, .rows = 16, .unit = 0.010, .cs = 0.0, .tw = 64 },
+            .{ .kind = .fq4_b128, .rows = 5, .unit = 0.120, .cs = 28.5, .tw = 32 },
+        };
+        for (cases) |tc| {
+            const l: dsv41.weights.Linear = .{ .n = N, .k = K, .fitq = .{
+                .kind = tc.kind, .streams = d_st.ptr, .s_row = d_sr.ptr, .out_signs = d_os.ptr, .sign_in = d_os.ptr,
+                .rot_in = 128, .rot_out = 128, .unit = tc.unit, .c_shift = tc.cs, .stream_bytes = n_tiles * tc.tw * 4,
+            } };
+            const sc: dsv41.fitq_linear.Scratch = .{ .cap = R_max, .x_rot_cap = R_max, .act_i8 = d_ai8.ptr, .act_scale = d_asc.ptr, .act_sum = d_asm.ptr, .x_rot = d_yf.ptr };
+            try dsv41.fitq_linear.linearPreRotatedOut(&flk, e.s, l, sc, d_yf.ptr, N, tc.rows, .f32, false);
+            try dsv41.fitq_linear.linearPreRotatedOut(&flk, e.s, l, sc, d_yh.ptr, N, tc.rows, .f16, false);
+            try download(e, d_yf, 0, yf[0 .. tc.rows * N]);
+            try download(e, d_yh, 0, yh[0 .. tc.rows * N]);
+            for (0..tc.rows * N) |i| {
+                try r.expect(yh[i] == f32ToF16Clamped(yf[i]), "P3A dec_*_f16 0-bit mismatch R={d} idx={d}", .{ tc.rows, i });
+            }
         }
     }
 
@@ -4536,7 +4557,7 @@ fn phase3DecodeGate0(r: *Receipt, e: *const Env) !void {
         }
     }
 
-    r.note("Phase 3 Decode Gate-0 PASS: hc_mix_dec/hc_post BF16 g (0-bit), combine_*_out_bf16 tk=6&3 (0-bit), dec_m32_fq4_bf16 (0-bit), sparse_attn splits=4!", .{});
+    r.note("Phase 3 Decode Gate-0 PASS: hc_mix_dec/hc_post FP16 g (0-bit), combine_*_out_f16 tk=6&3 (0-bit, clamped), dec_*_f16 & dec_m32_fq4_f16 (0-bit), sparse_attn splits=4!", .{});
 }
 
 pub fn main(init: std.process.Init) !u8 {

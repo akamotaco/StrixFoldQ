@@ -174,7 +174,7 @@ pub const Model = struct {
     engram_rows: bool = true,
     engram_shard: engram.Shard = .contiguous, // TF_DS_ENGRAM_SHARD=contiguous|interleaved (OPT-6)
     decode_direct: bool = true, // TF_DS_DECODE_DIRECT=0|1 (default 1: reuse direct_bufs[0..3] for decode/draft RDMA gathers, 0-bit exact)
-    decode_bf16_gather: bool = false, // TF_DS_DECODE_BF16_GATHER=0|1 (Phase 3A: BF16 decode/draft RDMA AllGather)
+    decode_fp16_gather: bool = false, // TF_DS_DECODE_FP16_GATHER=0|1 (Phase 3A: FP16 decode/draft RDMA AllGather)
     split_zip: bool = true, // TF_DS_PREFILL_SPLIT_ZIP=0: the halves one after the other (fillWhole), to compare with
     // TF_DS_WINDOW_LOGITS=DIR (every rank alike): the replay window's teacher-forced logits of each prompt, written by
     // rank 0 (dumpWindow); the head's columns and their gather for 16 rows, and the prompts dumped so far
@@ -325,7 +325,7 @@ pub const Model = struct {
             if (std.mem.eql(u8, s, "0")) break :blk false;
             return error.BadSetting;
         } else true;
-        m.decode_bf16_gather = if (std.c.getenv("TF_DS_DECODE_BF16_GATHER")) |v| blk: {
+        m.decode_fp16_gather = if (std.c.getenv("TF_DS_DECODE_FP16_GATHER")) |v| blk: {
             const s = std.mem.span(v);
             if (s.len == 0 or std.mem.eql(u8, s, "0")) break :blk false;
             if (std.mem.eql(u8, s, "1")) break :blk true;
@@ -542,7 +542,7 @@ pub const Model = struct {
 
         m.arena = try prompt.Arena.init(d, o.arena_bytes);
         errdefer m.arena.deinit();
-        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = &m.aux }, .blas = undefined, .comm = &m.coll, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .fk = if (m.fk) |*k| k else null, .fql = if (m.fql) |*k| k else null, .decode_bf16_gather = m.decode_bf16_gather };
+        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = &m.aux }, .blas = undefined, .comm = &m.coll, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .fk = if (m.fk) |*k| k else null, .fql = if (m.fql) |*k| k else null, .decode_fp16_gather = m.decode_fp16_gather };
         m.eng.round_rows = o.round_rows;
         // split prefill: two halves in the space of one whole chunk (TP2 only; an Engram layer past the replay cut would
         // need fillSplit's Engram steps after it)
@@ -1026,7 +1026,7 @@ pub const Model = struct {
             .hc_inline = tri_hc.inline_mix,
             .engram_shard = m.engram_shard,
             .decode_direct = m.decode_direct,
-            .decode_bf16 = m.decode_bf16_gather,
+            .decode_fp16 = m.decode_fp16_gather,
             .attn_splits_par4 = tri_attn.attn_splits_par4,
             .moe_bf16 = fitq_experts.prefill_down_bf16,
             .idx_approx = prompt.index_approx_mode,
@@ -1084,7 +1084,7 @@ pub const Model = struct {
         hc_inline: bool = false, // TF_DS_HC_INLINE (tri_hc.inline_mix): " hc_inline=1", only when on
         engram_shard: engram.Shard = .contiguous, // TF_DS_ENGRAM_SHARD: " engram_shard=interleaved" only when interleaved
         decode_direct: bool = true, // TF_DS_DECODE_DIRECT=0: " decode_direct=0" only when explicitly disabled
-        decode_bf16: bool = false, // TF_DS_DECODE_BF16_GATHER=1: " decode_bf16=1" only when enabled
+        decode_fp16: bool = false, // TF_DS_DECODE_FP16_GATHER=1: " decode_fp16=1" only when enabled
         attn_splits_par4: bool = false, // TF_DS_ATTN_SPLITS_PAR4=1: " attn_splits_par4=1" only when enabled
         moe_bf16: bool = false, // TF_DS_MOE_PREFILL_BF16=1: " moe_bf16=1" only when enabled
         idx_approx: u8 = 0, // TF_DS_INDEX_APPROX=1..5: " idx_approx=M" only when enabled
@@ -1107,7 +1107,7 @@ pub const Model = struct {
             if (p.hc_inline) " hc_inline=1" else "",
             if (p.engram_shard == .interleaved) " engram_shard=interleaved" else "",
             if (!p.decode_direct) " decode_direct=0" else "",
-            if (p.decode_bf16) " decode_bf16=1" else "",
+            if (p.decode_fp16) " decode_fp16=1" else "",
             if (p.attn_splits_par4) " attn_splits_par4=1" else "",
             if (p.moe_bf16) " moe_bf16=1" else "",
             apx,

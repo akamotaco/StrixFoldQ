@@ -34,28 +34,34 @@ pub const Kernels = struct {
     fq2_attn_merge_rope_rot_b128: ?gpu.Function = null,
     fq2_dec_fq3p5_f32: ?gpu.Function = null,
     fq2_dec_fq3p5_bf16: ?gpu.Function = null,
+    fq2_dec_fq3p5_f16: ?gpu.Function = null,
     fq2_pre_fq3p5_f32: ?gpu.Function = null,
     fq2_pre_fq3p5_bf16: ?gpu.Function = null,
     fq2_dec_fq4_f32: ?gpu.Function = null,
     fq2_dec_m32_fq4_f32: ?gpu.Function = null,
-    fq2_dec_m32_fq4_bf16: ?gpu.Function = null,
+    fq2_dec_m32_fq4_f16: ?gpu.Function = null,
     fq2_dec_fq4_bf16: ?gpu.Function = null,
+    fq2_dec_fq4_f16: ?gpu.Function = null,
     fq2_pre_fq4_f32: ?gpu.Function = null,
     fq2_pre_fq4_bf16: ?gpu.Function = null,
     fq2_dec_fq5_f32: ?gpu.Function = null,
     fq2_dec_fq5_bf16: ?gpu.Function = null,
+    fq2_dec_fq5_f16: ?gpu.Function = null,
     fq2_pre_fq5_f32: ?gpu.Function = null,
     fq2_pre_fq5_bf16: ?gpu.Function = null,
     fq2_dec_fq5p5_f32: ?gpu.Function = null,
     fq2_dec_fq5p5_bf16: ?gpu.Function = null,
+    fq2_dec_fq5p5_f16: ?gpu.Function = null,
     fq2_pre_fq5p5_f32: ?gpu.Function = null,
     fq2_pre_fq5p5_bf16: ?gpu.Function = null,
     fq2_dec_fq6_f32: ?gpu.Function = null,
     fq2_dec_fq6_bf16: ?gpu.Function = null,
+    fq2_dec_fq6_f16: ?gpu.Function = null,
     fq2_pre_fq6_f32: ?gpu.Function = null,
     fq2_pre_fq6_bf16: ?gpu.Function = null,
     fq2_dec_plain8_f32: ?gpu.Function = null,
     fq2_dec_plain8_bf16: ?gpu.Function = null,
+    fq2_dec_plain8_f16: ?gpu.Function = null,
     fq2_pre_plain8_f32: ?gpu.Function = null,
     fq2_pre_plain8_bf16: ?gpu.Function = null,
     fq2_dec_fq3p5_bf16_rope: ?gpu.Function = null,
@@ -145,6 +151,31 @@ pub const Scratch = struct {
         };
     }
 };
+
+/// Output element dtype for FITQ 2.0 decode linear launches.
+pub const OutDType = enum { f32, bf16, f16 };
+
+fn fq2DecF16Kernel(k: *const Kernels, kind: weights.FitqLinearKind, rows: usize) ?gpu.Function {
+    if (rows > 16) {
+        return if (rows <= 32 and kind == .fq4_b128) k.fq2_dec_m32_fq4_f16 else null;
+    }
+    return switch (kind) {
+        .fq3p5_b128 => k.fq2_dec_fq3p5_f16,
+        .fq4_b128 => k.fq2_dec_fq4_f16,
+        .fq5_b128 => k.fq2_dec_fq5_f16,
+        .fq5p5_b128 => k.fq2_dec_fq5p5_f16,
+        .fq6_b128 => k.fq2_dec_fq6_f16,
+        .plain8_b128 => k.fq2_dec_plain8_f16,
+        .plain4_b128 => null,
+    };
+}
+
+/// Whether `l` supports native FP16-output decode (`rows <= 16`, or `rows <= 32` for `fq4_b128`).
+pub fn canDecF16(k: ?*const Kernels, l: weights.Linear, rows: usize) bool {
+    const fql = k orelse return false;
+    const fl = l.fitq orelse return false;
+    return rows > 0 and fl.rot_out == 128 and fq2DecF16Kernel(fql, fl.kind, rows) != null;
+}
 
 fn fq2DecKernel(k: *const Kernels, kind: weights.FitqLinearKind, rot_out: u32, out_bf16: bool) ?gpu.Function {
     if (rot_out <= 1) {
@@ -333,7 +364,7 @@ pub fn packPlain8ToPlain4(
     try gpu.launch.launch(f, .{ .grid = .{ .x = @intCast(n / 16) }, .block = .{ .x = 512 } }, s, &a);
 }
 
-fn launchFq2(
+fn launchFq2Out(
     k: *const Kernels,
     s: gpu.Stream,
     l: weights.Linear,
@@ -342,12 +373,33 @@ fn launchFq2(
     y: u64,
     ldy: usize,
     rows: usize,
-    out_bf16: bool,
+    out_dt: OutDType,
     accumulate: bool,
 ) !void {
-    // 1-pass up-to-32-row decode path for fq4 (Par4 draft R=17..32 wo_b/shared.w2 -> 8 KiB LDS, full CU occupancy).
-    const dec_m32_fn: ?gpu.Function = if (rows > 16 and rows <= 32 and fl.rot_out == 128 and fl.kind == .fq4_b128)
-        (if (out_bf16) k.fq2_dec_m32_fq4_bf16 else k.fq2_dec_m32_fq4_f32)
+    if (out_dt == .f16) {
+        if (accumulate or fl.rot_out != 128) return error.UnsupportedShape;
+        const f = fq2DecF16Kernel(k, fl.kind, rows) orelse return error.MissingKernel;
+        var a: gpu.Args = .{};
+        a.add(fl.streams);
+        a.add(fl.s_row);
+        a.add(fl.out_signs);
+        a.add(sc.act_i8);
+        a.add(sc.act_scale);
+        a.add(sc.act_sum);
+        a.add(y);
+        a.add(@as(i32, @intCast(l.n)));
+        a.add(@as(i32, @intCast(l.k)));
+        a.add(@as(i32, @intCast(rows)));
+        a.add(@as(i64, @intCast(ldy)));
+        a.add(fl.unit);
+        a.add(fl.c_shift);
+        try gpu.launch.launch(f, .{ .grid = .{ .x = l.n / 128 }, .block = .{ .x = 512 } }, s, &a);
+        return;
+    }
+    const out_bf16 = out_dt == .bf16;
+    // 1-pass up-to-32-row decode path for fq4 FP32 (Par4 draft R=17..32 wo_b/shared.w2 -> 8 KiB LDS, full CU occupancy).
+    const dec_m32_fn: ?gpu.Function = if (rows > 16 and rows <= 32 and fl.rot_out == 128 and fl.kind == .fq4_b128 and !out_bf16)
+        k.fq2_dec_m32_fq4_f32
     else
         null;
     if (rows <= 16 or fl.rot_out <= 1 or dec_m32_fn != null) {
@@ -406,6 +458,21 @@ fn launchFq2(
             try gpu.launch.launch(f, .{ .grid = .{ .x = blocks }, .block = .{ .x = 256 } }, s, &a);
         }
     }
+}
+
+fn launchFq2(
+    k: *const Kernels,
+    s: gpu.Stream,
+    l: weights.Linear,
+    fl: weights.FitqLinear,
+    sc: Scratch,
+    y: u64,
+    ldy: usize,
+    rows: usize,
+    out_bf16: bool,
+    accumulate: bool,
+) !void {
+    return launchFq2Out(k, s, l, fl, sc, y, ldy, rows, if (out_bf16) .bf16 else .f32, accumulate);
 }
 
 /// Zero-LDS Block-128 activation rotation + A8 quantization (populates `sc.act_*` for one or more shared-input linears).
@@ -672,6 +739,27 @@ pub fn rmsnormRot256(
     try gpu.launch.launch(f, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, s, &a);
 }
 
+/// Runs a FITQ 2.0 linear with explicit `OutDType` (`.f32`, `.bf16`, or Phase 3A decode `.f16`) assuming `sc.act_*` pre-rotated.
+pub fn linearPreRotatedOut(
+    k: *const Kernels,
+    s: gpu.Stream,
+    l: weights.Linear,
+    sc: Scratch,
+    y: u64,
+    ldy: usize,
+    rows: usize,
+    out_dt: OutDType,
+    accumulate: bool,
+) !void {
+    if (rows == 0) return;
+    const fl = l.fitq orelse return error.NotFitqLinear;
+    const is_16 = out_dt != .f32;
+    if (rows > sc.cap or l.k == 0 or l.k > max_k_dim or l.k % 128 != 0 or l.n == 0 or l.n % 128 != 0 or ldy < l.n or (is_16 and ldy % 4 != 0) or (fl.rot_out != 128 and fl.rot_out != 1) or (is_16 and accumulate)) {
+        return error.UnsupportedShape;
+    }
+    return launchFq2Out(k, s, l, fl, sc, y, ldy, rows, out_dt, accumulate);
+}
+
 /// Runs a FITQ 2.0 linear assuming `sc.act_i8/scale/sum` was already populated (e.g. by `rmsnormRot256` or `rotQuantB128`).
 pub fn linearPreRotated(
     k: *const Kernels,
@@ -684,12 +772,31 @@ pub fn linearPreRotated(
     out_bf16: bool,
     accumulate: bool,
 ) !void {
+    return linearPreRotatedOut(k, s, l, sc, y, ldy, rows, if (out_bf16) .bf16 else .f32, accumulate);
+}
+
+/// Runs a single FITQ 2.0 Block-128 linear with explicit `OutDType` on `rows` BF16 input rows.
+pub fn linearOut(
+    k: *const Kernels,
+    s: gpu.Stream,
+    l: weights.Linear,
+    sc: Scratch,
+    x: u64,
+    ldx: usize,
+    y: u64,
+    ldy: usize,
+    rows: usize,
+    out_dt: OutDType,
+    accumulate: bool,
+) !void {
     if (rows == 0) return;
     const fl = l.fitq orelse return error.NotFitqLinear;
-    if (rows > sc.cap or l.k == 0 or l.k > max_k_dim or l.k % 128 != 0 or l.n == 0 or l.n % 128 != 0 or ldy < l.n or (out_bf16 and ldy % 4 != 0) or (fl.rot_out != 128 and fl.rot_out != 1) or (out_bf16 and accumulate)) {
+    const is_16 = out_dt != .f32;
+    if (rows > sc.cap or l.k == 0 or l.k > max_k_dim or l.k % 128 != 0 or fl.rot_in != 128 or l.n == 0 or l.n % 128 != 0 or ldx < l.k or ldy < l.n or (is_16 and ldy % 4 != 0) or (fl.rot_out != 128 and fl.rot_out != 1) or (is_16 and accumulate)) {
         return error.UnsupportedShape;
     }
-    return launchFq2(k, s, l, fl, sc, y, ldy, rows, out_bf16, accumulate);
+    try rotQuantB128(k, s, fl.sign_in, sc, x, ldx, rows, l.k);
+    try launchFq2Out(k, s, l, fl, sc, y, ldy, rows, out_dt, accumulate);
 }
 
 /// Runs a single FITQ 2.0 Block-128 linear on `rows` BF16 input rows.
@@ -706,13 +813,7 @@ pub fn linear(
     out_bf16: bool,
     accumulate: bool,
 ) !void {
-    if (rows == 0) return;
-    const fl = l.fitq orelse return error.NotFitqLinear;
-    if (rows > sc.cap or l.k == 0 or l.k > max_k_dim or l.k % 128 != 0 or fl.rot_in != 128 or l.n == 0 or l.n % 128 != 0 or ldx < l.k or ldy < l.n or (out_bf16 and ldy % 4 != 0) or (fl.rot_out != 128 and fl.rot_out != 1) or (out_bf16 and accumulate)) {
-        return error.UnsupportedShape;
-    }
-    try rotQuantB128(k, s, fl.sign_in, sc, x, ldx, rows, l.k);
-    try launchFq2(k, s, l, fl, sc, y, ldy, rows, out_bf16, accumulate);
+    return linearOut(k, s, l, sc, x, ldx, y, ldy, rows, if (out_bf16) .bf16 else .f32, accumulate);
 }
 
 fn launchWoa(
@@ -788,7 +889,7 @@ pub fn canFuseWoaWobDecOut(
     h: usize,
     hd: usize,
     rd: usize,
-    out_bf16: bool,
+    out_dt: OutDType,
 ) bool {
     const fql = k orelse return false;
     if (rows == 0 or rows > 24 or rows > sc.cap or ws.len != 4 or h != 32 or hd != 512 or rd == 0 or rd > 512 or (rd & 7) != 0) {
@@ -799,12 +900,14 @@ pub fn canFuseWoaWobDecOut(
     if (fql.fq2_attn_merge_rope_rot_b128 == null) return false;
     const woa_ok = if (rows <= 16) fq2WoaDecRotQKernel(fql, fl0.kind) != null else (fq2WoaRotQKernel(fql, fl0.kind, 128) != null or fq2WoaDecRotQKernel(fql, fl0.kind) != null);
     if (!woa_ok) return false;
-    const m32_ok = rows > 16 and rows <= 32 and flb.rot_out == 128 and flb.kind == .fq4_b128 and
-        (if (out_bf16) fql.fq2_dec_m32_fq4_bf16 != null else fql.fq2_dec_m32_fq4_f32 != null);
-    const wob_ok = if (rows <= 16)
-        fq2DecKernel(fql, flb.kind, flb.rot_out, out_bf16) != null
-    else
-        (m32_ok or fq2PreKernel(fql, flb.kind, out_bf16) != null);
+    const wob_ok = switch (out_dt) {
+        .f16 => flb.rot_out == 128 and fq2DecF16Kernel(fql, flb.kind, rows) != null,
+        .bf16 => if (rows <= 16) fq2DecKernel(fql, flb.kind, flb.rot_out, true) != null else fq2PreKernel(fql, flb.kind, true) != null,
+        .f32 => if (rows <= 16)
+            fq2DecKernel(fql, flb.kind, flb.rot_out, false) != null
+        else
+            ((rows <= 32 and flb.rot_out == 128 and flb.kind == .fq4_b128 and fql.fq2_dec_m32_fq4_f32 != null) or fq2PreKernel(fql, flb.kind, false) != null),
+    };
     if (!wob_ok) return false;
     const uw = ws.len * ws[0].n;
     if (wob.k != uw or wob.n == 0 or wob.n % 128 != 0 or flb.rot_in != 128 or flb.rot_out != 128) return false;
@@ -824,10 +927,10 @@ pub fn canFuseWoaWobDec(
     hd: usize,
     rd: usize,
 ) bool {
-    return canFuseWoaWobDecOut(k, ws, wob, sc, rows, h, hd, rd, false);
+    return canFuseWoaWobDecOut(k, ws, wob, sc, rows, h, hd, rd, .f32);
 }
 
-/// Fused decode attention output projection (FP32 or Phase 3A BF16 `out`):
+/// Fused decode attention output projection (FP32, BF16, or Phase 3A FP16 `out`):
 /// attn_merge_rope_rot_b128 -> woa_dec_*_rot_q_b128 (writing wo_b's Block-128 A8 into `buf_u`) -> wo_b (fq2_dec/pre).
 pub fn woaWobDecFromAttnPartsOut(
     k: *const Kernels,
@@ -848,7 +951,7 @@ pub fn woaWobDecFromAttnPartsOut(
     out: u64,
     ldo: usize,
     rows: usize,
-    out_bf16: bool,
+    out_dt: OutDType,
 ) !void {
     if (rows == 0 or ws.len == 0) return;
     if (ws.len != 4 or splits == 0 or splits > 8 or rd == 0 or rd > 512 or (rd & 7) != 0) return error.UnsupportedShape;
@@ -922,7 +1025,7 @@ pub fn woaWobDecFromAttnPartsOut(
         .act_sum = out_act_sum,
         .x_rot = sc.x_rot,
     };
-    try launchFq2(k, s, wob, flb, sc_wob, out, ldo, rows, out_bf16, false);
+    try launchFq2Out(k, s, wob, flb, sc_wob, out, ldo, rows, out_dt, false);
 }
 
 pub fn woaWobDecFromAttnParts(
@@ -945,7 +1048,7 @@ pub fn woaWobDecFromAttnParts(
     ldo: usize,
     rows: usize,
 ) !void {
-    return woaWobDecFromAttnPartsOut(k, s, ws, wob, sc, pm, pl, po, sink, cos_t, sin_t, pos, splits, rd, buf_u, out, ldo, rows, false);
+    return woaWobDecFromAttnPartsOut(k, s, ws, wob, sc, pm, pl, po, sink, cos_t, sin_t, pos, splits, rd, buf_u, out, ldo, rows, .f32);
 }
 
 /// Fused sparse-attn split merge + inverse RoPE + Block-128 rot+A8 quant + FITQ 2.0 wo_a decode projection.

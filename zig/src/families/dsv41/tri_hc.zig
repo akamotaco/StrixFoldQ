@@ -42,9 +42,9 @@ pub fn hcPf2Ok(d: usize) bool {
     return (4 * d) % hc_blocks == 0 and hc_blocks % 4 == 0 and kb > 0 and d % kb == 0 and kb % 128 == 0;
 }
 
-/// The previous sublayer's post to fuse in (Python's gathered, h_out): partials [world, R, D] fp32 (or bf16 when
-/// `g_bf16 = true`, Phase 3A decode BF16 gather), into h_out (not h).
-pub const Posted = struct { gathered: u64, world: usize, h_out: u64, g_bf16: bool = false };
+/// The previous sublayer's post to fuse in (Python's gathered, h_out): partials [world, R, D] fp32 (or fp16 when
+/// `g_f16 = true`, Phase 3A decode FP16 gather), into h_out (not h).
+pub const Posted = struct { gathered: u64, world: usize, h_out: u64, g_f16: bool = false };
 
 /// hc_pre2's `sink` (only if hcDeferOn(d)): a side stream and the event forking it; the caller joins it (rounds.py).
 pub const Sink = struct { s: gpu.Stream, fork: gpu.Event };
@@ -98,12 +98,12 @@ fn mixPart(t: Tri, x: u64, posted: ?Posted, post: u64, comb: u64, fn_w: u64, par
         var a: tri_aux.HcMixArgs = .{ .x = x, .xo = x, .g = x, .post = part, .comb = part, .@"fn" = fn_w, .part = part, .rs = 0, .rows = @intCast(rows), .world = 1, .flags = 0 };
         if (posted) |ps| {
             std.debug.assert(ps.h_out != x);
-            const fl: i32 = 1 | (if (ps.g_bf16) @as(i32, 2) else 0);
+            const fl: i32 = 1 | (if (ps.g_f16) @as(i32, 2) else 0);
             a = .{ .x = x, .xo = ps.h_out, .g = ps.gathered, .post = post, .comb = comb, .@"fn" = fn_w, .part = part, .rs = @intCast(rows * d), .rows = @intCast(rows), .world = @intCast(ps.world), .flags = fl };
         }
         return t.runHipBlock("aux.hc_mix_dec", f, tri_aux.hcDecGrid(rows), tri_aux.hc_dec_block, a);
     };
-    if (posted) |ps| if (ps.g_bf16) return error.MissingKernel;
+    if (posted) |ps| if (ps.g_f16) return error.MissingKernel;
     const rb = hcRb(rows);
     const grid: [3]u32 = .{ tri.cdiv(rows, rb), hc_blocks, 3 };
     const consts = [_]aot.Const{ ci("WIDE", 4 * d), ci("D", d), ci("NB", hc_blocks), ci("SUB", 128), ci("MB", 8), ci("RB", rb), t.pdlConst() };
@@ -193,10 +193,10 @@ pub fn hcPre2Rot(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, 
             try t.runHipBlock("aux.hc_post", t.aux.?.hc_post.?, .{ u(rows), u(d / 1024), 1 }, tri_aux.hc_vec_block, tri_aux.HcPostArgs{
                 .g = ps.gathered, .x = h, .xo = ps.h_out, .post = post, .comb = comb,
                 .rs = @intCast(rows * d), .rows = @intCast(rows), .d = @intCast(d), .world = @intCast(ps.world),
-                .flags = @intFromBool(ps.g_bf16),
+                .flags = @intFromBool(ps.g_f16),
             });
         } else {
-            if (ps.g_bf16) return error.MissingKernel;
+            if (ps.g_f16) return error.MissingKernel;
             try t.run("_hc_post_only", .{ u(rows), hc_blocks, 1 }, &.{
                 p("X", "*bf16", h),       p("XO", "*bf16", ps.h_out), p("G", "*fp32", ps.gathered), aot.int("RS", @intCast(rows * d)),
                 p("POST", "*fp32", post), p("COMB", "*fp32", comb),

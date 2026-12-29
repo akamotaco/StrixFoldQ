@@ -555,8 +555,8 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fq2_attn_merge_rope_rot_
     tf_ds_wave_rot_quant_b128<true>(v, sign_in, col0, dst_u32 + b * 32u, sc_row + b, sm_row + b, lane);
 }
 
-/* Shared WHT128 output unrotate + optional RoPE + optional FP32-add->BF16 + coalesced store (or direct FP32 store when !HasRotOut). */
-template <bool OutBf16, bool WithRope = false, bool HasRotOut = true, bool AddBf16 = false>
+/* Shared WHT128 output unrotate + optional RoPE + optional FP32-add->BF16 + coalesced store (or direct FP32/FP16 store). */
+template <bool OutBf16, bool WithRope = false, bool HasRotOut = true, bool AddBf16 = false, bool OutF16 = false>
 static __device__ __forceinline__ void Fq2UnrotateStore(
     const float* __restrict__ epi_row, const uint32_t* __restrict__ out_signs,
     void* __restrict__ dst_row, uint32_t row_base, uint32_t out_col_base,
@@ -615,6 +615,10 @@ static __device__ __forceinline__ void Fq2UnrotateStore(
                    (static_cast<uint32_t>(tf_ds_bf16_rne_finite_u16(v[3])) << 16);
         reinterpret_cast<uint2*>(
             reinterpret_cast<__hip_bfloat16*>(dst_row) + out_col_base + row_base)[lane] = packed;
+    } else if constexpr (OutF16) {
+        const tf_ds_u32x2_t p = tf_ds_pack_f16x4(v[0], v[1], v[2], v[3]);
+        reinterpret_cast<uint2*>(
+            reinterpret_cast<uint16_t*>(dst_row) + out_col_base + row_base)[lane] = make_uint2(p.x, p.y);
     } else {
         float4* dst4 = reinterpret_cast<float4*>(
             reinterpret_cast<float*>(dst_row) + out_col_base + row_base) + lane;
@@ -915,7 +919,7 @@ static __device__ __forceinline__ void Fq2DecWmma16Loop(
     tf_ds_lds_sync();
 }
 
-template <int Code, bool OutBf16, bool WithRope = false, bool HasRotOut = true, bool RotQOut = false>
+template <int Code, bool OutBf16, bool WithRope = false, bool HasRotOut = true, bool RotQOut = false, bool OutF16 = false>
 static __device__ __forceinline__ void tf_ds_fq2_dec_body(
     const uint32_t* __restrict__ streams, const float* __restrict__ s_row,
     const uint32_t* __restrict__ out_signs, const int8_t* __restrict__ act_i8,
@@ -974,10 +978,10 @@ static __device__ __forceinline__ void tf_ds_fq2_dec_body(
                 } else {
                     int ep_lane = lane;
                     if constexpr (WithRope) asm volatile("" : "+v"(ep_lane));
-                    void* dst_row = OutBf16
-                        ? static_cast<void*>(reinterpret_cast<__hip_bfloat16*>(y) + row_idx * ldy)
+                    void* dst_row = (OutBf16 || OutF16)
+                        ? static_cast<void*>(reinterpret_cast<uint16_t*>(y) + row_idx * ldy)
                         : static_cast<void*>(reinterpret_cast<float*>(y) + row_idx * ldy);
-                    Fq2UnrotateStore<OutBf16, WithRope, true>(
+                    Fq2UnrotateStore<OutBf16, WithRope, true, false, OutF16>(
                         sh.ep.y[wave], out_signs, dst_row, blk_id * 128u, out_col_base,
                         accumulate, ep_lane, cos_t, sin_t, pos, row_idx, rd);
                 }
@@ -1362,6 +1366,26 @@ DEFINE_FQ2_KERNELS(fq5,    kFq5)
 DEFINE_FQ2_KERNELS(fq5p5,  kFq5p5)
 DEFINE_FQ2_KERNELS(fq6,    kFq6)
 DEFINE_FQ2_KERNELS(plain8, kFqPlain8)
+
+/* Phase 3A: FP16-output decode linears (10-bit mantissa 2-byte RDMA AllGather wire payload for wo_b). */
+#define DEFINE_FQ2_DEC_F16(NAME, CODE, MIN_WV)                                                      \
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(MIN_WV, 16))) \
+tf_ds_fq2_dec_##NAME##_f16(                                                                         \
+    const uint32_t* streams, const float* s_row, const uint32_t* out_signs,                         \
+    const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,                           \
+    uint16_t* y, int32_t n, int32_t k, int32_t rows, int64_t ldy,                                   \
+    float unit, float c_shift) {                                                                    \
+    tf_ds_fq2_dec_body<CODE, false, false, true, false, true>(                                      \
+        streams, s_row, out_signs, act_i8, act_scale, act_sum,                                      \
+        y, n, k, rows, ldy, unit, c_shift, 0, blockIdx.x, 0u);                                      \
+}
+
+DEFINE_FQ2_DEC_F16(fq3p5,  kFq3p5,    16)
+DEFINE_FQ2_DEC_F16(fq4,    kFq4,      16)
+DEFINE_FQ2_DEC_F16(fq5,    kFq5,      12)
+DEFINE_FQ2_DEC_F16(fq5p5,  kFq5p5,    12)
+DEFINE_FQ2_DEC_F16(fq6,    kFq6,      16)
+DEFINE_FQ2_DEC_F16(plain8, kFqPlain8, 16)
 
 /* Fused wq_b forward RoPE (fq4 & fq3p5) */
 #define DEFINE_FQ2_ROPE_KERNELS(NAME, CODE)                                                         \
@@ -1821,7 +1845,7 @@ tf_ds_fq2_head_plain4_m32_f32(
 
 /* 1-pass up-to-32-row quantized decode body (BN=128, Block=512, KSplit=2 x 8 wn, 8 KiB LDS, 0 spills).
  * Replaces underfilled BM=64/BM=128 prefill kernels for Par4 draft R=17..32 (wo_b, shared.w2, wq_b+rope, wo_a+rot_q). */
-template <int Code, bool OutBf16, bool WithRope = false, bool HasRotOut = true, bool RotQOut = false>
+template <int Code, bool OutBf16, bool WithRope = false, bool HasRotOut = true, bool RotQOut = false, bool OutF16 = false>
 static __device__ __forceinline__ void tf_ds_fq2_dec_m32_body(
     const uint32_t* __restrict__ streams, const float* __restrict__ s_row,
     const uint32_t* __restrict__ out_signs, const int8_t* __restrict__ act_i8,
@@ -2003,10 +2027,10 @@ static __device__ __forceinline__ void tf_ds_fq2_dec_m32_body(
                 } else {
                     int ep_lane = lane;
                     if constexpr (WithRope) asm volatile("" : "+v"(ep_lane));
-                    void* dst_row = OutBf16
-                        ? static_cast<void*>(reinterpret_cast<__hip_bfloat16*>(y) + row_idx * static_cast<uint64_t>(ldy))
+                    void* dst_row = (OutBf16 || OutF16)
+                        ? static_cast<void*>(reinterpret_cast<uint16_t*>(y) + row_idx * static_cast<uint64_t>(ldy))
                         : static_cast<void*>(reinterpret_cast<float*>(y) + row_idx * static_cast<uint64_t>(ldy));
-                    Fq2UnrotateStore<OutBf16, WithRope, HasRotOut>(
+                    Fq2UnrotateStore<OutBf16, WithRope, HasRotOut, false, OutF16>(
                         sh.tmp[wave], out_signs, dst_row, blk_id * 128u, out_col_base,
                         accumulate, ep_lane, cos_t, sin_t, pos, row_idx, rd, 0);
                 }
@@ -2034,12 +2058,12 @@ tf_ds_fq2_dec_m32_fq4_f32(
 }
 
 extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(8, 16)))
-tf_ds_fq2_dec_m32_fq4_bf16(
+tf_ds_fq2_dec_m32_fq4_f16(
     const uint32_t* streams, const float* s_row, const uint32_t* out_signs,
     const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,
-    __hip_bfloat16* y, int32_t n, int32_t k, int32_t rows, int64_t ldy,
+    uint16_t* y, int32_t n, int32_t k, int32_t rows, int64_t ldy,
     float unit, float c_shift) {
-    tf_ds_fq2_dec_m32_body<kFq4, true, false, true, false>(
+    tf_ds_fq2_dec_m32_body<kFq4, false, false, true, false, true>(
         streams, s_row, out_signs, act_i8, act_scale, act_sum,
         y, n, k, rows, ldy, unit, c_shift, 0, blockIdx.x, 0u);
 }

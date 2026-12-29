@@ -5,6 +5,7 @@
 #define TF_DS_HIP_FITQ_COMMON_CUH
 
 #include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
 #include <math.h>
 #include <stdint.h>
 
@@ -216,6 +217,36 @@ static __device__ __forceinline__ tf_ds_u32x2_t tf_ds_pack_bf16x4(float v0, floa
     const uint32_t hi = static_cast<uint32_t>(tf_ds_bf16_rne_finite_u16(v2)) |
                         (static_cast<uint32_t>(tf_ds_bf16_rne_finite_u16(v3)) << 16);
     return {lo, hi};
+}
+
+static __device__ __forceinline__ uint16_t tf_ds_f16_rne_clamped_u16(float f) {
+    const float c = fminf(fmaxf(f, -65504.0f), 65504.0f);
+    const __half h = __float2half_rn(c);
+    uint16_t u;
+    __builtin_memcpy(&u, &h, sizeof(u));
+    return u;
+}
+
+static __device__ __forceinline__ tf_ds_u32x2_t tf_ds_pack_f16x4(float v0, float v1, float v2, float v3) {
+    const uint32_t lo = static_cast<uint32_t>(tf_ds_f16_rne_clamped_u16(v0)) |
+                        (static_cast<uint32_t>(tf_ds_f16_rne_clamped_u16(v1)) << 16);
+    const uint32_t hi = static_cast<uint32_t>(tf_ds_f16_rne_clamped_u16(v2)) |
+                        (static_cast<uint32_t>(tf_ds_f16_rne_clamped_u16(v3)) << 16);
+    return {lo, hi};
+}
+
+static __device__ __forceinline__ float tf_ds_f16_lo(uint32_t w) {
+    const uint16_t u = static_cast<uint16_t>(w & 0xFFFFu);
+    __half h;
+    __builtin_memcpy(&h, &u, sizeof(h));
+    return __half2float(h);
+}
+
+static __device__ __forceinline__ float tf_ds_f16_hi(uint32_t w) {
+    const uint16_t u = static_cast<uint16_t>(w >> 16);
+    __half h;
+    __builtin_memcpy(&h, &u, sizeof(h));
+    return __half2float(h);
 }
 
 /* Shared FITQ 2.0 trellis LCG constants & gfx11 bit-extract/unpack primitives. */

@@ -48,8 +48,8 @@ pub fn hcPost(t: Tri, gathered: u64, h: u64, post: u64, comb: u64, out: u64, wor
     try t.run("_hc_post", .{ u(rows), u(d / 1024), 1 }, &.{ p("G", "*fp32", gathered), aot.int("RS", @intCast(rows * d)), p("X", "*bf16", h), p("XOUT", "*bf16", out), p("POST", "*fp32", post), p("COMB", "*fp32", comb) }, &.{ ci("D", d), ci("WORLD", world), ci("BLOCK", 1024), t.pdlConst() });
 }
 
-/// Phase 3A: hc_post reading BF16 gathered partials [world, R, D] (flags bit 0 = 1). Requires native HIP `aux.hc_post`.
-pub fn hcPostBf16(t: Tri, gathered: u64, h: u64, post: u64, comb: u64, out: u64, world: usize, rows: usize, d: usize) !void {
+/// Phase 3A: hc_post reading FP16 gathered partials [world, R, D] (flags bit 0 = 1). Requires native HIP `aux.hc_post`.
+pub fn hcPostF16(t: Tri, gathered: u64, h: u64, post: u64, comb: u64, out: u64, world: usize, rows: usize, d: usize) !void {
     const ax = t.aux orelse return error.MissingKernel;
     const f = ax.hc_post orelse return error.MissingKernel;
     if (d % 1024 != 0 or (gathered | h | out) % 16 != 0) return error.UnsupportedShape;

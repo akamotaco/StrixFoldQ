@@ -758,7 +758,7 @@ static __device__ __forceinline__ void Fq2MoeDecAccumDispatch(
     }
 }
 
-template <bool NT, bool Bf16In = false, bool Accumulate = false, bool Bf16Out = false>
+template <bool NT, bool Bf16In = false, bool Accumulate = false, bool F16Out = false>
 static __device__ __forceinline__ void Fq2CombineBody(tf_ds_fitq2_moe_args a) {
     const uint32_t r = blockIdx.y;
     const uint32_t col4 = blockIdx.x * 256u + static_cast<uint32_t>(threadIdx.x);
@@ -843,16 +843,16 @@ static __device__ __forceinline__ void Fq2CombineBody(tf_ds_fitq2_moe_args a) {
             }
         }
     }
-    if constexpr (Bf16Out) {
+    if constexpr (F16Out) {
         if constexpr (Accumulate) {
-            // Phase 3A: accumulate FP32 shared expert output (passed in `a.x`) in FP32, then round sum to BF16 in `a.out`.
+            // Phase 3A: accumulate FP32 shared expert output (passed in `a.x`) in FP32, then round sum to FP16 in `a.out`.
             const tf_ds_f32x4_t cur = tf_ds_gconst<tf_ds_f32x4_t>(a.x)[static_cast<uint64_t>(r) * (a.ldo >> 2) + col4];
             acc[0] = cur[0] + acc[0];
             acc[1] = cur[1] + acc[1];
             acc[2] = cur[2] + acc[2];
             acc[3] = cur[3] + acc[3];
         }
-        const tf_ds_u32x2_t packed = tf_ds_pack_bf16x4(acc[0], acc[1], acc[2], acc[3]);
+        const tf_ds_u32x2_t packed = tf_ds_pack_f16x4(acc[0], acc[1], acc[2], acc[3]);
         tf_ds_gptr_t<tf_ds_u32x2_t> dst16 = tf_ds_gmut<tf_ds_u32x2_t>(a.out) + static_cast<uint64_t>(r) * (a.ldo >> 2) + col4;
         if constexpr (NT) __builtin_nontemporal_store(packed, dst16);
         else *dst16 = packed;
@@ -1633,12 +1633,12 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fq2_moe_combine_bf16(tf_
     else Fq2CombineBody<false, true, false, false>(a);
 }
 
-extern "C" __global__ void __launch_bounds__(256) tf_ds_fq2_moe_combine_out_bf16(tf_ds_fitq2_moe_args a) {
+extern "C" __global__ void __launch_bounds__(256) tf_ds_fq2_moe_combine_out_f16(tf_ds_fitq2_moe_args a) {
     if (a.rows > 256u) Fq2CombineBody<true, false, false, true>(a);
     else Fq2CombineBody<false, false, false, true>(a);
 }
 
-extern "C" __global__ void __launch_bounds__(256) tf_ds_fq2_moe_combine_add_out_bf16(tf_ds_fitq2_moe_args a) {
+extern "C" __global__ void __launch_bounds__(256) tf_ds_fq2_moe_combine_add_out_f16(tf_ds_fitq2_moe_args a) {
     if (a.rows > 256u) Fq2CombineBody<true, false, true, true>(a);
     else Fq2CombineBody<false, false, true, true>(a);
 }

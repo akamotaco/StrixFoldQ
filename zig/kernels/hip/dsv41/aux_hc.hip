@@ -269,7 +269,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_hc_mix_dec_d5120(tf_
     const int s = b / NC;
     const int col0 = (b % NC) * KB;
     const bool posted = (a.flags & 1) != 0;
-    const bool g_bf16 = (a.flags & 2) != 0;
+    const bool g_f16 = (a.flags & 2) != 0;
 
     __shared__ __attribute__((aligned(16))) uint16_t xs[DEC_RPW][KB]; // 4,096 B LDS (4 WGs/CU!)
 
@@ -290,16 +290,16 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_hc_mix_dec_d5120(tf_
                 const float c3 = tf_ds_readfirstlane_f32(cr[12]);
                 const float ps = tf_ds_readfirstlane_f32(gp<const float>(a.post)[(int64_t)r * 4 + s]);
                 tf_f32x4 ya;
-                if (g_bf16) {
+                if (g_f16) {
                     const TF_GLOBAL uint16_t* gr = gp<const uint16_t>(a.g) + (int64_t)r * D + col;
                     const tf_u32x2 ga = *reinterpret_cast<const TF_GLOBAL tf_u32x2*>(gr);
-                    ya = {lo_f(ga.x), hi_f(ga.x), lo_f(ga.y), hi_f(ga.y)};
+                    ya = {tf_ds_f16_lo(ga.x), tf_ds_f16_hi(ga.x), tf_ds_f16_lo(ga.y), tf_ds_f16_hi(ga.y)};
                     if (a.world > 1) {
                         const tf_u32x2 gb = *reinterpret_cast<const TF_GLOBAL tf_u32x2*>(gr + a.rs);
-                        ya.x += lo_f(gb.x);
-                        ya.y += hi_f(gb.x);
-                        ya.z += lo_f(gb.y);
-                        ya.w += hi_f(gb.y);
+                        ya.x += tf_ds_f16_lo(gb.x);
+                        ya.y += tf_ds_f16_hi(gb.x);
+                        ya.z += tf_ds_f16_lo(gb.y);
+                        ya.w += tf_ds_f16_hi(gb.y);
                     }
                 } else {
                     const TF_GLOBAL float* gr = gp<const float>(a.g) + (int64_t)r * D + col;
@@ -834,20 +834,22 @@ __device__ __forceinline__ void hc_post_body(const tf_ds_aux_hc_post_args& a) {
     const int col = blockIdx.y * 1024 + tid * 8;
     if (col >= d) return;
 
-    const bool g_bf16 = (a.flags & 1) != 0;
+    const bool g_f16 = (a.flags & 1) != 0;
     tf_f32x4 y0, y1;
-    if (g_bf16) {
+    if (g_f16) {
         const TF_GLOBAL uint16_t* gr = gp<const uint16_t>(a.g) + (int64_t)r * d + col;
         const tf_u32x4 ga = NT ? __builtin_nontemporal_load(reinterpret_cast<const TF_GLOBAL tf_u32x4*>(gr))
                                : *reinterpret_cast<const TF_GLOBAL tf_u32x4*>(gr);
-        y0 = {lo_f(ga.x), hi_f(ga.x), lo_f(ga.y), hi_f(ga.y)};
-        y1 = {lo_f(ga.z), hi_f(ga.z), lo_f(ga.w), hi_f(ga.w)};
+        y0 = {tf_ds_f16_lo(ga.x), tf_ds_f16_hi(ga.x), tf_ds_f16_lo(ga.y), tf_ds_f16_hi(ga.y)};
+        y1 = {tf_ds_f16_lo(ga.z), tf_ds_f16_hi(ga.z), tf_ds_f16_lo(ga.w), tf_ds_f16_hi(ga.w)};
         for (int q = 1; q < a.world; ++q) {
             const TF_GLOBAL uint16_t* gq = gr + (int64_t)q * a.rs;
             const tf_u32x4 gb = NT ? __builtin_nontemporal_load(reinterpret_cast<const TF_GLOBAL tf_u32x4*>(gq))
                                    : *reinterpret_cast<const TF_GLOBAL tf_u32x4*>(gq);
-            y0.x = y0.x + lo_f(gb.x); y0.y = y0.y + hi_f(gb.x); y0.z = y0.z + lo_f(gb.y); y0.w = y0.w + hi_f(gb.y);
-            y1.x = y1.x + lo_f(gb.z); y1.y = y1.y + hi_f(gb.z); y1.z = y1.z + lo_f(gb.w); y1.w = y1.w + hi_f(gb.w);
+            y0.x = y0.x + tf_ds_f16_lo(gb.x); y0.y = y0.y + tf_ds_f16_hi(gb.x);
+            y0.z = y0.z + tf_ds_f16_lo(gb.y); y0.w = y0.w + tf_ds_f16_hi(gb.y);
+            y1.x = y1.x + tf_ds_f16_lo(gb.z); y1.y = y1.y + tf_ds_f16_hi(gb.z);
+            y1.z = y1.z + tf_ds_f16_lo(gb.w); y1.w = y1.w + tf_ds_f16_hi(gb.w);
         }
     } else {
         const TF_GLOBAL float* gr = gp<const float>(a.g) + (int64_t)r * d + col;
