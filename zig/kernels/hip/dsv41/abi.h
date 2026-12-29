@@ -9,7 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define TF_DS_HIP_ABI_VERSION 1
+#define TF_DS_HIP_ABI_VERSION 2
 
 #ifdef __cplusplus
 #define TF_DS_ASSERT(c, m) static_assert(c, m)
@@ -510,35 +510,43 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_rowmm2_args, flags) == 44, "flags");
 
 /* w-link: tcp_proxy's mapped coherent slab header (coll.hip; tcp_proxy.zig Shared/Slot). One slot per gather in flight:
  * ready/done/consumed are generations (the gather's sequence number), bytes and site describe the gather for the host
- * proxy thread. seq counts staged gathers (the stage kernel's last block advances it); staged/collected count the
- * blocks of the stage/collect in flight; abort non-zero ends every device wait. At most 16 slots. */
+ * proxy thread. Cacheline-separated to eliminate CPU-GPU false sharing:
+ *   - tf_ds_coll_slot CL0 (0..63):   GPU-written (ready, consumed, bytes, site, pad[4])
+ *   - tf_ds_coll_slot CL1 (64..127): Host-written (done, pad_done[7])
+ *   - tf_ds_coll_shared CL0 (0..63): cold fault word (abort)
+ *   - tf_ds_coll_shared CL1 (64..127): GPU-private hot counters (seq, staged, collected)
+ * Total size = 128 + 16 * 128 = 2176 B (fits inside the 4096 B slab header before tx_off). */
 typedef struct {
-    uint64_t ready, done, consumed, bytes, site, pad[3];
+    uint64_t ready, consumed, bytes, site, pad[4];
+    uint64_t done, pad_done[7];
 } tf_ds_coll_slot;
-TF_DS_ASSERT(sizeof(tf_ds_coll_slot) == 64, "tf_ds_coll_slot size");
+TF_DS_ASSERT(sizeof(tf_ds_coll_slot) == 128, "tf_ds_coll_slot size");
 TF_DS_ASSERT(offsetof(tf_ds_coll_slot, ready) == 0, "ready");
-TF_DS_ASSERT(offsetof(tf_ds_coll_slot, done) == 8, "done");
-TF_DS_ASSERT(offsetof(tf_ds_coll_slot, consumed) == 16, "consumed");
-TF_DS_ASSERT(offsetof(tf_ds_coll_slot, bytes) == 24, "bytes");
-TF_DS_ASSERT(offsetof(tf_ds_coll_slot, site) == 32, "site");
-TF_DS_ASSERT(offsetof(tf_ds_coll_slot, pad) == 40, "pad");
+TF_DS_ASSERT(offsetof(tf_ds_coll_slot, consumed) == 8, "consumed");
+TF_DS_ASSERT(offsetof(tf_ds_coll_slot, bytes) == 16, "bytes");
+TF_DS_ASSERT(offsetof(tf_ds_coll_slot, site) == 24, "site");
+TF_DS_ASSERT(offsetof(tf_ds_coll_slot, pad) == 32, "pad");
+TF_DS_ASSERT(offsetof(tf_ds_coll_slot, done) == 64, "done");
+TF_DS_ASSERT(offsetof(tf_ds_coll_slot, pad_done) == 72, "pad_done");
 
 #define TF_DS_COLL_MAX_SLOTS 16
 typedef struct {
     uint32_t abort, pad0;
+    uint64_t pad_abort[7];
     uint64_t seq;
     uint32_t staged, collected;
-    uint64_t pad1[5];
+    uint64_t pad1[6];
     tf_ds_coll_slot slot[TF_DS_COLL_MAX_SLOTS];
 } tf_ds_coll_shared;
-TF_DS_ASSERT(sizeof(tf_ds_coll_shared) == 64 + TF_DS_COLL_MAX_SLOTS * 64, "tf_ds_coll_shared size");
+TF_DS_ASSERT(sizeof(tf_ds_coll_shared) == 128 + TF_DS_COLL_MAX_SLOTS * 128, "tf_ds_coll_shared size");
 TF_DS_ASSERT(offsetof(tf_ds_coll_shared, abort) == 0, "abort");
 TF_DS_ASSERT(offsetof(tf_ds_coll_shared, pad0) == 4, "pad0");
-TF_DS_ASSERT(offsetof(tf_ds_coll_shared, seq) == 8, "seq");
-TF_DS_ASSERT(offsetof(tf_ds_coll_shared, staged) == 16, "staged");
-TF_DS_ASSERT(offsetof(tf_ds_coll_shared, collected) == 20, "collected");
-TF_DS_ASSERT(offsetof(tf_ds_coll_shared, pad1) == 24, "pad1");
-TF_DS_ASSERT(offsetof(tf_ds_coll_shared, slot) == 64, "slot");
+TF_DS_ASSERT(offsetof(tf_ds_coll_shared, pad_abort) == 8, "pad_abort");
+TF_DS_ASSERT(offsetof(tf_ds_coll_shared, seq) == 64, "seq");
+TF_DS_ASSERT(offsetof(tf_ds_coll_shared, staged) == 72, "staged");
+TF_DS_ASSERT(offsetof(tf_ds_coll_shared, collected) == 76, "collected");
+TF_DS_ASSERT(offsetof(tf_ds_coll_shared, pad1) == 80, "pad1");
+TF_DS_ASSERT(offsetof(tf_ds_coll_shared, slot) == 128, "slot");
 
 /* w-tri: the MoE router gate's logits of a prompt chunk (aux_gate.hip, tf_ds_aux_gate_logits_d5120). Device addresses:
  * x bf16 [rows, 5120]; w fp16 [ne, 5120] (the weight as stored); out fp32 [rows, ne] = x . w^T; flags 0. Two builds:

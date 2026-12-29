@@ -29,16 +29,25 @@ const tcp_coll = @import("tcp_coll.zig");
 const c = std.c;
 pub const max_slots = 16;
 
-/// abi.h's tf_ds_coll_slot, field for field (checked below).
-pub const Slot = extern struct { ready: u64, done: u64, consumed: u64, bytes: u64, site: u64, pad: [3]u64 };
-/// abi.h's tf_ds_coll_shared, field for field (checked below).
+/// abi.h's tf_ds_coll_slot, field for field (checked below; CL0 GPU-written, CL1 Host-written `done`).
+pub const Slot = extern struct {
+    ready: u64,
+    consumed: u64,
+    bytes: u64,
+    site: u64,
+    pad: [4]u64,
+    done: u64,
+    pad_done: [7]u64,
+};
+/// abi.h's tf_ds_coll_shared, field for field (checked below; CL0 cold `abort`, CL1 GPU-private counters).
 pub const Shared = extern struct {
     abort: u32,
     pad0: u32,
+    pad_abort: [7]u64,
     seq: u64,
     staged: u32,
     collected: u32,
-    pad1: [5]u64,
+    pad1: [6]u64,
     slot: [max_slots]Slot,
 };
 
@@ -55,6 +64,7 @@ comptime {
     sameLayout(Slot, C.tf_ds_coll_slot);
     sameLayout(Shared, C.tf_ds_coll_shared);
     if (C.TF_DS_COLL_MAX_SLOTS != max_slots) @compileError("abi.h TF_DS_COLL_MAX_SLOTS is not tcp_proxy.max_slots");
+    if (@sizeOf(Shared) > 4096) @compileError("tcp_proxy.Shared exceeds 4096-byte slab header");
 }
 
 /// The kernels' parameter lists, in coll.hip's order.
@@ -71,15 +81,20 @@ pub const idle_deep_ns: u64 = std.time.ns_per_s;
 pub const idle_deep_sleep_ns: u64 = 2 * std.time.ns_per_ms;
 
 /// One check's wait of a proxy thread that found no work; `idle_since` is 0 until the first idle check.
-pub fn idleWait(idle_since: *u64) void {
+/// Returns true if the thread slept (past `idle_spin_ns`).
+pub fn idleWait(idle_since: *u64) bool {
     const now = wire.monotonicNs();
     if (idle_since.* == 0) idle_since.* = now;
     const idle = now - idle_since.*;
-    if (idle <= idle_spin_ns) return std.atomic.spinLoopHint();
+    if (idle <= idle_spin_ns) {
+        std.atomic.spinLoopHint();
+        return false;
+    }
     // a real sleep: sched_yield keeps the thread runnable and burns a core while idle
     const ns = if (idle > idle_deep_ns) idle_deep_sleep_ns else idle_sleep_ns;
     var ts: std.c.timespec = .{ .sec = 0, .nsec = @intCast(ns) };
     _ = std.c.nanosleep(&ts, null);
+    return true;
 }
 
 const StageK = gpu.Kernel("coll.stage", params.Stage);
@@ -115,6 +130,8 @@ pub const Core = struct {
     pub fn run(k: Core) u32 {
         var q: u64 = 1;
         var idle_since: u64 = 0;
+        var idle_spins: u32 = 0;
+        var sleeping = false;
         while (k.stop.load(.acquire) == 0) {
             const slot: usize = @intCast(q % k.nslot);
             const r = @atomicLoad(u64, &k.shared.slot[slot].ready, .acquire);
@@ -123,14 +140,21 @@ pub const Core = struct {
                     std.log.warn("collectives: rank {d} proxy expected gather {d} in slot {d} and found gather {d}", .{ k.rank, q, slot, r });
                     return k.fail(3);
                 }
+                idle_spins +%= 1;
+                if (!sleeping and (idle_spins & 63) != 0) {
+                    std.atomic.spinLoopHint();
+                    continue;
+                }
                 if (@atomicLoad(u32, &k.shared.abort, .acquire) != 0) {
                     deviceGaveUp(k.shared, k.rank, q, k.nslot, "waiting for its GPU to stage gather");
                     return k.fail(2);
                 }
-                idleWait(&idle_since);
+                sleeping = idleWait(&idle_since);
                 continue;
             }
             idle_since = 0;
+            idle_spins = 0;
+            sleeping = false;
             const bytes: usize = @intCast(k.shared.slot[slot].bytes);
             const site: u32 = @truncate(k.shared.slot[slot].site);
             if (bytes > k.slot_bytes) {
@@ -258,9 +282,16 @@ pub const Second = struct {
     pub fn run(s: *Second) u32 {
         var last: u64 = 0;
         var idle_since: u64 = 0;
+        var idle_spins: u32 = 0;
+        var sleeping = false;
         while (s.stop.load(.acquire) == 0) {
             const q = s.todo.load(.acquire);
             if (q == last) {
+                idle_spins +%= 1;
+                if (!sleeping and (idle_spins & 63) != 0) {
+                    std.atomic.spinLoopHint();
+                    continue;
+                }
                 const ab = @atomicLoad(u32, &s.shared.abort, .acquire);
                 if (ab != 0) {
                     if (ab == 2) {
@@ -269,10 +300,12 @@ pub const Second = struct {
                     }
                     return 0;
                 }
-                idleWait(&idle_since);
+                sleeping = idleWait(&idle_since);
                 continue;
             }
             idle_since = 0;
+            idle_spins = 0;
+            sleeping = false;
             const t0 = wire.monotonicNs();
             s.w.exchange(s.site, s.tx[s.off..][0..s.len], s.rx[s.off..][0..s.len]) catch |e| {
                 logExchange(s.w, s.rank, 2, q, s.site, s.len, t0, @errorName(e));
@@ -653,7 +686,9 @@ pub const TcpProxy = struct {
         var set: std.os.linux.cpu_set_t = @splat(0);
         const cpu: usize = @intCast(cpu_);
         set[cpu / @bitSizeOf(usize)] |= @as(usize, 1) << @intCast(cpu % @bitSizeOf(usize));
-        std.os.linux.sched_setaffinity(0, &set) catch {};
+        std.os.linux.sched_setaffinity(0, &set) catch |e| {
+            std.log.warn("collectives: sched_setaffinity(cpu={d}) failed: {s}", .{ cpu_, @errorName(e) });
+        };
     }
 
     fn proxyLoop(t: *TcpProxy) void {

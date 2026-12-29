@@ -684,23 +684,23 @@ static __device__ __forceinline__ void Fq2MoeDecAccumDispatch(
     uint32_t ks_uni, float f_acc[MaxGroup]) {
     switch (code_uni) {
         case kMoeFq3p5:
-            Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, kMoeFq3p5>(
+            Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, kMoeFq3p5, true>(
                 code_uni, 28u, e_streams, act_v4, act_scale, rows_token, start_pos, m, ti, r, half_base, lane, nt_k, n_blk, ks_uni, f_acc);
             break;
         case kMoeFq3:
-            Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, kMoeFq3>(
+            Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, kMoeFq3, true>(
                 code_uni, 24u, e_streams, act_v4, act_scale, rows_token, start_pos, m, ti, r, half_base, lane, nt_k, n_blk, ks_uni, f_acc);
             break;
         case kMoeFq4:
-            Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, kMoeFq4>(
+            Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, kMoeFq4, true>(
                 code_uni, 32u, e_streams, act_v4, act_scale, rows_token, start_pos, m, ti, r, half_base, lane, nt_k, n_blk, ks_uni, f_acc);
             break;
         case kMoeFq2:
-            Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, kMoeFq2>(
+            Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, kMoeFq2, true>(
                 code_uni, 16u, e_streams, act_v4, act_scale, rows_token, start_pos, m, ti, r, half_base, lane, nt_k, n_blk, ks_uni, f_acc);
             break;
         default:
-            Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, 0u>(
+            Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, 0u, false>(
                 code_uni, w_uni, e_streams, act_v4, act_scale, rows_token, start_pos, m, ti, r, half_base, lane, nt_k, n_blk, ks_uni, f_acc);
             break;
     }

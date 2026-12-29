@@ -622,10 +622,12 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_rows_pooled_h3
 
 /* Phase 8C: Native HIP decode indexer for gfx1151 (wave32 WMMA, 0 scratch), reusing fp4x4_e8/score_key above.
  * Replaces Triton _index_score (base, cand mask, tmax, dead_pad) and _index_score_cand (flags bit 5).
+ * Single-buffered kc[NT][KPAD] + s_half[NT] keeps LDS at 17,696 B (<= 32 KiB -> 2 WGs/CU = 50% occ vs 25%) while
+ * overlapping register load(kt + 2, nxt) with WMMA and requiring zero extra barriers when tmax_on is set.
  * 8 waves = 2 head-halves (g=0,1) x 4 key subtiles of 16 (64 keys/tile). Grid (rows, splits, 1), block 256. */
 extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_dec_h32_d128(tf_ds_aux_index_dec_args a) {
-    __shared__ __attribute__((aligned(32))) __bf16 kc[2][NT][KPAD];
-    __shared__ float s_half[2][NT];
+    __shared__ __attribute__((aligned(32))) __bf16 kc[1][NT][KPAD];
+    __shared__ float s_half[NT];
     __shared__ int64_t s_tmax[4];
 
     const int row = blockIdx.x;
@@ -718,26 +720,21 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_dec_h32_d128(t
             }
             continue;
         }
-        const int b = (kt - tb) & 1;
         tf_f32x8 acc = tf_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
         for (int ks = 0; ks < 8; ++ks) {
-            const tf_bf16x16 kf = frag(&kc[b][j * 16 + l16][ks * 16]);
+            const tf_bf16x16 kf = frag(&kc[0][j * 16 + l16][ks * 16]);
             acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qf[ks], kf, acc);
         }
         float s = 0.f;
 #pragma unroll
         for (int i = 0; i < 8; ++i) s += vmax0_f32(acc[i]) * wv[i];
         s += shfl_xor16_f32(s);
-        if (g == 1 && hi == 0) s_half[b][j * 16 + l16] = s;
-        if (kt + 1 < le) {
-            stage(nxt, b ^ 1);
-            if (kt + 2 < le) load(kt + 2, nxt);
-        }
+        if (g == 1 && hi == 0) s_half[j * 16 + l16] = s;
         lds_sync();
 
         if (g == 0 && hi == 0) {
-            float sc = s + s_half[b][j * 16 + l16];
+            float sc = s + s_half[j * 16 + l16];
             const int64_t pos_j = t0 + j * 16 + l16;
             if (cand_blks) {
                 if (pos_j < nout) {
@@ -781,9 +778,13 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_dec_h32_d128(t
                 }
             }
         }
-        if (!cand_blks && tmax_on) {
+        if (kt + 1 < le) {
+            stage(nxt, 0);
+            if (kt + 2 < le) load(kt + 2, nxt);
+        }
+        if ((!cand_blks && tmax_on) || (kt + 1 < le)) {
             lds_sync();
-            if (tid == 0) {
+            if (!cand_blks && tmax_on && tid == 0) {
                 int64_t best = s_tmax[0];
 #pragma unroll
                 for (int q = 1; q < 4; ++q) best = s_tmax[q] > best ? s_tmax[q] : best;

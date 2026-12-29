@@ -96,6 +96,30 @@ pub fn launch(f: Function, cfg: Config, stream: Stream, args: *Args) Error!void 
     try f.d.check(f.d.api.hipModuleLaunchKernel(f.handle, g.x, g.y, g.z, b.x, b.y, b.z, cfg.shared, stream.handle, args.pointers(), null), "hipModuleLaunchKernel");
 }
 
+const hip_launch_param_buffer_pointer: ?*anyopaque = @ptrFromInt(1);
+const hip_launch_param_buffer_size: ?*anyopaque = @ptrFromInt(2);
+const hip_launch_param_end: ?*anyopaque = @ptrFromInt(3);
+
+/// Direct-buffer launch using HIP_LAUNCH_PARAM_BUFFER_POINTER: avoids packing into a 2.6 KB `Args` stack buffer and
+/// pointer-indirection array when `P`'s extern-struct layout matches the kernel's explicit kernarg table.
+pub fn launchBuffer(f: Function, cfg: Config, stream: Stream, buf: ?*anyopaque, size: usize) Error!void {
+    try cfg.validate();
+    if (!cfg.plain()) return error.Unsupported;
+    count += 1;
+    const g = cfg.grid;
+    const b = cfg.block;
+    var sz = size;
+    var extra = [5]?*anyopaque{
+        hip_launch_param_buffer_pointer,
+        buf,
+        hip_launch_param_buffer_size,
+        @ptrCast(&sz),
+        hip_launch_param_end,
+    };
+    const extra_ptr: abi.Params = if (size > 0) &extra else null;
+    try f.d.check(f.d.api.hipModuleLaunchKernel(f.handle, g.x, g.y, g.z, b.x, b.y, b.z, cfg.shared, stream.handle, null, extra_ptr), "hipModuleLaunchKernel");
+}
+
 test "args keep C alignment and sizes" {
     var a: Args = .{};
     a.add(@as(u64, 0x1122334455667788));

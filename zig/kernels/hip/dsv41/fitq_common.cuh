@@ -84,8 +84,7 @@ static __device__ __forceinline__ void tf_ds_wht_stage(float v[4], int lane) {
         v[i] = fmaf(v[i], sign, tf_ds_xor_lane_f32<M>(v[i]));
 }
 
-static __device__ __forceinline__ void tf_ds_wht64(float v[4]) {
-    const int lane = threadIdx.x & 31;
+static __device__ __forceinline__ void tf_ds_wht64_lane(float v[4], int lane) {
     const float a0 = v[0] + v[1];
     const float a1 = v[0] - v[1];
     const float a2 = v[2] + v[3];
@@ -100,9 +99,17 @@ static __device__ __forceinline__ void tf_ds_wht64(float v[4]) {
     tf_ds_wht_stage<8>(v, lane);
 }
 
+static __device__ __forceinline__ void tf_ds_wht64(float v[4]) {
+    tf_ds_wht64_lane(v, threadIdx.x & 31);
+}
+
+static __device__ __forceinline__ void tf_ds_wht128_lane(float v[4], int lane) {
+    tf_ds_wht64_lane(v, lane);
+    tf_ds_wht_stage<16>(v, lane);
+}
+
 static __device__ __forceinline__ void tf_ds_wht128(float v[4]) {
-    tf_ds_wht64(v);
-    tf_ds_wht_stage<16>(v, threadIdx.x & 31);
+    tf_ds_wht128_lane(v, threadIdx.x & 31);
 }
 
 static __device__ __forceinline__ void tf_ds_load_bf16x4(const uint16_t* p, float out[4]) {
@@ -324,7 +331,7 @@ static __device__ __forceinline__ void tf_ds_unrotate_out128_reg(
     v[1] = fv.y;
     v[2] = fv.z;
     v[3] = fv.w;
-    tf_ds_wht128(v);
+    tf_ds_wht128_lane(v, lane);
     const uint32_t idx0 = row_base + static_cast<uint32_t>(lane) * 4u;
     const uint32_t sw = out_signs[idx0 >> 5];
     const uint32_t sb = idx0 & 31u;
@@ -431,7 +438,7 @@ static __device__ __forceinline__ uint32_t tf_ds_fq2_coarse_q4(uint32_t x, int p
 /* Wave-local Block-128 WHT + dynamic A8 quantization (ZERO LDS, ZERO barriers).
  * Templated on pointer types to support both flat pointers and address_space(1) global pointers.
  * Set NeedSum = false for plain8 (c_shift == 0) to skip the 5-stage wave sum reduction & store. */
-template <bool NeedSum = true, typename SignPtr, typename DstU32Ptr, typename DstScPtr, typename DstSmPtr>
+template <bool NeedSum = true, bool NoHoist = false, typename SignPtr, typename DstU32Ptr, typename DstScPtr, typename DstSmPtr>
 static __device__ __forceinline__ void tf_ds_wave_rot_quant_b128(
     float v[4], SignPtr sign_in, uint32_t col0,
     DstU32Ptr dst_u32_blk, DstScPtr dst_scale, DstSmPtr dst_sum,
@@ -443,7 +450,13 @@ static __device__ __forceinline__ void tf_ds_wave_rot_quant_b128(
     v[1] = ((sw >> (sb + 1u)) & 1u) ? -v[1] : v[1];
     v[2] = ((sw >> (sb + 2u)) & 1u) ? -v[2] : v[2];
     v[3] = ((sw >> (sb + 3u)) & 1u) ? -v[3] : v[3];
-    tf_ds_wht128(v);
+    if constexpr (NoHoist) {
+        int wl = lane;
+        asm volatile("" : "+v"(wl));
+        tf_ds_wht128_lane(v, wl);
+    } else {
+        tf_ds_wht128_lane(v, lane);
+    }
     float lmax = 0.0f;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {

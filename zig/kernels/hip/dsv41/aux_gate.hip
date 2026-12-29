@@ -486,7 +486,7 @@ extern "C" __global__ __launch_bounds__(640) void tf_ds_aux_rowmm2(tf_ds_aux_row
     if (kc <= 0 || kc > 32) return;
     const bool wts = (a.flags & 1) != 0;
 
-    __shared__ float s_part[16][32];
+    __shared__ float s_part[16][33];
 
     const TF_GLOBAL uint16_t* w_row = gp<const uint16_t>(a.w) + (int64_t)e * a.k;
     const TF_GLOBAL uint16_t* x_base = gp<const uint16_t>(a.x);

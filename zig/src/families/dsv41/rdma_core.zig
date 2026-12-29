@@ -63,6 +63,8 @@ pub const Core = struct {
     pub fn run(k: *Core) u32 {
         var q: u64 = 1;
         var idle_since: u64 = 0;
+        var idle_spins: u32 = 0;
+        var sleeping = false;
         var tx_acked: u64 = 0;
         var last_tx_bytes: u64 = 0;
         var direct_hist: [16]DirectUse = @splat(.{});
@@ -80,26 +82,41 @@ pub const Core = struct {
                     std.log.warn("collectives: rank {d} proxy expected gather {d} in slot {d} and found gather {d}", .{ k.rank, q, slot, r });
                     return k.fail(3);
                 }
+                idle_spins +%= 1;
+                // Keep the hot GPU-wait poll loop tight (~5 ns/iter): check abort, cq_send, and clock_gettime periodically.
+                if (!sleeping and (idle_spins & 63) != 0) {
+                    if (tx_acked + 1 < q and (idle_spins & 15) == 0) {
+                        const dr = k.drainSend(q - 1, 0, 0, 0, &wc_tx, &tx_acked);
+                        if (dr != 0) return dr;
+                    }
+                    std.atomic.spinLoopHint();
+                    continue;
+                }
                 if (@atomicLoad(u32, &k.shared.abort, .acquire) != 0) {
                     tcp_proxy.deviceGaveUp(k.shared, k.rank, q, k.nslot, "waiting for its GPU to stage gather");
                     return k.fail(2);
                 }
-                // While waiting for the GPU, opportunistically drain pending TX ACKs and replenish RX WRs.
+                // While waiting for the GPU, opportunistically drain pending TX ACKs.
                 if (tx_acked + 1 < q) {
                     const dr = k.drainSend(q - 1, 0, 0, 0, &wc_tx, &tx_acked);
                     if (dr != 0) return dr;
                 }
-                if (recv_pending > 0) {
+                // Preserve 16-WR RQ batching during active decode (recv_depth=256 leaves >=240 pre-posted);
+                // flush partial remainders only once entering sleep.
+                const was_sleeping = sleeping;
+                sleeping = tcp_proxy.idleWait(&idle_since);
+                if (recv_pending >= 16 or (sleeping and !was_sleeping and recv_pending > 0)) {
                     k.nic.postRecvBatch(recv_pending) catch {
                         if (k.stop.load(.acquire) != 0) return 0;
                         return k.fail(5);
                     };
                     recv_pending = 0;
                 }
-                tcp_proxy.idleWait(&idle_since);
                 continue;
             }
             idle_since = 0;
+            idle_spins = 0;
+            sleeping = false;
             const bytes: u64 = k.shared.slot[slot].bytes;
             const site: u32 = @truncate(k.shared.slot[slot].site);
             const direct_dev: u64 = k.shared.slot[slot].pad[0];

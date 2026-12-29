@@ -258,6 +258,33 @@ fn strictCheck(f: Function, cfg: launch_mod.Config, args: *const launch_mod.Args
     _ = k.counts[i].fetchAdd(1, .monotonic);
 }
 
+/// Fast-path strict check for typed `Kernel(id, P)` launches: parameter offsets/sizes were already verified at
+/// `bind()` time, so only geometry, LDS limits, and per-kernel launch counting run in O(1) via `index`.
+fn strictCheckFast(index: u32, cfg: launch_mod.Config) @import("driver.zig").Error!void {
+    const k = active orelse return;
+    if (index >= k.entries.len) {
+        std.log.err("strict: a launch of a kernel index {d} outside the kit manifest", .{index});
+        return error.Invalid;
+    }
+    const e = &k.entries[index];
+    const threads = @as(u64, cfg.block.x) * cfg.block.y * cfg.block.z;
+    var ok = threads <= e.max_threads and cfg.shared <= e.k.lds_dynamic_max and @as(u64, e.k.lds_static) + cfg.shared <= 65536;
+    if (e.k.block) |b| ok = ok and cfg.block.x == b[0] and cfg.block.y == b[1] and cfg.block.z == b[2];
+    if (!ok) {
+        std.log.err("strict: launch of {s} does not match its metadata (block {d}x{d}x{d} of at most {d}; {d} dynamic LDS of {d} declared)", .{ e.k.id, cfg.block.x, cfg.block.y, cfg.block.z, e.max_threads, cfg.shared, e.k.lds_dynamic_max });
+        return error.Invalid;
+    }
+    _ = k.counts[index].fetchAdd(1, .monotonic);
+}
+
+/// True when `P`'s extern-struct field offsets match `kernel_mod.table(P)` verbatim, allowing zero-copy direct-buffer launch.
+fn externMatchesKernarg(comptime P: type, comptime t: []const kernel_mod.Param) bool {
+    for (@typeInfo(P).@"struct".field_names, 0..) |name, i| {
+        if (@offsetOf(P, name) != t[i].offset) return false;
+    }
+    return true;
+}
+
 /// A kernel bound by id and specialization, with its parameters declared as `P` (kernel.zig).
 pub fn Kernel(comptime id: []const u8, comptime P: type) type {
     return struct {
@@ -265,6 +292,8 @@ pub fn Kernel(comptime id: []const u8, comptime P: type) type {
         pub const kernel_id = id;
         pub const Params = P;
         pub const params = kernel_mod.table(P);
+        const direct_ok = externMatchesKernarg(P, &params);
+        const direct_size: usize = if (params.len == 0) 0 else @sizeOf(P);
 
         f: Function,
         index: u32,
@@ -297,6 +326,16 @@ pub fn Kernel(comptime id: []const u8, comptime P: type) type {
         }
 
         pub fn launch(self: Self, stream: Stream, cfg: launch_mod.Config, p: P) !void {
+            if (comptime direct_ok) {
+                const hook = launch_mod.before;
+                if (hook == null or hook == strictCheck) {
+                    if (hook != null) try strictCheckFast(self.index, cfg);
+                    var p_buf = p;
+                    const ptr: ?*anyopaque = if (direct_size > 0) @ptrCast(&p_buf) else null;
+                    try launch_mod.launchBuffer(self.f, cfg, stream, ptr, direct_size);
+                    return;
+                }
+            }
             var a: launch_mod.Args = .{};
             kernel_mod.pack(P, p, &a);
             try launch_mod.launch(self.f, cfg, stream, &a);
