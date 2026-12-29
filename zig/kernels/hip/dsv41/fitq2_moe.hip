@@ -1331,7 +1331,23 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
 
     const int live_tok_tiles = (m_rows + 15) >> 4;
     const int my_tiles = min(2, max(0, live_tok_tiles - wm * 2));
-    const uint32_t total_steps = n_blk << 2;
+
+    auto run_half_wmma = [&](uint32_t d_off, int32x8_t acc[2]) {
+        if (my_tiles > 0) {
+#pragma unroll
+            for (uint32_t d = 0; d < 4u; ++d) {
+                const uint32_t db = d_off + d;
+                const uint32_t sl = static_cast<uint32_t>(sub_lane) ^ db;
+                const int32x4_t a_v = sh.k.a[d][wn][sub_lane];
+                const int32x4_t b0 = sh.k.b[db][jb + 0][sl];
+                const int32x4_t b1 = (my_tiles > 1) ? sh.k.b[db][jb + 1][sl] : int32x4_t{0, 0, 0, 0};
+                __builtin_amdgcn_sched_barrier(0);
+                acc[0] = tf_ds_wmma_i8(a_v, b0, acc[0]);
+                if (my_tiles > 1) acc[1] = tf_ds_wmma_i8(a_v, b1, acc[1]);
+                __builtin_amdgcn_sched_barrier(0);
+            }
+        }
+    };
 
     auto run_loop = [&]<uint32_t Code>() {
         const uint32_t w_tile = (Code != 0u) ? Fq2TileWordsC<Code>(Code) : w_tile_rt;
@@ -1342,56 +1358,44 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
 
         Fq2Raw2 rw = Fq2FetchRawC<Code>(row_g + static_cast<uint64_t>(dec_dt) * w_tile, sub_lane, plan);
         int32x4_t rx = v_mld ? act_v4[static_cast<uint64_t>(tok_mld) * nt_k + dt_b] : int32x4_t{0, 0, 0, 0};
-        int32x8_t blk_acc[2];
         float sc_b[2] = {0.0f, 0.0f};
+        const uint32_t n_halves = n_blk << 1;
 
 #pragma clang loop unroll(disable)
-        for (uint32_t step = 0; step < total_steps; ++step) {
-            const uint32_t sub = step & 3u;
-            const uint32_t b = step >> 2;
-            if (sub == 0u) {
+        for (uint32_t hs = 0; hs < n_halves; ++hs) {
+            const uint32_t b = hs >> 1;
+            const uint32_t gu = hs & 1u;
+            const uint32_t tj0 = b << 3;
+            const uint64_t half_off = gu ? up_off : 0ULL;
+            if (gu == 0u) {
                 sh.k.b[dt_b][m_ld >> 4][(m_ld & 15u) ^ dt_b] = rx;
             }
+
+            // Half 0 (compile-time d_off = 0u -> immediate ds_load_b128 offsets!)
             uint32_t q[4];
             Fq2MoeDecodeFromRawC<Code>(code, rw, plan, sub_lane, half_base, q);
             sh.k.a[dec_dt][dec_ti][sub_lane] = {
                 static_cast<int>(q[0]), static_cast<int>(q[1]), static_cast<int>(q[2]), static_cast<int>(q[3])};
             tf_ds_lds_sync();
+            rw = Fq2FetchRawC<Code>(row_g + half_off + static_cast<uint64_t>(tj0 + 4u + dec_dt) * w_tile, sub_lane, plan);
+            int32x8_t blk_acc[2] = {{0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0}};
+            run_half_wmma(0u, blk_acc);
+            tf_ds_lds_sync();
 
-            if (step + 1u < total_steps) {
-                const uint32_t nstep = step + 1u;
-                const uint32_t nb_idx = nstep >> 2;
-                const uint32_t nsub = nstep & 3u;
-                const uint64_t half_off = (nsub >= 2u) ? up_off : 0ULL;
-                const uint32_t tj_n = (nb_idx << 3) + ((nsub & 1u) << 2);
-                rw = Fq2FetchRawC<Code>(row_g + half_off + static_cast<uint64_t>(tj_n + dec_dt) * w_tile, sub_lane, plan);
-                if (sub == 3u) {
-                    rx = v_mld ? act_v4[static_cast<uint64_t>(tok_mld) * nt_k + tj_n + dt_b] : int32x4_t{0, 0, 0, 0};
-                }
+            // Half 1 (compile-time d_off = 4u -> immediate ds_load_b128 offsets!)
+            Fq2MoeDecodeFromRawC<Code>(code, rw, plan, sub_lane, half_base, q);
+            sh.k.a[dec_dt][dec_ti][sub_lane] = {
+                static_cast<int>(q[0]), static_cast<int>(q[1]), static_cast<int>(q[2]), static_cast<int>(q[3])};
+            tf_ds_lds_sync();
+            if (gu == 0u) {
+                rw = Fq2FetchRawC<Code>(row_g + up_off + static_cast<uint64_t>(tj0 + dec_dt) * w_tile, sub_lane, plan);
+            } else if (b + 1u < n_blk) {
+                const uint32_t tj_n = (b + 1u) << 3;
+                rw = Fq2FetchRawC<Code>(row_g + static_cast<uint64_t>(tj_n + dec_dt) * w_tile, sub_lane, plan);
+                rx = v_mld ? act_v4[static_cast<uint64_t>(tok_mld) * nt_k + tj_n + dt_b] : int32x4_t{0, 0, 0, 0};
             }
-
-            if ((sub & 1u) == 0u) {
-                blk_acc[0] = {0, 0, 0, 0, 0, 0, 0, 0};
-                blk_acc[1] = {0, 0, 0, 0, 0, 0, 0, 0};
-            }
-
-            if (my_tiles > 0) {
-                const uint32_t d_off = (sub & 1u) << 2;
-#pragma unroll
-                for (uint32_t d = 0; d < 4u; ++d) {
-                    const uint32_t db = d_off + d;
-                    const uint32_t sl = static_cast<uint32_t>(sub_lane) ^ db;
-                    const int32x4_t a_v = sh.k.a[d][wn][sub_lane];
-                    const int32x4_t b0 = sh.k.b[db][jb + 0][sl];
-                    const int32x4_t b1 = (my_tiles > 1) ? sh.k.b[db][jb + 1][sl] : int32x4_t{0, 0, 0, 0};
-                    __builtin_amdgcn_sched_barrier(0);
-                    blk_acc[0] = tf_ds_wmma_i8(a_v, b0, blk_acc[0]);
-                    if (my_tiles > 1) blk_acc[1] = tf_ds_wmma_i8(a_v, b1, blk_acc[1]);
-                    __builtin_amdgcn_sched_barrier(0);
-                }
-            }
-
-            if (sub == 1u) {
+            run_half_wmma(4u, blk_acc);
+            if (gu == 0u) {
 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
                     const int ml = wm * 32 + j * 16 + sub_lane;
@@ -1405,7 +1409,7 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
                         }
                     }
                 }
-            } else if (sub == 3u) {
+            } else {
 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
                     const int ml = wm * 32 + j * 16 + sub_lane;
