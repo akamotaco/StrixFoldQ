@@ -140,6 +140,23 @@ pub fn gateParts(rows: usize, k: usize, n: usize) usize {
     return if (rowmm_parts_min <= rows and rows <= tri.decode_rows and k % 256 == 0 and kc % rpTile(rows).cpg == 0 and n >= 32) kc else 0;
 }
 
+/// Native HIP `aux.rowmm_parts` for up to `tri_aux.rowmm_max_rows` (24) rows (covers Par4 DSpark R=20 without 2-WG
+/// gate_logits fallback). Returns `kc = k / 256` when dispatched, or `0` if unavailable.
+pub fn rowmmGateHip(t: Tri, x: u64, xs: usize, w: u64, out: u64, rows: usize, k: usize, n: usize) !usize {
+    const ax = t.aux orelse return 0;
+    if (rows < 1 or rows > tri_aux.rowmm_max_rows or k % 256 != 0 or n < 32 or (x | w | out) % 16 != 0 or xs % 8 != 0 or n % 4 != 0) return 0;
+    const use_small = (n <= 128);
+    const maybe_f = if (use_small) (ax.rowmm_parts_small orelse ax.rowmm_parts) else (ax.rowmm_parts orelse ax.rowmm_parts_small);
+    const f = maybe_f orelse return 0;
+    const kc = k / 256;
+    const blk: u32 = if (use_small and ax.rowmm_parts_small != null) tri_aux.rowmm_block_w4 else if (!use_small and ax.rowmm_parts != null) tri_aux.rowmm_block_w2 else if (ax.rowmm_parts_small != null) tri_aux.rowmm_block_w4 else tri_aux.rowmm_block_w2;
+    try t.runHipBlock("aux.rowmm_parts", f, tri_aux.rowmmPartsGrid(kc, n), blk, tri_aux.RowmmPartsArgs{
+        .x = x, .w = w, .s = out,
+        .xs = @intCast(xs), .rows = @intCast(rows), .k = @intCast(k), .n = @intCast(n), .kc = @intCast(kc),
+    });
+    return kc;
+}
+
 /// rowmm_gate: the gate's logits as chunk sums out [R, K / 256, N] fp32 (decode windows) or rowmm2's [R, N]; returns route()'s kc (0: plain).
 pub fn rowmmGate(t: Tri, x: u64, xs: usize, w: u64, out: u64, rows: usize, k: usize, n: usize) !usize {
     const tile = rpTile(rows);
@@ -148,18 +165,8 @@ pub fn rowmmGate(t: Tri, x: u64, xs: usize, w: u64, out: u64, rows: usize, k: us
         try rowmm2(t, x, xs, w, out, rows, k, n);
         return 0;
     }
-    if (t.aux) |ax| if (rows >= 1 and rows <= tri_aux.rowmm_max_rows and k % 256 == 0 and (x | w | out) % 16 == 0 and xs % 8 == 0 and n % 4 == 0) {
-        const use_small = (n <= 128);
-        const maybe_f = if (use_small) (ax.rowmm_parts_small orelse ax.rowmm_parts) else (ax.rowmm_parts orelse ax.rowmm_parts_small);
-        if (maybe_f) |f| {
-            const blk: u32 = if (use_small and ax.rowmm_parts_small != null) tri_aux.rowmm_block_w4 else if (!use_small and ax.rowmm_parts != null) tri_aux.rowmm_block_w2 else if (ax.rowmm_parts_small != null) tri_aux.rowmm_block_w4 else tri_aux.rowmm_block_w2;
-            try t.runHipBlock("aux.rowmm_parts", f, tri_aux.rowmmPartsGrid(kc, n), blk, tri_aux.RowmmPartsArgs{
-                .x = x, .w = w, .s = out,
-                .xs = @intCast(xs), .rows = @intCast(rows), .k = @intCast(k), .n = @intCast(n), .kc = @intCast(kc),
-            });
-            return kc;
-        }
-    };
+    const hip_kc = try rowmmGateHip(t, x, xs, w, out, rows, k, n);
+    if (hip_kc != 0) return hip_kc;
     const args = [_]aot.Arg{ p("X", "*bf16", x), aot.int("xs", @intCast(xs)), p("W", "*fp16", w), p("S", "*fp32", out), aot.int("rows", @intCast(rows)) };
     const consts = [_]aot.Const{ ci("K", k), ci("N", n), ci("BN", tile.bn), ci("BK", 256), ci("CPG", tile.cpg), ci("RB", rows), t.pdlConst() };
     try t.run("_rowmm_parts", .{ tri.cdiv(n, tile.bn), u(kc / tile.cpg), 1 }, &args, &consts);

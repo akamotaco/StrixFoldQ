@@ -320,8 +320,8 @@ pub const hc_nb = 40;
 /// aux.hc_mix_pf: rows a workgroup, and the column blocks of a row group.
 pub const hc_rows_wg = 32;
 pub const hc_cols = 10;
-/// aux.hc_mix_dec (decode mHC mix), aux.hc_finish (single-pass prefill mHC finish), and aux.engram_gate.
-pub const hc_dec_max_rows = 16;
+/// aux.hc_mix_dec (decode mHC mix, rows 1..32 in 16-row batches), aux.hc_finish (single-pass prefill mHC finish), and aux.engram_gate.
+pub const hc_dec_max_rows = 32;
 pub const hc_dec_block = 384;
 pub const hc_finish_block = 320;
 pub const engram_gate_block = 320;
@@ -330,8 +330,8 @@ pub const route_max_ne = 512;
 pub const route_max_topk = 16;
 pub const route_max_slots = 32;
 pub const route_block = 256;
-/// aux.rowmm_parts: decode router partial matmul (rows 1..16, EWG=32, block 64 for N>128 / block 128 for N<=128).
-pub const rowmm_max_rows = 16;
+/// aux.rowmm_parts: decode/draft router partial matmul (rows 1..24, EWG=32, block 64 for N>128 / block 128 for N<=128).
+pub const rowmm_max_rows = 24;
 pub const rowmm_ewg = 32;
 pub const rowmm_epw_w2 = 16;
 pub const rowmm_epw_w4 = 8;

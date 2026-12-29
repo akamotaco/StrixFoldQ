@@ -23,6 +23,7 @@ const tri_markov = @import("tri_markov.zig");
 const tri_aux = @import("tri_aux.zig");
 const dense = @import("dense.zig");
 const fitq_experts = @import("fitq_experts.zig");
+const fitq_linear = @import("fitq_linear.zig");
 const markov_tokens = @import("markov_tokens.zig");
 pub const scheduler_costs = @import("scheduler_costs.zig");
 
@@ -268,7 +269,7 @@ pub const Drafter = struct {
         return (r + 1) & ~@as(usize, 1);
     }
 
-    pub const DirectBufs = struct { ga: u64 = 0, gm: u64 = 0 };
+    pub const DirectBufs = struct { ga: u64 = 0, gm: u64 = 0, mg: u64 = 0 };
 
     /// Same as init, sizing pass buffers to at most `stream_cap` concurrent streams (saves ~195 MiB GTT at streams=4).
     pub fn initMax(e: *const Engine, a: *prompt.Arena, sp: plan.Split, stream_cap: usize) !Drafter {
@@ -323,7 +324,7 @@ pub const Drafter = struct {
         dr.ga = if (direct.ga != 0) direct.ga else try a.take(e.world * R * d * 4);
         const ne: usize = c.draft_experts;
         const use_aux_gate = if (e.t.aux) |ax| ax.gate != null and d == 5120 and ne % 64 == 0 else false;
-        dr.gl = try a.take(@max(16 * (d / 256), R) * ne * 4);
+        dr.gl = try a.take(@max(@as(usize, 16), R) * (d / 256) * ne * 4);
         dr.xf = if (use_aux_gate) 0 else try a.take(R * d * 4);
         dr.gate_f = @splat(0);
         if (!use_aux_gate) {
@@ -408,7 +409,7 @@ pub const Drafter = struct {
             .stage = try a.take(max_streams * dr.mk.cols * 2),
         };
         try prompt.fill(e, dr.msc.send, 0, max_streams * 4 * 4);
-        dr.mg = try a.take(dr.mk.world * max_streams * 4 * 4);
+        dr.mg = if (direct.mg != 0) direct.mg else try a.take(dr.mk.world * max_streams * 4 * 4);
         dr.keys = try a.take(max_streams * @sizeOf(SampleKey));
         dr.out = try a.take(max_streams * (max_block + 1) * 8);
         // the confidence head
@@ -533,7 +534,7 @@ pub const Drafter = struct {
         const RS = rowStride(MR);
         var hv: [6 * max_rows]i64 = @splat(0);
         var hb: [max_rows * pick_pad]i64 = @splat(-1);
-        const bw: usize = if (R > tri.decode_rows) pick_pad else n; // the pick list's columns
+        const bw: usize = if (R > tri_aux.rowmm_max_rows) pick_pad else n; // matches sparseAttn split_max_rows
         for (0..N) |i| {
             if (slots[i] < 0 or slots[i] >= pool.slots) return error.BadSlot;
             for (0..n) |j| {
@@ -618,14 +619,22 @@ pub const Drafter = struct {
         if (compact) {
             try e.ops.copyRows(e.s, dr.xc, n * d * 2, dr.x, steps * d * 2, steps * d * 2, N);
         }
-        try tri_basic.rmsnorm(t, head_src, d, dr.ds.norm, dr.xn, d, c.eps, head_r, d);
-        try prompt.grouped(e, ch, head_r, &.{e.w.head}, &.{dr.xn}, &.{d}, &.{dr.local}, &.{e.w.head.n}, &.{.f32});
+        if (e.w.head.fitq != null and e.fql != null and ch.fql != null and e.fql.?.fq2_rmsnorm_rot_q_b128 != null and head_r <= ch.fql.?.cap) {
+            try fitq_linear.rmsnormRot256(e.fql.?, e.s, e.w.head, ch.fql.?, head_src, d, dr.ds.norm, dr.xn, d, c.eps, head_r);
+            try fitq_linear.linearPreRotated(e.fql.?, e.s, e.w.head, ch.fql.?, dr.local, e.w.head.n, head_r, false, false);
+        } else {
+            try tri_basic.rmsnorm(t, head_src, d, dr.ds.norm, dr.xn, d, c.eps, head_r, d);
+            try prompt.grouped(e, ch, head_r, &.{e.w.head}, &.{dr.xn}, &.{d}, &.{dr.local}, &.{e.w.head.n}, &.{.f32});
+        }
         try Probe.check(probe, .local, S, dr.local);
-        // the Markov loop: out [N, steps + 1], each stream's last token first
+        // the Markov loop: out [N, steps + 1], each stream's last token first.
+        // Place send in-place inside dr.mg (direct_bufs[3]) so each step uses zero-copy Direct RDMA instead of staged.
         const ts = steps + 1;
         var g: MarkovGather = .{ .e = e, .dst = dr.mg };
+        var msc = dr.msc;
+        if (dr.mk.split and e.world > 1) msc.send = e.sendOf(dr.msc.send, dr.mg, N * 4 * 4);
         const rc: ?tri_markov.Race = if (race) .{ .f = t.aux.?.markov_race.?, .keys = dr.keys } else null;
-        try dr.mk.steps(t, dr.local, dr.out, ts, N, mk_block, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run }, rc);
+        try dr.mk.steps(t, dr.local, dr.out, ts, N, mk_block, steps, msc, .{ .ctx = &g, .run = MarkovGather.run }, rc);
         try Probe.check(probe, .markov, S, dr.out);
         // the confidence head: [xc (fp32), the embedding rows the steps read (fp32)] @ conf^T, a stream's first steps rows
         const rank = c.markov_rank;
@@ -633,7 +642,6 @@ pub const Drafter = struct {
             try e.ops.dsparkConf(e.s, head_src, dr.ds.markov_embed, dr.out, dr.confw, dr.conf, d, rank, steps, mk_block, N, c.vocab);
         } else {
             const w = d + rank;
-            try gpu.fill8Async(e.d, e.s.handle, ch.invalid, 0, 4);
             for (0..N) |i| {
                 try e.ops.gatherRows(e.s, dr.ds.markov_embed, c.vocab, dr.out + i * ts * 8, dr.embs + i * steps * rank * 2, rank * 2, steps, ch.invalid);
                 if (!compact) try e.ops.toF32(e.s, dr.xc + i * n * d * 2, dr.xcf + i * steps * d * 4, steps * d);
@@ -705,6 +713,7 @@ pub const Drafter = struct {
             .cbase = dr.row(4),
             .ring_rows = pool.ring,
             .parts = .{ .pm = dr.pm_, .pl = dr.pl_, .po = dr.po_ },
+            .split_max_rows = tri_aux.rowmm_max_rows,
         });
         try tri_norm.ropeHeads(t, dr.o, rope.cos, rope.sin, pos, rd, true, R, hl, hd);
         // wo_ab: dense/FP8 runs fused multi-output WMMA GEMV (R<=20) or per-group GEMV/GEMM
@@ -761,10 +770,13 @@ pub const Drafter = struct {
         var kc: usize = 0;
         if (R <= tri.decode_rows) {
             kc = try tri_norm.rowmmGate(e.t, dr.x, c.hidden, lay.gate_w, dr.gl, R, c.hidden, ne);
-        } else if (!try tri_norm.gateLogits(e.t, dr.x, lay.gate_w, dr.gl, R, c.hidden, ne)) {
-            // x.float() @ gate_w.float().t() through cuBLAS, then the plain routing
-            try e.ops.toF32(e.s, dr.x, dr.xf, R * c.hidden);
-            try e.blas.xwT(dr.xf, dr.gate_f[j], dr.gl, R, c.hidden, ne);
+        } else {
+            kc = try tri_norm.rowmmGateHip(e.t, dr.x, c.hidden, lay.gate_w, dr.gl, R, c.hidden, ne);
+            if (kc == 0 and !try tri_norm.gateLogits(e.t, dr.x, lay.gate_w, dr.gl, R, c.hidden, ne)) {
+                // x.float() @ gate_w.float().t() through cuBLAS, then the plain routing
+                try e.ops.toF32(e.s, dr.x, dr.xf, R * c.hidden);
+                try e.blas.xwT(dr.xf, dr.gate_f[j], dr.gl, R, c.hidden, ne);
+            }
         }
         const shared_id: usize = lay.n_experts;
         try tri_norm.route(e.t, dr.gl, kc, lay.gate_b, dr.topk, c.routed_scaling, shared_id, dr.pick, dr.mw, R, ne, dr.slots_moe);

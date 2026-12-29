@@ -402,7 +402,7 @@ __device__ inline void rowmm_parts_impl(const tf_ds_aux_rowmm_parts_args& a) {
         return;
     }
 
-    __shared__ uint32_t s_x[16][4][32];
+    __shared__ uint32_t s_x[24][4][32];
     tf_u32x4 cur[4], nxt[4];
     if (e_base < a.n) load4(e_base, cur);
     for (int r = wave; r < rows; r += NWAVES) {

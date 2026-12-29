@@ -83,6 +83,9 @@ pub const Attn = struct {
     one_split: bool = false,
     /// skip the post-split merge launch (used when FITQ fuses merge + inverse RoPE + rot_q_1024)
     skip_merge: bool = false,
+    /// Maximum rows eligible for multi-split attention when `parts` is supplied (0 defaults to `tri.decode_rows` = 16;
+    /// DSpark drafter passes `tri_aux.rowmm_max_rows` = 24 so Par4 R=20 stays 4-split = 80 WGs across 40 CUs).
+    split_max_rows: usize = 0,
     /// Pack D1: fuse inv-RoPE + FITQ t4 rot_in=1024 A8 quant into one-pass prefill sparse attention epilogue.
     rot1024: ?Rot1024Out = null,
 };
@@ -101,7 +104,8 @@ pub fn sparseAttn(t: Tri, a: Attn) !void {
     const csc: u64 = if (pack) a.comp.fp4.scales else a.wsrc;
     const ct: []const u8 = if (pack) "*u8" else "*bf16";
     var n_idx: usize = if (has) a.n_idx else 0;
-    const sp: usize = if (a.rows <= tri.decode_rows and !a.one_split) attn_splits else 1;
+    const split_max: usize = if (a.split_max_rows != 0) a.split_max_rows else tri.decode_rows;
+    const sp: usize = if (a.rows <= split_max and !a.one_split) attn_splits else 1;
     const groups = a.h / hb;
     const final = sp == 1;
     var picks: usize = if (has) tri.cdiv(n_idx, bn) else 0;

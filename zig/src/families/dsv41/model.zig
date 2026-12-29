@@ -659,7 +659,7 @@ pub const Model = struct {
         else
             .{};
         const dr_direct: draft.Drafter.DirectBufs = if (can_dec_direct)
-            .{ .ga = db[0], .gm = db[1] }
+            .{ .ga = db[0], .gm = db[1], .mg = db[3] }
         else
             .{};
         if (can_dec_direct) {

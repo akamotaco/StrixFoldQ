@@ -413,6 +413,7 @@ pub const Chunk = struct {
         ch.pl_ = sh.pl_;
         ch.po_ = sh.po_;
         ch.invalid = try a.take(4);
+        try fill(e, ch.invalid, 0, 4);
         ch.xf = sh.xf;
         ch.gate_f = sh.gate_f;
         ch.logits = sh.logits;
@@ -1096,35 +1097,42 @@ pub fn attnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     ch.attn_rot_ready = false;
+    var rot: ?tri_hc.FinishRot = null;
+    var sc2: fitq_linear.Scratch = ch.attn_rot_sc2;
+    if (ch.n > 128) if (ch.fql) |fsc| {
+        if (fitq_linear.canPairRotPlain8(e.fql, lay.wq_a, lay.wkv, fsc, ch.n) and lay.wq_a.k == c.hidden) {
+            const i8_off = std.mem.alignForward(usize, ch.n * c.hidden, 256);
+            const sc_off = std.mem.alignForward(usize, ch.n * (c.hidden / 128) * 4, 256);
+            sc2 = .{
+                .cap = fsc.cap,
+                .x_rot_cap = fsc.x_rot_cap,
+                .act_i8 = fsc.act_i8 + i8_off,
+                .act_scale = fsc.act_scale + sc_off,
+                .act_sum = fsc.act_sum,
+                .x_rot = fsc.x_rot,
+            };
+            rot = .{ .q2 = .{
+                .sign_in1 = lay.wq_a.fitq.?.sign_in,
+                .act_i8_1 = fsc.act_i8,
+                .act_scale_1 = fsc.act_scale,
+                .sign_in2 = lay.wkv.fitq.?.sign_in,
+                .act_i8_2 = sc2.act_i8,
+                .act_scale_2 = sc2.act_scale,
+                .skip_out = !ch.keep_x and e.hin_tap == null and lay.comp_wkv == null and lay.idx_wq_b == null,
+            } };
+        }
+    };
     if (ch.pending) {
-        var rot: ?tri_hc.FinishRot = null;
-        var sc2: fitq_linear.Scratch = ch.attn_rot_sc2;
-        if (ch.n > 128) if (ch.fql) |fsc| {
-            if (fitq_linear.canPairRotPlain8(e.fql, lay.wq_a, lay.wkv, fsc, ch.n) and lay.wq_a.k == c.hidden) {
-                const i8_off = std.mem.alignForward(usize, ch.n * c.hidden, 256);
-                const sc_off = std.mem.alignForward(usize, ch.n * (c.hidden / 128) * 4, 256);
-                sc2 = .{
-                    .cap = fsc.cap,
-                    .x_rot_cap = fsc.x_rot_cap,
-                    .act_i8 = fsc.act_i8 + i8_off,
-                    .act_scale = fsc.act_scale + sc_off,
-                    .act_sum = fsc.act_sum,
-                    .x_rot = fsc.x_rot,
-                };
-                rot = .{ .q2 = .{
-                    .sign_in1 = lay.wq_a.fitq.?.sign_in,
-                    .act_i8_1 = fsc.act_i8,
-                    .act_scale_1 = fsc.act_scale,
-                    .sign_in2 = lay.wkv.fitq.?.sign_in,
-                    .act_i8_2 = sc2.act_i8,
-                    .act_scale_2 = sc2.act_scale,
-                    .skip_out = !ch.keep_x and e.hin_tap == null and lay.comp_wkv == null and lay.idx_wq_b == null,
-                } };
-            }
-        };
         const res = try tri_hc.hcPrePfRot(e.t, ch.h, lay.hc_attn[0], lay.hc_attn[1], lay.hc_attn[2], ch.pre, lay.attn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_a, ch.post, ch.comb, ch.part, .{ .gathered = ch.gm, .world = e.world, .h_out = chunkHAlt(ch) }, rot, ch.n, c.hidden);
         swapStreams(ch, res.src);
         ch.pending = false;
+        if (res.rotated) {
+            ch.attn_rot_ready = true;
+            ch.attn_rot_n = ch.n;
+            ch.attn_rot_sc2 = sc2;
+        }
+    } else if (rot != null) {
+        const res = try tri_hc.hcPrePfRot(e.t, ch.h, lay.hc_attn[0], lay.hc_attn[1], lay.hc_attn[2], ch.pre, lay.attn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_a, ch.post, ch.comb, ch.part, null, rot, ch.n, c.hidden);
         if (res.rotated) {
             ch.attn_rot_ready = true;
             ch.attn_rot_n = ch.n;
@@ -1286,7 +1294,6 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
             ch.up.ridx_lo = lo;
             ch.up.ridx_len = rlen;
         }
-        try fill(e, ch.invalid, 0, 4);
         try e.ops.gatherRows(e.s, ring, ring_rows, ch.ring_idx, ch.wsrc, hd * 2, rlen, ch.invalid);
     }
     var lo64: i64 = if (ring_mode) 0 else @intCast(lo);
