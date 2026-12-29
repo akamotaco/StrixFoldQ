@@ -452,17 +452,21 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fq2_woa_rot_q_b128_rope(
     }
 }
 
+/* Phase 2C: 4x higher CU occupancy fused split-merge + inverse RoPE + Block-128 rot+A8 quant.
+ * Grid: (rows, groups * 4, 1), Block: 256 (8 waves = 2 heads x 4 Block-128s, 72 B LDS, 0-bit exact). */
 extern "C" __global__ void __launch_bounds__(256) tf_ds_fq2_attn_merge_rope_rot_b128(
     const tf_ds_fitq_attn_rot1024_args a) {
     const uint32_t row = blockIdx.x;
-    const uint32_t g = blockIdx.y;
+    const uint32_t sg_all = blockIdx.y;
+    const uint32_t g = sg_all >> 2;
+    const uint32_t sg = sg_all & 3u;
     if (row >= static_cast<uint32_t>(a.rows) || g >= static_cast<uint32_t>(a.groups)) return;
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
 
-    __shared__ float s_w[8][8];
-    __shared__ float s_gl[8];
+    __shared__ float s_w[2][8];
+    __shared__ float s_gl[2];
 
     tf_ds_cgptr_t<float> pm = tf_ds_gconst<float>(a.pm);
     tf_ds_cgptr_t<float> pl = tf_ds_gconst<float>(a.pl);
@@ -477,8 +481,9 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fq2_attn_merge_rope_rot_
     tf_ds_gptr_t<int32_t> act_sum = tf_ds_gmut<int32_t>(a.act_sum);
 
     const uint32_t splits = static_cast<uint32_t>(a.splits);
-    if (tid < 8) {
-        const uint32_t h = g * 8u + static_cast<uint32_t>(tid);
+    const uint32_t h_base = g * 8u + sg * 2u;
+    if (tid < 2) {
+        const uint32_t h = h_base + static_cast<uint32_t>(tid);
         const uint32_t hb = h >> 4, hh = h & 15u;
         const uint32_t base0 = (row * 2u + hb) * splits;
         float pm_v[8], pl_v[8];
@@ -516,41 +521,38 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fq2_attn_merge_rope_rot_
         s0 = -sin_t[roff];     s1 = -sin_t[roff + 1];
     }
 
-#pragma unroll
-    for (uint32_t it = 0; it < 4u; ++it) {
-        const uint32_t b = it * 8u + static_cast<uint32_t>(wave); // 0..31
-        const uint32_t h_loc = b >> 2;                             // 0..7
-        const uint32_t h = g * 8u + h_loc;
-        const uint32_t hb = h >> 4, hh = h & 15u;
-        const uint32_t base0 = (row * 2u + hb) * splits;
-        float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        for (uint32_t sp = 0; sp < splits; ++sp) {
-            const float w = s_w[h_loc][sp];
-            const uint64_t po_off = (static_cast<uint64_t>((base0 + sp) * 16u + hh) << 9) + d0;
-            const tf_ds_f32x4_t pv = reinterpret_cast<tf_ds_cgptr_t<tf_ds_f32x4_t>>(po + po_off)[0];
-            v[0] = fmaf(pv.x, w, v[0]);
-            v[1] = fmaf(pv.y, w, v[1]);
-            v[2] = fmaf(pv.z, w, v[2]);
-            v[3] = fmaf(pv.w, w, v[3]);
-        }
-        const float gl = s_gl[h_loc];
-        v[0] = tf_ds_bf16_round_f32(v[0] / gl);
-        v[1] = tf_ds_bf16_round_f32(v[1] / gl);
-        v[2] = tf_ds_bf16_round_f32(v[2] / gl);
-        v[3] = tf_ds_bf16_round_f32(v[3] / gl);
-        if (do_rope) {
-            const float re0 = fmaf(v[0], c0, -(v[1] * s0));
-            const float im0 = fmaf(v[1], c0, v[0] * s0);
-            const float re1 = fmaf(v[2], c1, -(v[3] * s1));
-            const float im1 = fmaf(v[3], c1, v[2] * s1);
-            v[0] = tf_ds_bf16_round_f32(re0);
-            v[1] = tf_ds_bf16_round_f32(im0);
-            v[2] = tf_ds_bf16_round_f32(re1);
-            v[3] = tf_ds_bf16_round_f32(im1);
-        }
-        const uint32_t col0 = b * 128u + static_cast<uint32_t>(lane) * 4u;
-        tf_ds_wave_rot_quant_b128<true>(v, sign_in, col0, dst_u32 + b * 32u, sc_row + b, sm_row + b, lane);
+    const uint32_t b = sg * 8u + static_cast<uint32_t>(wave); // 0..31
+    const uint32_t h_loc = static_cast<uint32_t>(wave) >> 2;  // 0..1
+    const uint32_t h = h_base + h_loc;
+    const uint32_t hb = h >> 4, hh = h & 15u;
+    const uint32_t base0 = (row * 2u + hb) * splits;
+    float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint32_t sp = 0; sp < splits; ++sp) {
+        const float w = s_w[h_loc][sp];
+        const uint64_t po_off = (static_cast<uint64_t>((base0 + sp) * 16u + hh) << 9) + d0;
+        const tf_ds_f32x4_t pv = reinterpret_cast<tf_ds_cgptr_t<tf_ds_f32x4_t>>(po + po_off)[0];
+        v[0] = fmaf(pv.x, w, v[0]);
+        v[1] = fmaf(pv.y, w, v[1]);
+        v[2] = fmaf(pv.z, w, v[2]);
+        v[3] = fmaf(pv.w, w, v[3]);
     }
+    const float gl = s_gl[h_loc];
+    v[0] = tf_ds_bf16_round_f32(v[0] / gl);
+    v[1] = tf_ds_bf16_round_f32(v[1] / gl);
+    v[2] = tf_ds_bf16_round_f32(v[2] / gl);
+    v[3] = tf_ds_bf16_round_f32(v[3] / gl);
+    if (do_rope) {
+        const float re0 = fmaf(v[0], c0, -(v[1] * s0));
+        const float im0 = fmaf(v[1], c0, v[0] * s0);
+        const float re1 = fmaf(v[2], c1, -(v[3] * s1));
+        const float im1 = fmaf(v[3], c1, v[2] * s1);
+        v[0] = tf_ds_bf16_round_f32(re0);
+        v[1] = tf_ds_bf16_round_f32(im0);
+        v[2] = tf_ds_bf16_round_f32(re1);
+        v[3] = tf_ds_bf16_round_f32(im1);
+    }
+    const uint32_t col0 = b * 128u + static_cast<uint32_t>(lane) * 4u;
+    tf_ds_wave_rot_quant_b128<true>(v, sign_in, col0, dst_u32 + b * 32u, sc_row + b, sm_row + b, lane);
 }
 
 /* Shared WHT128 output unrotate + optional RoPE + optional FP32-add->BF16 + coalesced store (or direct FP32 store when !HasRotOut). */

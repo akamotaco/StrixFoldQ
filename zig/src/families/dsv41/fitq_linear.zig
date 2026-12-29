@@ -853,7 +853,7 @@ pub fn woaWobDecFromAttnParts(
             .sign_in = fl0.sign_in, .act_i8 = sc.act_i8, .act_scale = sc.act_scale, .act_sum = sc.act_sum,
             .rows = @intCast(rows), .groups = @intCast(ws.len), .splits = @intCast(splits), .rd = @intCast(rd),
         });
-        try gpu.launch.launch(f_merge, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(ws.len) }, .block = .{ .x = 256 } }, s, &a);
+        try gpu.launch.launch(f_merge, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(ws.len * 4) }, .block = .{ .x = 256 } }, s, &a);
     }
 
     const i8_bytes = std.mem.alignForward(usize, rows * uw, 256);
@@ -933,7 +933,7 @@ pub fn woaFromAttnParts(
         .sign_in = fl0.sign_in, .act_i8 = sc.act_i8, .act_scale = sc.act_scale, .act_sum = sc.act_sum,
         .rows = @intCast(rows), .groups = @intCast(ws.len), .splits = @intCast(splits), .rd = @intCast(rd),
     });
-    try gpu.launch.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(ws.len) }, .block = .{ .x = 256 } }, s, &a);
+    try gpu.launch.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(ws.len * 4) }, .block = .{ .x = 256 } }, s, &a);
     try launchWoa(k, s, ws, fl0, sc, y, ldy, rows);
 }
 

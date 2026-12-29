@@ -1508,7 +1508,7 @@ pub const Model = struct {
         }
         if (m.dr) |*dr| {
             const dw = c.hidden;
-            const keep = @min(ch.n, @min(m.dpool.?.ring, @as(usize, 128)));
+            const keep: usize = draft.Drafter.absorbKeep(ch.n, m.dpool.?.ring);
             const drop = ch.n - keep;
             for (0..c.dspark_taps.slice().len) |j| try e.ops.copyRows(e.s, prompt.tapRows(e, ch, j) + drop * dw * 2, dw * 2, dr.at + j * dw * 2, dr.taps_w * 2, dw * 2, keep);
             try dr.absorb(e, ch, &m.dpool.?, m.fill_slot, dr.at, keep, ch.start + drop);

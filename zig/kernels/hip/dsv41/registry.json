@@ -123,7 +123,7 @@
    "kit": "dsv41",
    "kernels": [
     {"id": "aux.hc_mix_pf_c", "symbol": "tf_ds_aux_hc_mix_pf_c_d5120", "spec": {"d": 5120, "nb": 40}, "block": [256, 1, 1], "numerics": "hc_mix_fp32_bound"},
-    {"id": "aux.hc_mix_dec", "symbol": "tf_ds_aux_hc_mix_dec_d5120", "spec": {"d": 5120, "nb": 40}, "block": [384, 1, 1], "numerics": "hc_mix_fp32_bound"},
+    {"id": "aux.hc_mix_dec", "symbol": "tf_ds_aux_hc_mix_dec_d5120", "spec": {"d": 5120, "nb": 40}, "block": [256, 1, 1], "numerics": "hc_mix_fp32_bound"},
     {"id": "aux.hc_finish_c", "symbol": "tf_ds_aux_hc_finish_c_d5120", "spec": {"d": 5120, "nb": 40}, "block": [320, 1, 1], "numerics": "hc_finish_fp32_bound"},
     {"id": "aux.hc_finish_c_rot_q1", "symbol": "tf_ds_aux_hc_finish_c_rot_q1_d5120", "spec": {"d": 5120, "nb": 40}, "block": [320, 1, 1], "numerics": "hc_finish_fp32_bound"},
     {"id": "aux.hc_finish_c_rot_q2", "symbol": "tf_ds_aux_hc_finish_c_rot_q2_d5120", "spec": {"d": 5120, "nb": 40}, "block": [320, 1, 1], "numerics": "hc_finish_fp32_bound"},

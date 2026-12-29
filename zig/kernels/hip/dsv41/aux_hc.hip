@@ -252,48 +252,42 @@ namespace {
 __device__ inline float wave_sum32(float v) { return tf_ds_wave_sum(v); }
 }  // namespace
 
-/* Phase 7B: low-VGPR decode mHC mix (rows <= 32 via 16-row batches, d == 5120, nb == 40, world <= 2), replacing Triton
- * _hc_mix_part. Grid (40, 1, 1), block 384 (12 waves, 2 outputs m/wave): reads FN once for all rows (exact 16,384 B LDS
- * -> 4 WGs/CU on gfx1151, 0 scratch). Posted streams xo are bit-identical to _hc_mix_part. */
-extern "C" __global__ __launch_bounds__(384) void tf_ds_aux_hc_mix_dec_d5120(tf_ds_aux_hc_mix_args a) {
+/* Phase 2A: high-occupancy decode mHC mix (rows <= 32, d == 5120, nb == 40, world <= 2), 0-bit exact.
+ * Grid (40, ceil(rows / 4), 1), block 256 (8 waves, 3 outputs m/wave, 4 KiB LDS -> up to 4 WGs/CU = 32 waves/CU on
+ * gfx1151, 0 spills). Each 4-row tile streams x/g/xo once with wave-uniform comb/post and reads 1.96 MiB fn from MALL. */
+extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_hc_mix_dec_d5120(tf_ds_aux_hc_mix_args a) {
+    constexpr int DEC_RPW = 4;
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
     const int b = blockIdx.x;
+    const int r0 = blockIdx.y * DEC_RPW;
+    const int rows = a.rows;
+    const int rc = min(DEC_RPW, rows - r0);
+    if (rc <= 0) return;
+
     const int s = b / NC;
     const int col0 = (b % NC) * KB;
-    const int rows = a.rows;
     const bool posted = (a.flags & 1) != 0;
 
-    __shared__ __attribute__((aligned(16))) uint16_t xs[16][KB]; // exact 16,384 B LDS (4 WGs/CU!)
+    __shared__ __attribute__((aligned(16))) uint16_t xs[DEC_RPW][KB]; // 4,096 B LDS (4 WGs/CU!)
 
-    // Prefetch ml=0 fn weights once across all row batches.
-    const TF_GLOBAL tf_f32x4* fn0 = reinterpret_cast<const TF_GLOBAL tf_f32x4*>(gp<const float>(a.fn) + (int64_t)wave * WIDE + b * KB);
-    const tf_f32x4 w0_0 = fn0[0 * 32 + lane];
-    const tf_f32x4 w1_0 = fn0[1 * 32 + lane];
-    const tf_f32x4 w2_0 = fn0[2 * 32 + lane];
-    const tf_f32x4 w3_0 = fn0[3 * 32 + lane];
-
-    const TF_GLOBAL tf_f32x4* fn1 = reinterpret_cast<const TF_GLOBAL tf_f32x4*>(gp<const float>(a.fn) + (int64_t)(wave + 12) * WIDE + b * KB);
-    tf_f32x4 w0_1, w1_1, w2_1, w3_1;
-    bool loaded_fn1 = false;
-
-    for (int r0 = 0; r0 < rows; r0 += 16) {
-        const int rc = (rows - r0 < 16) ? (rows - r0) : 16;
-        const int total_q = rc * NQ;
-        for (int idx = tid; idx < total_q; idx += 384) {
-            const int rl = idx / NQ;
+    // 2 passes x 256 threads = 4 rows x 128 quads; each 32-thread wave touches one row rl -> comb/post are wave-uniform!
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        const int rl = pass * 2 + (tid >> 7);
+        if (rl < rc) {
             const int r = r0 + rl;
-            const int q = idx % NQ;
+            const int q = tid & 127;
             const int col = col0 + q * 4;
             tf_u32x2 packed;
             if (posted) {
                 const TF_GLOBAL float* cr = gp<const float>(a.comb) + (int64_t)r * 16 + s;
-                const float c0 = cr[0];
-                const float c1 = cr[4];
-                const float c2 = cr[8];
-                const float c3 = cr[12];
-                const float ps = gp<const float>(a.post)[(int64_t)r * 4 + s];
+                const float c0 = tf_ds_readfirstlane_f32(cr[0]);
+                const float c1 = tf_ds_readfirstlane_f32(cr[4]);
+                const float c2 = tf_ds_readfirstlane_f32(cr[8]);
+                const float c3 = tf_ds_readfirstlane_f32(cr[12]);
+                const float ps = tf_ds_readfirstlane_f32(gp<const float>(a.post)[(int64_t)r * 4 + s]);
                 const TF_GLOBAL float* gr = gp<const float>(a.g) + (int64_t)r * D + col;
                 tf_f32x4 ya = *reinterpret_cast<const TF_GLOBAL tf_f32x4*>(gr);
                 if (a.world > 1) {
@@ -322,60 +316,58 @@ extern "C" __global__ __launch_bounds__(384) void tf_ds_aux_hc_mix_dec_d5120(tf_
             }
             *reinterpret_cast<tf_u32x2*>(&xs[rl][q * 4]) = packed;
         }
-        lds_sync();
+    }
+    lds_sync();
 
-        if (!loaded_fn1) {
-            w0_1 = fn1[0 * 32 + lane];
-            w1_1 = fn1[1 * 32 + lane];
-            w2_1 = fn1[2 * 32 + lane];
-            w3_1 = fn1[3 * 32 + lane];
-            loaded_fn1 = true;
-        }
-
-        auto run_m = [&](int m, tf_f32x4 w0, tf_f32x4 w1, tf_f32x4 w2, tf_f32x4 w3) {
-            for (int rl = 0; rl < rc; ++rl) {
-                const int r = r0 + rl;
-                const tf_u32x2 x0 = *reinterpret_cast<const tf_u32x2*>(&xs[rl][0 * 128 + lane * 4]);
-                const tf_u32x2 x1 = *reinterpret_cast<const tf_u32x2*>(&xs[rl][1 * 128 + lane * 4]);
-                const tf_u32x2 x2 = *reinterpret_cast<const tf_u32x2*>(&xs[rl][2 * 128 + lane * 4]);
-                const tf_u32x2 x3 = *reinterpret_cast<const tf_u32x2*>(&xs[rl][3 * 128 + lane * 4]);
-                float acc = 0.0f;
-                acc = fmaf(lo_f(x0.x), w0.x, acc);
-                acc = fmaf(hi_f(x0.x), w0.y, acc);
-                acc = fmaf(lo_f(x0.y), w0.z, acc);
-                acc = fmaf(hi_f(x0.y), w0.w, acc);
-                acc = fmaf(lo_f(x1.x), w1.x, acc);
-                acc = fmaf(hi_f(x1.x), w1.y, acc);
-                acc = fmaf(lo_f(x1.y), w1.z, acc);
-                acc = fmaf(hi_f(x1.y), w1.w, acc);
-                acc = fmaf(lo_f(x2.x), w2.x, acc);
-                acc = fmaf(hi_f(x2.x), w2.y, acc);
-                acc = fmaf(lo_f(x2.y), w2.z, acc);
-                acc = fmaf(hi_f(x2.y), w2.w, acc);
-                acc = fmaf(lo_f(x3.x), w3.x, acc);
-                acc = fmaf(hi_f(x3.x), w3.y, acc);
-                acc = fmaf(lo_f(x3.y), w3.z, acc);
-                acc = fmaf(hi_f(x3.y), w3.w, acc);
-                const float tot_m = wave_sum32(acc);
-                if (lane == 0) gp<float>(a.part)[((int64_t)r * NB + b) * 32 + m] = tot_m;
-                if (m == 0) {
-                    float ss = 0.0f;
-                    auto add_sq = [&](tf_u32x2 xp) {
-                        const float a0 = lo_f(xp.x), a1 = hi_f(xp.x), a2 = lo_f(xp.y), a3 = hi_f(xp.y);
-                        ss = fmaf(a0, a0, fmaf(a1, a1, fmaf(a2, a2, fmaf(a3, a3, ss))));
-                    };
-                    add_sq(x0);
-                    add_sq(x1);
-                    add_sq(x2);
-                    add_sq(x3);
-                    const float tot_s = wave_sum32(ss);
-                    if (lane == 0) gp<float>(a.part)[((int64_t)r * NB + b) * 32 + 24] = tot_s;
-                }
+    // Exact 0-bit fmaf + wave_sum32 order across 3 outputs/wave; sequential mi keeps VGPRs low for 4 WGs/CU.
+#pragma unroll 1
+    for (int mi = 0; mi < 3; ++mi) {
+        const int m = wave + mi * 8;
+        const TF_GLOBAL tf_f32x4* fn = reinterpret_cast<const TF_GLOBAL tf_f32x4*>(
+            gp<const float>(a.fn) + (int64_t)m * WIDE + b * KB);
+        const tf_f32x4 w0 = fn[0 * 32 + lane];
+        const tf_f32x4 w1 = fn[1 * 32 + lane];
+        const tf_f32x4 w2 = fn[2 * 32 + lane];
+        const tf_f32x4 w3 = fn[3 * 32 + lane];
+        for (int rl = 0; rl < rc; ++rl) {
+            const int r = r0 + rl;
+            const tf_u32x2 x0 = *reinterpret_cast<const tf_u32x2*>(&xs[rl][0 * 128 + lane * 4]);
+            const tf_u32x2 x1 = *reinterpret_cast<const tf_u32x2*>(&xs[rl][1 * 128 + lane * 4]);
+            const tf_u32x2 x2 = *reinterpret_cast<const tf_u32x2*>(&xs[rl][2 * 128 + lane * 4]);
+            const tf_u32x2 x3 = *reinterpret_cast<const tf_u32x2*>(&xs[rl][3 * 128 + lane * 4]);
+            float acc = 0.0f;
+            acc = fmaf(lo_f(x0.x), w0.x, acc);
+            acc = fmaf(hi_f(x0.x), w0.y, acc);
+            acc = fmaf(lo_f(x0.y), w0.z, acc);
+            acc = fmaf(hi_f(x0.y), w0.w, acc);
+            acc = fmaf(lo_f(x1.x), w1.x, acc);
+            acc = fmaf(hi_f(x1.x), w1.y, acc);
+            acc = fmaf(lo_f(x1.y), w1.z, acc);
+            acc = fmaf(hi_f(x1.y), w1.w, acc);
+            acc = fmaf(lo_f(x2.x), w2.x, acc);
+            acc = fmaf(hi_f(x2.x), w2.y, acc);
+            acc = fmaf(lo_f(x2.y), w2.z, acc);
+            acc = fmaf(hi_f(x2.y), w2.w, acc);
+            acc = fmaf(lo_f(x3.x), w3.x, acc);
+            acc = fmaf(hi_f(x3.x), w3.y, acc);
+            acc = fmaf(lo_f(x3.y), w3.z, acc);
+            acc = fmaf(hi_f(x3.y), w3.w, acc);
+            const float tot_m = wave_sum32(acc);
+            if (lane == 0) gp<float>(a.part)[((int64_t)r * NB + b) * 32 + m] = tot_m;
+            if (m == 0) {
+                float ss = 0.0f;
+                auto add_sq = [&](tf_u32x2 xp) {
+                    const float a0 = lo_f(xp.x), a1 = hi_f(xp.x), a2 = lo_f(xp.y), a3 = hi_f(xp.y);
+                    ss = fmaf(a0, a0, fmaf(a1, a1, fmaf(a2, a2, fmaf(a3, a3, ss))));
+                };
+                add_sq(x0);
+                add_sq(x1);
+                add_sq(x2);
+                add_sq(x3);
+                const float tot_s = wave_sum32(ss);
+                if (lane == 0) gp<float>(a.part)[((int64_t)r * NB + b) * 32 + 24] = tot_s;
             }
-        };
-        run_m(wave, w0_0, w1_0, w2_0, w3_0);
-        run_m(wave + 12, w0_1, w1_1, w2_1, w3_1);
-        if (r0 + 16 < rows) lds_sync();
+        }
     }
 }
 

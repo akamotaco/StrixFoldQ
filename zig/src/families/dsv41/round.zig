@@ -222,6 +222,8 @@ pub const Round = struct {
     // OPT-F7: pre-rotated dual plain8 wq_a+wkv state fused into decode aux.hc_finish_dec_rot_q2 (intra-layer only).
     attn_rot_ready: bool = false,
     attn_rot_sc2: fitq_linear.Scratch = undefined,
+    // Phase 2B: pre-rotated MoE+shared A8 state fused into FFN aux.hc_finish_dec_rot_q1 (intra-layer only).
+    ffn_rot_ready: bool = false,
     sink: tri_hc.Sink,
     // the mixes' side work (their dots and the Sinkhorn: useSide) on a stream of its own, joined at the next mix
     side: ?gpu.Stream = null,
@@ -907,16 +909,22 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
     const fex = lay.fitq_experts orelse return error.MissingExperts;
     const fk = e.fk orelse return error.NoFitqKernels;
     const fsc = ch.fitq orelse return error.NoFitqScratch;
+    const ffn_pre_rot = rd.ffn_rot_ready;
+    rd.ffn_rot_ready = false;
     const fuse_fq2_shared = lay.shared != null and ch.fql != null and
-        fk.rot_in_route != null and fk.combine_add != null and
+        (fk.rot_in_route != null or ffn_pre_rot) and fk.combine_add != null and
         fex.gu_sign_in_hash != 0 and
         lay.shared.?.w1.fitq != null and lay.shared.?.w1.fitq.?.sign_in_hash == fex.gu_sign_in_hash and
         fitq_linear.canFuseSharedSwiglu(e.fql, lay.shared.?.w1, lay.shared.?.w3, lay.shared.?.w2, ch.fql.?, R);
     if (fuse_fq2_shared) {
         const sh = lay.shared.?;
         const fql_sc = ch.fql.?;
-        // 1. Single launch: Block-128 WHT A8 into fsc.act_* + decode route (-40 launches/round).
-        try fitq_experts.decodeFq2Prep(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit);
+        // 1. Decode route only when FFN hc_finish_dec_rot_q1 already rotated fsc.act_*; else fused rot_in+route.
+        if (ffn_pre_rot) {
+            try fitq_experts.decodeFq2RouteOnly(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit);
+        } else {
+            try fitq_experts.decodeFq2Prep(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit);
+        }
         // 2. Shared expert FIRST (accumulate=false) reading fsc.act_* directly while shared.{w1,w3,w2} are warm in MALL.
         try fitq_linear.sharedSwigluFusedWithIn(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, fql_sc, .{
             .act_i8 = fsc.act_i8,
@@ -926,7 +934,12 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
         // 3. FITQ 2.0 mixed-code routed MoE accumulating onto shared output (fsc.act_* untouched by step 2).
         try fitq_experts.decodeFq2RunPrepped(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit, true);
     } else {
-        try fitq_experts.decode(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit);
+        if (ffn_pre_rot) {
+            try fitq_experts.decodeFq2RouteOnly(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit);
+            try fitq_experts.decodeFq2RunPrepped(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit, false);
+        } else {
+            try fitq_experts.decode(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit);
+        }
         if (lay.shared) |sh| try prompt.sharedExpert(e, ch, sh, rd.x, R, .{ .g = rd.sh_g, .u = rd.sh_u, .h = rd.sh_h }, rd.moeOut(e), true);
     }
     // the prefetch behind the experts: the next layer's attention mix and input linears (an Engram layer: the first
@@ -1269,7 +1282,24 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         try rd.mark(e, .gather_a);
         try Probe.check(probe, .attn_gather, l, rd.ga);
         pending = rd.ga;
-        h = try mix(e, rd, h, &spare, &pending, lay.hc_ffn, rd.pre_a, lay.ffn_norm, pre_f, R);
+        rd.ffn_rot_ready = false;
+        const ffn_rot: ?tri_hc.FinishRot = if (ch.fitq) |fsc| blk: {
+            if (lay.fitq_experts) |fex| {
+                if (fex.d == d and fex.gu_sign_in != 0 and R <= fsc.cap) {
+                    break :blk .{ .q1 = .{
+                        .sign_in = fex.gu_sign_in,
+                        .act_i8 = fsc.act_i8,
+                        .act_scale = fsc.act_scale,
+                        .act_sum = fsc.act_sum,
+                        .skip_out = false, // rowmmGate still reads BF16 rd.x
+                    } };
+                }
+            }
+            break :blk null;
+        } else null;
+        const fmres = try mixRot(e, rd, h, &spare, &pending, lay.hc_ffn, rd.pre_a, lay.ffn_norm, pre_f, ffn_rot, R);
+        h = fmres.src;
+        rd.ffn_rot_ready = fmres.rotated;
         try rd.mark(e, .mix_ffn);
         try Probe.check(probe, .moe_in, l, rd.x);
         try moe(e, rd, ch, l);

@@ -184,6 +184,14 @@ pub fn decodeFq2Prep(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, 
     }
 }
 
+/// Phase 2B: decode routing only (1 WG) when `sc.act_*` was already populated by `aux.hc_finish_dec_rot_q1` (0-bit exact).
+pub fn decodeFq2RouteOnly(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, sc: Scratch, x: u64, ldx: usize, pick: u64, wts: u64, pick_stride: usize, out: u64, ldo: usize, rows: usize, top_k: usize, limit: f32) !void {
+    if (rows == 0) return;
+    if (ex.desc == 0 or rows > sc.cap or top_k > sc.top_k or ex.d != 5120 or (ex.inter != 1152 and ex.inter != 2304) or ex.e_local > 512 or (ldo & 3) != 0) return error.UnsupportedShape;
+    const args = makeFq2Args(ex, sc, x, ldx, pick, wts, pick_stride, out, ldo, rows, top_k, 8, limit);
+    try launchOne(k.dec_route, s, 1, 1, 512, args);
+}
+
 /// Runs FITQ 2.0 routed MoE decode compute + combine after `decodeFq2Prep`; `accumulate=true` adds onto `out`.
 pub fn decodeFq2RunPrepped(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, sc: Scratch, x: u64, ldx: usize, pick: u64, wts: u64, pick_stride: usize, out: u64, ldo: usize, rows: usize, top_k: usize, limit: f32, accumulate: bool) !void {
     if (rows == 0) return;

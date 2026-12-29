@@ -246,6 +246,8 @@ pub const Drafter = struct {
     arows: u64,
     // OPT-F6: pre-rotated shared-sign_in wq_a+wkv state fused into aux.hc_finish_dec_rot_q1 (intra-stage only).
     attn_rot_ready: bool = false,
+    // Phase 2B: pre-rotated MoE+shared A8 state fused into FFN aux.hc_finish_dec_rot_q1 (intra-stage only).
+    ffn_rot_ready: bool = false,
     // Paced L2 prefetch stream for hiding next-stage MTP weights + draft_head behind RDMA AllGather waits.
     pf: ?gpu.Stream = null,
     pf_fork: ?gpu.Event = null,
@@ -304,6 +306,7 @@ pub const Drafter = struct {
         dr.streams = 0;
         dr.steps = 0;
         dr.attn_rot_ready = false;
+        dr.ffn_rot_ready = false;
         dr.pf = null;
         dr.pf_fork = null;
         dr.pf_join = null;
@@ -447,12 +450,17 @@ pub const Drafter = struct {
         return dr.rows + i * rowStride(dr.max_r) * 8;
     }
 
+    /// Keep count for `absorb`: explicitly typed `usize` so Zig 0.17 `@min` narrowing to `u8` cannot wrap `keep * 8` mod 256.
+    pub fn absorbKeep(n: usize, ring: usize) usize {
+        return @min(n, @min(ring, @as(usize, 128)));
+    }
+
     /// Drafter.absorb into slot `slot`'s view: the target's taps rows of positions start .. start + n - 1 (bf16
     /// [n, taps * D], contiguous) into every stage's ring, the last ring rows of them: main_x = RMSNorm(main_proj @
     /// taps), each stage's wkv of it normed and roped into its ring row (position % ring).
     pub fn absorb(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *Pool, slot: usize, taps: u64, n: usize, start: usize) !void {
         if (n == 0 or slot >= pool.slots) return error.BadAbsorb;
-        const keep = @min(n, @min(pool.ring, @as(usize, 128)));
+        const keep: usize = absorbKeep(n, pool.ring);
         const first = start + n - keep;
         var pos: [max_absorb * 9]i64 = undefined;
         var rows: [max_absorb * 9]i64 = undefined;
@@ -707,7 +715,22 @@ pub const Drafter = struct {
             try e.gatherF32(e.sendOf(dr.pa, dr.ga, R * d * 4), dr.ga, R * d, .at(.draft_attn, j));
             try Probe.check(probe, .attn_gather, j, dr.ga);
             pending = dr.ga;
-            h = try dr.mix(e, h, &spare, &pending, lay.hc_ffn, dr.pre_a, lay.ffn_norm, pre_f, R);
+            dr.ffn_rot_ready = false;
+            const ffn_rot: ?tri_hc.FinishRot = if (lay.fitq_experts) |fex| blk: {
+                if (R < fitq_experts.prefill_min_rows and fex.d == d and fex.gu_sign_in != 0 and R <= dr.q4_sc.cap) {
+                    break :blk .{ .q1 = .{
+                        .sign_in = fex.gu_sign_in,
+                        .act_i8 = dr.q4_sc.act_i8,
+                        .act_scale = dr.q4_sc.act_scale,
+                        .act_sum = dr.q4_sc.act_sum,
+                        .skip_out = false, // rowmmGate still reads BF16 dr.x
+                    } };
+                }
+                break :blk null;
+            } else null;
+            const ffn_mix = try dr.mixRot(e, h, &spare, &pending, lay.hc_ffn, dr.pre_a, lay.ffn_norm, pre_f, ffn_rot, R);
+            h = ffn_mix.src;
+            dr.ffn_rot_ready = ffn_mix.rotated;
             try Probe.check(probe, .moe_in, j, dr.x);
             try dr.moe(e, ch, j, R);
             try Probe.check(probe, .moe_out, j, e.sendOf(dr.pm, dr.gm, R * d * 4));
@@ -795,6 +818,7 @@ pub const Drafter = struct {
         // attn_in(comp=False): wq_a and wkv (pre-rotated when fused into aux.hc_finish_dec_rot_q1, else grouped).
         const pre_rot = dr.attn_rot_ready;
         dr.attn_rot_ready = false;
+        dr.ffn_rot_ready = false;
         if (pre_rot) {
             const fsc = ch.fql.?;
             try fitq_linear.pairSmallBf16PreRotated(e.fql.?, e.s, lay.wq_a, lay.wkv, fsc, fsc, dr.qa, lay.wq_a.n, dr.ykv, hd, R);
@@ -926,15 +950,21 @@ pub const Drafter = struct {
         // (on HIP the MoE gather's own block: an in-place gather, Engine.sendOf)
         const pm = e.sendOf(dr.pm, dr.gm, R * c.hidden * 4);
         const fk = e.fk orelse return error.NoFitqKernels;
+        const ffn_pre_rot = dr.ffn_rot_ready;
+        dr.ffn_rot_ready = false;
         if (lay.fitq_experts) |fex| {
             const fuse_fq2_shared = R < fitq_experts.prefill_min_rows and lay.shared != null and ch.fql != null and
-                fk.rot_in_route != null and fk.combine_add != null and
+                (fk.rot_in_route != null or ffn_pre_rot) and fk.combine_add != null and
                 fex.gu_sign_in_hash != 0 and
                 lay.shared.?.w1.fitq != null and lay.shared.?.w1.fitq.?.sign_in_hash == fex.gu_sign_in_hash and
                 fitq_linear.canFuseSharedSwiglu(e.fql, lay.shared.?.w1, lay.shared.?.w3, lay.shared.?.w2, ch.fql.?, R);
             if (fuse_fq2_shared) {
                 const sh = lay.shared.?;
-                try fitq_experts.decodeFq2Prep(fk, e.s, fex, dr.q4_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm, c.hidden, R, dr.topk, c.swiglu_limit);
+                if (ffn_pre_rot) {
+                    try fitq_experts.decodeFq2RouteOnly(fk, e.s, fex, dr.q4_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm, c.hidden, R, dr.topk, c.swiglu_limit);
+                } else {
+                    try fitq_experts.decodeFq2Prep(fk, e.s, fex, dr.q4_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm, c.hidden, R, dr.topk, c.swiglu_limit);
+                }
                 try fitq_linear.sharedSwigluFusedWithIn(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, ch.fql.?, .{
                     .act_i8 = dr.q4_sc.act_i8,
                     .act_scale = dr.q4_sc.act_scale,
@@ -945,6 +975,9 @@ pub const Drafter = struct {
             }
             if (R >= fitq_experts.prefill_min_rows) {
                 try fitq_experts.prompt(fk, e.s, fex, dr.q4_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm, c.hidden, R, dr.topk, c.swiglu_limit);
+            } else if (ffn_pre_rot) {
+                try fitq_experts.decodeFq2RouteOnly(fk, e.s, fex, dr.q4_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm, c.hidden, R, dr.topk, c.swiglu_limit);
+                try fitq_experts.decodeFq2RunPrepped(fk, e.s, fex, dr.q4_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm, c.hidden, R, dr.topk, c.swiglu_limit, false);
             } else {
                 try fitq_experts.decode(fk, e.s, fex, dr.q4_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm, c.hidden, R, dr.topk, c.swiglu_limit);
             }
@@ -1047,4 +1080,14 @@ test "Drafter.rowCapacity returns usize without integer narrowing" {
     try std.testing.expectEqual(@as(usize, 102400), R * tri_basic.hc_blocks * 32 * 4);
     try std.testing.expectEqual(@as(usize, 80), Drafter.rowCapacity(16, 5));
     try std.testing.expectEqual(@as(usize, 5), Drafter.rowCapacity(0, 5));
+}
+
+test "Drafter.absorbKeep returns usize without u8 narrowing on keep * 8" {
+    for ([_]usize{ 1, 16, 27, 31, 32, 38, 39, 42, 64, 96, 128, 256 }) |n| {
+        const keep = Drafter.absorbKeep(n, 144);
+        try std.testing.expectEqual(usize, @TypeOf(keep));
+        const expected: usize = if (n < 128) n else 128;
+        try std.testing.expectEqual(expected, keep);
+        try std.testing.expectEqual(expected * 8, keep * 8);
+    }
 }

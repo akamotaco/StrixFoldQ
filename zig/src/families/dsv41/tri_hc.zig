@@ -99,7 +99,7 @@ fn mixPart(t: Tri, x: u64, posted: ?Posted, post: u64, comb: u64, fn_w: u64, par
             std.debug.assert(ps.h_out != x);
             a = .{ .x = x, .xo = ps.h_out, .g = ps.gathered, .post = post, .comb = comb, .@"fn" = fn_w, .part = part, .rs = @intCast(rows * d), .rows = @intCast(rows), .world = @intCast(ps.world), .flags = 1 };
         }
-        return t.runHipBlock("aux.hc_mix_dec", f, .{ tri_aux.hc_nb, 1, 1 }, tri_aux.hc_dec_block, a);
+        return t.runHipBlock("aux.hc_mix_dec", f, tri_aux.hcDecGrid(rows), tri_aux.hc_dec_block, a);
     };
     const rb = hcRb(rows);
     const grid: [3]u32 = .{ tri.cdiv(rows, rb), hc_blocks, 3 };
@@ -468,9 +468,10 @@ test "aux.hc_mix_dec and aux.hc_mix_pf_c/hc_finish_c dispatch cleanly and fall b
     try std.testing.expectEqual(h, try hcPrePf(t, h, stand(5), stand(6), stand(7), stand(8), stand(9), 1e-20, 1e-6, 20, stand(10), stand(11), stand(12), stand(13), part, null, 8, 2560));
     const it = log.items.items;
     try std.testing.expectEqualStrings("aux.hc_mix_dec", it[0].name);
-    try std.testing.expectEqual([3]u32{ tri_aux.hc_nb, 1, 1 }, it[0].grid);
+    try std.testing.expectEqual(tri_aux.hcDecGrid(16), it[0].grid);
     try std.testing.expectEqual(@as(u32, tri_aux.hc_dec_block), it[0].block);
     try std.testing.expectEqualStrings("aux.hc_mix_dec", it[1].name);
+    try std.testing.expectEqual(tri_aux.hcDecGrid(20), it[1].grid);
     try std.testing.expectEqualStrings("_hc_mix_part", it[2].name);
     try std.testing.expectEqualStrings("aux.hc_mix_pf_c", it[3].name);
     try std.testing.expectEqual(tri_aux.hcGrid(1024), it[3].grid);
