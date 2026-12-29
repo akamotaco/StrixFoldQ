@@ -72,6 +72,23 @@ refresh_node0_urls
 
 CONF_DIR="${HOME}/tfp/run/conf"
 FIRST_LIGHT="${HOME}/tfp/deploy/current/tools/dsv41-hip/first_light.sh"
+
+# conf의 DEPLOY_DIR에 대응하는 first_light.sh를 우선 사용 (미존재 시 current 폴백)
+resolve_first_light() {
+  local conf="$1"
+  local deploy_dir=""
+  if [ -n "$conf" ] && [ -f "$conf" ]; then
+    deploy_dir=$(sed -nE "s/^[[:space:]]*DEPLOY_DIR=['\"]?([^'\"#[:space:]]+).*/\1/p" "$conf" | tail -n 1)
+    deploy_dir="${deploy_dir//\$HOME/$HOME}"
+    deploy_dir="${deploy_dir//\$\{HOME\}/$HOME}"
+    deploy_dir="${deploy_dir/#\~/$HOME}"
+  fi
+  if [ -n "$deploy_dir" ] && [ -x "${deploy_dir}/tools/dsv41-hip/first_light.sh" ]; then
+    echo "${deploy_dir}/tools/dsv41-hip/first_light.sh"
+  else
+    echo "$FIRST_LIGHT"
+  fi
+}
 KEY_FILE="${STATE_DIR}/api_key"
 ACTIVE_FILE="${STATE_DIR}/active_conf"
 ACTIVE_ENGINE_FILE="${STATE_DIR}/active_engine"
@@ -1431,7 +1448,9 @@ cmd_start() {
   fi
 
   [ -f "$conf" ] || { err "설정 파일이 없습니다: $conf"; return 1; }
-  [ -x "$FIRST_LIGHT" ] || { err "first_light.sh가 없습니다: $FIRST_LIGHT"; return 1; }
+  local first_light
+  first_light=$(resolve_first_light "$conf")
+  [ -x "$first_light" ] || { err "first_light.sh가 없습니다: $first_light"; return 1; }
 
   info "시작 모드: ${desc}"
   info "전력/팬 제어: $([ "$thermal_mode" = "off" ] && echo "OFF (기본 정숙 120W)" || echo "ON (${thermal_mode} — GTR9 Pro 전용)")"
@@ -1575,7 +1594,7 @@ cmd_start() {
   echo "$conf" > "$ACTIVE_FILE"
   echo "strixfold" > "$ACTIVE_ENGINE_FILE"
   rm -f "$MISTRAL5_ACTIVE_ENV"
-  if ! TF_SERVE_CONF="$conf" "$FIRST_LIGHT" up; then
+  if ! TF_SERVE_CONF="$conf" "$first_light" up; then
     err "클러스터 기동에 실패했습니다. ACTIVE 상태와 전력/팬 설정을 복원합니다."
     rm -f "$ACTIVE_FILE" "$ACTIVE_ENGINE_FILE"
     if [ -x "$THERMAL_CTL_SCRIPT" ] && [ "$thermal_mode" != "off" ]; then
@@ -1615,7 +1634,9 @@ cmd_stop() {
     if [ -f "$ACTIVE_FILE" ] && [ -f "$(cat "$ACTIVE_FILE")" ]; then
       conf=$(cat "$ACTIVE_FILE")
     fi
-    TF_SERVE_CONF="$conf" "$FIRST_LIGHT" down || true
+    local stop_first_light
+    stop_first_light=$(resolve_first_light "$conf")
+    TF_SERVE_CONF="$conf" "$stop_first_light" down || true
   fi
   rm -f "$ACTIVE_FILE" "$ACTIVE_ENGINE_FILE" "$MISTRAL5_ACTIVE_ENV"
   if [ -x "$THERMAL_CTL_SCRIPT" ]; then
