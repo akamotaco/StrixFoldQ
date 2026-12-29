@@ -4,24 +4,50 @@ Verified measurements on **2 × Beelink GTR9 Pro** (AMD Ryzen AI Max+ 395 / Rade
 
 ---
 
-## 00. Pure FITQ 2.0 (`3.25 bpw`) Production Suite (`feat/dsv41-fitq2`, `146ecefd7` / `cd1d20ba1`)
+## 00. Pure FITQ 2.0 (`3.25 bpw`) Production Suite (`feat/dsv41-fitq2`, `cd1d20ba1`)
 
-Measured on **`2 × Beelink GTR9 Pro`** (80G USB4-over-RDMA, `524K ctx / 1M pool / 4 streams`, `GRAPHS=1`, `L2_PREFETCH=1`, `PREFILL_CHUNK=8192`, `MOE_PREFILL_BF16=1`, `INDEX_APPROX=3`, `DECODE_DIRECT=1`, `PROMPT_CACHE_GIB=1.0`, `PROMPT_DISK_GIB=64`, `ENGRAM_PIN_SCALES=1` + `384/512 MiB` row cache, Vision `text_image` ON, **100% Native HIP `202` kernels / `0` active Triton / `0` active FP8 / `0` VGPR or scratch spills**):
+Measured on **`2 × Beelink GTR9 Pro`** (**120W quiet mode**, 80G USB4-over-RDMA, `524K ctx / 1M pool / 4 streams`, `GRAPHS=1`, `L2_PREFETCH=1`, `PREFILL_CHUNK=8192`, `MOE_PREFILL_BF16=1`, `INDEX_APPROX=3`, `DECODE_DIRECT=1`, `PROMPT_CACHE_GIB=1.0`, `PROMPT_DISK_GIB=64`, `ENGRAM_PIN_SCALES=1` + `512/768 MiB` row cache, W8A8 Vision `text_image` ON, Unbound v2 sidecar ON, **100% Native HIP `202` kernels / `0` active Triton / `0` active FP8 / `0` VGPR or scratch spills**):
 
-### Core Throughput, Latency & Memory Footprint
+### Standard Cold Prefill & Context-Depth Sweep (`2K → 256K`, `cached_tokens = 0`, 120W)
 
-| Workload / Metric | Measured Result | Conditions / Notes |
-| --- | ---: | --- |
-| **Cold Prefill (`9K` / `19.4K` / `48.2K`, 120W)** | **`2,318.7`** / **`2,353.0`** / **`2,380.2 tok/s`** | `cached=0`, `PREFILL_CHUNK=8192`, `INDEX_APPROX=3` |
-| **Cold Prefill (`19.4K` / `48.2K`, 140W boost)** | **`2,456.1`** / **`2,503.5 tok/s`** | `thermal_ctl.sh boost-140w` |
-| **1-Stream Decode (DSpark MTP `fq2`+`fq4`, 120W)** | **`71.8 – 72.8 tok/s`** (general) · **`86.7 tok/s`** (code) | `temperature=0`, 0-bit verified |
-| **4-Stream Parallel Decode (`Par4`, 120W)** | **`83.3 tok/s`** aggregate (`4.608 s`) | 4 concurrent streams (`384 tok`), `0` Triton / `0` FP8 |
-| **Warm Prefix Cache Hit (`14.4K`, `85.3%` cached)** | **`1.24 s`** TTFT | `1.0 GiB` RAM + `64 GiB` NVMe (`sf-disk`) |
-| **Weights Loaded / Node (`rank0` & `rank1`)** | **`108.09 GiB`** | `int8row` embed + Pure FITQ 2.0 `3.25 bpw` main + `fq2`/`fq4` MTP |
-| **Post-Init `NonCmaAvail` (`node0` / `node1`)** | **`5.9–6.0 GiB`** / **`5.3 GiB`** | Vision (`636 MiB`), `1M` KV pool, Engram (`384/512 MiB`), `0` warnings |
-| **Unbound v2 Sidecar (`5.03 GiB`/node)** | **`0 MiB`** extra VRAM · `568/568` entries | In-place patch at load time, `0` warnings |
+Real repository source code context + Python LRU coding task (`tg200`, `temperature=0`, SSE streaming; `13/13` bit-exact `AR == MTP` SHA-256 parity across all depths and domains):
 
-### Internal FITQ 2.0 Track 4-A → 4-B+ Optimization Progression (`rocprofv3` + Production `GRAPHS=1`)
+| Depth | Prompt tok | Cold TTFT | Cold Prefill (E2E) | Cold Prefill (Server) | Warm KV-Hit TTFT | Decode AR (`draft=off`) | Decode MTP (`draft=on`) | MTP Acc. (`tok/rnd`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **2K** | `2,042` | `1.30 s` | **`1,574.6 tok/s`** | `1,578.5 tok/s` | `1.40 s` *(0 hit)* | `32.02 tok/s` | **`57.57 tok/s`** | `65.1%` (`3.28`) |
+| **4K** | `4,105` | `2.26 s` | **`1,812.9 tok/s`** | `1,928.0 tok/s` | `1.39 s` *(2,048 hit)* | `31.75 tok/s` | **`56.37 tok/s`** | `63.3%` (`3.03`) |
+| **8K** | `8,194` | `4.10 s` | **`1,999.5 tok/s`** | `2,060.0 tok/s` | `1.29 s` *(6,144 hit)* | `31.19 tok/s` | **`55.82 tok/s`** | `61.3%` (`3.03`) |
+| **16K** | `16,326` | `7.54 s` | **`2,165.4 tok/s`** | `2,172.4 tok/s` | `1.30 s` *(14,336 hit)* | `31.20 tok/s` | **`44.87 tok/s`** | `51.1%` (`2.41`) |
+| **32K** | `32,825` | `14.57 s` | **`2,252.6 tok/s`** | `2,267.4 tok/s` | `1.31 s` *(30,720 hit)* | `31.19 tok/s` | **`50.51 tok/s`** | `58.1%` (`2.70`) |
+| **64K** | `65,307` | `29.07 s` | **`2,246.7 tok/s`** | `2,253.3 tok/s` | `1.37 s` *(63,488 hit)* | `31.59 tok/s` | **`42.64 tok/s`** | `50.5%` (`2.20`) |
+| **128K** | `131,605` | `58.24 s` | **`2,259.8 tok/s`** | `2,260.9 tok/s` | **`0.83 s`** *(131,072 hit)* | `31.37 tok/s` | **`53.39 tok/s`** | `56.3%` (`3.23`) |
+| **256K** | `262,448` | `117.37 s` | **`2,236.0 tok/s`** | `2,236.9 tok/s` | **`0.64 s`** *(262,144 hit)* | `31.14 tok/s` | **`45.32 tok/s`** | `56.4%` (`2.50`) |
+
+- **140W Boost Cold Prefill** (`thermal_ctl.sh boost-140w`): `19.4K` **`2,456.1 tok/s`** · `48.2K` **`2,503.5 tok/s`**.
+- **Post-256K Health**: `NonCmaAvail` `5.12 / 4.97 GiB` (post-init) → `3.37 / 3.10 GiB` (after `>520K` cold tokens), **`VmSwap = 0 kB`** on both nodes, **`0` warnings / `0` clamping** on both ranks.
+
+### Domain-Specific 1-Stream Decode (AR vs. MTP, `0K`, 120W)
+
+| Workload | Sampling | Output tok | AR (`draft=off`) | MTP (`draft=on`) | Speedup | MTP Acc. (`tok/rnd`) | AR==MTP SHA |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | :---: |
+| **Code** *(Python LRU Cache)* | `T=0` | `320` | `31.18 tok/s` | **`67.62 tok/s`** | **`2.17×`** | `72.9%` (`4.00`) | 0-bit exact |
+| **Korean Reasoning** *(Thinking ON)* | `T=0`, `effort=high` | `600` | `31.48 tok/s` | **`59.76 tok/s`** | **`1.90×`** | `71.1%` (`3.06`) | 0-bit exact |
+| **Korean Prose (한국어 산문)** | `T=0` | `320` | `31.12 tok/s` | **`43.65 tok/s`** | **`1.40×`** | `57.8%` (`2.01`) | 0-bit exact |
+| **Korean Prose (한국어 산문)** | `T=0.6`, `p=0.95` | `320` | `31.09 tok/s` | **`39.58 tok/s`** | **`1.27×`** | `53.6%` (`1.79`) | 0-bit exact (`seed=42`) |
+| **English Prose** *(Tech Essay)* | `T=0` | `320` | `30.90 tok/s` | **`37.66 tok/s`** | **`1.22×`** | `50.4%` (`1.82`) | 0-bit exact |
+
+### Concurrency Scaling (`c=1, 2, 4`, MTP ON, `256 tok/stream`, `T=0`, 120W)
+
+| Concurrency | Per-Stream Avg (Range) | Aggregate Decode (Wall) | Sum of Streams | Burst (`tot/wall`) | Total tok / Wall | MTP Acc. (`tok/rnd`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`c=1` (Code)** | **`76.99 tok/s`** | **`76.99 tok/s`** | `76.99 tok/s` | `72.89 tok/s` | `256 / 3.51 s` | `85.4%` (`4.57`) |
+| **`c=2` (Code)** | **`47.17 tok/s`** (`41.7–52.7`) | **`83.38 tok/s`** | `94.35 tok/s` | `81.07 tok/s` | `512 / 6.32 s` | `76.8%` (`3.79`) |
+| **`c=4` (Code)** | **`29.74 tok/s`** (`23.9–38.4`) | **`95.61 tok/s`** | `118.97 tok/s` | `93.98 tok/s` | `1,024 / 10.90 s` | `72.3%` (`3.28`) |
+| **`c=4` (Mixed Code/EN/KO)** | **`22.13 tok/s`** (`17.6–26.5`) | **`69.23 tok/s`** | `88.53 tok/s` | `68.52 tok/s` | `1,024 / 14.94 s` | `53.1%` (`2.13`) |
+
+### Memory Footprint & Internal FITQ 2.0 Track 4-A → 4-B+ Optimization Progression
+
+- **Weights Loaded / Node**: **`108.09 GiB`** (`int8row` embed + Pure FITQ 2.0 `3.25 bpw` main + `fq2`/`fq4` MTP); Unbound v2 sidecar (`5.03 GiB`/node) patches `568/568` entries in-place (`0 MiB` extra VRAM).
 
 | Stage | Commit | Active Triton | Active FP8 | 9K Cold Prefill | 1S Decode (P1 / P2) | Par4 (`384 tok`) | Weights / Node |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
