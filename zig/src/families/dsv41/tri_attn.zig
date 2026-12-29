@@ -12,13 +12,20 @@ const p = aot.ptr;
 /// kernels.ATTN_SPLITS: the key splits of a decode / verify window's rows.
 pub const attn_splits = 8;
 
-/// Phase 3B (TF_DS_ATTN_SPLITS_PAR4=1): halve decode/draft attention splits (8 -> 4) when `rows >= par4_min_rows`
+/// Phase 3B (TF_DS_ATTN_SPLITS_PAR4=0|draft|1): halve decode/draft attention splits (8 -> 4) when `rows >= par4_min_rows`
 /// (40..96 WGs saturate all 40 CUs while cutting `po` FP32 partial DRAM traffic 2x: -336 MB/round @ R=16).
-pub var attn_splits_par4: bool = false;
+/// `.draft` applies only to the DSpark drafter (0-bit exact Target, KLD = 0); `.all` applies to Target + Draft.
+pub const Par4Splits = enum { off, draft, all };
+pub var attn_splits_par4: Par4Splits = .off;
 pub const par4_min_rows: usize = 10;
 
-pub fn decodeSplits(rows: usize) usize {
-    return if (attn_splits_par4 and rows >= par4_min_rows) 4 else attn_splits;
+pub fn decodeSplits(rows: usize, is_draft: bool) usize {
+    const on = switch (attn_splits_par4) {
+        .off => false,
+        .draft => is_draft,
+        .all => true,
+    };
+    return if (on and rows >= par4_min_rows) 4 else attn_splits;
 }
 
 fn ci(name: []const u8, v: usize) aot.Const {
@@ -95,6 +102,8 @@ pub const Attn = struct {
     /// Maximum rows eligible for multi-split attention when `parts` is supplied (0 defaults to `tri.decode_rows` = 16;
     /// DSpark drafter passes `tri_aux.rowmm_max_rows` = 24 so Par4 R=20 stays 4-split = 80 WGs across 40 CUs).
     split_max_rows: usize = 0,
+    /// True when invoked from DSpark drafter (allows `attn_splits_par4 = .draft` with 0-bit exact Target).
+    is_draft: bool = false,
     /// Pack D1: fuse inv-RoPE + FITQ t4 rot_in=1024 A8 quant into one-pass prefill sparse attention epilogue.
     rot1024: ?Rot1024Out = null,
 };
@@ -114,7 +123,7 @@ pub fn sparseAttn(t: Tri, a: Attn) !void {
     const ct: []const u8 = if (pack) "*u8" else "*bf16";
     var n_idx: usize = if (has) a.n_idx else 0;
     const split_max: usize = if (a.split_max_rows != 0) a.split_max_rows else tri.decode_rows;
-    const sp: usize = if (a.rows <= split_max and !a.one_split) decodeSplits(a.rows) else 1;
+    const sp: usize = if (a.rows <= split_max and !a.one_split) decodeSplits(a.rows, a.is_draft) else 1;
     const groups = a.h / hb;
     const final = sp == 1;
     var picks: usize = if (has) tri.cdiv(n_idx, bn) else 0;
@@ -424,20 +433,24 @@ test "fused aux.rmsnorm_rope_fp4_store and aux.rope_fp4qd_p2 dispatch on support
     try std.testing.expectEqual([3]u32{ 32, 1, 1 }, log.items.items[2].grid);
 }
 
-test "Phase 3B decodeSplits: 8 for R < 10 or flag off, 4 for R >= 10 when attn_splits_par4 is enabled" {
+test "Phase 3B decodeSplits: 8 for R < 10 or flag off, 4 for R >= 10 by scope (off/draft/all)" {
     const saved = attn_splits_par4;
     defer attn_splits_par4 = saved;
-    attn_splits_par4 = false;
-    try std.testing.expectEqual(@as(usize, 8), decodeSplits(1));
-    try std.testing.expectEqual(@as(usize, 8), decodeSplits(16));
-    try std.testing.expectEqual(@as(usize, 8), decodeSplits(20));
-    attn_splits_par4 = true;
-    try std.testing.expectEqual(@as(usize, 8), decodeSplits(1));
-    try std.testing.expectEqual(@as(usize, 8), decodeSplits(6));
-    try std.testing.expectEqual(@as(usize, 8), decodeSplits(9));
-    try std.testing.expectEqual(@as(usize, 4), decodeSplits(10));
-    try std.testing.expectEqual(@as(usize, 4), decodeSplits(16));
-    try std.testing.expectEqual(@as(usize, 4), decodeSplits(20));
+    attn_splits_par4 = .off;
+    try std.testing.expectEqual(@as(usize, 8), decodeSplits(1, false));
+    try std.testing.expectEqual(@as(usize, 8), decodeSplits(16, false));
+    try std.testing.expectEqual(@as(usize, 8), decodeSplits(20, true));
+    attn_splits_par4 = .draft;
+    try std.testing.expectEqual(@as(usize, 8), decodeSplits(16, false));
+    try std.testing.expectEqual(@as(usize, 8), decodeSplits(9, true));
+    try std.testing.expectEqual(@as(usize, 4), decodeSplits(20, true));
+    attn_splits_par4 = .all;
+    try std.testing.expectEqual(@as(usize, 8), decodeSplits(1, false));
+    try std.testing.expectEqual(@as(usize, 8), decodeSplits(6, false));
+    try std.testing.expectEqual(@as(usize, 8), decodeSplits(9, false));
+    try std.testing.expectEqual(@as(usize, 4), decodeSplits(10, false));
+    try std.testing.expectEqual(@as(usize, 4), decodeSplits(16, false));
+    try std.testing.expectEqual(@as(usize, 4), decodeSplits(20, true));
     var log: tri.Log = .{ .gpa = std.testing.allocator };
     defer log.deinit();
     const f: gpu.Function = undefined;

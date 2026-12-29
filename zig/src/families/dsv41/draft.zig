@@ -667,7 +667,7 @@ pub const Drafter = struct {
     const PendingGather = struct { ptr: u64, f16: bool };
 
     fn canDecodeF16Gather(e: *const Engine, R: usize, probe: ?Probe) bool {
-        if (!e.decode_fp16_gather or probe != null or e.world > 2) return false;
+        if (e.decode_fp16_gather == .off or probe != null or e.world > 2) return false;
         const ax = e.t.aux orelse return false;
         return ax.hc_mix_dec != null and ax.hc_post != null and
             e.c.hidden == tri_aux.hc_d and R <= tri_aux.hc_dec_max_rows;
@@ -908,12 +908,13 @@ pub const Drafter = struct {
             .parts = .{ .pm = dr.pm_, .pl = dr.pl_, .po = dr.po_ },
             .skip_merge = fused_woa_parts,
             .split_max_rows = tri_aux.rowmm_max_rows,
+            .is_draft = true,
         });
         if (!fused_woa_parts and !fused_woa_inv_rope) {
             try tri_norm.ropeHeads(t, dr.o, rope.cos, rope.sin, pos, rd, true, R, hl, hd);
         }
         // (on HIP the attention gather's own block: an in-place gather, Engine.sendOf)
-        const sp = tri_attn.decodeSplits(R);
+        const sp = tri_attn.decodeSplits(R, true);
         const out_f16 = want_f16 and ch.fql != null and R <= ch.fql.?.cap and fitq_linear.canDecF16(e.fql, lay.wo_b, R);
         const out_dt: fitq_linear.OutDType = if (out_f16) .f16 else .f32;
         const pa_out = e.sendOf(dr.pa, dr.ga, R * c.hidden * (if (out_f16) @as(usize, 2) else 4));

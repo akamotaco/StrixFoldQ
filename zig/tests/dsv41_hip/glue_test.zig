@@ -4516,13 +4516,13 @@ fn phase3DecodeGate0(r: *Receipt, e: *const Env) !void {
                 .parts = .{ .pm = d_pm.ptr, .pl = d_pl.ptr, .po = d_po.ptr },
                 .split_max_rows = 24,
             };
-            dsv41.tri_attn.attn_splits_par4 = false;
+            dsv41.tri_attn.attn_splits_par4 = .off;
             try dsv41.tri_attn.sparseAttn(tri_ctx, attn_cfg);
             try download(e, d_o8, 0, o8[0 .. rows * H * HD]);
 
             var attn_cfg4 = attn_cfg;
             attn_cfg4.out = d_o4.ptr;
-            dsv41.tri_attn.attn_splits_par4 = true;
+            dsv41.tri_attn.attn_splits_par4 = .all;
             try dsv41.tri_attn.sparseAttn(tri_ctx, attn_cfg4);
             try download(e, d_o4, 0, o4[0 .. rows * H * HD]);
 
@@ -4536,7 +4536,7 @@ fn phase3DecodeGate0(r: *Receipt, e: *const Env) !void {
             try r.expect(max_diff < 1e-2, "P3B sparse_attn splits=4 vs 8 max_diff={d} R={d}", .{ max_diff, rows });
 
             // Microbench splits=8 vs splits=4 (sparse_attn + merge)
-            dsv41.tri_attn.attn_splits_par4 = false;
+            dsv41.tri_attn.attn_splits_par4 = .off;
             for (0..5) |_| try dsv41.tri_attn.sparseAttn(tri_ctx, attn_cfg);
             try e.s.synchronize();
             const t8 = nowNs();
@@ -4544,7 +4544,7 @@ fn phase3DecodeGate0(r: *Receipt, e: *const Env) !void {
             try e.s.synchronize();
             const us8 = @as(f64, @floatFromInt(nowNs() - t8)) / 30.0e3;
 
-            dsv41.tri_attn.attn_splits_par4 = true;
+            dsv41.tri_attn.attn_splits_par4 = .all;
             for (0..5) |_| try dsv41.tri_attn.sparseAttn(tri_ctx, attn_cfg4);
             try e.s.synchronize();
             const t4 = nowNs();

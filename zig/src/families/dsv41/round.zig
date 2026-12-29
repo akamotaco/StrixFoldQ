@@ -586,7 +586,7 @@ fn ropeOf(e: *const Engine, lay: weights.Layer) prompt.Rope {
 const PendingGather = struct { ptr: u64, f16: bool };
 
 fn canDecodeF16Gather(e: *const Engine, R: usize, probe: ?Probe) bool {
-    if (!e.decode_fp16_gather or probe != null or e.world > 2) return false;
+    if (e.decode_fp16_gather != .all or probe != null or e.world > 2) return false;
     const ax = e.t.aux orelse return false;
     return ax.hc_mix_dec != null and ax.hc_post != null and
         e.c.hidden == tri_aux.hc_d and R <= tri_aux.hc_dec_max_rows;
@@ -869,7 +869,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     if (!fused_woa) try tri_norm.ropeHeads(t, rd.o, rope.cos, rope.sin, pos, rd_dim, true, R, hl, hd);
     try rd.mark(e, .a_core);
     const uw = lay.groups * lay.wo_a[0].n;
-    const sp = tri_attn.decodeSplits(R);
+    const sp = tri_attn.decodeSplits(R, false);
     const out_f16 = want_f16 and ch.fql != null and R <= ch.fql.?.cap and fitq_linear.canDecF16(e.fql, lay.wo_b, R);
     const out_dt: fitq_linear.OutDType = if (out_f16) .f16 else .f32;
     const attn_out = if (out_f16) rd.attnOutF16(e) else rd.attnOut(e);
