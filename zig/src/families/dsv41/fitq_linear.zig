@@ -1148,34 +1148,14 @@ pub fn sharedSwigluFused(
     rows: usize,
     limit: f32,
 ) !void {
-    return sharedSwigluFusedOpt(k, s, w1, w3, w2, sc, x, ldx, out, ldo, rows, limit, true, false);
-}
-
-/// Same as `sharedSwigluFused`, with explicit `accumulate` and `pre_rotated` (skips `rotQuantB128` when already emitted).
-pub fn sharedSwigluFusedOpt(
-    k: *const Kernels,
-    s: gpu.Stream,
-    w1: weights.Linear,
-    w3: weights.Linear,
-    w2: weights.Linear,
-    sc: Scratch,
-    x: u64,
-    ldx: usize,
-    out: u64,
-    ldo: usize,
-    rows: usize,
-    limit: f32,
-    accumulate: bool,
-    pre_rotated: bool,
-) !void {
     if (rows == 0) return;
     const fl1 = w1.fitq orelse return error.NotFitqLinear;
-    if (!pre_rotated) try rotQuantB128(k, s, fl1.sign_in, sc, x, ldx, rows, w1.k);
+    try rotQuantB128(k, s, fl1.sign_in, sc, x, ldx, rows, w1.k);
     try sharedSwigluFusedWithIn(k, s, w1, w3, w2, sc, .{
         .act_i8 = sc.act_i8,
         .act_scale = sc.act_scale,
         .act_sum = sc.act_sum,
-    }, out, ldo, rows, limit, accumulate);
+    }, out, ldo, rows, limit, true);
 }
 
 /// Pre-rotated Block-128 A8 activation buffer triple (e.g. shared from `fitq_experts.Scratch`).
@@ -1185,7 +1165,7 @@ pub const ActB128In = struct {
     act_sum: u64,
 };
 
-/// Same as `sharedSwigluFusedOpt`, reading `w1+w3` inputs from `in_act` (leaving `in_act` untouched while `sc` holds `w2` A8).
+/// Same as `sharedSwigluFused`, reading `w1+w3` inputs from `in_act` (leaving `in_act` untouched while `sc` holds `w2` A8).
 pub fn sharedSwigluFusedWithIn(
     k: *const Kernels,
     s: gpu.Stream,
@@ -1358,7 +1338,7 @@ pub fn canFuseSharedSwigluPre(
 }
 
 /// Fused 3-in-1 FITQ 2.0 shared_experts prefill:
-/// [rot_q(x) ->] shared_swiglu_rot_q_pre128_fq4(w1, w3, w2.sign_in -> buf_g/buf_u) -> w2(wide INT8-WMMA accum).
+/// rot_q(x) -> shared_swiglu_rot_q_pre128_fq4(w1, w3, w2.sign_in -> buf_g/buf_u) -> w2(wide INT8-WMMA accum).
 /// Uses existing ephemeral `buf_g` (`rows * w1.n * 4 B`) and `buf_u` (`rows * w1.n * 4 B`) with zero extra VRAM.
 pub fn sharedSwigluPreFused(
     k: *const Kernels,
@@ -1376,30 +1356,9 @@ pub fn sharedSwigluPreFused(
     rows: usize,
     limit: f32,
 ) !void {
-    return sharedSwigluPreFusedOpt(k, s, w1, w3, w2, sc, buf_g, buf_u, x, ldx, out, ldo, rows, limit, false);
-}
-
-/// Same as `sharedSwigluPreFused`, skipping `rotQuant*` when `pre_rotated` is true (already produced by `fitq_experts.promptWithSharedB128`).
-pub fn sharedSwigluPreFusedOpt(
-    k: *const Kernels,
-    s: gpu.Stream,
-    w1: weights.Linear,
-    w3: weights.Linear,
-    w2: weights.Linear,
-    sc: Scratch,
-    buf_g: u64,
-    buf_u: u64,
-    x: u64,
-    ldx: usize,
-    out: u64,
-    ldo: usize,
-    rows: usize,
-    limit: f32,
-    pre_rotated: bool,
-) !void {
     if (rows == 0) return;
     const fl1 = w1.fitq orelse return error.NotFitqLinear;
-    if (!pre_rotated) try rotQuantB128(k, s, fl1.sign_in, sc, x, ldx, rows, w1.k);
+    try rotQuantB128(k, s, fl1.sign_in, sc, x, ldx, rows, w1.k);
     try sharedSwigluPreW13WithIn(k, s, w1, w3, w2, .{
         .act_i8 = sc.act_i8,
         .act_scale = sc.act_scale,

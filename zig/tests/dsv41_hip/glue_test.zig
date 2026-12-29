@@ -1056,11 +1056,11 @@ fn fitqBindings(r: *Receipt, e: *const Env) !void {
     try r.expect(tk_out[0] == @as(u32, @bitCast(@as(f32, 9.5))) and tk_out[1] == 64640 + 77 and tk_out[2] == @as(u32, @bitCast(@as(f32, 8.25))) and tk_out[3] == 64640 + 199, "head_topk64_local top-2 exact", .{});
     var n_entries: usize = 0;
     for (e.kit.entries) |entry| {
-        if (std.mem.startsWith(u8, entry.k.id, "dense.") or std.mem.startsWith(u8, entry.k.id, "fp8.") or std.mem.startsWith(u8, entry.k.id, "fitq2.")) {
+        if (std.mem.startsWith(u8, entry.k.id, "dense.") or std.mem.startsWith(u8, entry.k.id, "fitq2.")) {
             n_entries += 1;
         }
     }
-    r.note("{d} dense/fp8/fitq kit entries bound with the family's parameter lists; glue.l2_prefetch launched on 4096 B", .{n_entries});
+    r.note("{d} dense/fitq2 kit entries bound with the family's parameter lists; glue.l2_prefetch launched on 4096 B", .{n_entries});
 }
 
 // ---- Gate 0: FITQ 2.0.1 Block-128 independent CPU FP64 reference & GPU numerical test
@@ -2678,271 +2678,60 @@ fn fitq2MoeGate0(r: *Receipt, e: *const Env) !void {
     r.note("Gate 0 PASS: fitq2_moe ALL 10 codes (fq0p75..fq4) dec M=1/4/12 ({e:.2}/{e:.2}, 0-bit row0 inv, acc={e:.2}), pre M=230 f32={e:.2} bf16={e:.2} | 3.25bpw(E=384) M1={d:.3}ms M5={d:.3}ms M16={d:.3}ms M2048={d:.2}ms M4096={d:.2}ms", .{ err_d1, err_d4, err_acc, err_pre_f32, err_pre_bf16, b_dec1_ms, b_dec5_ms, b_dec16_ms, b_pre2k_ms, b_pre4k_ms });
 }
 
-/// Wave 1 Gate-0 GPU parity checks:
-/// - glue.dspark_conf against FP64 CPU reference (including OOB tok=-1 and bit-identical rerun)
-/// - fp8_gemv_wmma_{ks8,ks4,bf16,multi,shared_swiglu} XOR-swizzle LDS (M=1,4,16 + 0-bit row0 invariance)
+/// Wave 1 Gate-0 GPU parity check:
+/// - glue.dspark_conf against FP64 CPU reference (including OOB tok=-1)
 fn wave1Gate0(r: *Receipt, e: *const Env) !void {
-    const dk = (try hip_load.dense(e.kit)) orelse return error.MissingKernel;
     var rng = std.Random.DefaultPrng.init(0x57A1_0001);
     const rnd = rng.random();
 
-    // 1. glue.dspark_conf
-    {
-        try r.expect(e.o.dspark_conf != null, "glue.dspark_conf bound", .{});
-        const D: usize = 5120;
-        const Rank: usize = 256;
-        const Steps: usize = 3;
-        const Stride: usize = 4;
-        const NS: usize = 4;
-        const Vocab: usize = 1024;
-        const h_xc = try e.gpa.alloc(u16, NS * Stride * D);
-        defer e.gpa.free(h_xc);
-        for (h_xc) |*v| v.* = f32ToBf16((rnd.float(f32) - 0.5) * 1.8);
-        const h_emb = try e.gpa.alloc(u16, Vocab * Rank);
-        defer e.gpa.free(h_emb);
-        for (h_emb) |*v| v.* = f32ToBf16((rnd.float(f32) - 0.5) * 1.4);
-        var h_ids: [NS * (Steps + 1)]i64 = undefined;
-        for (&h_ids, 0..) |*v, idx| v.* = if (idx == 1) -1 else @intCast(idx * 37 % Vocab);
-        const h_w = try e.gpa.alloc(f32, D + Rank);
-        defer e.gpa.free(h_w);
-        for (h_w) |*v| v.* = (rnd.float(f32) - 0.5) * 0.2;
+    try r.expect(e.o.dspark_conf != null, "glue.dspark_conf bound", .{});
+    const D: usize = 5120;
+    const Rank: usize = 256;
+    const Steps: usize = 3;
+    const Stride: usize = 4;
+    const NS: usize = 4;
+    const Vocab: usize = 1024;
+    const h_xc = try e.gpa.alloc(u16, NS * Stride * D);
+    defer e.gpa.free(h_xc);
+    for (h_xc) |*v| v.* = f32ToBf16((rnd.float(f32) - 0.5) * 1.8);
+    const h_emb = try e.gpa.alloc(u16, Vocab * Rank);
+    defer e.gpa.free(h_emb);
+    for (h_emb) |*v| v.* = f32ToBf16((rnd.float(f32) - 0.5) * 1.4);
+    var h_ids: [NS * (Steps + 1)]i64 = undefined;
+    for (&h_ids, 0..) |*v, idx| v.* = if (idx == 1) -1 else @intCast(idx * 37 % Vocab);
+    const h_w = try e.gpa.alloc(f32, D + Rank);
+    defer e.gpa.free(h_w);
+    for (h_w) |*v| v.* = (rnd.float(f32) - 0.5) * 0.2;
 
-        var d_xc = try upload(e, h_xc);
-        defer d_xc.free();
-        var d_emb = try upload(e, h_emb);
-        defer d_emb.free();
-        var d_ids = try upload(e, &h_ids);
-        defer d_ids.free();
-        var d_w = try upload(e, h_w);
-        defer d_w.free();
-        var d_out = try gpu.DeviceBuffer.alloc(e.d, NS * Steps * 4);
-        defer d_out.free();
-        try e.o.dsparkConf(e.s, d_xc.ptr, d_emb.ptr, d_ids.ptr, d_w.ptr, d_out.ptr, D, Rank, Steps, Stride, NS, Vocab);
-        var got: [NS * Steps]f32 = undefined;
-        try download(e, d_out, 0, &got);
-        var ref: [NS * Steps]f64 = undefined;
-        for (0..NS) |st| for (0..Steps) |sp| {
-            var acc: f64 = 0.0;
-            const xoff = (st * Stride + sp) * D;
-            for (0..D) |j| acc += bf16ToF64(h_xc[xoff + j]) * @as(f64, h_w[j]);
-            const tok = h_ids[st * (Steps + 1) + sp];
-            if (tok >= 0 and tok < Vocab) {
-                const eoff: usize = @intCast(tok * @as(i64, @intCast(Rank)));
-                for (0..Rank) |j| acc += bf16ToF64(h_emb[eoff + j]) * @as(f64, h_w[D + j]);
-            }
-            ref[st * Steps + sp] = acc;
-        };
-        const err = relL2(&got, &ref);
-        try r.expect(err < 1e-4, "dspark_conf rel_err={e:.3}", .{err});
-    }
-
-    // 2. FP8 XOR-swizzled LDS WMMA decode (ks8 f32/bf16, ks4 f32, multi, shared_swiglu) at M=1,4,16 + row-0 invariance
-    {
-        const M_max: usize = 16;
-        const K8: usize = 512;
-        const K4: usize = 384;
-        const N: usize = 64;
-        const e4m3ToF64 = struct {
-            fn go(b: u8, sc: u8) f64 {
-                const sign: f64 = if ((b & 0x80) != 0) -1.0 else 1.0;
-                const exp = (b >> 3) & 0xF;
-                const man = b & 0x7;
-                const v: f64 = if (exp == 0)
-                    (@as(f64, @floatFromInt(man)) / 8.0) * std.math.pow(f64, 2.0, -6.0)
-                else
-                    (1.0 + @as(f64, @floatFromInt(man)) / 8.0) * std.math.pow(f64, 2.0, @as(f64, @floatFromInt(exp)) - 7.0);
-                return sign * v * std.math.pow(f64, 2.0, @as(f64, @floatFromInt(sc)) - 127.0);
-            }
-        }.go;
-
-        var h_x: [M_max * K8]u16 = undefined;
-        for (&h_x) |*v| v.* = f32ToBf16((rnd.float(f32) - 0.5) * 2.0);
-        var h_w1: [N * K8]u8 = undefined;
-        var h_s1: [N * (K8 / 32)]u8 = undefined;
-        var h_w3: [N * K8]u8 = undefined;
-        var h_s3: [N * (K8 / 32)]u8 = undefined;
-        for (&h_w1) |*v| {
-            const b = rnd.int(u8);
-            v.* = if ((b & 0x7F) == 0x7F) 0x7E else b;
+    var d_xc = try upload(e, h_xc);
+    defer d_xc.free();
+    var d_emb = try upload(e, h_emb);
+    defer d_emb.free();
+    var d_ids = try upload(e, &h_ids);
+    defer d_ids.free();
+    var d_w = try upload(e, h_w);
+    defer d_w.free();
+    var d_out = try gpu.DeviceBuffer.alloc(e.d, NS * Steps * 4);
+    defer d_out.free();
+    try e.o.dsparkConf(e.s, d_xc.ptr, d_emb.ptr, d_ids.ptr, d_w.ptr, d_out.ptr, D, Rank, Steps, Stride, NS, Vocab);
+    var got: [NS * Steps]f32 = undefined;
+    try download(e, d_out, 0, &got);
+    var ref: [NS * Steps]f64 = undefined;
+    for (0..NS) |st| for (0..Steps) |sp| {
+        var acc: f64 = 0.0;
+        const xoff = (st * Stride + sp) * D;
+        for (0..D) |j| acc += bf16ToF64(h_xc[xoff + j]) * @as(f64, h_w[j]);
+        const tok = h_ids[st * (Steps + 1) + sp];
+        if (tok >= 0 and tok < Vocab) {
+            const eoff: usize = @intCast(tok * @as(i64, @intCast(Rank)));
+            for (0..Rank) |j| acc += bf16ToF64(h_emb[eoff + j]) * @as(f64, h_w[D + j]);
         }
-        for (&h_w3) |*v| {
-            const b = rnd.int(u8);
-            v.* = if ((b & 0x7F) == 0x7F) 0x7E else b;
-        }
-        for (&h_s1) |*v| v.* = 112 + @as(u8, @intCast(rnd.uintLessThan(u8, 12)));
-        for (&h_s3) |*v| v.* = 112 + @as(u8, @intCast(rnd.uintLessThan(u8, 12)));
+        ref[st * Steps + sp] = acc;
+    };
+    const err = relL2(&got, &ref);
+    try r.expect(err < 1e-4, "dspark_conf rel_err={e:.3}", .{err});
 
-        var d_x = try upload(e, &h_x);
-        defer d_x.free();
-        var d_w1 = try upload(e, &h_w1);
-        defer d_w1.free();
-        var d_s1 = try upload(e, &h_s1);
-        defer d_s1.free();
-        var d_w3 = try upload(e, &h_w3);
-        defer d_w3.free();
-        var d_s3 = try upload(e, &h_s3);
-        defer d_s3.free();
-        var d_y1 = try gpu.DeviceBuffer.alloc(e.d, M_max * N * 4);
-        defer d_y1.free();
-        var d_y2 = try gpu.DeviceBuffer.alloc(e.d, M_max * N * 4);
-        defer d_y2.free();
-        var d_yb = try gpu.DeviceBuffer.alloc(e.d, M_max * N * 2);
-        defer d_yb.free();
-
-        const l1: dsv41.weights.Linear = .{ .n = N, .k = K8, .dense = d_w1.ptr, .fp8_scales = d_s1.ptr };
-        const l3: dsv41.weights.Linear = .{ .n = N, .k = K8, .dense = d_w3.ptr, .fp8_scales = d_s3.ptr };
-        const l4: dsv41.weights.Linear = .{ .n = N, .k = K4, .dense = d_w1.ptr, .fp8_scales = d_s1.ptr };
-
-        var ref1: [M_max * N]f64 = undefined;
-        var ref3: [M_max * N]f64 = undefined;
-        var ref4: [M_max * N]f64 = undefined;
-        for (0..M_max) |row| for (0..N) |col| {
-            var a1: f64 = 0.0;
-            var a3: f64 = 0.0;
-            var a4: f64 = 0.0;
-            for (0..K8) |kk| {
-                const xv = bf16ToF64(h_x[row * K8 + kk]);
-                a1 += xv * e4m3ToF64(h_w1[col * K8 + kk], h_s1[col * (K8 / 32) + (kk / 32)]);
-                a3 += xv * e4m3ToF64(h_w3[col * K8 + kk], h_s3[col * (K8 / 32) + (kk / 32)]);
-            }
-            for (0..K4) |kk| {
-                const xv = bf16ToF64(h_x[row * K8 + kk]);
-                a4 += xv * e4m3ToF64(h_w1[col * K4 + kk], h_s1[col * (K4 / 32) + (kk / 32)]);
-            }
-            ref1[row * N + col] = a1;
-            ref3[row * N + col] = a3;
-            ref4[row * N + col] = a4;
-        };
-
-        var got: [M_max * N]f32 = undefined;
-        var row0: [N]u32 = undefined;
-        for ([_]usize{ 1, 4, 16 }) |m| {
-            try dsv41.dense.gemv(&dk, e.s, l1, d_x.ptr, K8, d_y1.ptr, N, m, false);
-            try download(e, d_y1, 0, got[0 .. m * N]);
-            try r.expect(relL2(got[0 .. m * N], ref1[0 .. m * N]) < 5e-4, "fp8 ks8 f32 M={d}", .{m});
-            if (m == 1) {
-                for (0..N) |j| row0[j] = @bitCast(got[j]);
-            } else {
-                for (0..N) |j| try r.expect(@as(u32, @bitCast(got[j])) == row0[j], "fp8 ks8 row0 invariance M={d}", .{m});
-            }
-            // ks4
-            try dsv41.dense.gemv(&dk, e.s, l4, d_x.ptr, K8, d_y1.ptr, N, m, false);
-            try download(e, d_y1, 0, got[0 .. m * N]);
-            try r.expect(relL2(got[0 .. m * N], ref4[0 .. m * N]) < 5e-4, "fp8 ks4 f32 M={d}", .{m});
-        }
-        // multi + shared_swiglu at M=16
-        try dsv41.dense.gemvMulti(&dk, e.s, &.{ l1, l3 }, &.{ d_x.ptr, d_x.ptr }, &.{ K8, K8 }, &.{ d_y1.ptr, d_y2.ptr }, &.{ N, N }, &.{ false, false }, 16);
-        try download(e, d_y1, 0, &got);
-        try r.expect(relL2(&got, &ref1) < 5e-4, "fp8 multi out0 M=16", .{});
-        try download(e, d_y2, 0, &got);
-        try r.expect(relL2(&got, &ref3) < 5e-4, "fp8 multi out1 M=16", .{});
-
-        try dsv41.dense.sharedSwiglu(&dk, e.s, l1, l3, d_x.ptr, K8, d_yb.ptr, N, 16, 10.0);
-        var got_b: [M_max * N]u16 = undefined;
-        try download(e, d_yb, 0, &got_b);
-        var ref_sw: [M_max * N]f64 = undefined;
-        for (0..M_max * N) |j| {
-            const gv = @min(ref1[j], 10.0);
-            const uv = @max(-10.0, @min(ref3[j], 10.0));
-            ref_sw[j] = (gv / (1.0 + @exp(-gv))) * uv;
-            got[j] = @floatCast(bf16ToF64(got_b[j]));
-        }
-        try r.expect(relL2(&got, &ref_sw) < 1e-2, "fp8 sharedSwiglu M=16", .{});
-    }
-
-    r.note("Wave 1 Gate-0 PASS: dspark_conf, fp8 XOR-swizzle (ks8/ks4/multi/swiglu M=1,4,16)", .{});
-}
-
-/// Wave 2 Gate-0: verifies FP8 prefill WMMA 128 (BK=32 12-wave + DPP BF16 stores) & 64 (FP64 ref + 0-bit BF16).
-fn wave2Gate0(r: *Receipt, e: *const Env) !void {
-    const dk = (try hip_load.dense(e.kit)) orelse return error.MissingKernel;
-    var rng = std.Random.DefaultPrng.init(0x5741_5632);
-    const rnd = rng.random();
-
-    // 1. FP8 prefill WMMA 128 (BK=32 12-wave, DPP BF16 stores) & 64 correctness + 0-bit parity
-    {
-        inline for (.{
-            .{ @as(usize, 137), @as(usize, 192), @as(usize, 160), "128" },
-            .{ @as(usize, 64),  @as(usize, 128), @as(usize, 160), "64" },
-        }) |cfg| {
-            const M = cfg[0];
-            const N = cfg[1];
-            const K = cfg[2];
-            const KS = K / 32;
-            const h_w = try e.gpa.alloc(u8, N * K);
-            defer e.gpa.free(h_w);
-            const h_s = try e.gpa.alloc(u8, N * KS);
-            defer e.gpa.free(h_s);
-            const h_x = try e.gpa.alloc(u16, M * K);
-            defer e.gpa.free(h_x);
-            for (h_w) |*b| {
-                const raw = rnd.int(u8);
-                b.* = if ((raw & 0x7F) == 0x7F) 0x7E else raw;
-            }
-            for (h_s) |*b| b.* = @intCast(124 + (rnd.int(u8) % 6));
-            for (h_x) |*v| v.* = f32ToBf16((rnd.float(f32) - 0.5) * 1.4);
-
-            var d_w = try upload(e, h_w);
-            defer d_w.free();
-            var d_s = try upload(e, h_s);
-            defer d_s.free();
-            var d_x = try upload(e, h_x);
-            defer d_x.free();
-            var d_f32 = try gpu.DeviceBuffer.alloc(e.d, M * N * 4);
-            defer d_f32.free();
-            var d_bf16 = try gpu.DeviceBuffer.alloc(e.d, M * N * 2);
-            defer d_bf16.free();
-
-            const lin: dsv41.weights.Linear = .{ .dense = d_w.ptr, .fp8_scales = d_s.ptr, .n = N, .k = K };
-            const dummy_blas: dsv41.blas.Blas = undefined;
-            try dsv41.dense.gemmOut(&dk, e.s, &dummy_blas, lin, d_x.ptr, K, d_f32.ptr, N, M, false, false);
-            try dsv41.dense.gemmOut(&dk, e.s, &dummy_blas, lin, d_x.ptr, K, d_bf16.ptr, N, M, false, true);
-
-            const got_f32 = try e.gpa.alloc(f32, M * N);
-            defer e.gpa.free(got_f32);
-            const got_bf16 = try e.gpa.alloc(u16, M * N);
-            defer e.gpa.free(got_bf16);
-            try download(e, d_f32, 0, got_f32);
-            try download(e, d_bf16, 0, got_bf16);
-
-            // FP64 reference check on got_f32
-            const e4m3ToF64 = struct {
-                fn go(b: u8, sc: u8) f64 {
-                    const sign: f64 = if ((b & 0x80) != 0) -1.0 else 1.0;
-                    const exp = (b >> 3) & 0xF;
-                    const man = b & 0x7;
-                    const v: f64 = if (exp == 0)
-                        (@as(f64, @floatFromInt(man)) / 8.0) * std.math.pow(f64, 2.0, -6.0)
-                    else
-                        (1.0 + @as(f64, @floatFromInt(man)) / 8.0) * std.math.pow(f64, 2.0, @as(f64, @floatFromInt(exp)) - 7.0);
-                    return sign * v * std.math.pow(f64, 2.0, @as(f64, @floatFromInt(sc)) - 127.0);
-                }
-            }.go;
-            const ref64 = try e.gpa.alloc(f64, M * N);
-            defer e.gpa.free(ref64);
-            for (0..M) |row| {
-                for (0..N) |col| {
-                    var acc: f64 = 0.0;
-                    for (0..K) |kk| {
-                        const wv: f64 = e4m3ToF64(h_w[col * K + kk], h_s[col * KS + (kk >> 5)]);
-                        acc += bf16ToF64(h_x[row * K + kk]) * wv;
-                    }
-                    ref64[row * N + col] = acc;
-                }
-            }
-            const err = relL2(got_f32, ref64);
-            try r.expect(err < 1e-4, "fp8_gemm_{s} M={d} N={d} K={d} rel_err={e:.3}", .{ cfg[3], M, N, K, err });
-
-            // 0-bit exact: gemm_bf16 == bf16(gemm_f32)
-            var bdiff: usize = 0;
-            for (0..M * N) |j| {
-                if (got_bf16[j] != f32ToBf16(got_f32[j])) bdiff += 1;
-            }
-            try r.expect(bdiff == 0, "fp8_gemm_{s}_bf16 DPP pack 0-bit diff={d}", .{ cfg[3], bdiff });
-        }
-    }
-
-    r.note("Wave 2 Gate-0 PASS: fp8_gemm_wmma_128 & 64 (f32 FP64 ref + bf16 DPP pack 0-bit exact)", .{});
+    r.note("Wave 1 Gate-0 PASS: glue.dspark_conf (rel_err={e:.3})", .{err});
 }
 
 /// Wave 3 Gate-0: verifies Decode Indexer f32+tmax (`aux.index_dec` flags=2 + `aux.topk_pruned_f32`) 0-bit parity
@@ -3517,7 +3306,6 @@ pub fn main(init: std.process.Init) !u8 {
     try r.run("fitq2_linear_gate0", fitq2LinearGate0, &env);
     try r.run("fitq2_moe_gate0", fitq2MoeGate0, &env);
     try r.run("wave1_gate0", wave1Gate0, &env);
-    try r.run("wave2_gate0", wave2Gate0, &env);
     try r.run("wave3_gate0", wave3Gate0, &env);
     try r.run("fitq2_opt_gate0", fitq2OptGate0, &env);
     for (crosses.items) |spec| {

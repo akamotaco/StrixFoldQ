@@ -838,35 +838,6 @@ TF_DS_ASSERT(offsetof(tf_ds_fitq2_moe_args, rows) == 192, "rows");
 TF_DS_ASSERT(offsetof(tf_ds_fitq2_moe_args, swiglu_limit) == 232, "swiglu_limit");
 TF_DS_ASSERT(offsetof(tf_ds_fitq2_moe_args, pad0) == 236, "pad0");
 
-/* Phase 9B (D2.1): Multi-output FP8 E4M3fn + UE8M0 WMMA decode args (up to 4 outputs in 1 launch). */
-typedef struct {
-    uint64_t w[4];
-    uint64_t s[4];
-    uint64_t x[4];
-    uint64_t y[4];
-    uint32_t ldx[4];
-    uint32_t ldy[4];
-    uint32_t n[4];
-    uint32_t blk_off[4];
-    int32_t k;
-    int32_t rows;
-    uint32_t n_outs;
-    uint32_t bf16_mask;
-} tf_ds_fp8_multi_args;
-TF_DS_ASSERT(sizeof(tf_ds_fp8_multi_args) == 208, "tf_ds_fp8_multi_args size");
-TF_DS_ASSERT(offsetof(tf_ds_fp8_multi_args, w) == 0, "w");
-TF_DS_ASSERT(offsetof(tf_ds_fp8_multi_args, s) == 32, "s");
-TF_DS_ASSERT(offsetof(tf_ds_fp8_multi_args, x) == 64, "x");
-TF_DS_ASSERT(offsetof(tf_ds_fp8_multi_args, y) == 96, "y");
-TF_DS_ASSERT(offsetof(tf_ds_fp8_multi_args, ldx) == 128, "ldx");
-TF_DS_ASSERT(offsetof(tf_ds_fp8_multi_args, ldy) == 144, "ldy");
-TF_DS_ASSERT(offsetof(tf_ds_fp8_multi_args, n) == 160, "n");
-TF_DS_ASSERT(offsetof(tf_ds_fp8_multi_args, blk_off) == 176, "blk_off");
-TF_DS_ASSERT(offsetof(tf_ds_fp8_multi_args, k) == 192, "k");
-TF_DS_ASSERT(offsetof(tf_ds_fp8_multi_args, rows) == 196, "rows");
-TF_DS_ASSERT(offsetof(tf_ds_fp8_multi_args, n_outs) == 200, "n_outs");
-TF_DS_ASSERT(offsetof(tf_ds_fp8_multi_args, bf16_mask) == 204, "bf16_mask");
-
 /* Long-context 2-stage IU4 coarse-to-fine indexer args (aux_index.hip).
  * Used by aux.index_pack_k_i4, aux.index_pack_q_i4, aux.index_s1_iu4, and aux.index_s2_finish. */
 typedef struct {

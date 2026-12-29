@@ -42,7 +42,6 @@ test {
     _ = @import("config.zig");
     _ = @import("plan.zig");
     _ = @import("rank_cache.zig");
-    _ = @import("checkpoint.zig");
     _ = @import("engram.zig");
     _ = @import("engram_io.zig");
     _ = @import("engram_aio.zig");

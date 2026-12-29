@@ -1,11 +1,10 @@
-//! One rank's weights on the GPU in the served FITQ 2.0 / FP8 / BF16 layouts: native FITQ 2.0 Block-128 linears,
-//! FITQ 2.0 mixed-code routed experts, Q4_0 DSpark routed experts, and FP8/BF16 dense projections. Every device tensor is listed by name.
+//! One rank's weights on the GPU in the served FITQ 2.0 / BF16 layouts: native FITQ 2.0 Block-128 linears,
+//! FITQ 2.0 mixed-code routed experts, and BF16 dense projections. Every device tensor is listed by name.
 const std = @import("std");
 const gpu = @import("gpu");
 const Config = @import("config.zig").Config;
 const plan = @import("plan.zig");
 const rank_cache = @import("rank_cache.zig");
-const checkpoint = @import("checkpoint.zig");
 const dio = @import("core").direct_io;
 
 /// The size of one direct read for streaming large rank-cache entries directly to GPU.
@@ -47,10 +46,9 @@ pub const FitqLinear = struct {
 };
 
 /// A linear projection:
-/// - `fitq`: native FITQ 2.0 Block-128 projection (checkpoint part "fitq_meta_i32"); fitq_linear.zig runs it.
-/// - `dense != 0` with `fp8_scales != 0`: FP8 E4M3fn [N, K] + UE8M0 block-32 scales [N, K/32]; dense.zig (fp8.hip) runs it.
-/// - `dense != 0` with `fp8_scales == 0`: BF16 dense weight [N, K]; dense.zig (dense.hip) runs it.
-pub const Linear = struct { k: u32, n: u32, dense: u64 = 0, fp8_scales: u64 = 0, fitq: ?FitqLinear = null };
+/// - `fitq`: native FITQ 2.0 Block-128 projection (part "fitq_meta_i32"); fitq_linear.zig runs it.
+/// - `dense != 0`: BF16 dense weight [N, K]; dense.zig (dense.hip) runs it.
+pub const Linear = struct { k: u32, n: u32, dense: u64 = 0, fitq: ?FitqLinear = null };
 
 /// A block's shared expert (run standalone beside the routed experts).
 pub const SharedFfn = struct { w1: Linear, w3: Linear, w2: Linear };
@@ -67,18 +65,6 @@ pub const FitqExperts = struct {
     down_sign_in: u64,
     desc: u64, // FITQ 2.0 tf_ds_fq2_expert_desc[e_local]
     gu_sign_in_hash: u64 = 0, // 64-bit Wyhash over gu_sign_in bytes (shared WHT128 detection)
-    expert_lo: u32,
-    e_local: u32,
-    d: u32,
-    inter: u32,
-};
-
-/// A layer's TP=2 block-32 INT4 (Q4_0) routed experts (DSpark; fp8.hip / fitq_experts.zig).
-pub const Q4Experts = struct {
-    gu_data: u64,
-    gu_scales: u64,
-    down_data: u64,
-    down_scales: u64,
     expert_lo: u32,
     e_local: u32,
     d: u32,
@@ -113,8 +99,7 @@ pub const Layer = struct {
     gate_b: u64 = 0, // [E] f32
     gate_b_vl: u64 = 0, // [E] f32: the routing bias of image-span tokens (the checkpoint's extra gate_bias_vl)
     n_experts: u32 = 0, // total routed expert count (e.g. 384 main, 128 DSpark)
-    fitq_experts: ?FitqExperts = null, // EP=2 FITQ t3 routed experts
-    q4_experts: ?Q4Experts = null, // TP=2 Q4_0 routed experts (DSpark)
+    fitq_experts: ?FitqExperts = null, // EP=2 FITQ 2.0 routed experts
     shared: ?SharedFfn = null, // the shared expert run standalone
     engram_wkv: ?Linear = null, // this rank's hash columns' input rows
     engram_qk: u64 = 0, // q_weight * k_weight [hc, d] f32
@@ -161,27 +146,19 @@ pub const OverrideCache = struct {
     io: std.Io,
 };
 
-/// Where entries come from: the lane's rank cache file, or the checkpoint read by the split.
+/// Where entries come from: the lane's rank cache file (with optional sidecar override).
 pub const Source = union(enum) {
     cache: struct { file: std.Io.File, index: *const rank_cache.Index, io: std.Io, override: ?OverrideCache = null },
-    shards: *const checkpoint.Shards,
 
     pub fn size(s: Source, key: []const u8) !usize {
-        return switch (s) {
-            .cache => |c| (c.index.get(key) orelse return error.MissingEntry).bytes,
-            .shards => |sh| (try checkpoint.describe(sh, key)).bytes,
-        };
+        return (s.cache.index.get(key) orelse return error.MissingEntry).bytes;
     }
 
     pub fn read(s: Source, key: []const u8, out: []u8) !void {
-        switch (s) {
-            .cache => |c| {
-                const e = c.index.get(key) orelse return error.MissingEntry;
-                if (e.bytes != out.len) return error.BadSize;
-                if (try c.file.readPositionalAll(c.io, out, e.offset) != out.len) return error.ShortRead;
-            },
-            .shards => |sh| try checkpoint.read(sh, key, out),
-        }
+        const c = s.cache;
+        const e = c.index.get(key) orelse return error.MissingEntry;
+        if (e.bytes != out.len) return error.BadSize;
+        if (try c.file.readPositionalAll(c.io, out, e.offset) != out.len) return error.ShortRead;
     }
 };
 
@@ -202,10 +179,7 @@ const Loader = struct {
     override_bytes: u64 = 0,
 
     fn overrideCache(L: *const Loader) ?OverrideCache {
-        return switch (L.src) {
-            .cache => |c| c.override,
-            .shards => null,
-        };
+        return L.src.cache.override;
     }
 
     fn deinit(L: *Loader) void {
@@ -326,20 +300,15 @@ const Loader = struct {
     fn plain(L: *Loader, tensor: []const u8, dtype: ?rank_cache.DType) !u64 {
         var kb: [256]u8 = undefined;
         const key = try plan.plainKey(&kb, tensor, dtype);
-        if (L.src == .cache) {
-            if (L.src.cache.index.get(key)) |e| {
-                if (e.bytes >= (32 << 20)) return L.uploadLargeCache(tensor, key);
-            }
+        if (L.src.cache.index.get(key)) |e| {
+            if (e.bytes >= (32 << 20)) return L.uploadLargeCache(tensor, key);
         }
         return L.upload(tensor, try L.entry(key));
     }
 
     /// Uploads a large cache entry directly to GPU in 64 MiB O_DIRECT chunks (avoids page-cache pressure on unified memory).
     fn uploadLargeCache(L: *Loader, name: []const u8, key: []const u8) !u64 {
-        const c = switch (L.src) {
-            .cache => |c| c,
-            .shards => return L.upload(name, try L.entry(key)),
-        };
+        const c = L.src.cache;
         const e = c.index.get(key) orelse return error.MissingEntry;
         var b = try gpu.DeviceBuffer.alloc(L.d, @intCast(e.bytes));
         errdefer b.free();
@@ -454,34 +423,8 @@ const Loader = struct {
         };
     }
 
-    /// Loads a layer's TP=2 block-32 INT4 (Q4_0) routed experts from the rank cache.
-    fn q4Experts(L: *Loader, p: []const u8) !Q4Experts {
-        var kb: [256]u8 = undefined;
-        var nb: [256]u8 = undefined;
-        const mi_bytes = try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.q4.meta_i32|None", .{p}));
-        if (mi_bytes.len != 16) return error.UnexpectedTensor;
-        const expert_lo: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[0..4], .little));
-        const e_local: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[4..8], .little));
-        const d: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[8..12], .little));
-        const inter: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[12..16], .little));
-        const gu_data = try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.ffn.q4.gu_data", .{p}), try std.fmt.bufPrint(&kb, "{s}.ffn.q4.gu_data|None", .{p}));
-        const gu_scales = try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.ffn.q4.gu_scales", .{p}), try std.fmt.bufPrint(&kb, "{s}.ffn.q4.gu_scales|None", .{p}));
-        const down_data = try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.ffn.q4.down_data", .{p}), try std.fmt.bufPrint(&kb, "{s}.ffn.q4.down_data|None", .{p}));
-        const down_scales = try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.ffn.q4.down_scales", .{p}), try std.fmt.bufPrint(&kb, "{s}.ffn.q4.down_scales|None", .{p}));
-        return .{
-            .gu_data = gu_data,
-            .gu_scales = gu_scales,
-            .down_data = down_data,
-            .down_scales = down_scales,
-            .expert_lo = expert_lo,
-            .e_local = e_local,
-            .d = d,
-            .inter = inter,
-        };
-    }
-
-    /// linear(prefix, cols, rows): sidecar FITQ override first (allows replacing FP8/BF16/t4/plain8 with FITQ 2.0
-    /// in-place without duplicating base caches), then base FP8 / dense / FITQ.
+    /// linear(prefix, cols, rows): sidecar FITQ override first (allows replacing weights with FITQ 2.0
+    /// in-place without duplicating base caches), then base BF16 dense or FITQ 2.0.
     fn linear(L: *Loader, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize) !Linear {
         var kb: [256]u8 = undefined;
         if (L.overrideCache()) |ov| {
@@ -489,7 +432,6 @@ const Loader = struct {
                 return L.fitqLinear(ov, prefix, cols, rows);
             }
         }
-        if (L.has(try plan.partKey(&kb, prefix, cols, rows, "fp8_data"))) return L.fp8(prefix, cols, rows);
         if (L.has(try plan.partKey(&kb, prefix, cols, rows, "dense"))) return L.dense(prefix, cols, rows);
         if (L.has(try plan.partKey(&kb, prefix, cols, rows, "fitq_meta_i32"))) return L.fitqLinear(null, prefix, cols, rows);
         return error.MissingEntry;
@@ -545,10 +487,7 @@ const Loader = struct {
 
     /// Whether the source holds `key`.
     fn has(L: *const Loader, key: []const u8) bool {
-        return switch (L.src) {
-            .cache => |c| c.index.get(key) != null,
-            .shards => |sh| if (checkpoint.describe(sh, key)) |_| true else |_| false,
-        };
+        return L.src.cache.index.get(key) != null;
     }
 
     /// A dense projection's slice (plan.zig Builder.dense: `prefix|cols|rows|dense`, bf16 [N, K]) as it is.
@@ -556,54 +495,10 @@ const Loader = struct {
         var kb: [256]u8 = undefined;
         var nb: [256]u8 = undefined;
         const key = try plan.partKey(&kb, prefix, cols, rows, "dense");
-        const nk: [2]usize = switch (L.src) {
-            .cache => |c| blk: {
-                const e = c.index.get(key) orelse return error.MissingEntry;
-                if (e.rank != 2 or e.dtype != .bf16) return error.UnexpectedTensor;
-                break :blk .{ e.shape[0], e.shape[1] };
-            },
-            .shards => |sh| blk: {
-                const d = try checkpoint.describe(sh, key);
-                if (d.rank != 2 or d.dtype != .bf16) return error.UnexpectedTensor;
-                break :blk .{ d.shape[0], d.shape[1] };
-            },
-        };
+        const e = L.src.cache.index.get(key) orelse return error.MissingEntry;
+        if (e.rank != 2 or e.dtype != .bf16) return error.UnexpectedTensor;
         const ptr = try L.upload(try std.fmt.bufPrint(&nb, "{s}.dense", .{prefix}), try L.entry(key));
-        return .{ .k = @intCast(nk[1]), .n = @intCast(nk[0]), .dense = ptr };
-    }
-
-    /// A native FP8 E4M3fn + UE8M0 (block-32) projection: `prefix|cols|rows|fp8_data` (f8e4m3/u8 [N, K]) and `fp8_scales` (u8 [N, K/32]).
-    fn fp8(L: *Loader, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize) !Linear {
-        var kb_d: [256]u8 = undefined;
-        var kb_s: [256]u8 = undefined;
-        var nb: [256]u8 = undefined;
-        const dk = try plan.partKey(&kb_d, prefix, cols, rows, "fp8_data");
-        const sk = try plan.partKey(&kb_s, prefix, cols, rows, "fp8_scales");
-        const nk: [2]usize = switch (L.src) {
-            .cache => |c| blk: {
-                const ed = c.index.get(dk) orelse return error.MissingEntry;
-                const es = c.index.get(sk) orelse return error.MissingEntry;
-                if (ed.rank != 2 or (ed.dtype != .f8e4m3 and ed.dtype != .u8)) return error.UnexpectedTensor;
-                if (es.rank != 2 or es.dtype != .u8) return error.UnexpectedTensor;
-                if (ed.shape[1] % 32 != 0 or es.shape[0] != ed.shape[0] or es.shape[1] != ed.shape[1] / 32) return error.UnexpectedTensor;
-                break :blk .{ ed.shape[0], ed.shape[1] };
-            },
-            .shards => |sh| blk: {
-                const dd = try checkpoint.describe(sh, dk);
-                const ds = try checkpoint.describe(sh, sk);
-                if (dd.rank != 2 or (dd.dtype != .f8e4m3 and dd.dtype != .u8)) return error.UnexpectedTensor;
-                if (ds.rank != 2 or ds.dtype != .u8) return error.UnexpectedTensor;
-                if (dd.shape[1] % 32 != 0 or ds.shape[0] != dd.shape[0] or ds.shape[1] != dd.shape[1] / 32) return error.UnexpectedTensor;
-                break :blk .{ dd.shape[0], dd.shape[1] };
-            },
-        };
-        const d_bytes = try L.src.size(dk);
-        const data_ptr = if (d_bytes >= (64 << 20))
-            try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.fp8_data", .{prefix}), dk)
-        else
-            try L.upload(try std.fmt.bufPrint(&nb, "{s}.fp8_data", .{prefix}), try L.entry(dk));
-        const sc_ptr = try L.upload(try std.fmt.bufPrint(&nb, "{s}.fp8_scales", .{prefix}), try L.entry(sk));
-        return .{ .k = @intCast(nk[1]), .n = @intCast(nk[0]), .dense = data_ptr, .fp8_scales = sc_ptr };
+        return .{ .k = @intCast(e.shape[1]), .n = @intCast(e.shape[0]), .dense = ptr };
     }
 
     /// A native FITQ projection (`t4`, `plain8`, or FITQ 2.0 `fq*_b128`), from the base cache or sidecar override `ov`.
@@ -722,12 +617,9 @@ const Loader = struct {
         else
             null;
         const has_fitq2 = ov_fitq2 != null or L.has(f2_key);
-        const has_q4_exp = L.has(try std.fmt.bufPrint(&kb2, "{s}.ffn.q4.meta_i32|None", .{p}));
         lay.n_experts = @intCast(n_experts);
         if (has_fitq2) {
             lay.fitq_experts = try L.fitq2Experts(ov_fitq2, p);
-        } else if (has_q4_exp) {
-            lay.q4_experts = try L.q4Experts(p);
         } else {
             return error.MissingEntry;
         }
@@ -764,10 +656,7 @@ pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config
     errdefer w.deinit();
     var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w };
     defer L.deinit();
-    const has_int8_embed = switch (src) {
-        .cache => |ca| ca.index.get("embed.weight.q|None") != null and ca.index.get("embed.weight.scales|None") != null,
-        .shards => false,
-    };
+    const has_int8_embed = src.cache.index.get("embed.weight.q|None") != null and src.cache.index.get("embed.weight.scales|None") != null;
     if (has_int8_embed) {
         w.embed = try L.plain("embed.weight.q", null);
         w.embed_scale = try L.plain("embed.weight.scales", null);
@@ -873,7 +762,7 @@ test "applySparsePatch supports variable-offset byte ranges (patch_offs + patch_
     var L: Loader = .{
         .gpa = gpa,
         .d = undefined,
-        .src = .{ .shards = undefined },
+        .src = .{ .cache = .{ .file = ov_file, .index = &ov_idx, .io = io } },
         .w = &w,
     };
     defer L.deinit();

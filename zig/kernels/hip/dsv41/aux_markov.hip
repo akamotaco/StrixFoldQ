@@ -270,7 +270,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_markov_score(tf_ds_a
     const float ninf = -__int_as_float(0x7f800000);
     constexpr int BIG = 1 << 30;
 
-    const bool vec4 = (c0 + 3 < a.n_cols) && (((a.lg | a.cache | a.stage) & 7ull) == 0ull) &&
+    const bool vec4 = (c0 + 3 < a.n_cols) && ((a.lg & 15ull) == 0ull) && (((a.cache | a.stage) & 7ull) == 0ull) &&
                       (((a.l_seg | a.l_row | a.c_row | a.s_row) & 3ll) == 0ll) && ((a.n_cols & 3) == 0);
 
     __shared__ float sv[8];

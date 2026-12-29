@@ -79,7 +79,7 @@ pub fn rowmm2(t: Tri, x: u64, xs: usize, w: u64, out: u64, rows: usize, k: usize
             p("X", "*bf16", x), aot.int("xs", @intCast(xs)), p("W", "*fp16", w), p("OUT", "*fp32", out), aot.float("scale", 1.0), aot.int("rows", @intCast(rows)),
         }, &.{ ci("K", k), ci("N", n), ci("BN", bn), ci("BK", 256), ci("RB", rb), t.pdlConst(), cb("WTS", false) });
     }
-    if (rows > rowmm2_rows or k % 256 != 0) return rowmm(t, x, xs, w, out, rows, k, n);
+    if (rows > rowmm2_rows or k % 256 != 0) return error.UnsupportedShape;
     try t.run("_rowmm2", .{ u(rows), tri.cdiv(n, bn), 1 }, &.{
         p("X", "*bf16", x), aot.int("xs", @intCast(xs)), p("W", "*fp16", w), p("OUT", "*fp32", out), aot.float("scale", 1.0),
     }, &.{ ci("K", k), ci("N", n), ci("BN", bn), ci("BK", 256), t.pdlConst(), cb("WTS", false) });
@@ -115,11 +115,6 @@ pub fn gateLogits(t: Tri, x: u64, w: u64, out: u64, rows: usize, k: usize, n: us
         try t.runHip("aux.gate_logits", f, tri_aux.gateGrid(m, n), sa);
     }
     return true;
-}
-
-/// rowmm: x [R, K] bf16 @ w [N, K]^T fp16 -> out [R, N] fp32, a row alone (rowmm2's fallback; no _rowmm launch is recorded).
-pub fn rowmm(t: Tri, x: u64, xs: usize, w: u64, out: u64, rows: usize, k: usize, n: usize) !void {
-    try t.run("_rowmm", .{ u(rows), tri.cdiv(n, 8), 1 }, &.{ p("X", "*bf16", x), aot.int("xs", @intCast(xs)), p("W", "*fp16", w), p("OUT", "*fp32", out) }, &.{ ci("K", k), ci("N", n), ci("BN", 8), ci("BK", 256), t.pdlConst() });
 }
 
 /// rowmm_wts: out [R, N] bf16 = (rowmm(x, w).to(bf16) * scale).to(bf16) in one launch (the indexer's weights).

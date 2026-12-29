@@ -1,116 +1,21 @@
-//! Dense BF16 and native FP8 E4M3fn + UE8M0 projections (weights.Linear.dense / fp8_scales): decode / verify windows
-//! through row-invariant K-staggered GEMVs (WCols=1; fused fp8_shared_swiglu), prompt chunks through native gfx1151
-//! WMMA GEMMs (replacing rocBLAS's scalar BSS fallback) or hipBLAS GemmEx.
+//! Dense BF16 projections (weights.Linear.dense): decode / verify windows through row-invariant K-staggered GEMVs
+//! (WCols=1), prompt chunks through native gfx1151 WMMA GEMMs (replacing rocBLAS's scalar BSS fallback) or hipBLAS GemmEx.
 const std = @import("std");
 const gpu = @import("gpu");
 const weights = @import("weights.zig");
 const blas = @import("blas.zig");
 
-/// dense.hip / fp8.hip's kernels (hip_load.zig binds them; absent from a kit without the dense group).
+/// dense.hip's kernels (hip_load.zig binds them; absent from a kit without the dense group).
 pub const Kernels = struct {
     gemv: gpu.Function,
     swiglu: gpu.Function,
     gemv_bf16: ?gpu.Function = null,
     gemm_wmma_128_f32: ?gpu.Function = null,
     gemm_wmma_64_f32: ?gpu.Function = null,
-    // fp8.hip's native FP8 E4M3fn + UE8M0 (block-32) and Q4_0 MoE kernels (dispatched when Linear.fp8_scales != 0).
-    fp8_gemv_wmma_ks4: ?gpu.Function = null,
-    fp8_gemv_wmma_ks8: ?gpu.Function = null,
-    fp8_gemv_bf16_wmma_ks8: ?gpu.Function = null,
-    fp8_gemv_multi_wmma_ks8: ?gpu.Function = null,
-    fp8_shared_swiglu_wmma_ks8: ?gpu.Function = null,
-    fp8_gemm_wmma_128_f32: ?gpu.Function = null,
-    fp8_gemm_wmma_128_bf16: ?gpu.Function = null,
-    fp8_gemm_wmma_64_f32: ?gpu.Function = null,
-    fp8_gemm_wmma_64_bf16: ?gpu.Function = null,
-    fp8_moe_q4_gateup: ?gpu.Function = null,
-    fp8_moe_q4_down: ?gpu.Function = null,
 };
 
 /// Output columns a WCols=1 GEMV block owns (8 waves of 1).
 pub const block_cols_w1 = 8;
-/// Output columns a coalesced KSplit LDS-WMMA decode block owns (BN=16).
-pub const block_cols_wmma_dec = 16;
-
-/// Phase 9B (D2.1): Multi-output FP8 E4M3fn + UE8M0 WMMA decode args (matches abi.h tf_ds_fp8_multi_args, 208 B).
-pub const Fp8MultiArgs = extern struct {
-    w: [4]u64 = .{ 0, 0, 0, 0 },
-    s: [4]u64 = .{ 0, 0, 0, 0 },
-    x: [4]u64 = .{ 0, 0, 0, 0 },
-    y: [4]u64 = .{ 0, 0, 0, 0 },
-    ldx: [4]u32 = .{ 0, 0, 0, 0 },
-    ldy: [4]u32 = .{ 0, 0, 0, 0 },
-    n: [4]u32 = .{ 0, 0, 0, 0 },
-    blk_off: [4]u32 = .{ 0, 0, 0, 0 },
-    k: i32 = 0,
-    rows: i32 = 0,
-    n_outs: u32 = 0,
-    bf16_mask: u32 = 0,
-};
-
-/// Whether 2..4 FP8 projections with uniform K (K % 256 == 0) can fuse into one WMMA ks8 multi-output launch.
-pub fn canGemvMulti(
-    k: ?*const Kernels,
-    ls: []const weights.Linear,
-    xs: []const u64,
-    ldxs: []const usize,
-    ldos: []const usize,
-    rows: usize,
-) bool {
-    const dk = k orelse return false;
-    if (dk.fp8_gemv_multi_wmma_ks8 == null or rows == 0 or ls.len < 2 or ls.len > 4) return false;
-    const k0 = ls[0].k;
-    if (k0 == 0 or k0 % 256 != 0) return false;
-    for (ls, 0..) |l, i| {
-        if (l.fitq != null or l.dense == 0 or l.fp8_scales == 0 or l.k != k0 or l.n == 0) return false;
-        if (l.dense % 16 != 0 or !wantFp8WmmaDec(xs[i]) or ldxs[i] < l.k or ldxs[i] % 8 != 0 or ldos[i] < l.n) return false;
-    }
-    return true;
-}
-
-/// Phase 9B (D2.1): Fused 2..4-output FP8 WMMA ks8 decode launch (exact per-output local block K-stagger, 0-ULP identical).
-pub fn gemvMulti(
-    k: *const Kernels,
-    s: gpu.Stream,
-    ls: []const weights.Linear,
-    xs: []const u64,
-    ldxs: []const usize,
-    outs: []const u64,
-    ldos: []const usize,
-    out_bf16: []const bool,
-    rows: usize,
-) !void {
-    const f = k.fp8_gemv_multi_wmma_ks8 orelse return error.MissingKernel;
-    if (rows == 0) return;
-    if (!canGemvMulti(k, ls, xs, ldxs, ldos, rows)) return error.UnsupportedShape;
-    var ma: Fp8MultiArgs = .{
-        .k = @intCast(ls[0].k),
-        .rows = @intCast(rows),
-        .n_outs = @intCast(ls.len),
-    };
-    var total_blks: u32 = 0;
-    for (ls, 0..) |l, i| {
-        ma.w[i] = l.dense;
-        ma.s[i] = l.fp8_scales;
-        ma.x[i] = xs[i];
-        ma.y[i] = outs[i];
-        ma.ldx[i] = @intCast(ldxs[i]);
-        ma.ldy[i] = @intCast(ldos[i]);
-        ma.n[i] = @intCast(l.n);
-        ma.blk_off[i] = total_blks;
-        if (out_bf16[i]) ma.bf16_mask |= (@as(u32, 1) << @intCast(i));
-        total_blks += @intCast((l.n + block_cols_wmma_dec - 1) / block_cols_wmma_dec);
-    }
-    var a: gpu.Args = .{};
-    a.add(ma);
-    try gpu.launch.launch(f, .{ .grid = .{ .x = total_blks }, .block = .{ .x = 256 } }, s, &a);
-}
-
-/// Always route aligned FP8 decode/verify windows (R >= 1) through the coalesced KSplit LDS-WMMA
-/// kernels so every batch size R=1..20 sums K tiles in the exact same hardware order (100% row-invariant).
-fn wantFp8WmmaDec(x: u64) bool {
-    return x % 16 == 0;
-}
 
 fn gemvImpl(comptime out_bf16: bool, k: *const Kernels, s: gpu.Stream, l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows: usize, accumulate: bool) !void {
     if (l.dense == 0) return error.NotDense;
@@ -118,7 +23,6 @@ fn gemvImpl(comptime out_bf16: bool, k: *const Kernels, s: gpu.Stream, l: weight
     if (l.k == 0 or l.n == 0 or l.k % 128 != 0 or l.dense % 16 != 0 or x % 16 != 0 or ldx < l.k or ldx % 8 != 0 or ldy < l.n) return error.UnsupportedShape;
     var a: gpu.Args = .{};
     a.add(l.dense);
-    if (l.fp8_scales != 0) a.add(l.fp8_scales);
     a.add(x);
     a.add(y);
     a.add(@as(i32, @intCast(l.k)));
@@ -127,21 +31,6 @@ fn gemvImpl(comptime out_bf16: bool, k: *const Kernels, s: gpu.Stream, l: weight
     a.add(@as(i64, @intCast(ldx)));
     a.add(@as(i64, @intCast(ldy)));
     if (!out_bf16) a.add(@as(i32, @intFromBool(accumulate)));
-    if (l.fp8_scales != 0) {
-        const gx: u32 = @intCast((l.n + block_cols_wmma_dec - 1) / block_cols_wmma_dec);
-        if (out_bf16) {
-            if (l.k % 256 != 0) return error.UnsupportedShape;
-            const fw = k.fp8_gemv_bf16_wmma_ks8 orelse return error.MissingKernel;
-            return gpu.launch.launch(fw, .{ .grid = .{ .x = gx }, .block = .{ .x = 256 } }, s, &a);
-        }
-        if (l.k % 256 == 0) {
-            if (k.fp8_gemv_wmma_ks8) |fw| {
-                return gpu.launch.launch(fw, .{ .grid = .{ .x = gx }, .block = .{ .x = 256 } }, s, &a);
-            }
-        }
-        const fw = k.fp8_gemv_wmma_ks4 orelse return error.MissingKernel;
-        return gpu.launch.launch(fw, .{ .grid = .{ .x = gx }, .block = .{ .x = 128 } }, s, &a);
-    }
     const f = if (out_bf16) (k.gemv_bf16 orelse return error.MissingKernel) else k.gemv;
     try gpu.launch.launch(f, .{ .grid = .{ .x = @intCast((l.n + block_cols_w1 - 1) / block_cols_w1) }, .block = .{ .x = 256 } }, s, &a);
 }
@@ -157,32 +46,9 @@ pub fn gemvBf16(k: *const Kernels, s: gpu.Stream, l: weights.Linear, x: u64, ldx
     return gemvImpl(true, k, s, l, x, ldx, y, ldy, rows, false);
 }
 
-/// Fused FP8 shared-expert gate (w1) + up (w3) + SwiGLU -> h [rows, w1.n] bf16 for decode windows.
-pub fn sharedSwiglu(k: *const Kernels, s: gpu.Stream, w1: weights.Linear, w3: weights.Linear, x: u64, ldx: usize, h: u64, ldh: usize, rows: usize, limit: f32) !void {
-    if (w1.dense == 0 or w3.dense == 0 or w1.fp8_scales == 0 or w3.fp8_scales == 0) return error.NotDense;
-    if (rows == 0) return;
-    if (w1.k == 0 or w1.n == 0 or w1.k != w3.k or w1.n != w3.n or w1.k % 256 != 0 or w1.dense % 16 != 0 or w3.dense % 16 != 0 or x % 16 != 0 or ldx < w1.k or ldh < w1.n or ldx % 8 != 0) return error.UnsupportedShape;
-    var a: gpu.Args = .{};
-    a.add(w1.dense);
-    a.add(w1.fp8_scales);
-    a.add(w3.dense);
-    a.add(w3.fp8_scales);
-    a.add(x);
-    a.add(h);
-    a.add(@as(i32, @intCast(w1.k)));
-    a.add(@as(i32, @intCast(w1.n)));
-    a.add(@as(i32, @intCast(rows)));
-    a.add(@as(i64, @intCast(ldx)));
-    a.add(@as(i64, @intCast(ldh)));
-    a.add(limit);
-    const fw = k.fp8_shared_swiglu_wmma_ks8 orelse return error.MissingKernel;
-    try gpu.launch.launch(fw, .{ .grid = .{ .x = @intCast((w1.n + block_cols_wmma_dec - 1) / block_cols_wmma_dec) }, .block = .{ .x = 256 } }, s, &a);
-}
-
-fn packWmmaArgs(l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows: usize, accumulate: bool, out_bf16: bool) gpu.Args {
+fn packWmmaArgs(l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows: usize, accumulate: bool) gpu.Args {
     var a: gpu.Args = .{};
     a.add(l.dense);
-    if (l.fp8_scales != 0) a.add(l.fp8_scales);
     a.add(x);
     a.add(y);
     a.add(@as(i32, @intCast(rows)));
@@ -190,7 +56,7 @@ fn packWmmaArgs(l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows:
     a.add(@as(i32, @intCast(l.k)));
     a.add(@as(i64, @intCast(ldx)));
     a.add(@as(i64, @intCast(ldy)));
-    if (!out_bf16) a.add(@as(i32, @intFromBool(accumulate)));
+    a.add(@as(i32, @intFromBool(accumulate)));
     return a;
 }
 
@@ -201,21 +67,11 @@ pub fn gemmOut(dk: ?*const Kernels, s: gpu.Stream, b: *const blas.Blas, l: weigh
     if (l.k == 0 or l.n == 0 or ldx < l.k or ldy < l.n) return error.UnsupportedShape;
     if (comptime gpu.backend == .hip) {
         const aligned = l.k % 32 == 0 and ldx % 8 == 0 and l.dense % 16 == 0 and x % 16 == 0;
-        const g128 = ((rows + 127) / 128) * ((l.n + 127) / 128);
-        const want_64 = g128 < 32 or (rows <= 64 and l.n < 8192);
-        const g64 = ((rows + 63) / 64) * ((l.n + 63) / 64);
-        if (l.fp8_scales != 0) {
-            if (!aligned or (out_bf16 and accumulate)) return error.UnsupportedShape;
-            const k = dk orelse return error.MissingKernel;
-            var a = packWmmaArgs(l, x, ldx, y, ldy, rows, accumulate, out_bf16);
-            const f = if (want_64)
-                (if (out_bf16) k.fp8_gemm_wmma_64_bf16 else k.fp8_gemm_wmma_64_f32)
-            else
-                (if (out_bf16) k.fp8_gemm_wmma_128_bf16 else k.fp8_gemm_wmma_128_f32);
-            return gpu.launch.launch(f orelse return error.MissingKernel, .{ .grid = .{ .x = @intCast(if (want_64) g64 else g128) }, .block = .{ .x = 256 } }, s, &a);
-        }
         if (!out_bf16 and aligned) {
             if (dk) |k| {
+                const g128 = ((rows + 127) / 128) * ((l.n + 127) / 128);
+                const want_64 = g128 < 32 or (rows <= 64 and l.n < 8192);
+                const g64 = ((rows + 63) / 64) * ((l.n + 63) / 64);
                 const picked: ?struct { f: gpu.Function, gx: usize, bx: u32 } = if (want_64 and k.gemm_wmma_64_f32 != null)
                     .{ .f = k.gemm_wmma_64_f32.?, .gx = g64, .bx = 128 }
                 else if (k.gemm_wmma_128_f32) |fn128|
@@ -223,7 +79,7 @@ pub fn gemmOut(dk: ?*const Kernels, s: gpu.Stream, b: *const blas.Blas, l: weigh
                 else
                     null;
                 if (picked) |p| {
-                    var a = packWmmaArgs(l, x, ldx, y, ldy, rows, accumulate, false);
+                    var a = packWmmaArgs(l, x, ldx, y, ldy, rows, accumulate);
                     return gpu.launch.launch(p.f, .{ .grid = .{ .x = @intCast(p.gx) }, .block = .{ .x = p.bx } }, s, &a);
                 }
             }

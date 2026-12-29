@@ -146,7 +146,7 @@ pub const Engine = struct {
     compressed: Rope,
     round_rows: usize = 16, // a concurrent round's rows at most (TF_DS_ROUND_ROWS; round.max_rows at most)
     staging: ?*gpu.Staging = null, // host bytes to the device (upload); pinned staging ring on HIP
-    dk: ?*const dense.Kernels = null, // dense.hip & fp8.hip kernels
+    dk: ?*const dense.Kernels = null, // dense.hip kernels
     fk: ?*const fitq_experts.Kernels = null, // fitq2_moe.hip kernels
     fql: ?*const fitq_linear.Kernels = null, // fitq2_linear.hip kernels
     hin_tap: ?*hin_tap.Tap = null, // TF_DS_CAPTURE_HIN_DIR: offline H_in Gram capture (null in serving)
@@ -943,24 +943,11 @@ pub fn fill(e: *const Engine, dst: u64, value: u8, bytes: usize) !void {
     try gpu.fill8Async(e.d, e.s.handle, dst, value, bytes);
 }
 
-/// Dispatches a list of linear projections (FITQ t4/plain8, FP8, or BF16 dense) on m (1..128) rows.
+/// Dispatches a list of linear projections (FITQ 2.0 or BF16 dense) on m (1..128) rows.
 pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights.Linear, xs: []const u64, ldxs: []const usize, outs: []const u64, ldos: []const usize, types: []const DType) !void {
     if (m == 0 or m > 128 or ls.len > 8) return error.NotADecodeWindow;
-    // Match draft.zig's 4-stream max batch (R <= 20) so Par4 stays on row-invariant FP8 WMMA decode kernels.
-    if (m <= 20 and dense.canGemvMulti(e.dk, ls, xs, ldxs, ldos, m)) {
-        var bf16: [4]bool = undefined;
-        for (types, 0..) |dt, i| bf16[i] = dt == .bf16;
-        return dense.gemvMulti(e.dk.?, e.s, ls, xs, ldxs, outs, ldos, bf16[0..ls.len], m);
-    }
-    // KV-source layers (L2/8/14/20) have FP8 wq_a+wkv in ls[0..2] followed by BF16 comp_wkv[+comp_wgate] in ls[2..]:
-    // fuse the FP8 prefix into one gemvMulti launch and dispatch the trailing BF16 projections (-4 launches/round).
-    if (ls.len > 2 and m <= 20 and dense.canGemvMulti(e.dk, ls[0..2], xs[0..2], ldxs[0..2], ldos[0..2], m)) {
-        const bf16 = [2]bool{ types[0] == .bf16, types[1] == .bf16 };
-        try dense.gemvMulti(e.dk.?, e.s, ls[0..2], xs[0..2], ldxs[0..2], outs[0..2], ldos[0..2], &bf16, m);
-        return grouped(e, ch, m, ls[2..], xs[2..], ldxs[2..], outs[2..], ldos[2..], types[2..]);
-    }
     // High-CU fused BN=32 KSplit=8 decode for BF16 pairs sharing input x (e.g. wq_a + wkv: 56 WGs across 40 CUs),
-    // including kv-source layers where comp_wkv (+ comp_wgate) follow in ls[2..] (dispatched via dense.gemvMulti).
+    // including kv-source layers where BF16 comp_wkv (+ comp_wgate) follow in ls[2..].
     if (ls.len >= 2 and m <= 24 and types[0] == .bf16 and types[1] == .bf16 and xs[0] == xs[1] and ldxs[0] == ldxs[1]) {
         if (ch.fql) |fsc| {
             if (fitq_linear.canFusePairSmallBf16(e.fql, ls[0], ls[1], fsc, m)) {
@@ -1897,12 +1884,11 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
 pub const SharedBufs = struct { g: u64, u: u64, h: u64 };
 
 /// A block's shared expert run on n rows of x (bf16 [n, D]), added to out (fp32 [n, D], the routed slots' sum):
-/// FP8 decode windows fuse gate + up + SwiGLU; wider chunks / dense projections run grouped or GEMM + swiglu, then w2.
+/// FITQ 2.0 paths fuse gate + up + SwiGLU + w2; fallback / hin_tap runs grouped or GEMM + swiglu, then w2.
 pub fn sharedExpert(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x: u64, n: usize, b: SharedBufs, out: u64, window: bool) !void {
     const d = e.c.hidden;
     const iw: usize = sh.w1.n;
     const dk = e.dk orelse return error.NoDenseKernels;
-    const has_fused_sh = sh.w1.fp8_scales != 0 and sh.w3.fp8_scales != 0 and dk.fp8_shared_swiglu_wmma_ks8 != null;
     if (e.hin_tap == null and n <= 32) {
         if (ch.fql) |fsc| {
             if (fitq_linear.canFuseSharedSwiglu(e.fql, sh.w1, sh.w3, sh.w2, fsc, n)) {
@@ -1916,16 +1902,12 @@ pub fn sharedExpert(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x
             }
         }
     }
-    if (window and n <= 20 and sh.w1.dense != 0 and sh.w3.dense != 0 and has_fused_sh) {
-        try dense.sharedSwiglu(dk, e.s, sh.w1, sh.w3, x, d, b.h, iw, n, e.c.swiglu_limit);
+    if (n <= 128) {
+        try grouped(e, ch, n, &.{ sh.w1, sh.w3 }, &.{ x, x }, &.{ d, d }, &.{ b.g, b.u }, &.{ iw, iw }, &.{ .f32, .f32 });
     } else {
-        if (n <= 128) {
-            try grouped(e, ch, n, &.{ sh.w1, sh.w3 }, &.{ x, x }, &.{ d, d }, &.{ b.g, b.u }, &.{ iw, iw }, &.{ .f32, .f32 });
-        } else {
-            try mmPair(e, ch, sh.w1, sh.w3, x, d, b.g, .fp32, iw, b.u, .fp32, iw);
-        }
-        try dense.swiglu(dk, e.s, b.g, b.u, iw, b.h, iw, n, iw, e.c.swiglu_limit);
+        try mmPair(e, ch, sh.w1, sh.w3, x, d, b.g, .fp32, iw, b.u, .fp32, iw);
     }
+    try dense.swiglu(dk, e.s, b.g, b.u, iw, b.h, iw, n, iw, e.c.swiglu_limit);
     if (sh.w2.fitq != null) {
         const fql = e.fql orelse return error.NoFitqLinearKernels;
         const fsc = ch.fql orelse return error.NoFitqLinearScratch;
@@ -2504,19 +2486,11 @@ pub fn engramSwapInterleaved(e: *Engine) !void {
             continue;
         }
         if (ew.dense == 0) return error.BadSetting;
-        const is_fp8 = ew.fp8_scales != 0;
-        const elem_b: usize = if (is_fp8) 1 else 2;
-        const slice_bytes: usize = blk_k * elem_b;
-        try swapSlice2D(e, stage.ptr, chunk_cap, li, ew.dense, @as(usize, ew.k) * elem_b, slice_bytes, slice_bytes, ew.n);
-        var total_bytes: usize = @as(usize, ew.n) * slice_bytes;
-        if (is_fp8) {
-            const s_bytes: usize = blk_k / 32;
-            try swapSlice2D(e, stage.ptr, chunk_cap, li, ew.fp8_scales, ew.k / 32, s_bytes, s_bytes, ew.n);
-            total_bytes += @as(usize, ew.n) * s_bytes;
-        }
-        std.log.info("dsv41: engramSwapInterleaved layer {d}: swapped {s} K=[{d}..{d}) ({d:.1} MiB)", .{
+        const slice_bytes: usize = blk_k * 2;
+        try swapSlice2D(e, stage.ptr, chunk_cap, li, ew.dense, @as(usize, ew.k) * 2, slice_bytes, slice_bytes, ew.n);
+        const total_bytes: usize = @as(usize, ew.n) * slice_bytes;
+        std.log.info("dsv41: engramSwapInterleaved layer {d}: swapped bf16 K=[{d}..{d}) ({d:.1} MiB)", .{
             li,
-            if (is_fp8) "fp8" else "bf16",
             blk_k,
             2 * blk_k,
             @as(f64, @floatFromInt(total_bytes)) / (1024.0 * 1024.0),
@@ -2525,7 +2499,7 @@ pub fn engramSwapInterleaved(e: *Engine) !void {
 }
 
 /// engramHalves' rows exchange (model.zig, TF_DS_ENGRAM_ROWS): each rank keeps the peer's projection of its own column
-/// half, gathered once here (FP8, BF16 dense, or FITQ 2.0 b128 column half, chunked to avoid inflating TcpColl staging
+/// half, gathered once here (BF16 dense or FITQ 2.0 b128 column half, chunked to avoid inflating TcpColl staging
 /// buffers), so phase 0 moves n x K bf16 rows instead of n x en / 2 fp32 projections (-88% phase-0 wire traffic).
 pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
     const r: usize = e.comm.rank;
@@ -2588,20 +2562,11 @@ pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
             std.log.info("dsv41: engramPeerLoad layer {d}: fitq2 peer half ({d}x{d}, {d} MiB)", .{ li, ph.n, ph.k, (raw_st + raw_sr + raw_os + raw_si) / (1024 * 1024) });
             continue;
         }
-        const is_fp8 = ew.fp8_scales != 0;
-        const raw_wb: usize = if (is_fp8)
-            @as(usize, mine.n) * @as(usize, ew.k)
-        else
-            @as(usize, mine.n) * @as(usize, ew.k) * 2;
-        const raw_sb: usize = if (is_fp8) @as(usize, mine.n) * (@as(usize, ew.k) / 32) else 0;
+        const raw_wb: usize = @as(usize, mine.n) * @as(usize, ew.k) * 2;
         const wb = std.mem.alignForward(usize, raw_wb, 256);
-        const sb = std.mem.alignForward(usize, raw_sb, 256);
-        // headers: k, n, dense (1=bf16, 2=fp8), total bytes
         const Hdr = extern struct { k: u32, n: u32, dense: u32, bytes: u32, pad: [60]u32 = @splat(0) };
         const hb = @sizeOf(Hdr);
-        const dense_tag: u32 = if (is_fp8) 2 else 1;
-        const bytes: usize = if (is_fp8) raw_wb + raw_sb else raw_wb;
-        const hdr: Hdr = .{ .k = ew.k, .n = mine.n, .dense = dense_tag, .bytes = @intCast(bytes) };
+        const hdr: Hdr = .{ .k = ew.k, .n = mine.n, .dense = 1, .bytes = @intCast(raw_wb) };
         const hbuf = try a.take(2 * hb);
         try upload(e, hbuf + r * hb, &hdr, hb);
         try e.comm.allGather(.at(.prompt_engram, li), hbuf + r * hb, hbuf, hb / 4, .u32, e.s);
@@ -2613,9 +2578,7 @@ pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
         if (ph.k != hdr.k or ph.n != hdr.n or ph.bytes != hdr.bytes or ph.dense != hdr.dense) continue;
         if (2 * @as(usize, ew.k) * 2 + @as(usize, ew.n) / 2 * 4 + 256 > @as(usize, ew.n) * 4) continue;
         if (raw_wb % 4 != 0 or mine.dense % 16 != 0) continue;
-        if (is_fp8 and (raw_sb % 4 != 0 or mine.fp8_scales == 0)) continue;
         const peer_dst = try a.take(wb);
-        const peer_sc: u64 = if (is_fp8) try a.take(sb) else 0;
         // Exchange in <=4 MiB chunks (fits tcp_proxy slots: dual-cable GPU-direct, 0 MiB tcp_host pinned growth)
         // with send == own inside a temporary 8 MiB staging buffer so only the peer half stays in the arena.
         const chunk_cap: usize = 4 * 1024 * 1024;
@@ -2625,13 +2588,12 @@ pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
             stage.free();
         }
         try gatherBufChunked(e, stage.ptr, chunk_cap, li, mine.dense, peer_dst, raw_wb);
-        if (is_fp8) try gatherBufChunked(e, stage.ptr, chunk_cap, li, mine.fp8_scales, peer_sc, raw_sb);
-        e.engram_peer[j] = .{ .k = ph.k, .n = ph.n, .dense = peer_dst, .fp8_scales = peer_sc };
-        std.log.info("dsv41: engramPeerLoad layer {d}: {s} peer half ({d}x{d}, {d} MiB)", .{ li, if (is_fp8) "fp8" else "dense", ph.n, ph.k, (wb + sb) / (1024 * 1024) });
+        e.engram_peer[j] = .{ .k = ph.k, .n = ph.n, .dense = peer_dst };
+        std.log.info("dsv41: engramPeerLoad layer {d}: dense peer half ({d}x{d}, {d} MiB)", .{ li, ph.n, ph.k, wb / (1024 * 1024) });
     }
 }
 
-/// Column half `half` of a dense/FP8 or FITQ 2.0 Block-128 linear (N a multiple of 256).
+/// Column half `half` of a BF16 dense or FITQ 2.0 Block-128 linear (N a multiple of 256).
 fn colHalf(l: weights.Linear, half: usize) weights.Linear {
     const hn = l.n / 2;
     var p = l;
@@ -2648,12 +2610,7 @@ fn colHalf(l: weights.Linear, half: usize) weights.Linear {
         return p;
     }
     std.debug.assert(l.dense != 0);
-    if (l.fp8_scales != 0) {
-        p.dense = l.dense + half * hn * @as(u64, l.k);
-        p.fp8_scales = l.fp8_scales + half * hn * @as(u64, l.k / 32);
-    } else {
-        p.dense = l.dense + half * hn * @as(u64, l.k) * 2;
-    }
+    p.dense = l.dense + half * hn * @as(u64, l.k) * 2;
     p.n = hn;
     return p;
 }

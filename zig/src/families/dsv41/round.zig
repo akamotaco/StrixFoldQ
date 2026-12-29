@@ -942,10 +942,10 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
     } else try rd.prefetch(e, &.{linearBytes(e.w.head)}, prefetchBudget());
 }
 
-/// A FITQ native stream buffer or a dense BF16/FP8 weight (first byte and length).
+/// A FITQ 2.0 native stream buffer or a dense BF16 weight (first byte and length).
 fn linearBytes(l: weights.Linear) [2]u64 {
     if (l.fitq) |fl| return .{ fl.streams, fl.stream_bytes };
-    if (l.dense != 0) return .{ l.dense, @as(u64, l.k) * l.n * (if (l.fp8_scales != 0) @as(u64, 1) else 2) };
+    if (l.dense != 0) return .{ l.dense, @as(u64, l.k) * l.n * 2 };
     return .{ 0, 0 };
 }
 

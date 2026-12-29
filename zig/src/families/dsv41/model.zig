@@ -152,7 +152,7 @@ pub const Model = struct {
     kit: *gpu.Kit, // AMD kit every kernel comes from
     aux_which: tri_aux.Which = tri_aux.Which.triton, // TF_DS_AUX
     aux: tri_aux.Aux = .{}, // their kernels (Engine.t.aux)
-    dk: ?dense.Kernels = null, // dense.hip & fp8.hip kernels (Engine.dk)
+    dk: ?dense.Kernels = null, // dense.hip kernels (Engine.dk)
     fk: ?fitq_experts.Kernels = null, // fitq2_moe.hip kernels (Engine.fk)
     fql: ?fitq_linear.Kernels = null, // fitq2_linear.hip kernels (Engine.fql)
     set: gpu.aot.Set,
@@ -455,24 +455,16 @@ pub const Model = struct {
         // the paced L2 prefetch needs its kernel: CUDA's tf_ds_l2_prefetch_kernel, on HIP the kit's glue.l2_prefetch
         // (a touch into the 32 MB memory-side cache); a kit without it refuses TF_DS_L2_PREFETCH here
         if (o.prefetch and m.ops.l2_prefetch == null) return error.NoL2Prefetch;
-        // a checkpoint with dense projections or FITQ experts needs dense.hip / fitq_moe.hip kernels
+        // a checkpoint with dense projections or FITQ 2.0 weights needs dense.hip / fitq2_*.hip kernels
         for (m.w.layers) |lay| {
             const any_dense = lay.wq_a.dense != 0 or lay.wq_b.dense != 0 or lay.wkv.dense != 0 or lay.wo_a[0].dense != 0 or lay.wo_b.dense != 0 or (lay.shared != null and (lay.shared.?.w1.dense != 0 or lay.shared.?.w2.dense != 0));
-            const any_bf16_dense = (lay.wq_a.dense != 0 and lay.wq_a.fp8_scales == 0) or
-                (lay.wq_b.dense != 0 and lay.wq_b.fp8_scales == 0) or
-                (lay.wkv.dense != 0 and lay.wkv.fp8_scales == 0) or
-                (lay.wo_a[0].dense != 0 and lay.wo_a[0].fp8_scales == 0);
-            const any_fp8 = lay.wq_a.fp8_scales != 0 or lay.wq_b.fp8_scales != 0 or lay.wkv.fp8_scales != 0 or lay.wo_a[0].fp8_scales != 0 or lay.wo_b.fp8_scales != 0 or (lay.idx_wq_b != null and lay.idx_wq_b.?.fp8_scales != 0) or (lay.engram_wkv != null and lay.engram_wkv.?.fp8_scales != 0) or (lay.shared != null and (lay.shared.?.w1.fp8_scales != 0 or lay.shared.?.w2.fp8_scales != 0));
+            const any_bf16_out_dense = lay.wq_a.dense != 0 or lay.wq_b.dense != 0 or lay.wkv.dense != 0 or lay.wo_a[0].dense != 0;
             if (any_dense and m.dk == null) {
                 std.log.err("layer {d} has a dense projection and the kit has no dense.gemv / dense.swiglu", .{lay.idx});
                 return error.MissingKernel;
             }
-            if (any_bf16_dense and m.dk.?.gemv_bf16 == null) {
+            if (any_bf16_out_dense and m.dk.?.gemv_bf16 == null) {
                 std.log.err("layer {d} has a bf16-output dense projection and the kit has no dense.gemv_bf16", .{lay.idx});
-                return error.MissingKernel;
-            }
-            if (any_fp8 and (m.dk == null or m.dk.?.fp8_gemv_wmma_ks4 == null or m.dk.?.fp8_gemv_wmma_ks8 == null or m.dk.?.fp8_gemv_bf16_wmma_ks8 == null or m.dk.?.fp8_gemm_wmma_128_f32 == null or m.dk.?.fp8_gemm_wmma_128_bf16 == null or m.dk.?.fp8_gemm_wmma_64_f32 == null or m.dk.?.fp8_gemm_wmma_64_bf16 == null)) {
-                std.log.err("layer {d} has an FP8 projection and the kit is missing fp8.* kernels", .{lay.idx});
                 return error.MissingKernel;
             }
             if (lay.fitq_experts != null and m.fk == null) {
@@ -484,35 +476,21 @@ pub const Model = struct {
                 std.log.err("layer {d} has a FITQ 2.0 linear projection and the kit has no fitq2.lin.* kernels", .{lay.idx});
                 return error.MissingKernel;
             }
-            if (lay.q4_experts != null) {
-                const ok = m.dk != null and m.dk.?.fp8_moe_q4_gateup != null and m.dk.?.fp8_moe_q4_down != null and m.fk != null;
-                if (!ok) {
-                    std.log.err("layer {d} has Q4 routed experts and the kit is missing fp8.moe_q4_* / fitq2.moe.* kernels", .{lay.idx});
-                    return error.MissingKernel;
-                }
-            }
         }
         if (m.w.dspark) |ds| {
-            if (ds.main_proj.fp8_scales != 0 and (m.dk == null or m.dk.?.fp8_gemv_bf16_wmma_ks8 == null or m.dk.?.fp8_gemm_wmma_64_bf16 == null or m.dk.?.fp8_gemm_wmma_128_bf16 == null)) {
-                std.log.err("dspark main_proj is FP8 and the kit is missing fp8.* kernels", .{});
+            if (ds.main_proj.fitq != null and m.fql == null) {
+                std.log.err("dspark main_proj is FITQ 2.0 and the kit has no fitq2.lin.* kernels", .{});
                 return error.MissingKernel;
             }
             for (ds.blocks) |lay| {
-                const any_fp8 = lay.wq_a.fp8_scales != 0 or lay.wq_b.fp8_scales != 0 or lay.wkv.fp8_scales != 0 or lay.wo_a[0].fp8_scales != 0 or lay.wo_b.fp8_scales != 0 or (lay.shared != null and (lay.shared.?.w1.fp8_scales != 0 or lay.shared.?.w2.fp8_scales != 0));
-                if (any_fp8 and (m.dk == null or m.dk.?.fp8_gemv_wmma_ks4 == null or m.dk.?.fp8_gemv_wmma_ks8 == null or m.dk.?.fp8_gemv_bf16_wmma_ks8 == null or m.dk.?.fp8_shared_swiglu_wmma_ks8 == null or m.dk.?.fp8_gemm_wmma_64_f32 == null or m.dk.?.fp8_gemm_wmma_64_bf16 == null or m.dk.?.fp8_gemm_wmma_128_f32 == null or m.dk.?.fp8_gemm_wmma_128_bf16 == null)) {
-                    std.log.err("dspark layer {d} has an FP8 projection and the kit is missing fp8.* kernels", .{lay.idx});
-                    return error.MissingKernel;
-                }
                 if (lay.fitq_experts != null and m.fk == null) {
                     std.log.err("dspark layer {d} has FITQ 2.0 routed experts and the kit has no fitq2.moe.* kernels", .{lay.idx});
                     return error.MissingKernel;
                 }
-                if (lay.q4_experts != null) {
-                    const ok = m.dk != null and m.dk.?.fp8_moe_q4_gateup != null and m.dk.?.fp8_moe_q4_down != null and m.fk != null;
-                    if (!ok) {
-                        std.log.err("dspark layer {d} has Q4 routed experts and the kit is missing fp8.moe_q4_* / fitq2.moe.* kernels", .{lay.idx});
-                        return error.MissingKernel;
-                    }
+                const any_fitq_lin = lay.wq_a.fitq != null or lay.wq_b.fitq != null or lay.wkv.fitq != null or lay.wo_a[0].fitq != null or lay.wo_b.fitq != null or (lay.shared != null and (lay.shared.?.w1.fitq != null or lay.shared.?.w2.fitq != null));
+                if (any_fitq_lin and m.fql == null) {
+                    std.log.err("dspark layer {d} has a FITQ 2.0 linear projection and the kit has no fitq2.lin.* kernels", .{lay.idx});
+                    return error.MissingKernel;
                 }
             }
         }

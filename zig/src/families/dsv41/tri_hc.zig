@@ -203,17 +203,13 @@ pub fn hcPre2Rot(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, 
         try sinkhorn(st, part, base, scale, pre_out, post, comb, eps, hc_eps, iters, rows, d);
         return .{ .src = ps.h_out, .rotated = rotated };
     }
+    if (d % 1024 != 0) return error.UnsupportedShape;
     try mixPart(t, h, posted, post, comb, fn_w, part, rows, d);
     const src = if (posted) |ps| ps.h_out else h;
-    if (d % 1024 == 0) {
-        // the split finish (switch "hc_split" on in the served build); with `sink` its Sinkhorn half on the side stream
-        if (sink) |sk| try sinkhorn(try sinkTri(t, sk), part, base, scale, pre_out, post, comb, eps, hc_eps, iters, rows, d);
-        const rotated = try finishSplitRot(t, src, part, base, scale, pre_in, norm_w, out, pre_out, post, comb, eps, hc_eps, iters, sink != null, rot, rows, d);
-        return .{ .src = src, .rotated = rotated };
-    } else {
-        try t.run("_hc_finish_u", .{ u(rows), 1, 1 }, &finishArgs(src, part, base, scale, pre_in, norm_w, out, pre_out, post, comb, eps, hc_eps), &.{ ci("D", d), ci("NB", hc_blocks), ci("ITERS", iters), ci("BLOCK", 1024), t.pdlConst() });
-    }
-    return .{ .src = src, .rotated = false };
+    // the split finish (switch "hc_split" on in the served build); with `sink` its Sinkhorn half on the side stream
+    if (sink) |sk| try sinkhorn(try sinkTri(t, sk), part, base, scale, pre_out, post, comb, eps, hc_eps, iters, rows, d);
+    const rotated = try finishSplitRot(t, src, part, base, scale, pre_in, norm_w, out, pre_out, post, comb, eps, hc_eps, iters, sink != null, rot, rows, d);
+    return .{ .src = src, .rotated = rotated };
 }
 
 /// hc_pre2: hc_pre's outputs for a decode window (the same bits), the last post fused in if `posted`; returns the src.
@@ -446,9 +442,9 @@ test "hc_pre2 and hc_pre_pf launch in kernels.py's order, each kernel on the str
     // no post, a side stream: the mixes of h, the Sinkhorn on the side stream, then the finish of h
     try std.testing.expectEqual(h, try hcPre2(t, h, stand(5), stand(6), stand(7), stand(8), stand(9), 1e-20, 1e-6, 20, stand(10), stand(11), stand(12), stand(13), part, null, side, 16, 5120));
     try expectLog(&log, &.{ "_hc_mix_part", "_hc_sinkhorn", "_hc_finish_s" }, &.{ .{ 0, "X", h }, .{ 0, "XO", h }, .{ 0, "G", h }, .{ 1, "PART", part }, .{ 2, "X", h } });
-    // a width off the 1024 grain: _hc_finish_u, the side stream unused
-    try std.testing.expectEqual(h, try hcPre2(t, h, stand(5), stand(6), stand(7), stand(8), stand(9), 1e-20, 1e-6, 20, stand(10), stand(11), stand(12), stand(13), part, null, side, 16, 2560));
-    try expectLog(&log, &.{ "_hc_mix_part", "_hc_finish_u" }, &.{.{ 1, "X", h }});
+    // a width off the 1024 grain is unsupported (D is always 5120 in dsv41)
+    try std.testing.expectError(error.UnsupportedShape, hcPre2(t, h, stand(5), stand(6), stand(7), stand(8), stand(9), 1e-20, 1e-6, 20, stand(10), stand(11), stand(12), stand(13), part, null, side, 16, 2560));
+    try std.testing.expectEqual(@as(usize, 0), log.items.items.len);
     // hc_pre_pf with the post: hc_mix_pf's posted dots, then hc_pre's finish of h_out
     try std.testing.expectEqual(ps.h_out, try hcPrePf(t, h, stand(5), stand(6), stand(7), stand(8), stand(9), 1e-20, 1e-6, 20, stand(10), stand(11), stand(12), stand(13), part, ps, 2048, 5120));
     try expectLog(&log, &.{ "_hc_mix_pf", "_hc_finish" }, &(posted ++ [_]Wire{.{ 1, "X", ps.h_out }}));

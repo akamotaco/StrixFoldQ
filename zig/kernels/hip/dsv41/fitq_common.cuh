@@ -1,5 +1,5 @@
-/* Shared gfx1151 (wave32) device primitives for FITQ 2.0, FP8, and dense HIP kernels.
- * Included by fitq2_linear.hip, fitq2_moe.hip, dense.hip, fp8.hip, and aux*.hip.
+/* Shared gfx1151 (wave32) device primitives for FITQ 2.0 and dense HIP kernels.
+ * Included by fitq2_linear.hip, fitq2_moe.hip, dense.hip, and aux*.hip.
  * Tracked as a build input in zig/build/hip_dsv41.zig. */
 #ifndef TF_DS_HIP_FITQ_COMMON_CUH
 #define TF_DS_HIP_FITQ_COMMON_CUH
@@ -11,7 +11,7 @@
 #if defined(__HIP_DEVICE_COMPILE__)
 #if (defined(__AMDGCN_WAVEFRONT_SIZE__) && (__AMDGCN_WAVEFRONT_SIZE__ != 32)) || \
     (defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE != 32))
-#error "dsv41 FITQ/FP8/dense HIP kernels require wave32 execution (AMD gfx11)."
+#error "dsv41 FITQ/dense HIP kernels require wave32 execution (AMD gfx11)."
 #endif
 #endif
 

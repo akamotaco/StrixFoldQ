@@ -214,8 +214,8 @@ pub const Drafter = struct {
     mw: u64,
     pm: u64,
     gm: u64,
-    q4_sc: fitq_experts.Scratch, // routed MoE scratch (FITQ 2.0 or legacy Q4_0)
-    sh_g: u64 = 0, // shared expert scratch for R > 16 fallback
+    q4_sc: fitq_experts.Scratch, // FITQ 2.0 routed MoE scratch
+    sh_g: u64 = 0, // shared expert scratch for fallback
     sh_u: u64 = 0,
     sh_h: u64 = 0,
     // the head
@@ -229,10 +229,6 @@ pub const Drafter = struct {
     keys: u64, // tri_aux.MarkovKey [max_streams]: a sampled pass's keys (aux.markov_race reads them)
     out: u64, // int64 [max_streams, n + 1]: each stream's last token, then its drafts
     // the confidence head
-    embs: u64, // bf16 [max_rows, rank]: the Markov embedding rows of the tokens each step read
-    xcf: u64, // fp32 [max_rows, D]
-    ef: u64, // fp32 [max_rows, rank]
-    conf_in: u64, // fp32 [max_rows, D + rank]
     confw: u64, // fp32 [D + rank]: the head's weight widened (conf.float())
     conf: u64, // fp32 [max_rows]
     // absorbs: the taps rows (one item's or the items' cat), main_proj's rows, main_x, each stage's wkv rows, the
@@ -362,25 +358,6 @@ pub const Drafter = struct {
                 .bounds = try eph.take(sz[9]),
                 .counters = try eph.take(sz[10]),
             };
-        } else if (b0.q4_experts) |qex| {
-            exp_inter = qex.inter;
-            const sz = fitq_experts.Scratch.q4Sizes(R, dr.topk, d, qex.inter, qex.e_local);
-            dr.q4_sc = .{
-                .cap = R,
-                .top_k = dr.topk,
-                .e_local = qex.e_local,
-                .act_i8 = 0,
-                .act_scale = 0,
-                .act_sum = 0,
-                .mid = try eph.take(sz[3]),
-                .down_out = try eph.take(sz[4]),
-                .rows_token = try eph.take(sz[5]),
-                .rows_expert = try eph.take(sz[6]),
-                .slot_to_pos = try eph.take(sz[7]),
-                .groups = try eph.take(sz[8]),
-                .bounds = 0,
-                .counters = try eph.take(sz[10]),
-            };
         } else return notPorted(@src());
         const iw: usize = if (b0.shared) |sh| sh.w1.n else exp_inter;
         dr.sh_g = try eph.take(R * iw * 4);
@@ -419,11 +396,6 @@ pub const Drafter = struct {
         dr.out = try eph.take(s_cap * (max_block + 1) * 8);
         // the confidence head
         const rank = c.markov_rank;
-        const fused_conf = e.ops.dspark_conf != null;
-        dr.embs = if (fused_conf) 0 else try eph.take(R * rank * 2);
-        dr.xcf = if (fused_conf) 0 else try eph.take(R * d * 4);
-        dr.ef = if (fused_conf) 0 else try eph.take(R * rank * 4);
-        dr.conf_in = if (fused_conf) 0 else try eph.take(R * (d + rank) * 4);
         dr.confw = try a.take((d + rank) * 4);
         try e.ops.f16ToF32(e.s, ds.conf, dr.confw, d + rank);
         dr.conf = try eph.take(R * 4);
@@ -615,7 +587,7 @@ pub const Drafter = struct {
         for (dr.ds.blocks, 0..) |lay, j| {
             if (try Probe.reanchor(probe, j, h, pre)) pending = null;
             const attn_rot: ?tri_hc.FinishRot = if (ch.fql) |fsc| blk: {
-                if (fitq_linear.canFusePairSmallBf16(e.fql, lay.wq_a, lay.wkv, fsc, R) and
+                if (lay.wq_a.k == d and fitq_linear.canFusePairSmallBf16(e.fql, lay.wq_a, lay.wkv, fsc, R) and
                     fitq_linear.canShareRotB128(e.fql, lay.wq_a, lay.wkv))
                 {
                     const fl1 = lay.wq_a.fitq.?;
@@ -663,7 +635,7 @@ pub const Drafter = struct {
         if (compact) {
             try e.ops.copyRows(e.s, dr.xc, n * d * 2, dr.x, steps * d * 2, steps * d * 2, N);
         }
-        if (e.w.head.fitq != null and e.fql != null and ch.fql != null and e.fql.?.fq2_rmsnorm_rot_q_b128 != null and head_r <= ch.fql.?.cap) {
+        if (ch.fql != null and head_r <= ch.fql.?.cap and fitq_linear.canFuseRmsnormRot256(e.fql, e.w.head, d)) {
             try fitq_linear.rmsnormRot256(e.fql.?, e.s, e.w.head, ch.fql.?, head_src, d, dr.ds.norm, dr.xn, d, c.eps, head_r);
             try fitq_linear.linearPreRotated(e.fql.?, e.s, e.w.head, ch.fql.?, dr.local, e.w.head.n, head_r, false, false);
         } else {
@@ -681,21 +653,7 @@ pub const Drafter = struct {
         try dr.mk.steps(t, dr.local, dr.out, ts, N, mk_block, steps, msc, .{ .ctx = &g, .run = MarkovGather.run }, rc);
         try Probe.check(probe, .markov, S, dr.out);
         // the confidence head: [xc (fp32), the embedding rows the steps read (fp32)] @ conf^T, a stream's first steps rows
-        const rank = c.markov_rank;
-        if (e.ops.dspark_conf != null) {
-            try e.ops.dsparkConf(e.s, head_src, dr.ds.markov_embed, dr.out, dr.confw, dr.conf, d, rank, steps, mk_block, N, c.vocab);
-        } else {
-            const w = d + rank;
-            for (0..N) |i| {
-                try e.ops.gatherRows(e.s, dr.ds.markov_embed, c.vocab, dr.out + i * ts * 8, dr.embs + i * steps * rank * 2, rank * 2, steps, ch.invalid);
-                if (!compact) try e.ops.toF32(e.s, dr.xc + i * n * d * 2, dr.xcf + i * steps * d * 4, steps * d);
-            }
-            if (compact) try e.ops.toF32(e.s, dr.x, dr.xcf, N * steps * d);
-            try e.ops.toF32(e.s, dr.embs, dr.ef, N * steps * rank);
-            try e.ops.copyRows(e.s, dr.xcf, d * 4, dr.conf_in, w * 4, d * 4, N * steps);
-            try e.ops.copyRows(e.s, dr.ef, rank * 4, dr.conf_in + d * 4, w * 4, rank * 4, N * steps);
-            try e.blas.xv(dr.conf_in, dr.confw, dr.conf, N * steps, w);
-        }
+        try e.ops.dsparkConf(e.s, head_src, dr.ds.markov_embed, dr.out, dr.confw, dr.conf, d, c.markov_rank, steps, mk_block, N, c.vocab);
     }
 
     /// pre_mix of _stages_fused: hc_pre2 of the streams h with the pending gathered partials posted in (into the spare
@@ -813,37 +771,14 @@ pub const Drafter = struct {
                 const fsc = ch.fql orelse return error.NoFitqLinearScratch;
                 try fitq_linear.woa(fql, e.s, lay.wo_a[0..lay.groups], fsc, dr.o, hl * hd, dr.u, uw, R);
             } else if (lay.wo_a[0].dense != 0) {
-                if (R <= 20 and lay.groups >= 2 and lay.groups <= 4) {
-                    var xs_wo: [4]u64 = undefined;
-                    var ldxs_wo: [4]usize = undefined;
-                    var outs_wo: [4]u64 = undefined;
-                    var ldos_wo: [4]usize = undefined;
-                    const bf16_wo = [4]bool{ true, true, true, true };
-                    var col_m: usize = 0;
-                    for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
-                        xs_wo[gi] = dr.o + gi * gw * 2;
-                        ldxs_wo[gi] = hl * hd;
-                        outs_wo[gi] = dr.u + col_m * 2;
-                        ldos_wo[gi] = uw;
-                        col_m += wo.n;
-                    }
-                    if (dense.canGemvMulti(e.dk, lay.wo_a[0..lay.groups], xs_wo[0..lay.groups], ldxs_wo[0..lay.groups], ldos_wo[0..lay.groups], R)) {
-                        try dense.gemvMulti(e.dk.?, e.s, lay.wo_a[0..lay.groups], xs_wo[0..lay.groups], ldxs_wo[0..lay.groups], outs_wo[0..lay.groups], ldos_wo[0..lay.groups], bf16_wo[0..lay.groups], R);
+                var col: usize = 0;
+                for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
+                    if (R <= 20) {
+                        try dense.gemvBf16(e.dk orelse return error.NoDenseKernels, e.s, wo, dr.o + gi * gw * 2, hl * hd, dr.u + col * 2, uw, R);
                     } else {
-                        for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
-                            try dense.gemvBf16(e.dk orelse return error.NoDenseKernels, e.s, wo, xs_wo[gi], hl * hd, outs_wo[gi], uw, R);
-                        }
+                        try dense.gemmOut(e.dk, e.s, e.blas, wo, dr.o + gi * gw * 2, hl * hd, dr.u + col * 2, uw, R, false, true);
                     }
-                } else {
-                    var col: usize = 0;
-                    for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
-                        if (R <= 20) {
-                            try dense.gemvBf16(e.dk orelse return error.NoDenseKernels, e.s, wo, dr.o + gi * gw * 2, hl * hd, dr.u + col * 2, uw, R);
-                        } else {
-                            try dense.gemmOut(e.dk, e.s, e.blas, wo, dr.o + gi * gw * 2, hl * hd, dr.u + col * 2, uw, R, false, true);
-                        }
-                        col += wo.n;
-                    }
+                    col += wo.n;
                 }
             } else return notPorted(@src());
             if (lay.wo_b.fitq != null) {
@@ -904,9 +839,6 @@ pub const Drafter = struct {
             } else {
                 try fitq_experts.decode(fk, e.s, fex, dr.q4_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm, c.hidden, R, dr.topk, c.swiglu_limit);
             }
-        } else if (lay.q4_experts) |qex| {
-            const dk = e.dk orelse return error.NoDenseKernels;
-            try fitq_experts.decodeQ4(dk, fk, e.s, qex, dr.q4_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm, c.hidden, R, dr.topk, c.swiglu_limit);
         } else return notPorted(@src());
         if (lay.shared) |sh| try prompt.sharedExpert(e, ch, sh, dr.x, R, .{ .g = dr.sh_g, .u = dr.sh_u, .h = dr.sh_h }, pm, R <= 20);
     }
