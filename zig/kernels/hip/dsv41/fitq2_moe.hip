@@ -1287,6 +1287,178 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_fq2_moe_dec_route(tf_ds_
     Fq2RouteBlock<false>(a, s_cnt, s_off, s_wave_c, s_wave_g);
 }
 
+/* 2b. Wave 6B: Single-launch fused aux.route + dec_route (0-bit exact to aux.route + fitq2.moe.dec_route).
+ * Uses 1-barrier wave-local top-6 (ne <= 512, topk <= 6, slots <= 32, e_local <= 512) + self-resetting atomic
+ * arrival counter at moe.counters[2] (zero-initialized once at init, persistent arena).
+ * Grid: (rows, 1, 1), Block: 512. */
+extern "C" __global__ void __launch_bounds__(512) tf_ds_fq2_moe_route_dec_fused(
+    tf_ds_aux_route_args rt, tf_ds_fitq2_moe_args moe) {
+    const int r = blockIdx.x;
+    const int rows = rt.rows;
+    if (rows <= 0 || r >= rows) return;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int ne = rt.ne;
+    const int kc = rt.kc;
+    const int topk = rt.topk;
+    const int slots = rt.slots;
+    if (ne > 512 || topk > 6 || slots > 32 || moe.e_local > 512u) return;
+
+    tf_ds_cgptr_t<float> s_g = tf_ds_gconst<float>(rt.src);
+    tf_ds_cgptr_t<float> b_g = tf_ds_gconst<float>(rt.bias);
+    const bool ok = (tid < ne);
+    const float b_val = ok ? b_g[tid] : 0.0f;
+    float lg = 0.0f;
+    if (kc > 0) {
+        tf_ds_cgptr_t<float> base = s_g + static_cast<int64_t>(r) * kc * ne + tid;
+        int t = 0;
+        for (; t + 3 < kc; t += 4) {
+            const float a0 = ok ? base[static_cast<int64_t>(t + 0) * ne] : 0.0f;
+            const float a1 = ok ? base[static_cast<int64_t>(t + 1) * ne] : 0.0f;
+            const float a2 = ok ? base[static_cast<int64_t>(t + 2) * ne] : 0.0f;
+            const float a3 = ok ? base[static_cast<int64_t>(t + 3) * ne] : 0.0f;
+            lg = (((lg + a0) + a1) + a2) + a3;
+        }
+        for (; t < kc; ++t) {
+            if (ok) lg += base[static_cast<int64_t>(t) * ne];
+        }
+    } else {
+        if (ok) lg = s_g[static_cast<int64_t>(r) * ne + tid];
+    }
+    float sc = 0.0f;
+    if (ok) {
+        if (lg < -16.0f) sc = expf(0.5f * lg);
+        else {
+            const float sp = (lg > 20.0f) ? lg : log1pf(expf(lg));
+            sc = sqrtf(sp);
+        }
+    }
+    float sel = ok ? (sc + b_val) : -__builtin_inff();
+    int my_e = ok ? tid : (ne + tid);
+
+    float lv[6], lsc[6];
+    int32_t le_arr[6];
+#pragma unroll
+    for (int k = 0; k < 6; ++k) {
+        float bv = sel;
+        int be = my_e;
+        float bsc = sc;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor(bv, off, 32);
+            const int oe = __shfl_xor(be, off, 32);
+            const float osc = __shfl_xor(bsc, off, 32);
+            if (ov > bv || (ov == bv && oe < be)) {
+                bv = ov;
+                be = oe;
+                bsc = osc;
+            }
+        }
+        lv[k] = bv;
+        le_arr[k] = be;
+        lsc[k] = bsc;
+        if (be == my_e) {
+            sel = -__builtin_inff();
+            my_e = ne + 512 + tid;
+        }
+    }
+
+    __shared__ union {
+        struct {
+            float cand_v[16 * 6];
+            int32_t cand_e[16 * 6];
+            float cand_s[16 * 6];
+            int32_t pick[16];
+            float wts[16];
+        } rt;
+        struct {
+            uint32_t cnt[512];
+            uint32_t off[512];
+            uint32_t wc[16];
+            uint32_t wg[16];
+        } moe;
+    } sh;
+    __shared__ uint32_t s_last;
+
+    if (lane < topk) {
+        sh.rt.cand_v[wave * topk + lane] = lv[lane];
+        sh.rt.cand_e[wave * topk + lane] = le_arr[lane];
+        sh.rt.cand_s[wave * topk + lane] = lsc[lane];
+    }
+    tf_ds_lds_sync();
+
+    if (wave == 0) {
+        const int n_cand = 16 * topk;
+        float cv[3], cs[3];
+        int32_t ce[3];
+#pragma unroll
+        for (int c = 0; c < 3; ++c) {
+            const int idx = c * 32 + lane;
+            if (idx < n_cand) {
+                cv[c] = sh.rt.cand_v[idx];
+                ce[c] = sh.rt.cand_e[idx];
+                cs[c] = sh.rt.cand_s[idx];
+            } else {
+                cv[c] = -__builtin_inff();
+                ce[c] = ne + 1024;
+                cs[c] = 0.0f;
+            }
+        }
+        float tot = 0.0f;
+        for (int k = 0; k < topk; ++k) {
+            float bv = cv[0];
+            int be = ce[0];
+            float bsc = cs[0];
+            int bc = 0;
+            if (cv[1] > bv || (cv[1] == bv && ce[1] < be)) { bv = cv[1]; be = ce[1]; bsc = cs[1]; bc = 1; }
+            if (cv[2] > bv || (cv[2] == bv && ce[2] < be)) { bv = cv[2]; be = ce[2]; bsc = cs[2]; bc = 2; }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_xor(bv, off, 32);
+                const int oe = __shfl_xor(be, off, 32);
+                const float osc = __shfl_xor(bsc, off, 32);
+                if (ov > bv || (ov == bv && oe < be)) {
+                    bv = ov;
+                    be = oe;
+                    bsc = osc;
+                }
+            }
+            if (lane == 0) {
+                sh.rt.pick[k] = be;
+                sh.rt.wts[k] = bsc;
+            }
+            tot += bsc;
+            if (ce[bc] == be) cv[bc] = -__builtin_inff();
+        }
+        if (lane < slots) {
+            tf_ds_gptr_t<int32_t> pk_r = tf_ds_gmut<int32_t>(rt.pick) + static_cast<int64_t>(r) * slots;
+            tf_ds_gptr_t<float> wt_r = tf_ds_gmut<float>(rt.wts) + static_cast<int64_t>(r) * slots;
+            pk_r[lane] = (lane < topk) ? sh.rt.pick[lane] : rt.shared_id;
+            wt_r[lane] = (lane < topk) ? (sh.rt.wts[lane] / (tot + 1e-20f) * rt.scale) : 1.0f;
+        }
+    }
+
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    tf_ds_lds_sync();
+    if (tid == 0) {
+        if (rows == 1) {
+            s_last = 1u;
+        } else {
+            uint32_t* dc = &reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(moe.counters))[2];
+            const uint32_t prev = __hip_atomic_fetch_add(dc, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+            const bool last = (prev + 1u == static_cast<uint32_t>(rows));
+            if (last) __hip_atomic_store(dc, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            s_last = last ? 1u : 0u;
+        }
+    }
+    tf_ds_lds_sync();
+    if (!s_last) return;
+    if (rows > 1) __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+
+    Fq2RouteBlock<false>(moe, sh.moe.cnt, sh.moe.off, sh.moe.wc, sh.moe.wg);
+}
+
 /* 4. Prefill Routing & 64-Row Tile Builder. Grid: (1, 1, 1), Block: 512. */
 extern "C" __global__ void __launch_bounds__(512) tf_ds_fq2_moe_pre_route(tf_ds_fitq2_moe_args a) {
     __shared__ uint32_t s_cnt[512];

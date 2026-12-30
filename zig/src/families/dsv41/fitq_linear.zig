@@ -96,6 +96,10 @@ pub const Kernels = struct {
     fq2_dec_small2_m32_fq4: ?gpu.Function = null,
     fq2_dec_small2_fq5: ?gpu.Function = null,
     fq2_dec_small2_plain8: ?gpu.Function = null,
+    fq2_dec_small2_unrot2_fq4: ?gpu.Function = null,
+    fq2_dec_small2_unrot2_fq5: ?gpu.Function = null,
+    fq2_dec_small2_unrot2_plain8: ?gpu.Function = null,
+    fq2_dec_small2_swiglu_rot_q_fq4: ?gpu.Function = null,
     fq2_unrot2_bf16: ?gpu.Function = null,
     fq2_unrot_swiglu_rot_q_b128: ?gpu.Function = null,
     fq2_pre128_fq3p5_f32: ?gpu.Function = null,
@@ -108,7 +112,6 @@ pub const Kernels = struct {
     fq2_pre128_fq5p5_bf16: ?gpu.Function = null,
     fq2_pre128_fq6_f32: ?gpu.Function = null,
     fq2_pre128_fq6_bf16: ?gpu.Function = null,
-    fq2_pre256_fq6_f32: ?gpu.Function = null,
     fq2_pre128_plain8_f32: ?gpu.Function = null,
     fq2_pre128_plain8_bf16: ?gpu.Function = null,
     fq2_pre128_plain8_add_bf16: ?gpu.Function = null,
@@ -119,11 +122,9 @@ pub const Kernels = struct {
     fq2_pre128_plain8_bf16_rope: ?gpu.Function = null,
     fq2_woa_pre128_fq3p5_bf16: ?gpu.Function = null,
     fq2_woa_pre128_fq4_bf16: ?gpu.Function = null,
-    fq2_woa_pre256_fq4_bf16: ?gpu.Function = null,
     fq2_woa_pre128_plain8_bf16: ?gpu.Function = null,
     fq2_woa_pre128_fq3p5_rot_q_b128: ?gpu.Function = null,
     fq2_woa_pre128_fq4_rot_q_b128: ?gpu.Function = null,
-    fq2_woa_pre256_fq4_rot_q_b128: ?gpu.Function = null,
     fq2_woa_pre128_plain8_rot_q_b128: ?gpu.Function = null,
     fq2_shared_swiglu_rot_q_pre128_fq4: ?gpu.Function = null,
 };
@@ -140,6 +141,9 @@ pub const Scratch = struct {
     act_scale: u64,
     act_sum: u64,
     x_rot: u64,
+    /// Persistent zero-initialized 256 B atomic arrival counter array for single-launch fused `dec_small2_*` epilogues
+    /// (self-resetting on last arriving WG; 0 falls back cleanly to the 2-launch path).
+    done_cnt: u64 = 0,
 
     pub fn sizes(cap: usize, x_rot_cap: usize) [4]usize {
         const slots = 4 * cap;
@@ -396,6 +400,7 @@ fn subScratchWob(sc: Scratch, buf_u: u64, rows: usize, uw: usize) Scratch {
         .act_scale = buf_u + i8_bytes,
         .act_sum = buf_u + i8_bytes + sc_bytes,
         .x_rot = sc.x_rot,
+        .done_cnt = sc.done_cnt,
     };
 }
 
@@ -576,6 +581,7 @@ pub fn rotQuant2B128(
         .act_scale = act_scale_2,
         .act_sum = sc.act_sum,
         .x_rot = sc.x_rot,
+        .done_cnt = sc.done_cnt,
     };
 }
 
@@ -737,7 +743,8 @@ pub fn linearPreRotatedRope(
     }
 }
 
-/// Fused RMSNorm + Block-128 input rotation + A8 quantization (writes BF16 `out_norm` AND `sc.act_*`).
+/// Fused RMSNorm + Block-128 input rotation + A8 quantization (writes BF16 `out_norm` when non-zero AND `sc.act_*`).
+/// Passing `out_norm == 0` skips the dead BF16 write while preserving 0-bit identical BF16-rounded input to Block-128 rotation.
 pub fn rmsnormRot256(
     k: *const Kernels,
     s: gpu.Stream,
@@ -1246,6 +1253,7 @@ fn launchSmall2Fq(
 
 /// Same as `pairSmallBf16`, assuming `sc` (and `sc2` for distinct-sign_in `plain8`) were already populated by
 /// `aux.hc_finish_dec_rot_q2` (eliminates `rot_q2_b128` launch and BF16 `rd.x` round-trip).
+/// Wave 6B: when `sc.done_cnt != 0` and `rows <= 16`, fuses `dec_small2 + unrot2_bf16` into a single launch (0-bit exact).
 pub fn pairSmallBf16PreRotated(
     k: *const Kernels,
     s: gpu.Stream,
@@ -1262,9 +1270,75 @@ pub fn pairSmallBf16PreRotated(
     if (rows == 0) return;
     const fl1 = l1.fitq orelse return error.NotFitqLinear;
     const fl2 = l2.fitq orelse return error.NotFitqLinear;
-    const f_ep = k.fq2_unrot2_bf16 orelse return error.MissingKernel;
     const y1_rot = sc.x_rot;
     const y2_rot = sc.x_rot + @as(u64, @intCast(rows)) * @as(u64, l1.n) * 4;
+    if (sc.done_cnt != 0 and rows <= 16) {
+        if (fl1.kind == .plain8_b128) {
+            if (k.fq2_dec_small2_unrot2_plain8) |f_fused| {
+                var a: gpu.Args = .{};
+                a.add(fl1.streams);
+                a.add(fl1.s_row);
+                a.add(fl1.out_signs);
+                a.add(out1);
+                a.add(fl2.streams);
+                a.add(fl2.s_row);
+                a.add(fl2.out_signs);
+                a.add(out2);
+                a.add(sc.act_i8);
+                a.add(sc.act_scale);
+                a.add(sc2.act_i8);
+                a.add(sc2.act_scale);
+                a.add(y1_rot);
+                a.add(y2_rot);
+                a.add(sc.done_cnt);
+                a.add(@as(i32, @intCast(l1.n)));
+                a.add(@as(i32, @intCast(l2.n)));
+                a.add(@as(i32, @intCast(l1.k)));
+                a.add(@as(i32, @intCast(rows)));
+                a.add(@as(i64, @intCast(ldo1)));
+                a.add(@as(i64, @intCast(ldo2)));
+                a.add(fl1.unit);
+                a.add(fl2.unit);
+                try gpu.launch.launch(f_fused, .{ .grid = .{ .x = (l1.n + l2.n) / 32 }, .block = .{ .x = 256 } }, s, &a);
+                return;
+            }
+        } else {
+            const f_fused_opt: ?gpu.Function = switch (fl1.kind) {
+                .fq4_b128 => k.fq2_dec_small2_unrot2_fq4,
+                .fq5_b128 => k.fq2_dec_small2_unrot2_fq5,
+                else => null,
+            };
+            if (f_fused_opt) |f_fused| {
+                var a: gpu.Args = .{};
+                a.add(fl1.streams);
+                a.add(fl1.s_row);
+                a.add(fl1.out_signs);
+                a.add(out1);
+                a.add(fl2.streams);
+                a.add(fl2.s_row);
+                a.add(fl2.out_signs);
+                a.add(out2);
+                a.add(sc.act_i8);
+                a.add(sc.act_scale);
+                a.add(sc.act_sum);
+                a.add(y1_rot);
+                a.add(y2_rot);
+                a.add(sc.done_cnt);
+                a.add(@as(i32, @intCast(l1.n)));
+                a.add(@as(i32, @intCast(l2.n)));
+                a.add(@as(i32, @intCast(l1.k)));
+                a.add(@as(i32, @intCast(rows)));
+                a.add(@as(i64, @intCast(ldo1)));
+                a.add(@as(i64, @intCast(ldo2)));
+                a.add(fl1.unit);
+                a.add(fl2.unit);
+                a.add(fl1.c_shift);
+                try gpu.launch.launch(f_fused, .{ .grid = .{ .x = (l1.n + l2.n) / 32 }, .block = .{ .x = 256 } }, s, &a);
+                return;
+            }
+        }
+    }
+    const f_ep = k.fq2_unrot2_bf16 orelse return error.MissingKernel;
     if (fl1.kind == .plain8_b128) {
         const f_dec = k.fq2_dec_small2_plain8 orelse return error.MissingKernel;
         var a: gpu.Args = .{};
@@ -1382,9 +1456,42 @@ pub fn sharedSwigluFusedWithIn(
     const fl1 = w1.fitq orelse return error.NotFitqLinear;
     const fl3 = w3.fitq orelse return error.NotFitqLinear;
     const fl2 = w2.fitq orelse return error.NotFitqLinear;
-    const f_ep = k.fq2_unrot_swiglu_rot_q_b128 orelse return error.MissingKernel;
     const y1_rot = sc.x_rot;
     const y3_rot = sc.x_rot + @as(u64, @intCast(rows)) * @as(u64, w1.n) * 4;
+    // Wave 6B: fuse small2(w1+w3) + unrot_swiglu_rot_q_b128 into 1 launch for R <= 8 (+18..38.6%, 0-bit exact);
+    // keep 2-launch / m32 for R > 8 where epilogue serialization over 9 WGs is slower.
+    if (sc.done_cnt != 0 and rows <= 8 and fl1.kind == .fq4_b128) {
+        if (k.fq2_dec_small2_swiglu_rot_q_fq4) |f_fused| {
+            var a: gpu.Args = .{};
+            a.add(fl1.streams);
+            a.add(fl1.s_row);
+            a.add(fl1.out_signs);
+            a.add(fl3.streams);
+            a.add(fl3.s_row);
+            a.add(fl3.out_signs);
+            a.add(fl2.sign_in);
+            a.add(in_act.act_i8);
+            a.add(in_act.act_scale);
+            a.add(in_act.act_sum);
+            a.add(y1_rot);
+            a.add(y3_rot);
+            a.add(sc.done_cnt);
+            a.add(sc.act_i8);
+            a.add(sc.act_scale);
+            a.add(sc.act_sum);
+            a.add(@as(i32, @intCast(w1.n)));
+            a.add(@as(i32, @intCast(w1.k)));
+            a.add(@as(i32, @intCast(rows)));
+            a.add(fl1.unit);
+            a.add(fl3.unit);
+            a.add(fl1.c_shift);
+            a.add(limit);
+            try gpu.launch.launch(f_fused, .{ .grid = .{ .x = (2 * w1.n) / 32 }, .block = .{ .x = 256 } }, s, &a);
+            try launchFq2(k, s, w2, fl2, sc, out, ldo, rows, false, accumulate);
+            return;
+        }
+    }
+    const f_ep = k.fq2_unrot_swiglu_rot_q_b128 orelse return error.MissingKernel;
     try launchSmall2Fq(k, s, w1, w3, fl1, fl3, in_act, y1_rot, y3_rot, rows);
     {
         var a: gpu.Args = .{};

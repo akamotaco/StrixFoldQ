@@ -3,7 +3,7 @@
  *   zig/kernels/cuda/dsv41_ops.cu (sha256 728ef4b0784143736945d8ecb44397f6c25af5db3445ab523ee99c0b8946b0a6):
  *     topk_i64, topk_indices, iota_vis, cand_fast, block_max, pool_pick, apply_pool and their score-key helper
  *   zig/kernels/cuda/dsv41_torch.cu (sha256 f212ce75443e414fcc580be56fcc75346d456963fdc246bfd6a1188096ad39bc):
- *     rms_norm, compress2, rope, bf16_scale, hc_mean4
+ *     rms_norm, compress2, rope, bf16_scale
  * Kernel bodies are the CUDA ones; changes: names (tf_ds_<op>_kernel -> tf_ds_aux_<op>), parameter types spelled with
  * fixed widths (long long -> int64_t, int -> int32_t: the same sizes, so ops.zig / exact.zig pack them unchanged),
  * __launch_bounds__ on every kernel (the block its Zig launcher uses, or the bound of its variable block), bf16 as HIP's
@@ -930,25 +930,6 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_aux_rope(tf_ds_bf16* x, 
 extern "C" __global__ void __launch_bounds__(256) tf_ds_aux_bf16_scale(const float* in, tf_ds_bf16* out, uint64_t count, float s) {
     for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += uint64_t(gridDim.x) * blockDim.x)
         out[i] = __float2bfloat16_rn(__fmul_rn(__bfloat162float(__float2bfloat16_rn(in[i])), s));
-}
-
-// A DSpark tap as the prompt forward takes it, h.to(fp32).mean(1).to(bf16) over the 4 streams: torch's reduce_kernel
-// over the middle dim (a thread an output: four accumulators from 0, one value each, combined in order; too few
-// values a thread to split them over the block), times MeanOps' factor 0.25, rounded to bf16. h [rows, 4, D] bf16,
-// out [rows, D] (row stride os).
-extern "C" __global__ void __launch_bounds__(256) tf_ds_aux_hc_mean4(const tf_ds_bf16* h, tf_ds_bf16* out, int64_t os, int32_t rows,
-                                                 int32_t D) {
-    const int64_t total = (int64_t)rows * D;
-    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (int64_t)gridDim.x * blockDim.x) {
-        const int64_t r = i / D, d = i % D;
-        const tf_ds_bf16* x = h + r * 4 * D + d;
-        const float a0 = __fadd_rn(0.f, __bfloat162float(x[0]));
-        const float a1 = __fadd_rn(0.f, __bfloat162float(x[D]));
-        const float a2 = __fadd_rn(0.f, __bfloat162float(x[2 * D]));
-        const float a3 = __fadd_rn(0.f, __bfloat162float(x[3 * D]));
-        const float s = __fadd_rn(__fadd_rn(__fadd_rn(a0, a1), a2), a3);
-        out[r * os + d] = __float2bfloat16_rn(__fmul_rn(s, 0.25f));
-    }
 }
 
 /* OPT-F7: native HIP fused top-k selection on int64 keys (1 <= k <= 512, k <= n <= 4096), replacing Triton _topk_sel

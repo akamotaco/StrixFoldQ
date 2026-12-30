@@ -26,7 +26,6 @@ pub const Exact = struct {
     k_compress2: gpu.Function,
     k_rope: gpu.Function,
     k_bf16_scale: gpu.Function,
-    k_hc_mean4: gpu.Function,
 
     pub fn unload(x: *Exact) void {
         x.* = undefined;
@@ -93,18 +92,6 @@ pub const Exact = struct {
         a.add(@as(u64, count));
         a.add(scale);
         try gpu.launch.launch(e.k_bf16_scale, .{ .grid = .{ .x = blocks(count, 256) }, .block = .{ .x = 256 } }, s, &a);
-    }
-
-    /// h.to(fp32).mean(1).to(bf16) of the streams h [rows, 4, d] bf16 into out [rows, d] (row stride os): a DSpark tap.
-    pub fn hcMean4(e: *const Exact, s: gpu.Stream, h: u64, out: u64, os: usize, rows: usize, d: usize) !void {
-        if (rows == 0) return;
-        var a: gpu.Args = .{};
-        a.add(h);
-        a.add(out);
-        a.add(@as(c_longlong, @intCast(os)));
-        a.add(@as(c_int, @intCast(rows)));
-        a.add(@as(c_int, @intCast(d)));
-        try gpu.launch.launch(e.k_hc_mean4, .{ .grid = .{ .x = @min(4096, blocks(rows * d, 256)) }, .block = .{ .x = 256 } }, s, &a);
     }
 };
 

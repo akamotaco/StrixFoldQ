@@ -205,9 +205,11 @@ extern "C" __global__ __launch_bounds__(128) void tf_ds_aux_kv_norm_rope(tf_ds_a
 
     const uint32_t out0 = bf16_rne(re0) | (bf16_rne(im0) << 16);
     const uint32_t out1 = bf16_rne(re1) | (bf16_rne(im1) << 16);
-    TF_GLOBAL uint32_t* outp = reinterpret_cast<TF_GLOBAL uint32_t*>(gp<uint16_t>(a.out) + (int64_t)r * D);
-    outp[i0] = out0;
-    outp[i1] = out1;
+    if (a.out != 0) {
+        TF_GLOBAL uint32_t* outp = reinterpret_cast<TF_GLOBAL uint32_t*>(gp<uint16_t>(a.out) + (int64_t)r * D);
+        outp[i0] = out0;
+        outp[i1] = out1;
+    }
     const int64_t slot = gp<const int64_t>(a.slot_of)[r];
     if (slot >= 0) {
         TF_GLOBAL uint32_t* ringp = reinterpret_cast<TF_GLOBAL uint32_t*>(gp<uint16_t>(a.ring) + slot * D);

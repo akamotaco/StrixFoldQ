@@ -212,13 +212,6 @@ pub const Nic = struct {
         return std.mem.span(n.api.ibv_wc_status_str(status));
     }
 
-    pub fn postRecv(n: *Nic) Error!void {
-        var sge: vabi.Sge = .{ .addr = n.rx_base, .length = recv_sge_bytes, .lkey = n.mr_rx.lkey };
-        var wr: vabi.RecvWr = .{ .sg_list = @ptrCast(&sge), .num_sge = 1 };
-        var bad: ?*vabi.RecvWr = null;
-        if (n.ctx.ops.post_recv(n.qp, &wr, &bad) != 0) return error.PostFailed;
-    }
-
     /// Post `count` (1..16) linked receive WRs in a single `ibv_post_recv` doorbell.
     pub fn postRecvBatch(n: *Nic, count: usize) Error!void {
         if (count == 0) return;
@@ -254,28 +247,10 @@ pub const Nic = struct {
         return .{ .wr_id = q, .next = null, .sg_list = @ptrCast(sge), .num_sge = 1, .opcode = vabi.wr_rdma_write_imm, .send_flags = flags, .imm_data = immediate(q), .remote_addr = remote_payload, .rkey = rkey };
     }
 
-    /// Build the 2-WR chain for a direct zero-copy gather: WR1 (unsignaled RDMA_WRITE of `payload` from `mr_rx`)
-    /// chained to `wr_tr` (signaled RDMA_WRITE_WITH_IMM of 64B `trailer` from `mr_tx` with `imm_data = immediate(q)`).
-    pub fn initWriteDirectWrs(n: *const Nic, payload: []const u8, remote_payload: u64, trailer: []const u8, remote_trailer: u64, rkey: u32, q: u64, sge_data: *vabi.Sge, sge_tr: *vabi.Sge, wr_tr: *vabi.SendWr) vabi.SendWr {
-        sge_data.* = .{ .addr = @intFromPtr(payload.ptr), .length = @intCast(payload.len), .lkey = n.mr_rx.lkey };
-        sge_tr.* = .{ .addr = @intFromPtr(trailer.ptr), .length = @intCast(trailer.len), .lkey = n.mr_tx.lkey };
-        const tr_flags: c_uint = vabi.send_signaled | (if (n.inline_max >= trailer.len) @as(c_uint, vabi.send_inline) else @as(c_uint, 0));
-        wr_tr.* = .{ .wr_id = q, .next = null, .sg_list = @ptrCast(sge_tr), .num_sge = 1, .opcode = vabi.wr_rdma_write_imm, .send_flags = tr_flags, .imm_data = immediate(q), .remote_addr = remote_trailer, .rkey = rkey };
-        return .{ .wr_id = q, .next = wr_tr, .sg_list = @ptrCast(sge_data), .num_sge = 1, .opcode = vabi.wr_rdma_write, .send_flags = 0, .remote_addr = remote_payload, .rkey = rkey };
-    }
-
     /// Raw `ibv_post_send` returning the verbs return code and setting `bad` to the first unposted WR on failure.
     pub fn postSendList(n: *Nic, first: *vabi.SendWr, bad: *?*vabi.SendWr) c_int {
         bad.* = null;
         return n.ctx.ops.post_send(n.qp, first, bad);
-    }
-
-    /// One signaled write with immediate of `local` (in the TX MR) to `remote` under `rkey`; wr_id and imm carry q.
-    pub fn postWrite(n: *Nic, local: []const u8, remote: u64, rkey: u32, q: u64) Error!void {
-        var sge: vabi.Sge = undefined;
-        var wr = n.initWriteWr(local, remote, rkey, q, &sge);
-        var bad: ?*vabi.SendWr = null;
-        if (n.postSendList(&wr, &bad) != 0) return error.PostFailed;
     }
 
     pub fn poll(n: *Nic, cq: *vabi.Cq, wc: []vabi.Wc) c_int {

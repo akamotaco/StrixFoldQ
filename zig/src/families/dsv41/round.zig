@@ -311,7 +311,8 @@ pub const Round = struct {
         rd.ckv = try eph.take(R * hd * 4);
         rd.cgate = try eph.take(R * hd * 4);
         rd.qr = try eph.take(R * c.q_lora * 2);
-        rd.kout = try eph.take(R * hd * 2);
+        const hip_kv_nr = e.t.aux != null and e.t.aux.?.kv_norm_rope != null and hd == tri_aux.kv_norm_rope_d;
+        rd.kout = if (hip_kv_nr) 0 else try eph.take(R * hd * 2);
         rd.q = try eph.take(R * hl * hd * 2);
         rd.iq = try eph.take(R * c.index_heads * c.index_head_dim * 2);
         rd.iq4 = try eph.take(R * c.index_heads * c.index_head_dim * 2);
@@ -327,7 +328,8 @@ pub const Round = struct {
             rd.score = try eph.take(R * nb_max * 4);
             rd.score_small = rd.score;
         }
-        rd.cand = try eph.take(R * (nb_max / c.candidate_block + 1));
+        // rd.cand is only ever written/read when nb <= c.candidate_blocks * c.candidate_block (candFast).
+        rd.cand = try eph.take(R * c.candidate_blocks);
         rd.bmax = try eph.take(R * (nb_max / c.candidate_block + 1) * 4);
         rd.pidx = try eph.take(R * c.candidate_blocks * 8);
         rd.cblk = try eph.take(R * c.candidate_blocks * 4);
@@ -390,7 +392,9 @@ pub const Round = struct {
         rd.xc = try eph.take(R * d * 2);
         const hh = w.head.n;
         rd.hl = 0;
-        rd.hg = try eph.take(e.world * R * hh * 4);
+        // rd.hg is only used at the final head after layer 39 finishes, when rd.keys (indexer) is 100% dead.
+        const hg_bytes = e.world * R * hh * 4;
+        rd.hg = if (R * nb_max * 8 >= hg_bytes) rd.keys else try eph.take(hg_bytes);
         rd.logits = try eph.take(R * e.world * hh * 4);
         rd.head_meta_send = 0;
         rd.head_meta = if (direct.head_meta != 0) direct.head_meta else try eph.take(e.world * R * 512);
@@ -635,7 +639,8 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     if (fused_qnorm) {
         const fql = e.fql.?;
         const fsc = ch.fql orelse return error.NoFitqLinearScratch;
-        try fitq_linear.rmsnormRot256(fql, e.s, lay.wq_b, fsc, rd.qa, lay.wq_a.n, lay.q_norm, rd.qr, lay.wq_a.n, c.eps, R);
+        // Skip dead BF16 store to rd.qr on layers that do not run idx_wq_b (32/40 layers, 0-bit exact).
+        try fitq_linear.rmsnormRot256(fql, e.s, lay.wq_b, fsc, rd.qa, lay.wq_a.n, lay.q_norm, if (need_iq) rd.qr else 0, lay.wq_a.n, c.eps, R);
     } else {
         try tri_basic.rmsnorm(t, rd.qa, lay.wq_a.n, lay.q_norm, rd.qr, lay.wq_a.n, c.eps, R, lay.wq_a.n);
     }
@@ -886,22 +891,42 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, want_f16: bool
     const R = rd.r;
     const sl = e.slots();
     const kc = try tri_norm.rowmmGate(e.t, rd.x, c.hidden, lay.gate_w, rd.gl, R, c.hidden, c.experts);
-    try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, lay.n_experts, rd.pick, rd.mw, R, c.experts, sl);
-    try rd.mark(e, .m_rt);
     const fex = lay.fitq_experts orelse return error.MissingExperts;
     const fk = e.fk orelse return error.NoFitqKernels;
     const fsc = ch.fitq orelse return error.NoFitqScratch;
     const ffn_pre_rot = rd.ffn_rot_ready;
     rd.ffn_rot_ready = false;
+    const fused_route = ffn_pre_rot and e.t.aux != null and e.t.aux.?.route != null and
+        fitq_experts.canFuseRouteDec(fk, c.experts, c.top_k, sl, fex.e_local, R);
+    if (fused_route) {
+        try fitq_experts.routeDecFused(fk, e.s, .{
+            .src = rd.gl,
+            .bias = lay.gate_b,
+            .pick = rd.pick,
+            .wts = rd.mw,
+            .scale = c.routed_scaling,
+            .shared_id = @intCast(lay.n_experts),
+            .ne = @intCast(c.experts),
+            .topk = @intCast(c.top_k),
+            .slots = @intCast(sl),
+            .kc = @intCast(kc),
+            .rows = @intCast(R),
+        }, fex, fsc, rd.x, c.hidden, rd.moeOut(e), c.hidden, c.swiglu_limit);
+    } else {
+        try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, lay.n_experts, rd.pick, rd.mw, R, c.experts, sl);
+    }
+    try rd.mark(e, .m_rt);
     const fused = try dc.tryDecodeMoeFused(
         e, fk, fex, fsc, ch.fql, lay.shared,
         rd.x, rd.pick, rd.mw, sl, c.top_k,
         rd.o, e.heads() * c.head_dim * 2 >= c.hidden * 4,
-        rd.moeOut(e), rd.moeOutF16(e), R, ffn_pre_rot, want_f16,
+        rd.moeOut(e), rd.moeOutF16(e), R, ffn_pre_rot, fused_route, want_f16,
     );
     if (!fused.ran) {
         if (ffn_pre_rot) {
-            try fitq_experts.decodeFq2RouteOnly(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit);
+            if (!fused_route) {
+                try fitq_experts.decodeFq2RouteOnly(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit);
+            }
             try fitq_experts.decodeFq2RunPrepped(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit, false);
         } else {
             try fitq_experts.decode(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit);
@@ -1324,10 +1349,6 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
 
 /// rounds.py pre_mix: hc_pre2 of the streams h with the pending gathered partials posted in (into the spare buffer,
 /// which becomes the streams), the Sinkhorn half deferred to the side stream (this one); returns the streams.
-fn mix(e: *const Engine, rd: *Round, h: u64, spare: *u64, pending: *?PendingGather, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize) !u64 {
-    return (try mixRot(e, rd, h, spare, pending, params, pre_in, norm, pre_out, null, R)).src;
-}
-
 fn mixRot(e: *const Engine, rd: *Round, h: u64, spare: *u64, pending: *?PendingGather, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, rot: ?tri_hc.FinishRot, R: usize) !tri_hc.HcPrePfResult {
     const c = e.c;
     try rd.joinSide(e);

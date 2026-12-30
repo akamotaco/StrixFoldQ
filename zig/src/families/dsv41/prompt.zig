@@ -734,6 +734,8 @@ pub fn allocSharedScratchFor(e: *const Engine, a: *Arena, cap: usize, tokens: us
 
     var fql: ?fitq_linear.Scratch = null;
     if (has_fitq_lin) {
+        const done_cnt = try a.take(256);
+        try fill(e, done_cnt, 0, 256);
         fql = .{
             .cap = cap,
             .x_rot_cap = xrc,
@@ -741,6 +743,7 @@ pub fn allocSharedScratchFor(e: *const Engine, a: *Arena, cap: usize, tokens: us
             .act_scale = try a.take(lsz[1]),
             .act_sum = try a.take(lsz[2]),
             .x_rot = try a.take(lsz[3]),
+            .done_cnt = done_cnt,
         };
     }
 
@@ -990,6 +993,7 @@ fn allocFitqScratchReuse(e: *const Engine, a: *Arena, cap: usize, reuse: FitqReu
             @field(fsc, f) = try a.take(fsz[j]);
         }
     }
+    try fill(e, fsc.counters, 0, fsz[10]);
     return fsc;
 }
 

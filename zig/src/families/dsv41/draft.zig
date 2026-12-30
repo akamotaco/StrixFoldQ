@@ -375,8 +375,10 @@ pub const Drafter = struct {
                 .slot_to_pos = try eph.take(sz[7]),
                 .groups = try eph.take(sz[8]),
                 .bounds = try eph.take(sz[9]),
-                .counters = try eph.take(sz[10]),
+                // Persistent zero-initialized counters so counters[2] survives prefill chunks for routeDecFused.
+                .counters = try a.take(sz[10]),
             };
+            try prompt.fill(e, dr.q4_sc.counters, 0, sz[10]);
         } else return notPorted(@src());
         const iw: usize = if (b0.shared) |sh| sh.w1.n else exp_inter;
         dr.sh_g = try eph.take(R * iw * 4);
@@ -385,8 +387,8 @@ pub const Drafter = struct {
         dr.xc = try eph.take(R * d * 2);
         dr.xn = try eph.take(R * d * 2);
         dr.local = try eph.take(R * e.w.head.n * 4);
-        // the Markov loop: every token's slot -1 (none), then the cached rows of the first 256 frequent tokens
-        const none = try a.take(c.vocab * 4);
+        // the Markov loop: startup-only all-(-1) slot table for Markov.fill (overwritten by dr.mk.fill), then cached rows
+        const none = try eph.take(c.vocab * 4);
         try gpu.fill32Async(e.d, e.s.handle, none, 0xffffffff, c.vocab);
         dr.mk = try tri_markov.Markov.init(c.*, sp, ds.markov_head, ds.markov_embed, none);
         const k = markov_tokens.cached.len;
@@ -436,16 +438,18 @@ pub const Drafter = struct {
         dr.confw = try a.take((d + rank) * 4);
         try e.ops.f16ToF32(e.s, ds.conf, dr.confw, d + rank);
         dr.conf = try eph.take(R * 4);
-        // absorbs
+        // absorbs: absorbKeep caps at min(ring, 128) and absorbMany caps at max_absorb=32
         const ring = c.window + ring_extra;
-        dr.at = try a.take(ring * dr.taps_w * 2);
-        dr.ay = try a.take(ring * d * 2);
-        dr.ax = try a.take(ring * d * 2);
+        const absorb_cap = absorbKeep(ring, ring);
+        dr.at = try a.take(absorb_cap * dr.taps_w * 2);
+        dr.ay = try a.take(absorb_cap * d * 2);
+        dr.ax = try a.take(absorb_cap * d * 2);
         dr.ak = @splat(0);
-        for (0..ds.blocks.len) |j| dr.ak[j] = try a.take(ring * hd * 2);
-        dr.ao = try a.take(ring * hd * 2);
-        dr.apos = try a.take(ring * 8);
-        dr.arows = try a.take(ring * 8);
+        for (0..ds.blocks.len) |j| dr.ak[j] = try a.take(absorb_cap * hd * 2);
+        const hip_kv_nr = e.t.aux != null and e.t.aux.?.kv_norm_rope != null and hd == tri_aux.kv_norm_rope_d;
+        dr.ao = if (hip_kv_nr) 0 else try a.take(absorb_cap * hd * 2);
+        dr.apos = try a.take(absorb_cap * 8);
+        dr.arows = try a.take(absorb_cap * 8);
         return dr;
     }
 
@@ -486,10 +490,17 @@ pub const Drafter = struct {
         var n: usize = 0;
         var pos: [max_absorb]i64 = undefined;
         var rows: [max_absorb]i64 = undefined;
-        const direct_single = items.len == 1;
+        const direct_contig = items.len > 0 and blk: {
+            var expect = items[0].taps;
+            for (items) |it| {
+                if (it.taps != expect) break :blk false;
+                expect += it.n * dr.taps_w * 2;
+            }
+            break :blk true;
+        };
         for (items) |it| {
             if (it.slot >= pool.slots or n + it.n > max_absorb) return error.BadAbsorb;
-            if (!direct_single) {
+            if (!direct_contig) {
                 try e.ops.copyRows(e.s, it.taps, dr.taps_w * 2, dr.at + n * dr.taps_w * 2, dr.taps_w * 2, dr.taps_w * 2, it.n);
             }
             for (0..it.n) |r| {
@@ -502,7 +513,7 @@ pub const Drafter = struct {
         if (n == 0) return;
         try prompt.upload(e, dr.apos, &pos, n * 8);
         try prompt.upload(e, dr.arows, &rows, n * 8);
-        const taps_src = if (direct_single) items[0].taps else dr.at;
+        const taps_src = if (direct_contig) items[0].taps else dr.at;
         try dr.mainKeys(e, ch, taps_src, n);
         for (dr.ds.blocks, 0..) |lay, j| {
             try tri_norm.kvNormRope(e.t, dr.ak[j], lay.kv_norm, e.plain.cos, e.plain.sin, dr.apos, pool.rings[j], pool.slots * pool.ring, dr.arows, e.c.eps, true, e.c.rope_dim, dr.ao, n, e.c.head_dim);
@@ -527,8 +538,8 @@ pub const Drafter = struct {
         if (shared_fq2_wkv) {
             const fql = e.fql.?;
             const fsc = ch.fql.?;
-            // Single fused RMSNorm + Block-128 rot+A8 quant shared across all S stages' wkv (-2 launches/absorb).
-            try fitq_linear.rmsnormRot256(fql, e.s, dr.ds.blocks[0].wkv, fsc, dr.ay, d, dr.ds.main_norm, dr.ax, d, c.eps, n);
+            // Single fused RMSNorm + Block-128 rot+A8 quant shared across all S stages' wkv (-2 launches/absorb, skip dead BF16 write).
+            try fitq_linear.rmsnormRot256(fql, e.s, dr.ds.blocks[0].wkv, fsc, dr.ay, d, dr.ds.main_norm, 0, d, c.eps, n);
             var j0: usize = 0;
             if (S >= 2 and fitq_linear.canFusePairSmallBf16(e.fql, dr.ds.blocks[0].wkv, dr.ds.blocks[1].wkv, fsc, n)) {
                 try fitq_linear.pairSmallBf16PreRotated(fql, e.s, dr.ds.blocks[0].wkv, dr.ds.blocks[1].wkv, fsc, fsc, dr.ak[0], hd, dr.ak[1], hd, n);
@@ -753,7 +764,7 @@ pub const Drafter = struct {
             try e.ops.copyRows(e.s, dr.xc, n * d * 2, dr.x, steps * d * 2, steps * d * 2, N);
         }
         if (ch.fql != null and head_r <= ch.fql.?.cap and fitq_linear.canFuseRmsnormRot256(e.fql, head_w, d)) {
-            try fitq_linear.rmsnormRot256(e.fql.?, e.s, head_w, ch.fql.?, head_src, d, dr.ds.norm, dr.xn, d, c.eps, head_r);
+            try fitq_linear.rmsnormRot256(e.fql.?, e.s, head_w, ch.fql.?, head_src, d, dr.ds.norm, 0, d, c.eps, head_r);
             try fitq_linear.linearPreRotated(e.fql.?, e.s, head_w, ch.fql.?, dr.local, head_w.n, head_r, false, false);
         } else {
             try tri_basic.rmsnorm(t, head_src, d, dr.ds.norm, dr.xn, d, c.eps, head_r, d);
@@ -792,10 +803,6 @@ pub const Drafter = struct {
         return tri_hc.hcPre2Rot(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, null, null, rot, R, c.hidden);
     }
 
-    fn mix(dr: *Drafter, e: *const Engine, h: u64, spare: *u64, pending: *?PendingGather, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize) !u64 {
-        return (try dr.mixRot(e, h, spare, pending, params, pre_in, norm, pre_out, null, R)).src;
-    }
-
     /// BatchDraftGraph._attention (fused): stage j's attention partial pa [R, D] (fp32 or Phase 3A fp16) from its mixed rows x.
     fn attention(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, j: usize, R: usize, want_f16: bool) !bool {
         const c = e.c;
@@ -820,7 +827,7 @@ pub const Drafter = struct {
         const fused_qnorm = ch.fql != null and R <= ch.fql.?.cap and fitq_linear.canFuseRmsnormRot256(e.fql, lay.wq_b, lay.wq_a.n);
         const fused_q_rope = fused_qnorm and fitq_linear.canFuseRope(e.fql, lay.wq_b, R, hd, rd);
         if (fused_qnorm) {
-            try fitq_linear.rmsnormRot256(e.fql.?, e.s, lay.wq_b, ch.fql.?, dr.qa, lay.wq_a.n, lay.q_norm, dr.qr, lay.wq_a.n, c.eps, R);
+            try fitq_linear.rmsnormRot256(e.fql.?, e.s, lay.wq_b, ch.fql.?, dr.qa, lay.wq_a.n, lay.q_norm, 0, lay.wq_a.n, c.eps, R);
         } else {
             try tri_basic.rmsnorm(t, dr.qa, lay.wq_a.n, lay.q_norm, dr.qr, lay.wq_a.n, c.eps, R, lay.wq_a.n);
         }
@@ -943,25 +950,45 @@ pub const Drafter = struct {
             }
         }
         const shared_id: usize = lay.n_experts;
-        try tri_norm.route(e.t, dr.gl, kc, lay.gate_b, dr.topk, c.routed_scaling, shared_id, dr.pick, dr.mw, R, ne, dr.slots_moe);
         // (on HIP the MoE gather's own block: an in-place gather, Engine.sendOf)
         const pm_f32 = e.sendOf(dr.pm, dr.gm, R * c.hidden * 4);
         const fk = e.fk orelse return error.NoFitqKernels;
         const ffn_pre_rot = dr.ffn_rot_ready;
         dr.ffn_rot_ready = false;
         if (lay.fitq_experts) |fex| {
+            const fused_route = ffn_pre_rot and e.t.aux != null and e.t.aux.?.route != null and
+                fitq_experts.canFuseRouteDec(fk, ne, dr.topk, dr.slots_moe, fex.e_local, R);
+            if (fused_route) {
+                try fitq_experts.routeDecFused(fk, e.s, .{
+                    .src = dr.gl,
+                    .bias = lay.gate_b,
+                    .pick = dr.pick,
+                    .wts = dr.mw,
+                    .scale = c.routed_scaling,
+                    .shared_id = @intCast(shared_id),
+                    .ne = @intCast(ne),
+                    .topk = @intCast(dr.topk),
+                    .slots = @intCast(dr.slots_moe),
+                    .kc = @intCast(kc),
+                    .rows = @intCast(R),
+                }, fex, dr.q4_sc, dr.x, c.hidden, pm_f32, c.hidden, c.swiglu_limit);
+            } else {
+                try tri_norm.route(e.t, dr.gl, kc, lay.gate_b, dr.topk, c.routed_scaling, shared_id, dr.pick, dr.mw, R, ne, dr.slots_moe);
+            }
             const pm_f16 = e.sendOf(dr.pm, dr.gm, R * c.hidden * 2);
             const fused = try dc.tryDecodeMoeFused(
                 e, fk, fex, dr.q4_sc, ch.fql, lay.shared,
                 dr.x, dr.pick, dr.mw, dr.slots_moe, dr.topk,
                 dr.o, lay.wq_b.n * 2 >= c.hidden * 4,
-                pm_f32, pm_f16, R, ffn_pre_rot, want_f16,
+                pm_f32, pm_f16, R, ffn_pre_rot, fused_route, want_f16,
             );
             if (fused.ran) return fused.used_f16;
             if (R >= fitq_experts.prefill_min_rows) {
                 try fitq_experts.prompt(fk, e.s, fex, dr.q4_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm_f32, c.hidden, R, dr.topk, c.swiglu_limit);
             } else if (ffn_pre_rot) {
-                try fitq_experts.decodeFq2RouteOnly(fk, e.s, fex, dr.q4_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm_f32, c.hidden, R, dr.topk, c.swiglu_limit);
+                if (!fused_route) {
+                    try fitq_experts.decodeFq2RouteOnly(fk, e.s, fex, dr.q4_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm_f32, c.hidden, R, dr.topk, c.swiglu_limit);
+                }
                 try fitq_experts.decodeFq2RunPrepped(fk, e.s, fex, dr.q4_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm_f32, c.hidden, R, dr.topk, c.swiglu_limit, false);
             } else {
                 try fitq_experts.decode(fk, e.s, fex, dr.q4_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm_f32, c.hidden, R, dr.topk, c.swiglu_limit);

@@ -186,6 +186,7 @@ pub fn tryDecodeMoeFused(
     out_f16: u64,
     R: usize,
     ffn_pre_rot: bool,
+    route_done: bool,
     want_f16: bool,
 ) !struct { ran: bool, used_f16: bool } {
     const c = e.c;
@@ -200,7 +201,9 @@ pub fn tryDecodeMoeFused(
     const use_f16 = want_f16 and fk.combine_add_out_f16 != null and shared_tmp_ok;
     const moe_out = if (use_f16) out_f16 else out_f32;
     if (ffn_pre_rot) {
-        try fitq_experts.decodeFq2RouteOnly(fk, e.s, fex, fsc, x, c.hidden, pick, mw, slots_moe, moe_out, c.hidden, R, top_k, c.swiglu_limit);
+        if (!route_done) {
+            try fitq_experts.decodeFq2RouteOnly(fk, e.s, fex, fsc, x, c.hidden, pick, mw, slots_moe, moe_out, c.hidden, R, top_k, c.swiglu_limit);
+        }
     } else {
         try fitq_experts.decodeFq2Prep(fk, e.s, fex, fsc, x, c.hidden, pick, mw, slots_moe, moe_out, c.hidden, R, top_k, c.swiglu_limit);
     }

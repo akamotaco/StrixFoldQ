@@ -343,7 +343,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fq2_rmsnorm_rot_q_b128(
     const int lane = threadIdx.x & 31;
     const uint32_t n_blocks = static_cast<uint32_t>(k) >> 7;
     const uint16_t* x_row = x + static_cast<uint64_t>(row) * ldx;
-    uint16_t* o_row = out_norm + static_cast<uint64_t>(row) * ldo;
+    uint16_t* o_row = out_norm ? (out_norm + static_cast<uint64_t>(row) * ldo) : nullptr;
 
     __shared__ float s_red[8];
     float local_sq = 0.0f;
@@ -381,12 +381,14 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fq2_rmsnorm_rot_q_b128(
         for (int i = 0; i < 4; ++i) {
             const uint32_t q = tf_ds_bf16_rne(wv[i] * (v[i] * rinv));
             v[i] = __uint_as_float(q << 16);
-            if (i == 0) p0 = q;
-            else if (i == 1) p0 |= q << 16;
-            else if (i == 2) p1 = q;
-            else p1 |= q << 16;
+            if (o_row != nullptr) {
+                if (i == 0) p0 = q;
+                else if (i == 1) p0 |= q << 16;
+                else if (i == 2) p1 = q;
+                else p1 |= q << 16;
+            }
         }
-        reinterpret_cast<uint2*>(o_row + col0)[0] = make_uint2(p0, p1);
+        if (o_row != nullptr) reinterpret_cast<uint2*>(o_row + col0)[0] = make_uint2(p0, p1);
         Fq2WaveRotQuantBlock128(v, sign_in, col0, dst_u32 + b * 32u, sc_row + b, sm_row + b, lane);
     }
 }
@@ -2223,6 +2225,7 @@ tf_ds_fq2_pack_plain8_to_plain4(
  *    - Writes rotated FP32 outputs to tiny L2-hot scratch (y1_rot, y2_rot) for Zero-LDS epilogues.
  * Grid: ((n1 + n2) / 32, 1, 1), Block: 256.
  * ============================================================================ */
+/* Peeled-tail K-loop (eliminates if(has_next) CFG merge -> zero vmcnt(0) stall). */
 template <int Code, int MConst>
 static __device__ __forceinline__ void Fq2DecSmallLoop(
     tf_ds_cgptr_t<uint32_t> row_tiles, tf_ds_cgptr_t<tf_ds_u32x4_t> act_v4,
@@ -2232,27 +2235,21 @@ static __device__ __forceinline__ void Fq2DecSmallLoop(
     constexpr uint32_t kW = Fq2TileWords<Code>();
 #pragma unroll
     for (int i = 0; i < MConst; ++i) f_acc[i] = 0.0f;
+    if (n_blk == 0u) return;
 
     tf_ds_cgptr_t<tf_ds_u32x4_t> act_r0 = act_v4 + static_cast<uint64_t>(r0) * nt_k;
     uint32_t b = blk_start;
     Fq2RawTile<Code> cur = Fq2FetchRaw<Code>(row_tiles + static_cast<uint64_t>((b << 3) + ks_uni) * kW, r_in_tile);
 
-#pragma clang loop unroll(disable)
-    for (uint32_t s = 0; s < n_blk; ++s) {
-        const bool has_next = (s + 1u < n_blk);
-        const uint32_t bn = (b + 1u == n_blk) ? 0u : (b + 1u);
-        Fq2RawTile<Code> nxt{};
-        if (has_next) {
-            nxt = Fq2FetchRaw<Code>(row_tiles + static_cast<uint64_t>((bn << 3) + ks_uni) * kW, r_in_tile);
-        }
+    auto accum_blk = [&](uint32_t b_cur, const Fq2RawTile<Code>& rw) {
         int32_t i_acc[MConst];
 #pragma unroll
         for (int i = 0; i < MConst; ++i) i_acc[i] = 0;
-        Fq2DotRawTile<Code, MConst>(cur, act_r0, nt_k, (b << 3) + ks_uni, r_in_tile, half_base, rr, i_acc);
+        Fq2DotRawTile<Code, MConst>(rw, act_r0, nt_k, (b_cur << 3) + ks_uni, r_in_tile, half_base, rr, i_acc);
 #pragma unroll
         for (int i = 0; i < MConst; ++i) {
             if (i < rr) {
-                const uint64_t idx = static_cast<uint64_t>(r0 + i) * n_blk + b;
+                const uint64_t idx = static_cast<uint64_t>(r0 + i) * n_blk + b_cur;
                 const float sc = act_scale[idx];
                 if constexpr (Code == kFqPlain8) {
                     f_acc[i] = fmaf(static_cast<float>(i_acc[i]), sc, f_acc[i]);
@@ -2264,12 +2261,26 @@ static __device__ __forceinline__ void Fq2DecSmallLoop(
                 }
             }
         }
+    };
+
+#pragma clang loop unroll(disable)
+    for (uint32_t s = 0; s + 1u < n_blk; ++s) {
+        const uint32_t bn = (b + 1u == n_blk) ? 0u : (b + 1u);
+        Fq2RawTile<Code> nxt = Fq2FetchRaw<Code>(row_tiles + static_cast<uint64_t>((bn << 3) + ks_uni) * kW, r_in_tile);
+        accum_blk(b, cur);
         cur = nxt;
         b = bn;
     }
+    accum_blk(b, cur);
 }
 
-template <int Code, bool DualAct = false>
+enum Fq2Small2Epilogue : int {
+    kSmall2EpNone = 0,
+    kSmall2EpUnrot2Bf16 = 1,
+    kSmall2EpSwigluRotQ = 2,
+};
+
+template <int Code, bool DualAct = false, int Epilogue = kSmall2EpNone>
 static __device__ __forceinline__ void tf_ds_fq2_dec_small2_body(
     const uint32_t* __restrict__ streams1, const float* __restrict__ s_row1,
     const uint32_t* __restrict__ streams2, const float* __restrict__ s_row2,
@@ -2278,7 +2289,15 @@ static __device__ __forceinline__ void tf_ds_fq2_dec_small2_body(
     const int8_t* __restrict__ act_i8_2, const float* __restrict__ act_scale_2,
     float* __restrict__ y1_rot, float* __restrict__ y2_rot,
     int32_t n1, int32_t n2, int32_t k, int32_t rows,
-    float unit1, float unit2, float c_shift) {
+    float unit1, float unit2, float c_shift,
+    uint32_t* __restrict__ done_cnt = nullptr,
+    const uint32_t* __restrict__ out_signs1 = nullptr, const uint32_t* __restrict__ out_signs2 = nullptr,
+    __hip_bfloat16* __restrict__ out1 = nullptr, __hip_bfloat16* __restrict__ out2 = nullptr,
+    int64_t ldo1 = 0, int64_t ldo2 = 0,
+    const uint32_t* __restrict__ sign_in_w2 = nullptr,
+    int8_t* __restrict__ out_act_i8 = nullptr, float* __restrict__ out_act_scale = nullptr,
+    int32_t* __restrict__ out_act_sum = nullptr, float limit = 0.0f) {
+    if (rows <= 0) return;
     constexpr uint32_t kW = Fq2TileWords<Code>();
     const uint32_t nb1 = static_cast<uint32_t>(n1) >> 5;
     const uint32_t g = blockIdx.x;
@@ -2305,6 +2324,7 @@ static __device__ __forceinline__ void tf_ds_fq2_dec_small2_body(
         tf_ds_i32x4_t b[2][8][16]; // 4,096 B ping-pong BM=16 x BK=128 activations
         float tmp[7][8][36];       // 8,064 B KSplit=8 reduction (padded stride 36 -> 0 bank conflicts)
     } sh;
+    __shared__ uint32_t s_last;
 
     const uint32_t blk_start = (blk32 * 3u) % n_blk;
 
@@ -2430,42 +2450,106 @@ static __device__ __forceinline__ void tf_ds_fq2_dec_small2_body(
             }
             if (r0 + 16 < rows) tf_ds_lds_sync();
         }
-        return;
-    }
-
-    const uint32_t ti = blk32 * 2u + static_cast<uint32_t>(half_id);
-    tf_ds_cgptr_t<uint32_t> row_tiles =
-        tf_ds_gconst<uint32_t>(reinterpret_cast<uintptr_t>(streams)) +
-        static_cast<uint64_t>(ti) * nt_k * kW;
-    tf_ds_cgptr_t<tf_ds_u32x4_t> act_v4 =
-        tf_ds_gconst<tf_ds_u32x4_t>(reinterpret_cast<uintptr_t>(act_i8));
-    const int rr = rows;
-    float f_acc[8];
-    if (rr == 1) {
-        Fq2DecSmallLoop<Code, 1>(row_tiles, act_v4, act_scale, act_sum, nt_k, n_blk, ks, blk_start, r_in_tile, half_base, 0, rr, c_shift, f_acc);
-    } else if (rr <= 4) {
-        Fq2DecSmallLoop<Code, 4>(row_tiles, act_v4, act_scale, act_sum, nt_k, n_blk, ks, blk_start, r_in_tile, half_base, 0, rr, c_shift, f_acc);
     } else {
-        Fq2DecSmallLoop<Code, 8>(row_tiles, act_v4, act_scale, act_sum, nt_k, n_blk, ks, blk_start, r_in_tile, half_base, 0, rr, c_shift, f_acc);
-    }
-    const float sr_v = s_row[blk32 * 32u + static_cast<uint32_t>(lane)] * unit;
-    if (ks > 0u) {
+        const uint32_t ti = blk32 * 2u + static_cast<uint32_t>(half_id);
+        tf_ds_cgptr_t<uint32_t> row_tiles =
+            tf_ds_gconst<uint32_t>(reinterpret_cast<uintptr_t>(streams)) +
+            static_cast<uint64_t>(ti) * nt_k * kW;
+        tf_ds_cgptr_t<tf_ds_u32x4_t> act_v4 =
+            tf_ds_gconst<tf_ds_u32x4_t>(reinterpret_cast<uintptr_t>(act_i8));
+        const int rr = rows;
+        float f_acc[8];
+        if (rr == 1) {
+            Fq2DecSmallLoop<Code, 1>(row_tiles, act_v4, act_scale, act_sum, nt_k, n_blk, ks, blk_start, r_in_tile, half_base, 0, rr, c_shift, f_acc);
+        } else if (rr <= 4) {
+            Fq2DecSmallLoop<Code, 4>(row_tiles, act_v4, act_scale, act_sum, nt_k, n_blk, ks, blk_start, r_in_tile, half_base, 0, rr, c_shift, f_acc);
+        } else {
+            Fq2DecSmallLoop<Code, 8>(row_tiles, act_v4, act_scale, act_sum, nt_k, n_blk, ks, blk_start, r_in_tile, half_base, 0, rr, c_shift, f_acc);
+        }
+        const float sr_v = s_row[blk32 * 32u + static_cast<uint32_t>(lane)] * unit;
+        if (ks > 0u) {
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            if (i < rr) sh.tmp[ks - 1u][i][lane] = f_acc[i];
+            for (int i = 0; i < 8; ++i) {
+                if (i < rr) sh.tmp[ks - 1u][i][lane] = f_acc[i];
+            }
+        }
+        tf_ds_lds_sync();
+        if (ks == 0u) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if (i < rr) {
+                    const float tot = f_acc[i] +
+                        sh.tmp[0][i][lane] + sh.tmp[1][i][lane] + sh.tmp[2][i][lane] +
+                        sh.tmp[3][i][lane] + sh.tmp[4][i][lane] + sh.tmp[5][i][lane] +
+                        sh.tmp[6][i][lane];
+                    y_rot[static_cast<uint64_t>(i) * n_cur + blk32 * 32u + static_cast<uint32_t>(lane)] = tot * sr_v;
+                }
+            }
         }
     }
-    tf_ds_lds_sync();
-    if (ks == 0u) {
+
+    if constexpr (Epilogue == kSmall2EpUnrot2Bf16) {
+        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        tf_ds_lds_sync();
+        if (tid == 0) {
+            const uint32_t blk128_glob = g >> 2;
+            const uint32_t prev = __hip_atomic_fetch_add(&done_cnt[blk128_glob], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+            const bool last = (prev == 3u);
+            if (last) __hip_atomic_store(&done_cnt[blk128_glob], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            s_last = last ? 1u : 0u;
+        }
+        tf_ds_lds_sync();
+        if (!s_last) return;
+        __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+
+        const uint32_t b128 = blk32 >> 2;
+        const uint32_t* os = is2 ? out_signs2 : out_signs1;
+        __hip_bfloat16* out_base = is2 ? out2 : out1;
+        const int64_t ldo = is2 ? ldo2 : ldo1;
+        for (int r = static_cast<int>(ks); r < rows; r += 8) {
+            const float* src = y_rot + static_cast<uint64_t>(r) * n_cur + b128 * 128u;
+            void* dst_row = out_base + static_cast<uint64_t>(r) * static_cast<uint64_t>(ldo);
+            Fq2UnrotateStore<true, false, true>(src, os, dst_row, b128 * 128u, 0u, 0, lane);
+        }
+    } else if constexpr (Epilogue == kSmall2EpSwigluRotQ) {
+        const uint32_t b128 = blk32 >> 2;
+        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        tf_ds_lds_sync();
+        if (tid == 0) {
+            const uint32_t prev = __hip_atomic_fetch_add(&done_cnt[b128], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+            const bool last = (prev == 7u);
+            if (last) __hip_atomic_store(&done_cnt[b128], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            s_last = last ? 1u : 0u;
+        }
+        tf_ds_lds_sync();
+        if (!s_last) return;
+        __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+
+        constexpr float kInvSqrt128 = 0.08838834764831844f;
+        const uint32_t col0 = b128 * 128u + static_cast<uint32_t>(lane) * 4u;
+        const uint32_t sw1 = out_signs1[col0 >> 5];
+        const uint32_t sw3 = out_signs2[col0 >> 5];
+        const uint32_t sb = col0 & 31u;
+        const uint32_t n_out_blk = n_cur >> 7;
+        for (int r = static_cast<int>(ks); r < rows; r += 8) {
+            const uint64_t roff = static_cast<uint64_t>(r) * n_cur + col0;
+            const float4 g4 = reinterpret_cast<const float4*>(y1_rot + roff)[0];
+            const float4 u4 = reinterpret_cast<const float4*>(y2_rot + roff)[0];
+            float gv[4] = {g4.x, g4.y, g4.z, g4.w};
+            float uv[4] = {u4.x, u4.y, u4.z, u4.w};
+            tf_ds_wht128(gv);
+            tf_ds_wht128(uv);
+            float v[4];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            if (i < rr) {
-                const float tot = f_acc[i] +
-                    sh.tmp[0][i][lane] + sh.tmp[1][i][lane] + sh.tmp[2][i][lane] +
-                    sh.tmp[3][i][lane] + sh.tmp[4][i][lane] + sh.tmp[5][i][lane] +
-                    sh.tmp[6][i][lane];
-                y_rot[static_cast<uint64_t>(i) * n_cur + blk32 * 32u + static_cast<uint32_t>(lane)] = tot * sr_v;
+            for (int i = 0; i < 4; ++i) {
+                const float gi = gv[i] * (((sw1 >> (sb + static_cast<uint32_t>(i))) & 1u) ? -kInvSqrt128 : kInvSqrt128);
+                const float ui = uv[i] * (((sw3 >> (sb + static_cast<uint32_t>(i))) & 1u) ? -kInvSqrt128 : kInvSqrt128);
+                v[i] = tf_ds_bf16_round_f32(tf_ds_act_swiglu_clamp(gi, ui, limit));
             }
+            uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(out_act_i8 + static_cast<uint64_t>(r) * n_cur) + b128 * 32u;
+            float* dst_sc = out_act_scale + static_cast<uint64_t>(r) * n_out_blk + b128;
+            int32_t* dst_sm = out_act_sum + static_cast<uint64_t>(r) * n_out_blk + b128;
+            Fq2WaveRotQuantBlock128(v, sign_in_w2, col0, dst_u32, dst_sc, dst_sm, lane);
         }
     }
 }
@@ -2494,6 +2578,7 @@ tf_ds_fq2_dec_small2_m32_fq4(
     float* y1_rot, float* y2_rot,
     int32_t n1, int32_t n2, int32_t k, int32_t rows,
     float unit1, float unit2, float c_shift) {
+    if (rows <= 0) return;
     constexpr uint32_t kW = Fq2TileWords<kFq4>();
     const uint32_t nb1 = static_cast<uint32_t>(n1) >> 5;
     const uint32_t g = blockIdx.x;
@@ -2689,6 +2774,68 @@ tf_ds_fq2_dec_small2_plain8(
         act_i8_2, act_scale_2, y1_rot, y2_rot, n1, n2, k, rows, unit1, unit2, 0.0f);
 }
 
+/* Wave 6B: Single-launch fused small2 + unrot2_bf16 via self-resetting blk128 atomic barrier (0-bit exact). */
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(16, 16)))
+tf_ds_fq2_dec_small2_unrot2_plain8(
+    const uint32_t* streams1, const float* s_row1, const uint32_t* out_signs1, __hip_bfloat16* out1,
+    const uint32_t* streams2, const float* s_row2, const uint32_t* out_signs2, __hip_bfloat16* out2,
+    const int8_t* act_i8_1, const float* act_scale_1,
+    const int8_t* act_i8_2, const float* act_scale_2,
+    float* y1_rot, float* y2_rot, uint32_t* done_cnt,
+    int32_t n1, int32_t n2, int32_t k, int32_t rows, int64_t ldo1, int64_t ldo2,
+    float unit1, float unit2) {
+    tf_ds_fq2_dec_small2_body<kFqPlain8, true, kSmall2EpUnrot2Bf16>(
+        streams1, s_row1, streams2, s_row2, act_i8_1, act_scale_1, nullptr,
+        act_i8_2, act_scale_2, y1_rot, y2_rot, n1, n2, k, rows, unit1, unit2, 0.0f,
+        done_cnt, out_signs1, out_signs2, out1, out2, ldo1, ldo2);
+}
+
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(16, 16)))
+tf_ds_fq2_dec_small2_unrot2_fq4(
+    const uint32_t* streams1, const float* s_row1, const uint32_t* out_signs1, __hip_bfloat16* out1,
+    const uint32_t* streams2, const float* s_row2, const uint32_t* out_signs2, __hip_bfloat16* out2,
+    const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,
+    float* y1_rot, float* y2_rot, uint32_t* done_cnt,
+    int32_t n1, int32_t n2, int32_t k, int32_t rows, int64_t ldo1, int64_t ldo2,
+    float unit1, float unit2, float c_shift) {
+    tf_ds_fq2_dec_small2_body<kFq4, false, kSmall2EpUnrot2Bf16>(
+        streams1, s_row1, streams2, s_row2, act_i8, act_scale, act_sum,
+        act_i8, act_scale, y1_rot, y2_rot, n1, n2, k, rows, unit1, unit2, c_shift,
+        done_cnt, out_signs1, out_signs2, out1, out2, ldo1, ldo2);
+}
+
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(16, 16)))
+tf_ds_fq2_dec_small2_unrot2_fq5(
+    const uint32_t* streams1, const float* s_row1, const uint32_t* out_signs1, __hip_bfloat16* out1,
+    const uint32_t* streams2, const float* s_row2, const uint32_t* out_signs2, __hip_bfloat16* out2,
+    const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,
+    float* y1_rot, float* y2_rot, uint32_t* done_cnt,
+    int32_t n1, int32_t n2, int32_t k, int32_t rows, int64_t ldo1, int64_t ldo2,
+    float unit1, float unit2, float c_shift) {
+    tf_ds_fq2_dec_small2_body<kFq5, false, kSmall2EpUnrot2Bf16>(
+        streams1, s_row1, streams2, s_row2, act_i8, act_scale, act_sum,
+        act_i8, act_scale, y1_rot, y2_rot, n1, n2, k, rows, unit1, unit2, c_shift,
+        done_cnt, out_signs1, out_signs2, out1, out2, ldo1, ldo2);
+}
+
+/* Wave 6B: Single-launch fused small2(fq4) + unrot_swiglu_rot_q_b128 for shared.w1+w3 (0-bit exact). */
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(16, 16)))
+tf_ds_fq2_dec_small2_swiglu_rot_q_fq4(
+    const uint32_t* streams1, const float* s_row1, const uint32_t* out_signs1,
+    const uint32_t* streams3, const float* s_row3, const uint32_t* out_signs3,
+    const uint32_t* sign_in_w2,
+    const int8_t* act_i8_in, const float* act_scale_in, const int32_t* act_sum_in,
+    float* y1_rot, float* y3_rot, uint32_t* done_cnt,
+    int8_t* out_act_i8, float* out_act_scale, int32_t* out_act_sum,
+    int32_t n, int32_t k, int32_t rows,
+    float unit1, float unit3, float c_shift, float limit) {
+    tf_ds_fq2_dec_small2_body<kFq4, false, kSmall2EpSwigluRotQ>(
+        streams1, s_row1, streams3, s_row3, act_i8_in, act_scale_in, act_sum_in,
+        act_i8_in, act_scale_in, y1_rot, y3_rot, n, n, k, rows, unit1, unit3, c_shift,
+        done_cnt, out_signs1, out_signs3, nullptr, nullptr, 0, 0,
+        sign_in_w2, out_act_i8, out_act_scale, out_act_sum, limit);
+}
+
 /* Zero-LDS Wave32 Dual-Output WHT128 Unrotate -> BF16 (epilogue for wq_a + wkv small2).
  * Grid: (rows, (n1 + n2) / 128, 1), Block: 32 (0 B LDS, 0 barriers). */
 extern "C" __global__ void __launch_bounds__(32) tf_ds_fq2_unrot2_bf16(
@@ -2752,12 +2899,10 @@ extern "C" __global__ void __launch_bounds__(32) tf_ds_fq2_unrot_swiglu_rot_q_b1
 }
 
 /* ============================================================================
- * 7. Long-Prefill Wide Block-128 INT8-WMMA GEMM: unified template for
- *    - BM=128 (BK=128, 2M x 2N/wave, 32 KiB LDS, 2x weight reuse, 1 block/iter)
- *    - BM=256 (BK=64,  4M x 2N/wave, 32 KiB LDS, 4x weight reuse, 2 half-iters/block)
- *    BN=128, Block=512 (16 waves = 4wm x 4wn), 2x SW prefetch, LDS weight sharing,
- *    and FORMAT.md §2.2 Factored-centre epilogue (zero in-loop act_sum subtraction!).
- * Grid: (((m + BM - 1) / BM) * (n / 128), 1, 1), Block: 512.
+ * 7. Long-Prefill Wide Block-128 INT8-WMMA GEMM: BM=128 (BK=64 ping-pong,
+ *    2M x 2N/wave, 32 KiB LDS, 2x weight reuse), BN=128, Block=512 (4wm x 4wn),
+ *    2x SW prefetch, LDS weight sharing, and FORMAT.md §2.2 Factored-centre epilogue.
+ * Grid: (((m + 127) / 128) * (n / 128), 1, 1), Block: 512.
  * ============================================================================ */
 /* Prefill-optimized raw tile fetch/unpack for pre_wide_body:
  * - kFq3p5: prefetches {cw, w1} (2 VGPRs, 100% overlapped with WMMA) and unpacks via Fq2UnpackTile.
@@ -2842,7 +2987,7 @@ static __device__ __forceinline__ void Fq2UnpackWide(
     }
 }
 
-template <int Code, bool OutBf16, int BM, bool WithRope = false, bool RotOutA8 = false, bool AddBf16 = false>
+template <int Code, bool OutBf16, bool WithRope = false, bool RotOutA8 = false, bool AddBf16 = false>
 static __device__ __forceinline__ void tf_ds_fq2_pre_wide_body(
     const uint32_t* __restrict__ streams, const float* __restrict__ s_row,
     const uint32_t* __restrict__ out_signs, const int8_t* __restrict__ act_i8,
@@ -2854,14 +2999,10 @@ static __device__ __forceinline__ void tf_ds_fq2_pre_wide_body(
     const uint32_t* __restrict__ sign_in_next = nullptr,
     float* __restrict__ out_act_scale = nullptr, int32_t* __restrict__ out_act_sum = nullptr,
     const float* __restrict__ add_src = nullptr) {
-    static_assert(BM == 128 || BM == 256, "BM must be 128 or 256");
+    constexpr int BM = 128;
     constexpr uint32_t kW = Fq2TileWords<Code>();
-    constexpr int WaveM = BM / 4;          // 32 or 64
-    constexpr int IM_TILES = WaveM / 16;   // 2 or 4
-    constexpr int M_TILES = BM / 16;       // 8 or 16
-    constexpr int BK_TILES = 1024 / BM;    // 8 or 4
-    constexpr int BK_SHIFT = (BM == 128) ? 3 : 2;
-    constexpr int B_XOR_SHIFT = (BM == 256) ? 1 : 0;
+    constexpr int WaveM = 32;
+    constexpr int IM_TILES = 2;
 
     const int tid = threadIdx.x;
     const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
@@ -2896,10 +3037,6 @@ static __device__ __forceinline__ void tf_ds_fq2_pre_wide_body(
             tf_ds_i32x4_t b[4][8][16];
             tf_ds_i32x4_t a[4][8][16];
         } p128[2]; // 32,768 B double-buffered ping-pong (BM=128, BK=64)
-        struct {
-            tf_ds_i32x4_t b[4][16][16];
-            tf_ds_i32x4_t a[4][8][16];
-        } k256;    // 24,576 B (BM=256, BK=64)
         float epi[64][128];
     } sh;
 
@@ -2925,7 +3062,7 @@ static __device__ __forceinline__ void tf_ds_fq2_pre_wide_body(
 
     const uint32_t blk_start = (static_cast<uint32_t>(bid) * 5u) % n_blk;
 
-    if constexpr (BM == 128) {
+    {
         const uint32_t rm = static_cast<uint32_t>(tid) >> 2; // 0..127 (1 vec/thread!)
         const uint32_t dt_b = static_cast<uint32_t>(tid) & 3u;
         const bool v_rm = (static_cast<int>(rm) < m_rows_blk);
@@ -3033,94 +3170,6 @@ static __device__ __forceinline__ void tf_ds_fq2_pre_wide_body(
             }
         }
         tf_ds_lds_sync();
-    } else {
-        const uint32_t rm0 = static_cast<uint32_t>(tid) >> 2;
-        const uint32_t dt_b = static_cast<uint32_t>(tid) & 3u;
-        const uint32_t rm1 = rm0 + 128u;
-        const bool v_rm0 = (static_cast<int>(rm0) < m_rows_blk);
-        const bool v_rm1 = (static_cast<int>(rm1) < m_rows_blk);
-
-        const uint32_t n_chunks = n_blk << 1;
-        uint32_t ci = blk_start << 1;
-
-        Fq2WideRaw<Code> r0{};
-        tf_ds_i32x4_t rx0, rx1;
-        auto prefetch = [&](uint32_t cidx) {
-            const uint32_t tj0 = cidx << 2;
-            r0 = Fq2FetchWide<Code>(row_tiles + static_cast<uint64_t>(tj0 + dec_dt0) * kW, sub_lane);
-            rx0 = v_rm0 ? act_v4[static_cast<uint64_t>(row0_blk + static_cast<int>(rm0)) * nt_k + tj0 + dt_b]
-                        : tf_ds_i32x4_t{0, 0, 0, 0};
-            rx1 = v_rm1 ? act_v4[static_cast<uint64_t>(row0_blk + static_cast<int>(rm1)) * nt_k + tj0 + dt_b]
-                        : tf_ds_i32x4_t{0, 0, 0, 0};
-        };
-
-        prefetch(ci);
-        tf_ds_i32x8_t i_acc[IM_TILES][2];
-
-        for (uint32_t cs = 0; cs < n_chunks; ++cs) {
-            const uint32_t bxor = dt_b << 1;
-            sh.k256.b[dt_b][rm0 >> 4][(rm0 & 15u) ^ bxor] = rx0;
-            sh.k256.b[dt_b][rm1 >> 4][(rm1 & 15u) ^ bxor] = rx1;
-            __builtin_amdgcn_sched_barrier(0);
-
-            uint32_t qa[4];
-            Fq2UnpackWide<Code>(r0, sub_lane, half_base, qa);
-            sh.k256.a[dec_dt0][dec_ti_loc][sub_lane] = {
-                static_cast<int>(qa[0]), static_cast<int>(qa[1]), static_cast<int>(qa[2]), static_cast<int>(qa[3])};
-            tf_ds_lds_sync();
-
-            const uint32_t bi_cur = ci >> 1;
-            if (cs + 1u < n_chunks) {
-                ci += 1u;
-                if (ci >= n_chunks) ci -= n_chunks;
-                prefetch(ci);
-            }
-
-            if ((cs & 1u) == 0u) {
-#pragma unroll
-                for (int im = 0; im < IM_TILES; ++im)
-#pragma unroll
-                    for (int in = 0; in < 2; ++in) i_acc[im][in] = {0, 0, 0, 0, 0, 0, 0, 0};
-            }
-
-#pragma unroll
-            for (uint32_t d = 0; d < 4u; ++d) {
-                const uint32_t sl = static_cast<uint32_t>(sub_lane) ^ (d << 1);
-                const tf_ds_i32x4_t a0 = sh.k256.a[d][nb + 0][sub_lane];
-                const tf_ds_i32x4_t a1 = sh.k256.a[d][nb + 1][sub_lane];
-                tf_ds_i32x4_t b_cur = sh.k256.b[d][jb + 0][sl];
-#pragma unroll
-                for (int im = 0; im < IM_TILES; ++im) {
-                    tf_ds_i32x4_t b_nxt;
-                    if (im + 1 < IM_TILES) b_nxt = sh.k256.b[d][jb + im + 1][sl];
-                    __builtin_amdgcn_sched_barrier(0);
-                    i_acc[im][0] = tf_ds_wmma_i8(a0, b_cur, i_acc[im][0]);
-                    i_acc[im][1] = tf_ds_wmma_i8(a1, b_cur, i_acc[im][1]);
-                    __builtin_amdgcn_sched_barrier(0);
-                    if (im + 1 < IM_TILES) b_cur = b_nxt;
-                }
-            }
-
-            if ((cs & 1u) == 1u) {
-#pragma unroll
-                for (int im = 0; im < IM_TILES; ++im) {
-                    const int ml = wm * WaveM + im * 16 + sub_lane;
-                    if (ml < m_rows_blk) {
-                        const uint64_t sidx = static_cast<uint64_t>(row0_blk + ml) * n_blk + bi_cur;
-                        const float sc = act_scale[sidx];
-                        if constexpr (Code != kFqPlain8) s_row_sum[im] = fmaf(static_cast<float>(act_sum[sidx]), sc, s_row_sum[im]);
-#pragma unroll
-                        for (int in = 0; in < 2; ++in) {
-#pragma unroll
-                            for (int l = 0; l < 8; ++l) {
-                                f_acc[im][in][l] = fmaf(static_cast<float>(i_acc[im][in][l]), sc, f_acc[im][in][l]);
-                            }
-                        }
-                    }
-                }
-            }
-            tf_ds_lds_sync();
-        }
     }
 
     const float* s_row_blk = s_row + static_cast<uint32_t>(tile_n) * 128u;
@@ -3193,78 +3242,68 @@ static __device__ __forceinline__ void tf_ds_fq2_pre_wide_body(
     }
 }
 
-#define DEFINE_FQ2_PRE_WIDE(NAME, CODE, BM_VAL, MIN_WV)                                             \
+#define DEFINE_FQ2_PRE_WIDE(NAME, CODE, MIN_WV)                                                     \
 extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(MIN_WV, 16))) \
-tf_ds_fq2_pre##BM_VAL##_##NAME##_f32(                                                               \
+tf_ds_fq2_pre128_##NAME##_f32(                                                                      \
     const uint32_t* streams, const float* s_row, const uint32_t* out_signs,                         \
     const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,                           \
     float* y, int32_t m, int32_t n, int32_t k, int64_t ldy,                                         \
     float unit, float c_shift, int32_t accumulate) {                                                \
-    tf_ds_fq2_pre_wide_body<CODE, false, BM_VAL, false>(                                            \
+    tf_ds_fq2_pre_wide_body<CODE, false, false>(                                                    \
         streams, s_row, out_signs, act_i8, act_scale, act_sum,                                      \
         y, m, n, k, ldy, unit, c_shift, accumulate, 0u);                                            \
 }                                                                                                   \
 extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(MIN_WV, 16))) \
-tf_ds_fq2_pre##BM_VAL##_##NAME##_bf16(                                                              \
+tf_ds_fq2_pre128_##NAME##_bf16(                                                                     \
     const uint32_t* streams, const float* s_row, const uint32_t* out_signs,                         \
     const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,                           \
     __hip_bfloat16* y, int32_t m, int32_t n, int32_t k, int64_t ldy,                                \
     float unit, float c_shift) {                                                                    \
-    tf_ds_fq2_pre_wide_body<CODE, true, BM_VAL, false>(                                             \
+    tf_ds_fq2_pre_wide_body<CODE, true, false>(                                                     \
         streams, s_row, out_signs, act_i8, act_scale, act_sum,                                      \
         y, m, n, k, ldy, unit, c_shift, 0, 0u);                                                     \
 }
 
-DEFINE_FQ2_PRE_WIDE(fq3p5,  kFq3p5,    128, 12)
-DEFINE_FQ2_PRE_WIDE(fq4,    kFq4,      128, 12)
-DEFINE_FQ2_PRE_WIDE(fq5,    kFq5,      128, 12)
-DEFINE_FQ2_PRE_WIDE(fq5p5,  kFq5p5,    128, 12)
-DEFINE_FQ2_PRE_WIDE(fq6,    kFq6,      128, 12)
-DEFINE_FQ2_PRE_WIDE(plain8, kFqPlain8, 128, 12)
-extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(8, 16)))
-tf_ds_fq2_pre256_fq6_f32(
-    const uint32_t* streams, const float* s_row, const uint32_t* out_signs,
-    const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,
-    float* y, int32_t m, int32_t n, int32_t k, int64_t ldy,
-    float unit, float c_shift, int32_t accumulate) {
-    tf_ds_fq2_pre_wide_body<kFq6, false, 256, false>(
-        streams, s_row, out_signs, act_i8, act_scale, act_sum,
-        y, m, n, k, ldy, unit, c_shift, accumulate, 0u);
-}
+DEFINE_FQ2_PRE_WIDE(fq3p5,  kFq3p5,    12)
+DEFINE_FQ2_PRE_WIDE(fq4,    kFq4,      12)
+DEFINE_FQ2_PRE_WIDE(fq5,    kFq5,      12)
+DEFINE_FQ2_PRE_WIDE(fq5p5,  kFq5p5,    12)
+DEFINE_FQ2_PRE_WIDE(fq6,    kFq6,      12)
+DEFINE_FQ2_PRE_WIDE(plain8, kFqPlain8, 12)
 extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(12, 16)))
 tf_ds_fq2_pre128_plain8_add_bf16(
     const uint32_t* streams, const float* s_row, const uint32_t* out_signs,
     const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,
     const float* add_src, __hip_bfloat16* y, int32_t m, int32_t n, int32_t k, int64_t ldy,
     float unit, float c_shift) {
-    tf_ds_fq2_pre_wide_body<kFqPlain8, true, 128, false, false, true>(
+    tf_ds_fq2_pre_wide_body<kFqPlain8, true, false, false, true>(
         streams, s_row, out_signs, act_i8, act_scale, act_sum,
         y, m, n, k, ldy, unit, c_shift, 0, 0u,
         nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr, add_src);
 }
 
-#define DEFINE_FQ2_PRE_WIDE_ROPE(NAME, CODE, BM_VAL, MIN_WV)                                        \
+#define DEFINE_FQ2_PRE_WIDE_ROPE(NAME, CODE, MIN_WV)                                                \
 extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(MIN_WV, 16))) \
-tf_ds_fq2_pre##BM_VAL##_##NAME##_bf16_rope(                                                         \
+tf_ds_fq2_pre128_##NAME##_bf16_rope(                                                                \
     const uint32_t* streams, const float* s_row, const uint32_t* out_signs,                         \
     const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,                           \
     __hip_bfloat16* y, const float* cos_t, const float* sin_t, const int64_t* pos,                  \
     int32_t m, int32_t n, int32_t k, int32_t rd, int64_t ldy, float unit, float c_shift) {          \
-    tf_ds_fq2_pre_wide_body<CODE, true, BM_VAL, true>(                                              \
+    tf_ds_fq2_pre_wide_body<CODE, true, true>(                                                      \
         streams, s_row, out_signs, act_i8, act_scale, act_sum,                                      \
         y, m, n, k, ldy, unit, c_shift, 0, 0u, cos_t, sin_t, pos, rd);                              \
 }
 
-DEFINE_FQ2_PRE_WIDE_ROPE(fq3p5,  kFq3p5,    128, 12)
-DEFINE_FQ2_PRE_WIDE_ROPE(fq4,    kFq4,      128, 12)
-DEFINE_FQ2_PRE_WIDE_ROPE(fq5p5,  kFq5p5,    128, 12)
-DEFINE_FQ2_PRE_WIDE_ROPE(fq6,    kFq6,      128, 12)
-DEFINE_FQ2_PRE_WIDE_ROPE(plain8, kFqPlain8, 128, 12)
+DEFINE_FQ2_PRE_WIDE_ROPE(fq3p5,  kFq3p5,    12)
+DEFINE_FQ2_PRE_WIDE_ROPE(fq4,    kFq4,      12)
+DEFINE_FQ2_PRE_WIDE_ROPE(fq5p5,  kFq5p5,    12)
+DEFINE_FQ2_PRE_WIDE_ROPE(fq6,    kFq6,      12)
+DEFINE_FQ2_PRE_WIDE_ROPE(plain8, kFqPlain8, 12)
 
-/* Wide 4-group wo_a prefill (BM=128 / BM=256): standalone BF16 and fused wo_a -> wo_b Block-128 rot+A8 quant! */
-#define DEFINE_FQ2_WOA_WIDE(NAME, CODE, BM_VAL, MIN_WV)                                             \
+/* Wide 4-group wo_a prefill (BM=128): standalone BF16 and fused wo_a -> wo_b Block-128 rot+A8 quant! */
+#define DEFINE_FQ2_WOA_WIDE(NAME, CODE, MIN_WV)                                                     \
 extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(MIN_WV, 16))) \
-tf_ds_fq2_woa_pre##BM_VAL##_##NAME##_bf16(                                                          \
+tf_ds_fq2_woa_pre128_##NAME##_bf16(                                                                 \
     const uint32_t* st0, const uint32_t* st1, const uint32_t* st2, const uint32_t* st3,             \
     const float* sr0, const float* sr1, const float* sr2, const float* sr3,                         \
     const uint32_t* os0, const uint32_t* os1, const uint32_t* os2, const uint32_t* os3,             \
@@ -3276,19 +3315,18 @@ tf_ds_fq2_woa_pre##BM_VAL##_##NAME##_bf16(                                      
     const Fq2WoaGroup wg = Fq2WoaSelectGroup(                                                       \
         g, st0, st1, st2, st3, sr0, sr1, sr2, sr3, os0, os1, os2, os3,                              \
         act_i8, act_scale, act_sum, n_group, k, rows);                                              \
-    tf_ds_fq2_pre_wide_body<CODE, true, BM_VAL, false, false>(                                      \
+    tf_ds_fq2_pre_wide_body<CODE, true, false, false>(                                              \
         wg.st, wg.sr, wg.os, wg.act_i8, wg.act_scale, wg.act_sum,                                   \
         y, rows, n_group, k, ldy, unit, c_shift, 0, wg.out_col_base);                               \
 }
 
-DEFINE_FQ2_WOA_WIDE(fq3p5,  kFq3p5,    128, 12)
-DEFINE_FQ2_WOA_WIDE(fq4,    kFq4,      128, 12)
-DEFINE_FQ2_WOA_WIDE(fq4,    kFq4,      256, 8)
-DEFINE_FQ2_WOA_WIDE(plain8, kFqPlain8, 128, 12)
+DEFINE_FQ2_WOA_WIDE(fq3p5,  kFq3p5,    12)
+DEFINE_FQ2_WOA_WIDE(fq4,    kFq4,      12)
+DEFINE_FQ2_WOA_WIDE(plain8, kFqPlain8, 12)
 
-#define DEFINE_FQ2_WOA_WIDE_ROT_Q(NAME, CODE, BM_VAL, MIN_WV)                                       \
+#define DEFINE_FQ2_WOA_WIDE_ROT_Q(NAME, CODE, MIN_WV)                                               \
 extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(MIN_WV, 16))) \
-tf_ds_fq2_woa_pre##BM_VAL##_##NAME##_rot_q_b128(                                                    \
+tf_ds_fq2_woa_pre128_##NAME##_rot_q_b128(                                                           \
     const uint32_t* st0, const uint32_t* st1, const uint32_t* st2, const uint32_t* st3,             \
     const float* sr0, const float* sr1, const float* sr2, const float* sr3,                         \
     const uint32_t* os0, const uint32_t* os1, const uint32_t* os2, const uint32_t* os3,             \
@@ -3302,16 +3340,15 @@ tf_ds_fq2_woa_pre##BM_VAL##_##NAME##_rot_q_b128(                                
     const Fq2WoaGroup wg = Fq2WoaSelectGroup(                                                       \
         g, st0, st1, st2, st3, sr0, sr1, sr2, sr3, os0, os1, os2, os3,                              \
         act_i8, act_scale, act_sum, n_group, k, rows);                                              \
-    tf_ds_fq2_pre_wide_body<CODE, false, BM_VAL, false, true>(                                      \
+    tf_ds_fq2_pre_wide_body<CODE, false, false, true>(                                              \
         wg.st, wg.sr, wg.os, wg.act_i8, wg.act_scale, wg.act_sum,                                   \
         out_act_i8, rows, n_group, k, ldy, unit, c_shift, 0, wg.out_col_base,                       \
         nullptr, nullptr, nullptr, 0, sign_in_wob, out_act_scale, out_act_sum);                     \
 }
 
-DEFINE_FQ2_WOA_WIDE_ROT_Q(fq3p5,  kFq3p5,    128, 12)
-DEFINE_FQ2_WOA_WIDE_ROT_Q(fq4,    kFq4,      128, 12)
-DEFINE_FQ2_WOA_WIDE_ROT_Q(fq4,    kFq4,      256, 8)
-DEFINE_FQ2_WOA_WIDE_ROT_Q(plain8, kFqPlain8, 128, 12)
+DEFINE_FQ2_WOA_WIDE_ROT_Q(fq3p5,  kFq3p5,    12)
+DEFINE_FQ2_WOA_WIDE_ROT_Q(fq4,    kFq4,      12)
+DEFINE_FQ2_WOA_WIDE_ROT_Q(plain8, kFqPlain8, 12)
 
 /* ============================================================================
  * 8. Fused 3-in-1 Prefill Shared Experts: w1(fq4) + w3(fq4) + WHT128 + BF16 SwiGLU

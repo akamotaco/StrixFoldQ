@@ -4,6 +4,7 @@
 const std = @import("std");
 const gpu = @import("gpu");
 const weights = @import("weights.zig");
+const tri_aux = @import("tri_aux.zig");
 
 /// Threshold above which prompt chunks switch from decode group kernels to WMMA prefill tiles.
 pub const prefill_min_rows: usize = 64;
@@ -71,6 +72,7 @@ pub const Kernels = struct {
     rot_in: gpu.Function,
     rot_in_route: ?gpu.Function = null,
     dec_route: gpu.Function,
+    route_dec_fused: ?gpu.Function = null,
     pre_route: gpu.Function,
     gateup_dec: gpu.Function,
     gateup_dec_fq2: ?gpu.Function = null,
@@ -204,6 +206,35 @@ pub fn decodeFq2RouteOnly(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExpe
     try validateFq2Shape(ex, sc, rows, top_k, ldo);
     const args = makeFq2Args(ex, sc, x, ldx, pick, wts, pick_stride, out, ldo, rows, top_k, 8, limit);
     try launchOne(k.dec_route, s, 1, 1, 512, args);
+}
+
+/// Wave 6B: whether `aux.route` + `fitq2.moe.dec_route` can fuse into a single launch (`fitq2.moe.route_dec_fused`).
+pub fn canFuseRouteDec(k: *const Kernels, ne: usize, top_k: usize, slots: usize, e_local: usize, rows: usize) bool {
+    return k.route_dec_fused != null and rows > 0 and rows < prefill_min_rows and
+        ne <= 512 and top_k <= 6 and slots <= 32 and e_local <= 512;
+}
+
+/// Wave 6B: single-launch fused `aux.route` + `fitq2.moe.dec_route` (0-bit exact; uses persistent zero-init `sc.counters[2]`).
+pub fn routeDecFused(k: *const Kernels, s: gpu.Stream, rt: tri_aux.RouteArgs, ex: weights.FitqExperts, sc: Scratch, x: u64, ldx: usize, out: u64, ldo: usize, limit: f32) !void {
+    if (rt.rows <= 0) return;
+    const rows: usize = @intCast(rt.rows);
+    const top_k: usize = @intCast(rt.topk);
+    const slots: usize = @intCast(rt.slots);
+    if (rt.ne > 512 or rt.topk > 6 or rt.slots > 32) return error.UnsupportedShape;
+    try validateFq2Shape(ex, sc, rows, top_k, ldo);
+    const f = k.route_dec_fused orelse return error.MissingKernel;
+    const moe = makeFq2Args(ex, sc, x, ldx, rt.pick, rt.wts, slots, out, ldo, rows, top_k, 8, limit);
+    const cfg: gpu.Config = .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 512 } };
+    if (gpu.launch.before == null) {
+        const Packed = extern struct { rt: tri_aux.RouteArgs, moe: Fq2Args };
+        var buf: Packed = .{ .rt = rt, .moe = moe };
+        try gpu.launch.launchBuffer(f, cfg, s, @ptrCast(&buf), @sizeOf(Packed));
+        return;
+    }
+    var a: gpu.Args = .{};
+    a.add(rt);
+    a.add(moe);
+    try gpu.launch.launch(f, cfg, s, &a);
 }
 
 fn decodeFq2RunPreppedOut(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, sc: Scratch, x_or_shared: u64, ldx: usize, pick: u64, wts: u64, pick_stride: usize, out: u64, ldo: usize, rows: usize, top_k: usize, limit: f32, accumulate: bool, out_f16: bool) !void {

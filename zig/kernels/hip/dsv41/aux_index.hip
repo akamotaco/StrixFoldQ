@@ -186,6 +186,53 @@ __device__ inline void stage_quarter(const Quarter& cur, __bf16 kc[2][NT][KPAD],
         }
     }
 }
+
+// 0-pad XOR-swizzled FP4 quarter decoder into kc[b][sk][ID] (16,384 B/buf, 0 bank conflicts on b128 reads/writes).
+__device__ inline void stage_quarter_swz(const Quarter& cur, __bf16 kc[][NT][ID], int b, int sk, int sq) {
+    const bool upper = sq >= 2;
+    const int sw = sk & 7;
+    tf_u32x4* dst = reinterpret_cast<tf_u32x4*>(&kc[b][sk][0]);
+    const int base_v = sq * 4;
+    const int e = (int)cur.scale;
+    if (__builtin_expect(e >= 2 && e <= 252, 1)) {
+        const Fp4Lut lut = make_fp4_lut(cur.scale);
+        uint32_t w0, w1, w2, w3;
+        const int sh = upper ? 4 : 0;
+        fp4x4_lut(cur.c0.x >> sh, lut, w0, w1); fp4x4_lut(cur.c0.y >> sh, lut, w2, w3); dst[(base_v + 0) ^ sw] = tf_u32x4{w0, w1, w2, w3};
+        fp4x4_lut(cur.c0.z >> sh, lut, w0, w1); fp4x4_lut(cur.c0.w >> sh, lut, w2, w3); dst[(base_v + 1) ^ sw] = tf_u32x4{w0, w1, w2, w3};
+        fp4x4_lut(cur.c1.x >> sh, lut, w0, w1); fp4x4_lut(cur.c1.y >> sh, lut, w2, w3); dst[(base_v + 2) ^ sw] = tf_u32x4{w0, w1, w2, w3};
+        fp4x4_lut(cur.c1.z >> sh, lut, w0, w1); fp4x4_lut(cur.c1.w >> sh, lut, w2, w3); dst[(base_v + 3) ^ sw] = tf_u32x4{w0, w1, w2, w3};
+        return;
+    }
+    const float sc = __uint_as_float(cur.scale << 23);
+    const uint32_t cs[8] = {cur.c0.x, cur.c0.y, cur.c0.z, cur.c0.w, cur.c1.x, cur.c1.y, cur.c1.z, cur.c1.w};
+    const int sh = upper ? 4 : 0;
+#pragma nounroll
+    for (int g = 0; g < 4; ++g) {
+        uint32_t ws[4];
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const uint32_t c = cs[2 * g + p] >> sh;
+            const uint32_t b0 = bf16_exact(e2m1(c & 15u) * sc);
+            const uint32_t b1 = bf16_exact(e2m1((c >> 8) & 15u) * sc);
+            const uint32_t b2 = bf16_exact(e2m1((c >> 16) & 15u) * sc);
+            const uint32_t b3 = bf16_exact(e2m1((c >> 24) & 15u) * sc);
+            ws[2 * p] = b0 | (b1 << 16);
+            ws[2 * p + 1] = b2 | (b3 << 16);
+        }
+        dst[(base_v + g) ^ sw] = tf_u32x4{ws[0], ws[1], ws[2], ws[3]};
+    }
+}
+
+__device__ inline tf_bf16x16 frag_swz128(const __bf16* row_ptr, int ks, int sw) {
+    const tf_u32x4* vp = reinterpret_cast<const tf_u32x4*>(row_ptr);
+    const tf_u32x4 lo = vp[(ks * 2 + 0) ^ sw];
+    const tf_u32x4 hi = vp[(ks * 2 + 1) ^ sw];
+    uint32_t w[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+    tf_bf16x16 v;
+    __builtin_memcpy(&v, w, 32);
+    return v;
+}
 }  // namespace
 
 // 8 rows x 64 keys per step: 8 waves (row w = wave w), 32 lanes (l16: 16 keys, hi: heads 2 i + hi).
@@ -620,13 +667,12 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_rows_pooled_h3
     index_rows_body<true, false, false>(a);
 }
 
-/* Phase 8C: Native HIP decode indexer for gfx1151 (wave32 WMMA, 0 scratch), reusing fp4x4_e8/score_key above.
- * Replaces Triton _index_score (base, cand mask, tmax, dead_pad) and _index_score_cand (flags bit 5).
- * Single-buffered kc[NT][KPAD] + s_half[NT] keeps LDS at 17,696 B (<= 32 KiB -> 2 WGs/CU = 50% occ vs 25%) while
- * overlapping register load(kt + 2, nxt) with WMMA and requiring zero extra barriers when tmax_on is set.
+/* Phase 8C + Wave 6B: Native HIP decode indexer for gfx1151 (wave32 WMMA, 0 scratch), reusing fp4x4_lut/score_key above.
+ * 0-pad XOR-swizzled kc[1][NT][ID] (16,672 B LDS) + packed bf16 wv_pk[4] (135 VGPR, 0 spills -> 5 WGs/WGP, +25% occ).
  * 8 waves = 2 head-halves (g=0,1) x 4 key subtiles of 16 (64 keys/tile). Grid (rows, splits, 1), block 256. */
-extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_dec_h32_d128(tf_ds_aux_index_dec_args a) {
-    __shared__ __attribute__((aligned(32))) __bf16 kc[1][NT][KPAD];
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10)))
+void tf_ds_aux_index_dec_h32_d128(tf_ds_aux_index_dec_args a) {
+    __shared__ __attribute__((aligned(32))) __bf16 kc[1][NT][ID];
     __shared__ float s_half[NT];
     __shared__ int64_t s_tmax[4];
 
@@ -646,14 +692,15 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_dec_h32_d128(t
     const int64_t kb = has_base ? gp<const int64_t>(a.kb)[row] : 0;
 
     tf_bf16x16 qf[8];
-    float wv[8];
+    uint32_t wv_pk[4];
     {
         const TF_GLOBAL __bf16* q = gp<const __bf16>(a.q) + ((int64_t)row * IH + g * 16 + l16) * ID;
 #pragma unroll
         for (int ks = 0; ks < 8; ++ks) qf[ks] = frag_g(q + ks * 16);
         const TF_GLOBAL uint16_t* wr = gp<const uint16_t>(a.w) + (int64_t)row * IH + g * 16;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) wv[i] = __uint_as_float((uint32_t)wr[2 * i + hi] << 16);
+        for (int i = 0; i < 4; ++i)
+            wv_pk[i] = (uint32_t)wr[4 * i + hi] | ((uint32_t)wr[4 * i + 2 + hi] << 16);
     }
 
     const int total_nt = cand_blks ? ((nout + NT - 1) / NT) : nt;
@@ -663,7 +710,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_dec_h32_d128(t
     const int live_tiles = cand_blks ? total_nt : (vis <= 0 ? 0 : (int)((vis + NT - 1) / NT));
     const int le = (live_tiles < te) ? live_tiles : te;
 
-    const int sk = tid >> 2, sq = tid & 3;
+    const int sk = tid >> 2, sq = tid & 3, sw_l = l16 & 7;
     auto load = [&](int kt, Quarter& qd) {
         const int64_t pos_j = (int64_t)kt * NT + sk;
         int64_t t = pos_j;
@@ -693,7 +740,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_dec_h32_d128(t
         qd.c1 = cp[1];
         qd.scale = gp<const uint8_t>(a.ks)[phys * (ID / 32) + sq];
     };
-    auto stage = [&](const Quarter& cur, int b) { stage_quarter(cur, kc, b, sk, sq); };
+    auto stage = [&](const Quarter& cur, int b) { stage_quarter_swz(cur, kc, b, sk, sq); };
 
     Quarter nxt;
     if (tb < le) {
@@ -721,14 +768,17 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_dec_h32_d128(t
             continue;
         }
         tf_f32x8 acc = tf_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
+        const __bf16* kp = &kc[0][j * 16 + l16][0];
 #pragma unroll
         for (int ks = 0; ks < 8; ++ks) {
-            const tf_bf16x16 kf = frag(&kc[0][j * 16 + l16][ks * 16]);
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qf[ks], kf, acc);
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qf[ks], frag_swz128(kp, ks, sw_l), acc);
         }
         float s = 0.f;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) s += vmax0_f32(acc[i]) * wv[i];
+        for (int i = 0; i < 4; ++i) {
+            s += vmax0_f32(acc[2 * i])     * __uint_as_float(wv_pk[i] << 16);
+            s += vmax0_f32(acc[2 * i + 1]) * __uint_as_float(wv_pk[i] & 0xFFFF0000u);
+        }
         s += shfl_xor16_f32(s);
         if (g == 1 && hi == 0) s_half[j * 16 + l16] = s;
         lds_sync();
@@ -758,23 +808,19 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_dec_h32_d128(t
                     if (gp<const uint8_t>(a.cand)[(int64_t)row * cs + c_idx] == 0)
                         sc = -__builtin_inff();
                 }
-                if (keys) {
-                    int64_t key = INT64_MIN;
-                    if (t < n) {
-                        key = score_key(sc, t);
-                        gp<int64_t>(a.out)[(int64_t)row * n + t] = key;
+                int64_t my_key = INT64_MIN;
+                if (t < n) {
+                    if (keys) {
+                        my_key = score_key(sc, t);
+                        gp<int64_t>(a.out)[(int64_t)row * n + t] = my_key;
+                    } else {
+                        gp<float>(a.out)[(int64_t)row * n + t] = sc;
+                        if (tmax_on) my_key = score_key(sc, t);
                     }
-                    if (tmax_on) {
-                        const int64_t best = max16_i64(key);
-                        if (l16 == 0) s_tmax[j] = best;
-                    }
-                } else {
-                    if (t < n) gp<float>(a.out)[(int64_t)row * n + t] = sc;
-                    if (tmax_on) {
-                        const int64_t key = (t < n) ? score_key(sc, t) : INT64_MIN;
-                        const int64_t best = max16_i64(key);
-                        if (l16 == 0) s_tmax[j] = best;
-                    }
+                }
+                if (tmax_on) {
+                    const int64_t best = max16_i64(my_key);
+                    if (l16 == 0) s_tmax[j] = best;
                 }
             }
         }
