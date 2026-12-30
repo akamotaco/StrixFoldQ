@@ -158,9 +158,11 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
         return error.BadSetting;
     }
     const direct_bytes: u64 = if (direct_kib > 0) std.mem.alignForward(u64, direct_kib << 10, 4096) else 0;
-    const direct_count: u32 = if (direct_bytes > 0) 4 else 0;
-    // Shared single-set engram_direct (p0 + p1: 248 MiB at cap=4096, 124 MiB at cap=2048) fits in direct_bytes * 8 / 5 (256 / 128 MiB).
-    const direct_extra_bytes: u64 = if (direct_bytes > 0) std.mem.alignForward(u64, direct_bytes * 8 / 5, 4096) else 0;
+    // 2 direct buffers suffice: each prefill half's ga and gm are strictly sequential (guarded by tx_acked >= q
+    // in rdma_core), and decode/draft pack 4 disjoint slices inside direct_bufs[0..2] (-320 MiB/node @ 8K).
+    const direct_count: u32 = if (direct_bytes > 0) 2 else 0;
+    // Shared single-set engram_direct (p0 + p1: 248 MiB at cap=4096, 124 MiB at cap=2048) fits exactly in direct_bytes * 31 / 20 (-8 MiB/node @ 8K).
+    const direct_extra_bytes: u64 = if (direct_bytes > 0) std.mem.alignForward(u64, direct_bytes * 31 / 20, 4096) else 0;
     const proxy_cpu: i32 = try tcp_proxy.envI("TF_COLL_PROXY_CPU", 6);
     const stripe_kib = try tcp_proxy.envU("TF_COLL_PROXY_STRIPE_KIB", 0);
     if (stripe_kib != 0) {

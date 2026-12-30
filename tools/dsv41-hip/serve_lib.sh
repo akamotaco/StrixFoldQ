@@ -196,13 +196,20 @@ PY
 }
 
 # serve_rdma_check (TRANSPORT=rdma): this rank's device, port, GID, memlock and uverbs (rdma_check.py). The slab the
-# proxy registers is 2 x 8 slots x COLL_SLOT_KIB (plus direct zero-copy buffers when COLL_DIRECT_KIB > 0); memlock must
-# hold at least that, and 256 MiB.
+# proxy registers is 2 x nslot x COLL_SLOT_KIB (plus 2 direct zero-copy buffers + 31/20 engram direct when direct is
+# enabled, matching rdma_proxy.zig); memlock must hold at least that plus Engram mlock, and 256 MiB.
 serve_rdma_check() {
-  local dv=RDMA_DEV$RANK need direct_kib=${COLL_DIRECT_KIB:-0} direct_tot=0 nslot=8 engram_mlock_mib=0 args=()
+  local dv=RDMA_DEV$RANK need direct_kib=${COLL_DIRECT_KIB:-} direct_tot=0 nslot=8 engram_mlock_mib=0 args=()
+  if [ -z "$direct_kib" ]; then
+    if [ "${COLL_SLOT_KIB:-4352}" -ge 20480 ] 2>/dev/null; then
+      direct_kib=81920
+    else
+      direct_kib=0
+    fi
+  fi
   if [ "$direct_kib" -gt 0 ] 2>/dev/null; then
     nslot=${COLL_SLOTS:-2}
-    direct_tot=$(( direct_kib * 4 + (direct_kib * 8) / 5 ))
+    direct_tot=$(( direct_kib * 2 + (direct_kib * 31) / 20 ))
   else
     nslot=${COLL_SLOTS:-8}
   fi
@@ -210,8 +217,8 @@ serve_rdma_check() {
     local rc_var="ENGRAM_ROW_CACHE_MIB_R${RANK}"
     engram_mlock_mib=${!rc_var:-${ENGRAM_ROW_CACHE_MIB:-0}}
     [ "${ENGRAM_PIN_SCALES:-0}" = 1 ] && engram_mlock_mib=$(( engram_mlock_mib + 740 ))
-    # EngramHost + prefill_plan + AIO bounce ring (~108 MiB at PREFILL_CHUNK=8192)
-    engram_mlock_mib=$(( engram_mlock_mib + 112 ))
+    # EngramHost + prefill_plan + AIO bounce ring (~96 MiB at PREFILL_CHUNK=8192 with 4 KiB AIO slots)
+    engram_mlock_mib=$(( engram_mlock_mib + 96 ))
   fi
   need=$(( (2 * nslot * COLL_SLOT_KIB + direct_tot + 1023) / 1024 + engram_mlock_mib ))
   [ "$need" -ge 256 ] || need=256
@@ -461,6 +468,9 @@ serve_spawn() {
     kill -0 "$wrapper" 2>/dev/null || die "the rank did not start (lock wait or exec failed; $log)"
     sleep 1
   done
+  [ -s "$pidfile" ] && return 0
+  pkill -P "$wrapper" 2>/dev/null || true
+  kill "$wrapper" 2>/dev/null || true
   die "the GPU lock on $(hostname) was not free within ${LOCK_WAIT_S}s"
 }
 

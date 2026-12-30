@@ -242,6 +242,25 @@ pub const Tables = struct {
         return t;
     }
 
+    /// True when every table's weight and scale rows divide 4 KiB and start on 4 KiB boundaries (so no O_DIRECT
+    /// read ever straddles a 4 KiB block boundary, allowing 4 KiB AIO bounce slots instead of 8 KiB: -16 MiB/node).
+    pub fn allSingleBlock(t: *const Tables) bool {
+        if (t.layers.count() == 0) return false;
+        var it = t.layers.valueIterator();
+        while (it.next()) |tbl| {
+            if (tbl.row_w == 0 or tbl.row_w > dio.alignment or dio.alignment % tbl.row_w != 0) return false;
+            if (tbl.row_s == 0 or tbl.row_s > dio.alignment or dio.alignment % tbl.row_s != 0) return false;
+            if (tbl.n_spans == 0) {
+                if ((tbl.base_w % dio.alignment) != 0 or (tbl.base_s % dio.alignment) != 0) return false;
+            } else {
+                for (tbl.spans[0..tbl.n_spans]) |sp| {
+                    if ((sp.base_w % dio.alignment) != 0 or (sp.base_s % dio.alignment) != 0) return false;
+                }
+            }
+        }
+        return true;
+    }
+
     pub fn close(t: *Tables) void {
         for (t.fds.items) |fd| _ = std.c.close(fd);
         t.fds.deinit(t.gpa);

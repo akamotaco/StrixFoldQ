@@ -85,6 +85,7 @@ pub const Aio = struct {
     ctx: aio_context_t = 0,
     ring: []align(block) u8,
     slots: usize,
+    slot_stride: usize,
     // Ring-indexed per-slot metadata (eliminates per-batch heap allocs; safe because submitLocked reaps
     // any overlapping previous-lap batch before reusing slots [head, head + reads)).
     slot_dst: []?[*]u8,
@@ -103,9 +104,15 @@ pub const Aio = struct {
 
     /// The AIO context and a ring of `slots` bounce slots (8 KiB each); error.AioUnavailable when the kernel refuses.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, slots: usize) !*Aio {
+        return initWithSlot(gpa, io, slots, slot);
+    }
+
+    /// Like `init` with a configurable 4 KiB-aligned bounce slot size (`block` when tables never straddle a 4 KiB block).
+    pub fn initWithSlot(gpa: std.mem.Allocator, io: std.Io, slots: usize, stride: usize) !*Aio {
+        const sb = std.mem.alignForward(usize, @max(stride, block), block);
         const a = try gpa.create(Aio);
         errdefer gpa.destroy(a);
-        const ring = try gpa.alignedAlloc(u8, .fromByteUnits(block), slots * slot);
+        const ring = try gpa.alignedAlloc(u8, .fromByteUnits(block), slots * sb);
         errdefer gpa.free(ring);
         const slot_dst = try gpa.alloc(?[*]u8, slots);
         errdefer gpa.free(slot_dst);
@@ -122,6 +129,7 @@ pub const Aio = struct {
             .io = io,
             .ring = ring,
             .slots = slots,
+            .slot_stride = sb,
             .slot_dst = slot_dst,
             .slot_skew = slot_skew,
             .slot_bytes = slot_bytes,
@@ -216,7 +224,7 @@ pub const Aio = struct {
                 if (e.res < @as(i64, @intCast(a.slot_skew[s] + a.slot_bytes[s]))) {
                     b.failed = true;
                 } else if (a.slot_dst[s]) |d| {
-                    const at = s * slot + a.slot_skew[s];
+                    const at = s * a.slot_stride + a.slot_skew[s];
                     @memcpy(d[0..a.slot_bytes[s]], a.ring[at..][0..a.slot_bytes[s]]);
                 }
                 b.left -= 1;
@@ -244,7 +252,7 @@ pub const Aio = struct {
         if (ids.len == 0) return 0;
         const reads = if (read_scales) 2 * ids.len else ids.len;
         if (reads > a.slots or reads >= 1 << 20) return error.TooManyRows;
-        if (t.row_w + block > slot or (read_scales and t.row_s + block > slot)) return error.RowTooWide;
+        if (t.row_w > a.slot_stride or (read_scales and t.row_s > a.slot_stride)) return error.RowTooWide;
         for (ids) |x| if (x < 0 or !t.hasRow(@intCast(x))) return error.RowOutOfRange; // before the batch allocates
         const fd_w = if (t.fd_wd >= 0) t.fd_wd else t.fd_w;
         const fd_s = if (t.fd_sd >= 0) t.fd_sd else t.fd_s;
@@ -304,6 +312,11 @@ pub const Aio = struct {
             const row: u64 = @intCast(ids[i]); // checked above
             const off = if (sc) t.scaleOffset(row) else t.weightOffset(row);
             const lo = std.mem.alignBackward(u64, off, block);
+            const nbytes = std.mem.alignForward(u64, off + rb - lo, block);
+            if (nbytes > a.slot_stride) {
+                a.clearActive(bidx);
+                return error.RowTooWide;
+            }
             const s: usize = @intCast((a.head + j) % a.slots);
             a.slot_skew[s] = @intCast(off - lo);
             a.slot_bytes[s] = rb;
@@ -312,8 +325,8 @@ pub const Aio = struct {
                 .data = (id << 20) | j,
                 .lio_opcode = cmd_pread,
                 .fildes = @intCast(if (sc) fd_s else fd_w),
-                .buf = @intFromPtr(a.ring[s * slot ..].ptr),
-                .nbytes = std.mem.alignForward(u64, off + rb - lo, block),
+                .buf = @intFromPtr(a.ring[s * a.slot_stride ..].ptr),
+                .nbytes = nbytes,
                 .offset = @intCast(lo),
             };
             ptrs[j] = &cbs[j];

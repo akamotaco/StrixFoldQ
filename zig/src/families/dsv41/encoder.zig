@@ -378,6 +378,11 @@ pub const Encoder = struct {
         e.lock();
         defer e.unlock();
         const j = e.find(images) orelse return error.NotEncoded;
+        var rushed = false;
+        defer if (rushed) {
+            j.urgent = false;
+            e.gate.clearRush(j);
+        };
         while (j.state != .done and !j.pics[k].ready and !j.pics[k].skipped and j.err == null) {
             if (e.closing) return error.Closed;
             if (j.state == .paused_window) {
@@ -387,6 +392,7 @@ pub const Encoder = struct {
             }
             if (!j.urgent and (j.state == .queued or e.gate.isHeld())) {
                 j.urgent = true;
+                rushed = true;
                 e.gate.rushFor(j);
                 e.cond.signal(e.io);
             }
@@ -395,7 +401,11 @@ pub const Encoder = struct {
                 const is_cancelled = c.check(c.ptr);
                 e.lock();
                 if (is_cancelled) return error.Cancelled;
-                if (e.find(images) != j) return error.NotEncoded;
+                if (e.find(images) != j) {
+                    rushed = false;
+                    e.gate.clearRush(j);
+                    return error.NotEncoded;
+                }
                 if (j.state == .done or j.pics[k].ready or j.pics[k].skipped or j.err != null) break;
             }
             e.pic_done.waitTimeout(e.io, &e.mutex, .{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } }) catch {};
@@ -410,9 +420,26 @@ pub const Encoder = struct {
 
     /// Picture `k` of a job from the cache, else queued first and waited for, past gate and budget (lock held).
     fn encodeNow(e: *Encoder, j: *Job, k: usize, img: Image) !void {
+        var rushed_running = false;
+        defer if (rushed_running) {
+            j.urgent = false;
+            e.gate.clearRush(j);
+        };
         while (j.state == .running) {
             if (e.closing) return error.Closed;
+            // Wake the encoder thread if it is parked in `e.gate` (e.g. gate == .held during decode), avoiding deadlock.
+            if (!j.urgent and e.gate.isHeld()) {
+                j.urgent = true;
+                rushed_running = true;
+                e.gate.rushFor(j);
+                e.cond.signal(e.io);
+            }
             e.done.waitUncancelable(e.io, &e.mutex);
+        }
+        if (rushed_running) {
+            j.urgent = false;
+            e.gate.clearRush(j);
+            rushed_running = false;
         }
         if (j.err) |err| return err;
         const p = &j.pics[k];
@@ -713,7 +740,7 @@ pub const Encoder = struct {
         // Re-check rows cache right before encoding: catches duplicate images within the same request.
         if (p.digest) |*d| {
             var do_wake: ?Wake = null;
-            var old_data: []u8 = &.{};
+            var old_data: []align(16) u8 = &.{};
             e.lock();
             const hit = if (e.cache.cap > 0) blk: {
                 const owned = (e.cache.copyAlloc(e.gpa, d, p.want) catch null) orelse break :blk false;

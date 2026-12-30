@@ -47,9 +47,14 @@ fn get(srv: *Server, conn: *Conn, a: Allocator) void {
     unknown(conn, a);
 }
 
-/// A refused route's body is read and dropped, so it cannot reach the next request on this connection.
+/// A refused route's body is read and dropped if short, else the connection closes (never buffering 512 MiB for a 404/429).
 fn discardBody(conn: *Conn, a: Allocator) void {
-    _ = http_body.read(conn, a, http_body.configuredLimit()) catch {};
+    const length = if (conn.header("Content-Length")) |v| std.fmt.parseInt(u64, std.mem.trim(u8, v, " "), 10) catch null else null;
+    if (length != null and length.? <= drain_max and conn.header("Transfer-Encoding") == null) {
+        _ = http_body.read(conn, a, drain_max) catch {};
+    } else if (conn.header("Content-Length") != null or conn.header("Transfer-Encoding") != null) {
+        conn.close = true;
+    }
 }
 
 fn post(srv: *Server, conn: *Conn, a: Allocator) void {
@@ -75,9 +80,8 @@ const drain_max = 1 << 20;
 fn gated(srv: *Server, conn: *Conn, a: Allocator, which: Generation) void {
     var ticket: queue_cap.Ticket = undefined;
     if (!srv.queue.enter(&ticket, conn.arena)) {
-        const length = if (conn.header("Content-Length")) |v| std.fmt.parseInt(u64, std.mem.trim(u8, v, " "), 10) catch null else null;
         // drained, not closed: a close over unread bytes resets the connection and the client may lose the 429
-        if (length != null and length.? <= drain_max and conn.header("Transfer-Encoding") == null) discardBody(conn, a) else conn.close = true;
+        discardBody(conn, a);
         const message = json.quote(a, queue_cap.fullMessage(a, &srv.queue) catch return, .{}) catch return;
         const body = if (which == .messages)
             std.fmt.allocPrint(a, "{{\"type\": \"error\", \"error\": {{\"type\": \"rate_limit_error\", \"message\": {s}}}}}", .{message}) catch return

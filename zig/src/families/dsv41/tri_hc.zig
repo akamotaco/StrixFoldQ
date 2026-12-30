@@ -457,10 +457,10 @@ test "aux.hc_mix_dec and aux.hc_mix_pf_c/hc_finish_c dispatch cleanly and fall b
     const h = stand(1);
     const part = stand(2);
     const ps: Posted = .{ .gathered = stand(3), .world = 2, .h_out = stand(4) };
-    // mixPart decode R=16 and Par4 R=20 -> aux.hc_mix_dec; R=33 (> hc_dec_max_rows) -> _hc_mix_part
+    // mixPart decode R=16 and Par4 R=48 -> aux.hc_mix_dec; R=hc_dec_max_rows+1 -> _hc_mix_part
     try mixPart(t, h, ps, stand(6), stand(7), stand(5), part, 16, 5120);
-    try mixPart(t, h, ps, stand(6), stand(7), stand(5), part, 20, 5120);
-    try mixPart(t, h, null, stand(6), stand(7), stand(5), part, 33, 5120);
+    try mixPart(t, h, ps, stand(6), stand(7), stand(5), part, 48, 5120);
+    try mixPart(t, h, null, stand(6), stand(7), stand(5), part, tri_aux.hc_dec_max_rows + 1, 5120);
     // hcPrePf -> aux.hc_mix_pf_c + aux.hc_finish_c; wrong width -> Triton fallback
     try std.testing.expectEqual(ps.h_out, try hcPrePf(t, h, stand(5), stand(6), stand(7), stand(8), stand(9), 1e-20, 1e-6, 20, stand(10), stand(11), stand(12), stand(13), part, ps, 1024, 5120));
     try std.testing.expectEqual(h, try hcPrePf(t, h, stand(5), stand(6), stand(7), stand(8), stand(9), 1e-20, 1e-6, 20, stand(10), stand(11), stand(12), stand(13), part, null, 8, 2560));
@@ -469,7 +469,7 @@ test "aux.hc_mix_dec and aux.hc_mix_pf_c/hc_finish_c dispatch cleanly and fall b
     try std.testing.expectEqual(tri_aux.hcDecGrid(16), it[0].grid);
     try std.testing.expectEqual(@as(u32, tri_aux.hc_dec_block), it[0].block);
     try std.testing.expectEqualStrings("aux.hc_mix_dec", it[1].name);
-    try std.testing.expectEqual(tri_aux.hcDecGrid(20), it[1].grid);
+    try std.testing.expectEqual(tri_aux.hcDecGrid(48), it[1].grid);
     try std.testing.expectEqualStrings("_hc_mix_part", it[2].name);
     try std.testing.expectEqualStrings("aux.hc_mix_pf_c", it[3].name);
     try std.testing.expectEqual(tri_aux.hcGrid(1024), it[3].grid);

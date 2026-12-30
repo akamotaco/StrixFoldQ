@@ -439,7 +439,8 @@ pub const Model = struct {
 
         // from the kit opened above: the Triton variants and the helpers, never resolved mid-request
         m.set = try gpu.aot.Set.fromKit(gpa, m.kit);
-        errdefer m.set.deinit();
+        var kernels_ready = false;
+        errdefer if (!kernels_ready) m.set.deinit();
         m.ops = try hip_load.ops(m.kit, dev_caps.wall_clock_hz);
         m.ex = try hip_load.exact(m.kit);
         m.aux = try hip_load.aux(m.kit, m.aux_which);
@@ -448,6 +449,7 @@ pub const Model = struct {
         m.dk = try hip_load.dense(m.kit);
         m.fk = try hip_load.fitqExperts(m.kit);
         m.fql = try hip_load.fitqLinear(m.kit);
+        kernels_ready = true;
         errdefer m.unloadKernels();
         // the paced L2 prefetch needs its kernel: CUDA's tf_ds_l2_prefetch_kernel, on HIP the kit's glue.l2_prefetch
         // (a touch into the 32 MB memory-side cache); a kit without it refuses TF_DS_L2_PREFETCH here
@@ -524,6 +526,9 @@ pub const Model = struct {
         errdefer m.arena.deinit();
         m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = &m.aux }, .blas = undefined, .comm = &m.coll, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .fk = if (m.fk) |*k| k else null, .fql = if (m.fql) |*k| k else null, .decode_fp16_gather = m.decode_fp16_gather };
         m.eng.round_rows = o.round_rows;
+        // Post-replayCut decoder scratch (sh.pool + sh.taps) only runs on <= c.window rows in serving
+        // (unless TF_DS_WINDOW_LOGITS or TF_DS_CAPTURE_HIN_DIR requests full-chunk decoder rows; -176..432 MiB/node).
+        m.eng.dec_cap = if (m.window_dir == null and std.c.getenv("TF_DS_CAPTURE_HIN_DIR") == null) c.window else 0;
         // split prefill: two halves in the space of one whole chunk (TP2 only; an Engram layer past the replay cut would
         // need fillSplit's Engram steps after it)
         if (m.split_min > 0) {
@@ -535,9 +540,9 @@ pub const Model = struct {
         // scratch pool (FITQ/linear/BLAS/attention/indexer/MoE/Engram kv/taps).
         const ga_bytes_0 = sp.world * caps[0] * c.hidden * 4;
         const ga_bytes_1 = sp.world * caps[1] * c.hidden * 4;
-        const use_direct = m.coll.direct_bufs[0] != 0 and m.coll.direct_bufs[1] != 0 and
+        const use_direct = m.coll.direct_bufs[0] != 0 and
             m.coll.direct_buf_bytes >= ga_bytes_0 and
-            (caps[1] == 0 or (m.coll.direct_bufs[2] != 0 and m.coll.direct_bufs[3] != 0 and m.coll.direct_buf_bytes >= ga_bytes_1));
+            (caps[1] == 0 or (m.coll.direct_bufs[1] != 0 and m.coll.direct_buf_bytes >= ga_bytes_1));
         var ew_k: usize = 0;
         var ew_n: usize = 0;
         for (m.w.layers) |lay| if (lay.engram_wkv) |ew| {
@@ -563,16 +568,19 @@ pub const Model = struct {
             };
         }
         const engram_other: u64 = if (use_direct_engram and !all_engram_fused_add) try m.arena.take(engram_cap * (ew_n / 2) * 4) else 0;
+        // Each split half's ga and gm are strictly sequential (attnMixes consumes prev gm before attention writes ga;
+        // ffnMixes consumes ga before moe writes gm), so dir0 shares direct_bufs[0] and dir1 shares direct_bufs[1]
+        // (guarded by tx_acked >= q in rdma_core for prompt_attn/prompt_moe; -320 MiB/node @ 8K, -160 MiB/node @ 4K).
         const dir0: ?prompt.Chunk.Direct = if (use_direct) .{
             .ga = m.coll.direct_bufs[0],
-            .gm = m.coll.direct_bufs[1],
+            .gm = m.coll.direct_bufs[0],
             .ekg_p0 = if (use_direct_engram) m.coll.direct_engram_base else 0,
             .ekg_p1 = if (use_direct_engram) m.coll.direct_engram_base + p0_sz else 0,
             .ekg_other = engram_other,
         } else null;
         const dir1: ?prompt.Chunk.Direct = if (use_direct and caps[1] > 0) .{
-            .ga = m.coll.direct_bufs[2],
-            .gm = m.coll.direct_bufs[3],
+            .ga = m.coll.direct_bufs[1],
+            .gm = m.coll.direct_bufs[1],
             .ekg_p0 = if (use_direct_engram) m.coll.direct_engram_base else 0,
             .ekg_p1 = if (use_direct_engram) m.coll.direct_engram_base + p0_sz else 0,
             .ekg_other = engram_other,
@@ -589,9 +597,9 @@ pub const Model = struct {
         }
         if (use_direct) {
             if (use_direct_engram) {
-                std.log.info("dsv41: rank {d} direct zero-copy RDMA gather enabled ({d} bufs x {d} MiB + {d} MiB engram direct)", .{ o.rank, if (caps[1] > 0) @as(usize, 4) else @as(usize, 2), m.coll.direct_buf_bytes >> 20, engram_direct_need >> 20 });
+                std.log.info("dsv41: rank {d} direct zero-copy RDMA gather enabled ({d} bufs x {d} MiB + {d} MiB engram direct)", .{ o.rank, if (caps[1] > 0) @as(usize, 2) else @as(usize, 1), m.coll.direct_buf_bytes >> 20, engram_direct_need >> 20 });
             } else {
-                std.log.info("dsv41: rank {d} direct zero-copy RDMA gather enabled ({d} bufs x {d} MiB)", .{ o.rank, if (caps[1] > 0) @as(usize, 4) else @as(usize, 2), m.coll.direct_buf_bytes >> 20 });
+                std.log.info("dsv41: rank {d} direct zero-copy RDMA gather enabled ({d} bufs x {d} MiB)", .{ o.rank, if (caps[1] > 0) @as(usize, 2) else @as(usize, 1), m.coll.direct_buf_bytes >> 20 });
             }
         } else if (m.coll.direct_bufs[0] != 0 and m.coll.direct_buf_bytes < ga_bytes_0) {
             std.log.warn("dsv41: rank {d} direct RDMA buffer ({d} KiB) too small for chunk cap {d} (need TF_COLL_DIRECT_KIB>={d}); falling back to staged gathers", .{ o.rank, m.coll.direct_buf_bytes >> 10, caps[0], ga_bytes_0 >> 10 });
@@ -621,21 +629,22 @@ pub const Model = struct {
             @max(sp.world * o.round_rows * rd_en_max * 4, sp.world * o.round_rows * 512),
             sp.world * dr_rows_max * c.hidden * 4,
         );
+        const dec_slice = std.mem.alignForward(usize, dec_direct_need, 4096);
         const can_dec_direct = sp.world == 2 and m.decode_direct and
             m.coll.direct_bufs[0] != 0 and m.coll.direct_bufs[1] != 0 and
-            m.coll.direct_bufs[2] != 0 and m.coll.direct_bufs[3] != 0 and
-            m.coll.direct_buf_bytes >= dec_direct_need;
+            m.coll.direct_buf_bytes >= 2 * dec_slice;
         const db = m.coll.direct_bufs;
+        // Pack 4 disjoint 4K-aligned decode/draft direct slices inside direct_bufs[0..2] so decode stays 100% pipelined.
         const rd_direct: round.Round.DirectBufs = if (can_dec_direct)
-            .{ .ga = db[0], .gm = db[1], .ekg = db[2], .head_meta = db[3], .eph_base = m.ch.eph_dec_base, .eph_bytes = m.ch.eph_dec_bytes }
+            .{ .ga = db[0], .gm = db[1], .ekg = db[0] + dec_slice, .head_meta = db[1] + dec_slice, .eph_base = m.ch.eph_dec_base, .eph_bytes = m.ch.eph_dec_bytes }
         else
             .{ .eph_base = m.ch.eph_dec_base, .eph_bytes = m.ch.eph_dec_bytes };
         const dr_direct: draft.Drafter.DirectBufs = if (can_dec_direct)
-            .{ .ga = db[0], .gm = db[1], .mg = db[3], .eph_base = m.ch.eph_dec_base, .eph_bytes = m.ch.eph_dec_bytes }
+            .{ .ga = db[0], .gm = db[1], .mg = db[1] + dec_slice, .eph_base = m.ch.eph_dec_base, .eph_bytes = m.ch.eph_dec_bytes }
         else
             .{ .eph_base = m.ch.eph_dec_base, .eph_bytes = m.ch.eph_dec_bytes };
         if (can_dec_direct) {
-            std.log.info("dsv41: rank {d} decode/draft direct zero-copy RDMA enabled (reusing direct_bufs[0..3])", .{o.rank});
+            std.log.info("dsv41: rank {d} decode/draft direct zero-copy RDMA enabled (4 disjoint slices inside direct_bufs[0..2])", .{o.rank});
         }
         if (fitq_experts.prefill_down_bf16) {
             std.log.info("dsv41: rank {d} FITQ MoE prefill BF16 down_out enabled (-125.8 MiB scratch at cap=2048)", .{o.rank});
@@ -708,6 +717,7 @@ pub const Model = struct {
                 m.dr.?.graphs = &m.pgraphs.?;
             }
         }
+        errdefer if (m.dr) |*dr| dr.deinit();
         errdefer if (m.pgraphs) |*g| g.deinit();
         try m.stream.synchronize();
         try ctx.synchronize(); // the setup's legacy-stream copies too
@@ -736,6 +746,9 @@ pub const Model = struct {
         }
 
         // Engram on the host: the compressed token map, the multipliers, the tables and 64 readers
+        errdefer if (m.tables) |*t| t.close();
+        errdefer if (m.epool) |p| p.deinit(gpa);
+        errdefer if (m.aio) |x| x.deinit();
         if (o.engram_dir) |edir| {
             const map_text = try std.Io.Dir.cwd().readFileAlloc(io, o.token_map orelse return error.NoTokenMap, a, .limited(1 << 26));
             const map = try std.json.parseFromSliceLeaky([]i32, a, map_text, .{});
@@ -750,16 +763,15 @@ pub const Model = struct {
             if (!o.engram_aio) m.epool = try engram_io.Pool.init(gpa, io, 64);
             m.eh = try prompt.EngramHost.initWithShard(a, c, engram.Hasher.init(c.*, map, mult), &m.tables.?, m.epool, sp.rank, sp.world, m.prefill_chunk, m.engram_shard);
             if (o.engram_aio) {
-                // Prompt chunks and decode rounds never overlap: share one 4096-slot AIO ring (-8 MiB mlocked RAM).
+                // Prompt chunks and decode rounds never overlap: share one 4096-slot AIO ring; use 4 KiB slots when
+                // all tables are 4 KiB-aligned divisors (-16 MiB/node mlocked RAM).
                 const aio_slots = @max(@as(usize, 4096), 1024 * ((o.round_rows + 15) / 16));
-                m.aio = try engram_aio.Aio.init(gpa, io, aio_slots);
+                const aio_slot_bytes: usize = if (m.tables.?.allSingleBlock()) engram_aio.block else engram_aio.slot;
+                m.aio = try engram_aio.Aio.initWithSlot(gpa, io, aio_slots, aio_slot_bytes);
                 m.eh.?.aio = m.aio;
                 m.eh.?.paio = m.aio;
             }
         } else if (c.engram_layers.slice().len > 0) return error.NoEngramTables;
-        errdefer if (m.tables) |*t| t.close();
-        errdefer if (m.epool) |p| p.deinit(gpa);
-        errdefer if (m.aio) |x| x.deinit();
 
         // a vision checkpoint's image routing bias (loaded eagerly; img_buf allocated lazily on first image request, -320 MiB/node on text)
         if (c.vision and o.modalities == .text_image) {
@@ -898,8 +910,8 @@ pub const Model = struct {
         m.host_pos = try a.alloc(i64, m.prefill_chunk);
         m.ids64 = try a.alloc(i64, m.prefill_chunk);
         m.vocab = sp.world * m.w.head.n;
-        m.logits = if (o.rank == 0) try a.alloc(f32, round.max_rows * m.vocab) else &.{};
-        m.head_meta_pinned = try gpu.HostBuffer.alloc(d, sp.world * round.max_rows * 128 * @sizeOf(u32));
+        m.logits = if (o.rank == 0) try a.alloc(f32, o.round_rows * m.vocab) else &.{};
+        m.head_meta_pinned = try gpu.HostBuffer.alloc(d, sp.world * o.round_rows * 128 * @sizeOf(u32));
         errdefer m.head_meta_pinned.free();
         m.head_meta_host = m.head_meta_pinned.slice(u32);
         m.ev_head = try gpu.Event.init(d, false);
@@ -1926,10 +1938,11 @@ pub const Model = struct {
         const t = try m.gpa.create(round.PhaseTimer);
         errdefer m.gpa.destroy(t);
         t.* = try round.PhaseTimer.init(m.gpa, m.ctx.d);
-        m.timer = t;
+        errdefer t.deinit();
         const pt = try m.gpa.create(round.PhaseTimer);
         errdefer m.gpa.destroy(pt);
         pt.* = try round.PhaseTimer.init(m.gpa, m.ctx.d);
+        m.timer = t;
         m.ptimer = pt;
         m.rd.timer = t;
     }

@@ -452,14 +452,16 @@ pub const Stream = struct {
         const done = s.emitted().len;
         const deadline = @max(s.think_soft_at, s.think_soft_deadline);
         for (tokens, 0..) |t, i| {
+            if (@as(i64, t) == s.think_end) return null;
+            if (s.isEos(t)) return null;
             const pos = done + i + 1;
+            if (pos > s.max_new) return null;
             if (hard and pos >= s.think_budget) return .{ .index = i, .action = .close };
             if (soft and pos >= s.think_soft_at) {
                 if (pos >= deadline or s.think_soft_breaks.len == 0) return .{ .index = i, .action = .soft };
                 const prev: ?u32 = if (i > 0) tokens[i - 1] else if (done > 0) s.emitted()[done - 1] else null;
                 if (prev) |p| if (isSoftBreak(s.think_soft_breaks, p)) return .{ .index = i, .action = .soft };
             }
-            if (@as(i64, t) == s.think_end) return null;
         }
         return null;
     }

@@ -516,8 +516,8 @@ pub const hc_nb = 40;
 /// aux.hc_mix_pf: rows a workgroup, and the column blocks of a row group.
 pub const hc_rows_wg = 32;
 pub const hc_cols = 10;
-/// aux.hc_mix_dec (decode mHC mix, rows 1..32 in 4-row tiles), aux.hc_finish (single-pass prefill mHC finish), and aux.engram_gate.
-pub const hc_dec_max_rows = 32;
+/// aux.hc_mix_dec (decode mHC mix, rows 1..80 in 4-row tiles), aux.hc_finish (single-pass prefill mHC finish), and aux.engram_gate.
+pub const hc_dec_max_rows = 80;
 pub const hc_dec_rpw = 4;
 pub const hc_dec_block = 256;
 pub fn hcDecGrid(rows: usize) [3]u32 {

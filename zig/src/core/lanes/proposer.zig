@@ -106,13 +106,34 @@ pub const SuffixLookup = struct {
         return key;
     }
 
+    const max_positions_per_key: usize = 64;
+
     fn extend(s: *SuffixLookup, context: []const u32) !void {
         const n = s.params.ngram;
+        const max_run: usize = @intCast(@max(s.params.max_extension, 0) + @as(i64, @intCast(n)));
         var position = @max(s.indexed, n - 1);
+        var run_tok: u32 = if (position > 0) context[position - 1] else 0;
+        var run_len: usize = 0;
         while (position < context.len) : (position += 1) {
+            const tok = context[position];
+            if (tok == run_tok) {
+                run_len += 1;
+                // Skip interior positions of long identical-token runs (e.g. hundreds of image placeholders),
+                // avoiding multi-hundred-thousand redundant map lookups and position list bloat.
+                if (run_len > max_run) continue;
+            } else {
+                run_tok = tok;
+                run_len = 1;
+            }
             const got = try s.index.getOrPut(s.gpa, s.keyAt(context, position + 1));
             if (!got.found_existing) got.value_ptr.* = .empty;
-            try got.value_ptr.append(s.gpa, @intCast(position));
+            const list = got.value_ptr;
+            if (list.items.len >= max_positions_per_key) {
+                const keep = max_positions_per_key / 2;
+                std.mem.copyForwards(u32, list.items[0..keep], list.items[list.items.len - keep ..]);
+                list.shrinkRetainingCapacity(keep);
+            }
+            try list.append(s.gpa, @intCast(position));
         }
         s.indexed = context.len;
     }
@@ -202,4 +223,18 @@ test "suffix lookup copies the continuation after a repeated n-gram" {
     const got = try s.propose(&ctx, 3);
     try std.testing.expectEqualSlices(u32, &.{ 4, 5, 9 }, got);
     try std.testing.expectEqual(@as(i64, 3), s.last_match);
+}
+
+test "suffix lookup bounds identical-token placeholder runs without losing boundary matches" {
+    const gpa = std.testing.allocator;
+    var s = try SuffixLookup.init(gpa, .{ .ngram = 3, .min_match = 3 });
+    defer s.deinit();
+    var ctx: std.ArrayList(u32) = .empty;
+    defer ctx.deinit(gpa);
+    try ctx.appendNTimes(gpa, 99999, 2000);
+    try ctx.appendSlice(gpa, &.{ 10, 20, 30, 40, 50, 99, 10, 20, 30 });
+    const got = try s.propose(ctx.items, 3);
+    try std.testing.expectEqualSlices(u32, &.{ 40, 50, 99 }, got);
+    const img_key = s.keyAt(ctx.items, 3);
+    try std.testing.expect(s.index.get(img_key).?.items.len <= SuffixLookup.max_positions_per_key);
 }

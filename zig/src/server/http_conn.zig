@@ -69,7 +69,7 @@ pub const Conn = struct {
         c.out.deinit(c.gpa);
     }
 
-    fn fill(c: *Conn, timeout_ms: i32) IoError!usize {
+    pub fn fill(c: *Conn, timeout_ms: i32) IoError!usize {
         if (c.start == c.end) {
             c.start = 0;
             c.end = 0;
@@ -251,7 +251,11 @@ pub const Conn = struct {
         while (true) {
             const line = c.readLine(a, max_line + 1, c.timeouts.read_ms) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => "",
+                else => {
+                    c.broken = true;
+                    c.close = true;
+                    return false;
+                },
             };
             if (line.len > max_line) {
                 try c.sendError(a, 431, "Line too long", "got more than 65536 bytes when reading header line");

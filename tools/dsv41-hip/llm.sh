@@ -778,6 +778,8 @@ build_profile_conf() {
       16k)
         upsert_conf_key "$out_conf" "CONTEXT" "16384"
         upsert_conf_key "$out_conf" "POOL" "16384"
+        upsert_conf_key "$out_conf" "MAX_IMAGE_TOKENS" "8192"
+        upsert_conf_key "$out_conf" "PROMPT_CACHE_GIB" "0.5"
         ;;
       *)
         err "알 수 없는 프로필: $profile (사용 가능: 524k | 1m | wide | 16k)"
@@ -923,9 +925,33 @@ cmd_start_mistral5() {
         ;;
       --rdma|rdma)                        transport="rdma" ;;
       --tcp|tcp|--no-rdma)                transport="tcp" ;;
-      --thinking-budget=*)                thinking_budget="${arg#--thinking-budget=}" ;;
-      --reserve-answer=*|--reserve-answer-tokens=*) reserve_answer="${arg#*=}" ;;
-      --temp=*)                           temp="${arg#--temp=}" ;;
+      --thinking-budget=*)
+        local tbv="${arg#--thinking-budget=}"
+        if [[ "$tbv" =~ ^[0-9]+$ ]]; then
+          thinking_budget="$tbv"
+        else
+          err "알 수 없는 --thinking-budget 값: '${tbv}' (0 이상의 정수)"
+          return 2
+        fi
+        ;;
+      --reserve-answer=*|--reserve-answer-tokens=*)
+        local rav="${arg#*=}"
+        if [[ "$rav" =~ ^[0-9]+$ ]]; then
+          reserve_answer="$rav"
+        else
+          err "알 수 없는 --reserve-answer 값: '${rav}' (0 이상의 정수)"
+          return 2
+        fi
+        ;;
+      --temp=*)
+        local tv="${arg#--temp=}"
+        if [[ "$tv" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+          temp="$tv"
+        else
+          err "알 수 없는 --temp 값: '${tv}' (0 이상의 숫자, 예: 0.0, 0.6)"
+          return 2
+        fi
+        ;;
       --thermal=*)                        thermal_mode="${arg#--thermal=}" ;;
       --balanced|--balanced-120w)         thermal_mode="balanced-120w" ;;
       --thermal|--thermal-on|--boost-140w) thermal_mode="boost-140w" ;;
@@ -1111,7 +1137,11 @@ EOF
   done
 
   if [ "$ready" -ne 1 ]; then
-    err "420초 내에 Mistral 5 Flash 서버가 준비되지 않았습니다."
+    err "420초 내에 Mistral 5 Flash 서버가 준비되지 않았습니다. 잔여 프로세스를 정리합니다."
+    ssh -n "$NODE0_SSH" "pkill -x warpgrid 2>/dev/null || true" 2>/dev/null || true
+    pkill -x warpgrid 2>/dev/null || true
+    rm -f "$ACTIVE_ENGINE_FILE" "$MISTRAL5_ACTIVE_ENV"
+    [ -x "$THERMAL_CTL_SCRIPT" ] && [ "$thermal_mode" != "off" ] && "$THERMAL_CTL_SCRIPT" off --if-installed || true
     return 1
   fi
 
@@ -1119,13 +1149,17 @@ EOF
   ssh -n "$NODE0_SSH" "grep -E 'ablit sidecar|MTP loaded|Direct ibverbs|Loaded 52 blocks' ${MISTRAL5_LOG_R0_REMOTE} | tail -n 5" 2>/dev/null || true
 
   # 7. HTTPS + API Key 자동 검증
-  local api_key models_out
-  api_key=$(cat "$KEY_FILE")
-  models_out=$(curl -sS --max-time 10 --cacert "$CA_CERT" -H "Authorization: Bearer ${api_key}" "${HTTPS_BASE}/v1/models" || true)
-  if python3 -c 'import json,sys; d=json.loads(sys.argv[1]); ids=[m.get("id") for m in d.get("data",[])]; sys.exit(0 if sys.argv[2] in ids else 1)' "$models_out" "$model_id" 2>/dev/null; then
-    ok "HTTPS + API Key 검증 성공! (활성 모델: ${model_id})"
+  if [ -f "$KEY_FILE" ]; then
+    local api_key models_out
+    api_key=$(cat "$KEY_FILE")
+    models_out=$(curl -sS --max-time 10 --cacert "$CA_CERT" -H "Authorization: Bearer ${api_key}" "${HTTPS_BASE}/v1/models" || true)
+    if python3 -c 'import json,sys; d=json.loads(sys.argv[1]); ids=[m.get("id") for m in d.get("data",[])]; sys.exit(0 if sys.argv[2] in ids else 1)' "$models_out" "$model_id" 2>/dev/null; then
+      ok "HTTPS + API Key 검증 성공! (활성 모델: ${model_id})"
+    else
+      warn "HTTPS /v1/models 응답 확인 필요 (기대: ${model_id}): $models_out"
+    fi
   else
-    warn "HTTPS /v1/models 응답 확인 필요 (기대: ${model_id}): $models_out"
+    warn "API 키 파일이 없어 HTTPS 검증을 건너뜁니다: ${KEY_FILE}"
   fi
   echo ""
   cmd_info
@@ -1192,7 +1226,7 @@ cmd_start() {
       --fitq2-stock|fitq2-stock)                       is_fitq2=1; is_fitq15=0; is_unbound=0 ;;
       --fitq2-unbound|--fitq2-325-unbound|fitq2-unbound|2.0-unbound) is_fitq2=1; is_fitq15=0; is_unbound=1 ;;
       --unbound|unbound|u)                             is_unbound=1 ;;
-      --stock|stock|s|orig)                            is_fitq2=1; is_fitq15=0; is_unbound=0 ;;
+      --stock|stock|s|orig)                            is_unbound=0 ;;
       --fitq10|--fitq10-stock|1.0)                     is_fitq2=0; is_fitq15=0; is_unbound=0 ;;
       --fitq10-unbound|1.0-unbound)                    is_fitq2=0; is_fitq15=0; is_unbound=1 ;;
       --fitq15|--fitq15-pro|--fitq15-stock|fitq15|fitq15-stock|1.5) is_fitq2=0; is_fitq15=1 ;;
@@ -1620,14 +1654,18 @@ cmd_start() {
   fi
 
   # 7. HTTPS + API Key 자동 검증 (정확한 model ID 일치 확인)
-  local api_key
-  api_key=$(cat "$KEY_FILE")
-  local models_out
-  models_out=$(curl -sS --max-time 10 --cacert "$CA_CERT" -H "Authorization: Bearer ${api_key}" "${HTTPS_BASE}/v1/models" || true)
-  if python3 -c 'import json,sys; d=json.loads(sys.argv[1]); ids=[m.get("id") for m in d.get("data",[])]; sys.exit(0 if sys.argv[2] in ids else 1)' "$models_out" "$model_id" 2>/dev/null; then
-    ok "HTTPS + API Key 검증 성공! (활성 모델: ${model_id})"
+  if [ -f "$KEY_FILE" ]; then
+    local api_key
+    api_key=$(cat "$KEY_FILE")
+    local models_out
+    models_out=$(curl -sS --max-time 10 --cacert "$CA_CERT" -H "Authorization: Bearer ${api_key}" "${HTTPS_BASE}/v1/models" || true)
+    if python3 -c 'import json,sys; d=json.loads(sys.argv[1]); ids=[m.get("id") for m in d.get("data",[])]; sys.exit(0 if sys.argv[2] in ids else 1)' "$models_out" "$model_id" 2>/dev/null; then
+      ok "HTTPS + API Key 검증 성공! (활성 모델: ${model_id})"
+    else
+      warn "HTTPS /v1/models 응답 확인 필요 (기대: ${model_id}): $models_out"
+    fi
   else
-    warn "HTTPS /v1/models 응답 확인 필요 (기대: ${model_id}): $models_out"
+    warn "API 키 파일이 없어 HTTPS 검증을 건너뜁니다: ${KEY_FILE}"
   fi
   echo ""
   cmd_info
@@ -1646,7 +1684,8 @@ cmd_stop() {
   fi
   # 2. StrixFold (DeepSeek) 종료
   if check_running_strixfold || [ -f "$ACTIVE_FILE" ]; then
-    local conf="$CONF_UNBOUND"
+    local conf="$CONF_FITQ2_UNBOUND"
+    [ -f "$conf" ] || conf="$CONF_UNBOUND"
     if [ -f "$ACTIVE_FILE" ] && [ -f "$(cat "$ACTIVE_FILE")" ]; then
       conf=$(cat "$ACTIVE_FILE")
     fi

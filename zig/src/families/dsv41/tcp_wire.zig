@@ -114,7 +114,7 @@ pub const Wire = struct {
         var w: Wire = .{ .rank = rank, .epoch = epoch, .opt = opt };
         errdefer w.closeFds();
         for (addrs, 0..) |ip, i| {
-            const fd = if (rank == 0) try listenOne(ip, port + @as(u16, @intCast(i))) else try connectOne(ip, port + @as(u16, @intCast(i)), opt.connect_ns);
+            const fd = if (rank == 0) try listenOne(ip, port + @as(u16, @intCast(i)), opt.connect_ns) else try connectOne(ip, port + @as(u16, @intCast(i)), opt.connect_ns);
             w.fds[i] = fd;
             w.links = i + 1;
             tune(fd, opt);
@@ -187,10 +187,10 @@ pub const Wire = struct {
     /// links when it is at least opt.stripe_min bytes and there is more than one link.
     pub fn exchange(w: *Wire, site: u32, out: []const u8, in: []u8) Error!void {
         w.peer_wait_ns = never_arrived;
-        if (w.status()) |e| return e;
-        if (out.len != in.len) return w.failed(error.Mismatch, "local send and receive sizes differ");
         _ = w.busy.fetchAdd(1, .acq_rel);
         defer _ = w.busy.fetchSub(1, .acq_rel);
+        if (w.status()) |e| return e;
+        if (out.len != in.len) return w.failed(error.Mismatch, "local send and receive sizes differ");
         w.seq += 1;
         const parts: usize = if (w.links > 1 and out.len >= w.opt.stripe_min) w.links else 1;
         var io: [max_links]Part = undefined;
@@ -377,7 +377,7 @@ fn sockaddr(ip: [4]u8, port: u16) c.sockaddr.in {
     return .{ .port = std.mem.nativeToBig(u16, port), .addr = @bitCast(ip) };
 }
 
-fn listenOne(ip: [4]u8, port: u16) Error!c.fd_t {
+fn listenOne(ip: [4]u8, port: u16, ns: u64) Error!c.fd_t {
     const fd = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
     if (fd < 0) return error.SocketFailed;
     defer _ = c.close(fd);
@@ -386,9 +386,22 @@ fn listenOne(ip: [4]u8, port: u16) Error!c.fd_t {
     var a = sockaddr(ip, port);
     if (c.bind(fd, @ptrCast(&a), @sizeOf(c.sockaddr.in)) != 0) return error.SocketFailed;
     if (c.listen(fd, 1) != 0) return error.SocketFailed;
-    const peer = c.accept(fd, null, null);
-    if (peer < 0) return error.SocketFailed;
-    return peer;
+    const deadline = monotonicNs() +% ns;
+    var pfd = [1]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
+    while (true) {
+        const now = monotonicNs();
+        if (now >= deadline) return error.Timeout;
+        const rem_ms = @max(@as(u64, 1), @min((deadline - now) / std.time.ns_per_ms, std.math.maxInt(c_int)));
+        const r = c.poll(&pfd, 1, @intCast(rem_ms));
+        if (r > 0) break;
+        if (r == 0) return error.Timeout;
+        if (c.errno(r) != .INTR) return error.SocketFailed;
+    }
+    while (true) {
+        const peer = c.accept(fd, null, null);
+        if (peer >= 0) return peer;
+        if (c.errno(peer) != .INTR) return error.SocketFailed;
+    }
 }
 
 fn connectOne(ip: [4]u8, port: u16, ns: u64) Error!c.fd_t {

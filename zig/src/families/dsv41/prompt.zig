@@ -146,6 +146,7 @@ pub const Engine = struct {
     plain: Rope,
     compressed: Rope,
     round_rows: usize = 16, // a concurrent round's rows at most (TF_DS_ROUND_ROWS; round.max_rows at most)
+    dec_cap: usize = 0, // max post-replayCut decoder rows (0: full chunk cap; c.window=128 in serving -> -176..432 MiB/node)
     staging: ?*gpu.Staging = null, // host bytes to the device (upload); pinned staging ring on HIP
     dk: ?*const dense.Kernels = null, // dense.hip kernels
     fk: ?*const fitq_experts.Kernels = null, // fitq2_moe.hip kernels
@@ -307,6 +308,7 @@ pub const Chunk = struct {
     // pruned_rows rows)
     pool: u64 = 0,
     pool_ms: usize = 0,
+    pool_cap: usize = 0,
     bmax: u64 = 0,
     pidx: u64 = 0,
     every: u64 = 0,
@@ -339,7 +341,8 @@ pub const Chunk = struct {
     kv: u64 = 0, // bf16 [cap, hc * D + D]: the ranks' sum
     ktop: u64 = 0, // int64 [cap, index_topk]: torch's top-k values for _topk_finish
     // the DSpark taps and the head
-    taps: u64 = 0, // bf16 [taps, cap, D]: each tap layer's mean of the streams (Model.forward's taps)
+    taps: u64 = 0, // bf16 [taps, taps_cap, D]: each tap layer's mean of the streams (Model.forward's taps)
+    taps_cap: usize = 0,
     head_x: u64 = 0, // bf16 [1, D]: collapse_norm of the last row
     head_l: u64 = 0, // fp32 [1, this rank's vocabulary columns]: its logits
     head_g: u64 = 0, // fp32 [world, 1, columns]: their gather (the prompt's logits, rank after rank)
@@ -487,8 +490,9 @@ pub const Chunk = struct {
             ch.cidxp = sh.cidxp;
             const cb = c.candidate_block;
             ch.pool_ms = (ch.max_comp + cb - 1) / cb;
+            ch.pool_cap = if (sh.pool_cap > 0) sh.pool_cap else cap;
             if (ch.pool_ms > c.candidate_blocks) {
-                ch.pool = if (sh.pool != 0) sh.pool else try a.take(cap * ch.pool_ms);
+                ch.pool = if (sh.pool != 0) sh.pool else try a.take(ch.pool_cap * ch.pool_ms);
                 ch.bmax = sh.bmax;
                 ch.pidx = sh.pidx;
             }
@@ -528,6 +532,7 @@ pub const Chunk = struct {
         ch.head_l = sh.head_l;
         ch.head_g = sh.head_g;
         ch.taps = sh.taps;
+        ch.taps_cap = if (sh.taps_cap > 0) sh.taps_cap else cap;
         try fill(e, ch.neg, 0xff, cap * 8);
         return ch;
     }
@@ -579,6 +584,7 @@ pub const SharedScratch = struct {
     ktop: u64 = 0,
     cidxp: u64 = 0,
     pool: u64 = 0,
+    pool_cap: usize = 0,
     bmax: u64 = 0,
     pidx: u64 = 0,
     every: u64 = 0,
@@ -591,6 +597,7 @@ pub const SharedScratch = struct {
     head_l: u64 = 0,
     head_g: u64 = 0,
     taps: u64 = 0,
+    taps_cap: usize = 0,
 };
 
 /// Allocates one set of shared ephemeral chunk scratch buffers sized for `cap` rows and `tokens` context (split-prefill).
@@ -645,6 +652,8 @@ pub fn allocSharedScratchFor(e: *const Engine, a: *Arena, cap: usize, tokens: us
     const o_bytes = align256(cap * hl * hd * 2);
     const u_bytes = align256(cap * groups * o_lora * 2);
 
+    // Layers >= cut only run on <= dec_cap rows after replayCut (128 in serving), hiding pool + taps inside enc_bytes.
+    const dec_cap: usize = if (e.dec_cap > 0 and e.dec_cap < cap) e.dec_cap else cap;
     var min_ratio: usize = 0;
     for (e.w.layers) |lay| {
         if (lay.ratio != 0 and (min_ratio == 0 or lay.ratio < min_ratio)) min_ratio = lay.ratio;
@@ -658,7 +667,7 @@ pub fn allocSharedScratchFor(e: *const Engine, a: *Arena, cap: usize, tokens: us
         const cb = c.candidate_block;
         const pool_ms = (max_comp + cb - 1) / cb;
         if (pool_ms > c.candidate_blocks) {
-            pool_bytes = align256(cap * pool_ms);
+            pool_bytes = align256(dec_cap * pool_ms);
         }
     }
 
@@ -777,7 +786,7 @@ pub fn allocSharedScratchFor(e: *const Engine, a: *Arena, cap: usize, tokens: us
         0;
     // Split halves share ONE ek buffer (fillSplit's schedule finishes A.sum before B.rows, -200 MiB/node @ 8K).
     const enc_bytes = ek_one_b;
-    const taps_bytes = align256(@max(c.dspark_taps.slice().len, 1) * cap * d * 2);
+    const taps_bytes = if (e.w.dspark != null) align256(@max(c.dspark_taps.slice().len, 1) * dec_cap * d * 2) else 0;
 
     // Strictly disjoint sub-aliasing inside `eph` / `sh.u` (0-bit exact):
     //   - `part` (20 MiB @ 4K): live only inside attnMixes/ffnMixes while `eph` (q / sh_g) is dead -> aliases `eph`.
@@ -822,6 +831,8 @@ pub fn allocSharedScratchFor(e: *const Engine, a: *Arena, cap: usize, tokens: us
         .sh_h = if (sh_h_b > 0) eph + sh_g_b + sh_u_b else 0,
         .pick_vl = try a.take(cap * sl * 4),
         .wts_vl = try a.take(cap * sl * 4),
+        .pool_cap = dec_cap,
+        .taps_cap = dec_cap,
     };
     if (share_enc_dec) {
         const slab_bytes = @max(enc_bytes, pool_bytes + taps_bytes);
@@ -831,14 +842,14 @@ pub fn allocSharedScratchFor(e: *const Engine, a: *Arena, cap: usize, tokens: us
             if (split) sh.ek[1] = slab;
         }
         sh.pool = if (pool_bytes > 0) slab else 0;
-        sh.taps = slab + pool_bytes;
+        sh.taps = if (taps_bytes > 0) slab + pool_bytes else 0;
     } else {
         if (ek_one_b > 0) {
             sh.ek[0] = try a.take(ek_one_b);
             if (split) sh.ek[1] = sh.ek[0];
         }
         sh.pool = if (pool_bytes > 0 and pool_after_cut) try a.take(pool_bytes) else 0;
-        sh.taps = try a.take(taps_bytes);
+        sh.taps = if (taps_bytes > 0) try a.take(taps_bytes) else 0;
     }
     if (min_ratio != 0) {
         const ih = c.index_heads * c.index_head_dim;
@@ -1380,7 +1391,9 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     if (fused_qnorm) {
         const fql = e.fql.?;
         const fsc = ch.fql orelse return error.NoFitqLinearScratch;
-        try fitq_linear.rmsnormRot256(fql, e.s, lay.wq_b, fsc, ch.qa, lay.wq_a.n, lay.q_norm, ch.qr, lay.wq_a.n, c.eps, n);
+        // Skip dead BF16 ch.qr writes on layers without an indexer (-320 MiB DRAM traffic per 4K chunk, 0-bit exact).
+        const qr_out: u64 = if (lay.ratio != 0 and lay.idx_wq_b != null) ch.qr else 0;
+        try fitq_linear.rmsnormRot256(fql, e.s, lay.wq_b, fsc, ch.qa, lay.wq_a.n, lay.q_norm, qr_out, lay.wq_a.n, c.eps, n);
         if (fused_q_rope) {
             try fitq_linear.linearPreRotatedRope(fql, e.s, lay.wq_b, fsc, ch.q, hl * hd, rope.cos, rope.sin, ch.pos, rd, n);
         } else {
@@ -1595,8 +1608,14 @@ fn kvSourceUpdate(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, 
             ch.up.raw_n = n;
             ch.up.raw_keep = keep;
         }
-        try e.ops.scatterRows(e.s, ch.kvc + (n - keep) * hd * 4, hd * 4, ch.raw_idx, cs.raw_kv[li], hd * 4, hd * 4, keep);
-        try e.ops.scatterRows(e.s, ch.scc + (n - keep) * hd * 4, hd * 4, ch.raw_idx, cs.raw_score[li], hd * 4, hd * 4, keep);
+        const kv_src = ch.kvc + (n - keep) * hd * 4;
+        const sc_src = ch.scc + (n - keep) * hd * 4;
+        if (e.ops.scatter_pair_f32 != null and (hd & 3) == 0 and ((kv_src | sc_src | cs.raw_kv[li] | cs.raw_score[li]) & 15) == 0) {
+            try e.ops.scatterPairF32(e.s, kv_src, sc_src, ch.raw_idx, cs.raw_kv[li], cs.raw_score[li], hd, keep);
+        } else {
+            try e.ops.scatterRows(e.s, kv_src, hd * 4, ch.raw_idx, cs.raw_kv[li], hd * 4, hd * 4, keep);
+            try e.ops.scatterRows(e.s, sc_src, hd * 4, ch.raw_idx, cs.raw_score[li], hd * 4, hd * 4, keep);
+        }
         if (full == 0) { // a one-row chunk (a prompt one past a chunk end): its row waits in the store, no new group
             sh.kv_layer = li;
             return;
@@ -1720,7 +1739,7 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
     const cb = c.candidate_block;
     const nbk = (n_comp_end + cb - 1) / cb;
     const pooled = !keyed and nbk > c.candidate_blocks;
-    if (pooled and (ch.pool == 0 or nbk > ch.pool_ms)) return error.ChunkTooLong;
+    if (pooled and (ch.pool == 0 or nbk > ch.pool_ms or n > ch.pool_cap)) return error.ChunkTooLong;
     const pk = @min(c.candidate_blocks, nbk);
     var r0: usize = 0;
     while (r0 < n) : (r0 += rb) {
@@ -2763,13 +2782,14 @@ pub fn tap(e: *const Engine, ch: *Chunk, j: usize) !void {
         try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, ch.n, c.hidden);
         ch.pending = false;
     }
+    if (ch.taps == 0 or ch.n > ch.taps_cap) return error.ChunkTooLong;
     // 0-bit identical to exact.hcMean4 (same left-associative FP32 sum * 0.25 -> bf16_rne), using 16B vectorized `aux.hc_tap`.
-    try tri_basic.tap(e.t, ch.h, ch.taps + j * ch.cap * c.hidden * 2, c.hidden, ch.n, c.hidden);
+    try tri_basic.tap(e.t, ch.h, ch.taps + j * ch.taps_cap * c.hidden * 2, c.hidden, ch.n, c.hidden);
 }
 
 /// Tap j's rows (bf16 [n, D]).
 pub fn tapRows(e: *const Engine, ch: *const Chunk, j: usize) u64 {
-    return ch.taps + j * ch.cap * e.c.hidden * 2;
+    return ch.taps + j * ch.taps_cap * e.c.hidden * 2;
 }
 
 /// Rows [r0, r0 + rows) of the chunk through the head (teacher-forced: each row's next-token logits), as a round's

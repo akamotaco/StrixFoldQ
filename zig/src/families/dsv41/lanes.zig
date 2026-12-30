@@ -2221,6 +2221,9 @@ pub const Lanes = struct {
         };
         const kv = self.streams.fetchRemove(s) orelse return;
         self.used[kv.value.slot] = false;
+        // Release oversized per-slot token history and wire framing buffers after giant-prompt requests (>64K tokens).
+        if (self.seqs[kv.value.slot].capacity > 65536) self.seqs[kv.value.slot].clearAndFree(self.gpa);
+        if (self.wire.buf.capacity > (2 << 20)) self.wire.buf.clearAndFree(self.gpa);
         s.telemetry_len = kv.value.tel.write(if (self.m.graphs) |*g| g else null, &s.telemetry_buf);
         noteColl(self.m, self.step, 0, "reply end");
         if (kv.value.grammar) |c| {
@@ -3913,7 +3916,7 @@ const PassDisk = struct {
     fn open(d: *disk_mod.Disk, m: *Model, root: []const u8, rank: u32) !void {
         const gpa = std.testing.allocator;
         const cfg: pd.Config = .{ .root = root, .budget = 1 << 30, .floor = 0, .queue = 1 << 20, .rate = 0, .free_override = 1 << 40, .follower = rank != 0 };
-        d.* = .{ .gpa = gpa, .m = m, .tier = try pd.Tier.open(gpa, cfg, "cut-in test", rank, 96, &planes), .settings = .{ .dir = "", .budget = 1 << 30 }, .planes = &.{}, .plane_bytes = &.{}, .h0 = pd.seed("cut-in test"), .scratch = undefined };
+        d.* = .{ .gpa = gpa, .m = m, .tier = try pd.Tier.open(gpa, cfg, "cut-in test", rank, 96, &planes), .settings = .{ .dir = "", .budget = 1 << 30 }, .planes = &.{}, .plane_bytes = &.{}, .h0 = pd.seed("cut-in test"), .scratch = null, .scratch_ptr = 0 };
     }
 
     fn close(d: *disk_mod.Disk) void {

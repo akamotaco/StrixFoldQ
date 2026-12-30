@@ -83,7 +83,7 @@ pub const Link = struct {
     fn writeAll(l: Link, bytes: []const u8) !void {
         var done: usize = 0;
         while (done < bytes.len) {
-            const n = c.send(l.fd, bytes.ptr + done, bytes.len - done, 0);
+            const n = c.send(l.fd, bytes.ptr + done, bytes.len - done, c.MSG.NOSIGNAL);
             if (n <= 0) {
                 if (n < 0 and c.errno(n) == .INTR) continue;
                 return error.PeerDown;
@@ -104,12 +104,33 @@ pub const Link = struct {
         }
     }
 
-    /// One frame: its length (u32, little-endian), then its bytes.
+    /// One frame: its length (u32, little-endian), then its bytes (sent in one sendmsg to avoid 2 TCP packets on TCP_NODELAY).
     pub fn send(l: Link, bytes: []const u8) !void {
         var len: [4]u8 = undefined;
         std.mem.writeInt(u32, &len, @intCast(bytes.len), .little);
-        try l.writeAll(&len);
-        try l.writeAll(bytes);
+        if (bytes.len == 0) return l.writeAll(&len);
+        var sent: usize = 0;
+        const total = len.len + bytes.len;
+        while (sent < total) {
+            var iov: [2]std.posix.iovec_const = undefined;
+            var n_iov: usize = 0;
+            if (sent < len.len) {
+                iov[0] = .{ .base = @as([*]const u8, &len) + sent, .len = len.len - sent };
+                iov[1] = .{ .base = bytes.ptr, .len = bytes.len };
+                n_iov = 2;
+            } else {
+                const off = sent - len.len;
+                iov[0] = .{ .base = bytes.ptr + off, .len = bytes.len - off };
+                n_iov = 1;
+            }
+            const msg: c.msghdr_const = .{ .name = null, .namelen = 0, .iov = &iov, .iovlen = n_iov, .control = null, .controllen = 0, .flags = 0 };
+            const n = c.sendmsg(l.fd, &msg, c.MSG.NOSIGNAL);
+            if (n <= 0) {
+                if (n < 0 and c.errno(n) == .INTR) continue;
+                return error.PeerDown;
+            }
+            sent += @intCast(n);
+        }
     }
 
     /// recv, polling the socket without blocking for up to `spin_ns` first: a frame that comes within it is read
@@ -118,23 +139,25 @@ pub const Link = struct {
     pub fn recvSpin(l: Link, buf: []u8, spin_ns: u64) ![]u8 {
         var len: [4]u8 = undefined;
         var got: usize = 0;
-        const t0 = monotonicNs();
-        var polls: u32 = 0;
-        while (got < len.len) {
-            const n = c.recv(l.fd, @as([*]u8, &len) + got, len.len - got, c.MSG.DONTWAIT);
-            if (n > 0) {
-                got += @intCast(n);
-                continue;
+        if (spin_ns > 0) {
+            const t0 = monotonicNs();
+            var polls: u32 = 0;
+            while (got < len.len) {
+                const n = c.recv(l.fd, @as([*]u8, &len) + got, len.len - got, c.MSG.DONTWAIT);
+                if (n > 0) {
+                    got += @intCast(n);
+                    continue;
+                }
+                if (n == 0) return error.PeerDown;
+                switch (c.errno(n)) {
+                    .AGAIN => {},
+                    .INTR => continue,
+                    else => return error.PeerDown,
+                }
+                polls +%= 1;
+                if (polls % 64 == 0 and monotonicNs() -% t0 > spin_ns) break;
+                std.atomic.spinLoopHint();
             }
-            if (n == 0) return error.PeerDown;
-            switch (c.errno(n)) {
-                .AGAIN => {},
-                .INTR => continue,
-                else => return error.PeerDown,
-            }
-            polls +%= 1;
-            if (polls % 64 == 0 and monotonicNs() -% t0 > spin_ns) break;
-            std.atomic.spinLoopHint();
         }
         if (got < len.len) try l.readAll(len[got..]);
         const n = std.mem.readInt(u32, &len, .little);

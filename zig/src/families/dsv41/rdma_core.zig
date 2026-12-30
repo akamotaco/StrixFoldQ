@@ -1,5 +1,6 @@
 //! rdma_proxy's loop on the slab, GPU-free: ready, one write with immediate, both completions, trailer check, done.
 const std = @import("std");
+const coll = @import("coll.zig");
 const nic = @import("rdma_nic.zig");
 const wire = @import("tcp_wire.zig");
 const tcp_proxy = @import("tcp_proxy.zig");
@@ -212,11 +213,13 @@ pub const Core = struct {
                     });
                     return k.fail(3);
                 }
-            } else if (is_direct_extra and tx_acked < q) {
-                // Engram-extra direct gathers (shared single-set ekg_p0/ekg_p1 in fillSplit): ensure local NIC has
-                // finished DMA-reading the send half before waking the GPU so the next kernel on m.stream cannot
-                // overwrite it in flight. Non-aliased direct_bufs[0..3] (A.ga/B.ga/A.gm/B.gm & decode) overlap
-                // local TX completion with the other half's compute (protected by needTxAck + tx_acked >= q - 1).
+            } else if ((is_direct_extra or
+                (site >> 16) == @intFromEnum(coll.Phase.prompt_attn) or
+                (site >> 16) == @intFromEnum(coll.Phase.prompt_moe)) and tx_acked < q)
+            {
+                // Aliased direct gathers (shared engram_direct ekg_p0/ekg_p1, or per-half shared ga==gm in prefill):
+                // ensure local NIC has finished DMA-reading the send half before waking the GPU so the next kernel on
+                // m.stream cannot overwrite it in flight. Disjoint decode/draft direct slices stay fully pipelined.
                 const tx_out = k.waitSend(q, site, bytes, t0, &wc_tx, &tx_acked);
                 if (tx_out != 0) return tx_out;
                 if (k.stop.load(.acquire) != 0) return 0;

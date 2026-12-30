@@ -87,27 +87,50 @@ pub fn read(c: *Conn, a: Allocator, max: usize) Allocator.Error!Body {
     }
     if (size.? > max) return refuse(c, too_big);
     var body: std.ArrayList(u8) = .empty;
-    if ((c.readExact(a, &body, size.?) catch |e| switch (e) {
+    try body.ensureTotalCapacityPrecise(a, @intCast(size.?));
+    if ((c.readExact(a, &body, @intCast(size.?)) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => 0,
     }) != size.?) return refuse(c, "incomplete request body");
     return .{ .ok = body.items };
 }
 
-fn metaLine(c: *Conn, a: Allocator) Allocator.Error!?[]const u8 {
-    const data = c.readLine(a, metadata_limit + 1, c.timeouts.read_ms) catch |e| switch (e) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
+fn metaLine(c: *Conn, scratch: *std.ArrayList(u8)) Allocator.Error!?[]const u8 {
+    scratch.clearRetainingCapacity();
+    var wait = c.timeouts.read_ms;
+    while (true) {
+        const avail = c.buf[c.start..c.end];
+        const left = (metadata_limit + 1) - scratch.items.len;
+        const scan = avail[0..@min(avail.len, left)];
+        if (std.mem.indexOfScalar(u8, scan, '\n')) |i| {
+            try scratch.appendSlice(c.gpa, scan[0 .. i + 1]);
+            c.start += i + 1;
+            break;
+        }
+        try scratch.appendSlice(c.gpa, scan);
+        c.start += scan.len;
+        if (scratch.items.len >= metadata_limit + 1) break;
+        const got = c.fill(wait) catch return null;
+        if (got == 0) break;
+        wait = c.timeouts.read_ms;
+    }
+    const data = scratch.items;
     if (data.len > metadata_limit or !std.mem.endsWith(u8, data, "\r\n")) return null;
     return data[0 .. data.len - 2];
 }
 
 fn chunks(c: *Conn, a: Allocator, max: usize, too_big: []const u8) Allocator.Error!Body {
+    // Accumulate chunked bodies on the freeing allocator `c.gpa` so geometric ArrayList growth does not strand
+    // 2-5x abandoned buffers in the request ArenaAllocator, then copy once at exact size into `a`.
     var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(c.gpa);
+    var meta: std.ArrayList(u8) = .empty;
+    defer meta.deinit(c.gpa);
+    var crlf: std.ArrayList(u8) = .empty;
+    defer crlf.deinit(c.gpa);
     var extensions: usize = 0;
     while (true) {
-        const head = try metaLine(c, a) orelse return refuse(c, "invalid or oversized chunked request framing");
+        const head = try metaLine(c, &meta) orelse return refuse(c, "invalid or oversized chunked request framing");
         const semi = std.mem.indexOfScalar(u8, head, ';');
         const size_text = if (semi) |i| std.mem.trimEnd(u8, head[0..i], " \t") else head;
         if (size_text.len == 0) return refuse(c, "invalid chunk size");
@@ -119,19 +142,19 @@ fn chunks(c: *Conn, a: Allocator, max: usize, too_big: []const u8) Allocator.Err
         if (size == 0) {
             var trailers: usize = 0;
             while (true) {
-                const trailer = try metaLine(c, a) orelse return refuse(c, "invalid or oversized chunked request framing");
-                if (trailer.len == 0) return .{ .ok = body.items };
+                const trailer = try metaLine(c, &meta) orelse return refuse(c, "invalid or oversized chunked request framing");
+                if (trailer.len == 0) return .{ .ok = if (body.items.len == 0) "" else try a.dupe(u8, body.items) };
                 trailers += trailer.len + 2;
                 if (trailers > metadata_limit or !trailerName(trailer)) return refuse(c, "invalid or oversized request trailers");
             }
         }
-        const got = c.readExact(a, &body, size) catch |e| switch (e) {
+        const got = c.readExact(c.gpa, &body, @intCast(size)) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => 0,
         };
         if (got != size) return refuse(c, "incomplete request body");
-        var crlf: std.ArrayList(u8) = .empty;
-        const n = c.readExact(a, &crlf, 2) catch |e| switch (e) {
+        crlf.clearRetainingCapacity();
+        const n = c.readExact(c.gpa, &crlf, 2) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => 0,
         };

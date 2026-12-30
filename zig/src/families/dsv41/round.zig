@@ -317,10 +317,13 @@ pub const Round = struct {
         rd.iq = try eph.take(R * c.index_heads * c.index_head_dim * 2);
         rd.iq4 = try eph.take(R * c.index_heads * c.index_head_dim * 2);
         rd.iw = try eph.take(R * c.index_heads * 2);
-        rd.keys = try eph.take(R * nb_max * 8);
-        const max_unpruned = @max(tri_index.topk_fused_max, c.index_topk * tri_index.tile);
+        const max_unpruned = @max(@max(tri_index.topk_fused_max, c.index_topk * tri_index.tile), c.candidate_blocks * c.candidate_block);
         const can_alias_score = nb_max >= max_unpruned + (max_unpruned + 1) / 2 and
             tri_index.canDecPruneF32(e.t, .{ .fp4 = .{ .codes = 0, .scales = 0 } }, nb_max, @min(c.index_topk, nb_max), c.index_heads, c.index_head_dim);
+        // When can_alias_score holds, nb > max_unpruned only writes 4B FP32 scores (rd.score), never 8B rd.keys,
+        // while nb <= max_unpruned writes rd.keys (8B) + rd.score_small (4B) = 12B/elem (-32..192 MiB eph).
+        const keys_bytes: usize = if (can_alias_score) @max(R * nb_max * 4, R * max_unpruned * 12) else R * nb_max * 8;
+        rd.keys = try eph.take(keys_bytes);
         if (can_alias_score) {
             rd.score = rd.keys;
             rd.score_small = rd.keys + R * max_unpruned * 8;
@@ -392,10 +395,11 @@ pub const Round = struct {
         rd.xc = try eph.take(R * d * 2);
         const hh = w.head.n;
         rd.hl = 0;
-        // rd.hg is only used at the final head after layer 39 finishes, when rd.keys (indexer) is 100% dead.
+        // rd.hg and rd.logits are only used at the final head after layer 39 finishes, when rd.keys (indexer) is 100% dead.
         const hg_bytes = e.world * R * hh * 4;
-        rd.hg = if (R * nb_max * 8 >= hg_bytes) rd.keys else try eph.take(hg_bytes);
-        rd.logits = try eph.take(R * e.world * hh * 4);
+        const hg_aligned = std.mem.alignForward(usize, hg_bytes, 256);
+        rd.hg = if (keys_bytes >= hg_bytes) rd.keys else try eph.take(hg_bytes);
+        rd.logits = if (keys_bytes >= hg_aligned + hg_bytes) rd.keys + hg_aligned else try eph.take(hg_bytes);
         rd.head_meta_send = 0;
         rd.head_meta = if (direct.head_meta != 0) direct.head_meta else try eph.take(e.world * R * 512);
         rd.taps = try a.take(R * @max(c.dspark_taps.slice().len, 1) * d * 2);

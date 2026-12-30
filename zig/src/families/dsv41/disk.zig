@@ -135,7 +135,8 @@ pub const Disk = struct {
     planes: []Plane,
     plane_bytes: []u64,
     h0: Key,
-    scratch: gpu.DeviceBuffer, // a resume's slot bytes on the device, then snapCopy into the slot
+    scratch: ?gpu.DeviceBuffer = null, // fallback BO only when m.ch.h is smaller than snapBytes()
+    scratch_ptr: u64 = 0, // device scratch for resume slot bytes (aliases idle m.ch.h in production, -8 MiB/node KFD BO)
     chain: std.ArrayList(Key) = .empty, // the pass's H_1 .. (every whole block of its prompt)
     passing: bool = false, // a prompt pass is running (its streamed blocks pinned until it ends)
     streaming: bool = false, // rank 0: this pass writes its blocks as its chunks finish
@@ -167,10 +168,20 @@ pub const Disk = struct {
         const seed_text = try seedText(arena.allocator(), parts);
         const tier = try pd.Tier.open(gpa, .{ .root = s.dir, .budget = s.budget, .floor = s.floor, .queue = s.queue, .rate = s.rate, .follower = m.rank != 0, .block_tokens = block_tokens }, id, m.rank, m.snapBytes(), pb);
         errdefer tier.close();
-        var scratch = try gpu.DeviceBuffer.alloc(m.ctx.d, m.snapBytes());
-        errdefer scratch.free();
+        const snap_bytes = m.snapBytes();
+        const ch_h_bytes = m.ch.cap * m.cfg.hc * m.cfg.hidden * 2;
+        var scratch: ?gpu.DeviceBuffer = null;
+        var scratch_ptr: u64 = 0;
+        if (m.ch.h != 0 and ch_h_bytes >= snap_bytes) {
+            scratch_ptr = m.ch.h;
+        } else {
+            const buf = try gpu.DeviceBuffer.alloc(m.ctx.d, snap_bytes);
+            scratch = buf;
+            scratch_ptr = buf.ptr;
+        }
+        errdefer if (scratch) |*b| b.free();
         const d = try gpa.create(Disk);
-        d.* = .{ .gpa = gpa, .m = m, .tier = tier, .settings = s, .planes = planes, .plane_bytes = pb, .h0 = pd.seed(seed_text), .scratch = scratch };
+        d.* = .{ .gpa = gpa, .m = m, .tier = tier, .settings = s, .planes = planes, .plane_bytes = pb, .h0 = pd.seed(seed_text), .scratch = scratch, .scratch_ptr = scratch_ptr };
         tier.line("event=open ns={s} states={d} blocks={d} mib={d} others_mib={d} budget_gib={d} block_bytes={d} slot_bytes={d} dir={s}", .{ &tier.ns_hex, tier.states.count(), tier.blocks.count(), tier.bytes >> 20, tier.others_bytes >> 20, s.budget >> 30, tier.block_bytes, tier.slot_bytes, s.dir });
         return d;
     }
@@ -178,7 +189,7 @@ pub const Disk = struct {
     pub fn close(d: *Disk) void {
         d.tier.close();
         d.gpa.free(d.settings.dir);
-        d.scratch.free();
+        if (d.scratch) |*s| s.free();
         d.chain.deinit(d.gpa);
         d.gpa.free(d.planes);
         d.gpa.free(d.plane_bytes);
@@ -285,8 +296,8 @@ pub const Disk = struct {
             }
             j0 += n;
         }
-        try gpu.copyH2D(d.m.ctx.d, d.scratch.ptr, slot_bytes);
-        try d.m.snapCopy(slot, d.scratch.ptr, false);
+        try gpu.copyH2D(d.m.ctx.d, d.scratch_ptr, slot_bytes);
+        try d.m.snapCopy(slot, d.scratch_ptr, false);
         bytes.* = k * (pd.head_bytes + per) + d.tier.stateFile(k);
         return .ok;
     }

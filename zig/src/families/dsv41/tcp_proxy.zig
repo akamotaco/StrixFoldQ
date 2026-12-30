@@ -439,8 +439,18 @@ pub const ProxySlab = struct {
             4 => error.Aborted,
             else => error.CollectiveFailed,
         };
-        if (@atomicLoad(u32, &ps.shared.abort, .acquire) != 0) return error.Timeout; // a device wait gave up
+        if (@atomicLoad(u32, &ps.shared.abort, .acquire) >= 2) return error.Timeout; // a device wait gave up
         return null;
+    }
+
+    fn errCode(err: coll.Error) u32 {
+        return switch (err) {
+            error.PeerLost => 1,
+            error.Timeout => 2,
+            error.Mismatch => 3,
+            error.Aborted => 4,
+            else => 5,
+        };
     }
 
     fn misuse(poison_ctx: *anyopaque, poison_fn: PoisonFn, what: []const u8) coll.Error {
@@ -491,7 +501,8 @@ pub const ProxySlab = struct {
         if (ps.allgather) |ag| if (direct or (bytes <= ps.max_payload and bytes <= fused_allgather_max_bytes)) {
             const site_word = (@as(u32, @intFromEnum(site.phase)) << 16) | site.layer;
             const peer: u64 = 1 - rank;
-            const gx: u32 = if (direct) 1 else @min(TcpProxy.blocks(bytes), 32);
+            // Fused allgather requires <= 16 co-resident WGs (coll.hip:241) so all WGs stage before polling done.
+            const gx: u32 = if (direct) 1 else @min(TcpProxy.blocks(bytes), 16);
             const cfg: gpu.Config = .{ .grid = .{ .x = gx, .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
             ag.launch(stream, cfg, .{
                 .s = ps.dev,
@@ -532,13 +543,19 @@ pub const ProxySlab = struct {
         if (ps.begun != null) return misuse(poison_ctx, poison_fn, "a gather begun while another is pending");
         const direct = ps.isDirect(rank, send, recv, bytes);
         if (!direct and bytes > ps.max_payload) {
-            const capturing = stream.capturing() catch return error.CollectiveFailed;
+            const capturing = stream.capturing() catch {
+                poison_fn(poison_ctx, 5);
+                return error.CollectiveFailed;
+            };
             if (capturing) {
                 std.log.err("collectives: a {d}-byte gather inside a graph exceeds what a {d}-byte slot carries (TF_COLL_SLOT_KIB)", .{ bytes, ps.slot_bytes });
                 poison_fn(poison_ctx, 5);
                 return error.CollectiveFailed;
             }
-            try host.coll_().vtable.gather_begin.?(host, stream, site, send, recv, bytes);
+            host.coll_().vtable.gather_begin.?(host, stream, site, send, recv, bytes) catch |e| {
+                poison_fn(poison_ctx, errCode(e));
+                return e;
+            };
             ps.begun = .{ .host = true, .recv = recv, .bytes = bytes, .stream = stream };
             return;
         }
@@ -593,7 +610,13 @@ pub const ProxySlab = struct {
         const b = ps.begun orelse return misuse(poison_ctx, poison_fn, "a gather ended that was never begun");
         ps.begun = null;
         if (b.stream.handle != stream.handle) return misuse(poison_ctx, poison_fn, "a gather ended on a different stream from its begin");
-        if (b.host) return host.coll_().vtable.gather_end.?(host, stream);
+        if (b.host) {
+            host.coll_().vtable.gather_end.?(host, stream) catch |e| {
+                poison_fn(poison_ctx, errCode(e));
+                return e;
+            };
+            return;
+        }
         if (ps.status(failed)) |e| return e;
         if (b.bytes == 0) return;
         const peer: u64 = 1 - rank;
@@ -751,10 +774,12 @@ pub const TcpProxy = struct {
         const t: *TcpProxy = @ptrCast(@alignCast(ptr));
         t.stop.store(1, .release);
         @atomicStore(u32, &t.ps.shared.abort, 1, .release); // ends any device wait
-        t.w.close(std.time.ns_per_s);
-        if (t.w2) |*w2| w2.close(std.time.ns_per_s);
+        t.w.abort();
+        if (t.w2) |*w2| w2.abort();
         if (t.thread) |th| th.join();
         if (t.thread2) |th| th.join();
+        t.w.close(std.time.ns_per_s);
+        if (t.w2) |*w2| w2.close(std.time.ns_per_s);
         // kernels still queued see the abort word and return without touching the slab's data
         _ = t.d.api.hipDeviceSynchronize();
         t.ps.slab.free();

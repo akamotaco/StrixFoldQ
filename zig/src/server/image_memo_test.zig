@@ -203,7 +203,7 @@ test "memo on: a refused picture is not remembered, and its refusal outlives the
     try std.testing.expectEqual(@as(usize, 1), r.srv.memo.?.count(std.testing.io));
 }
 
-test "memo on: a full memo is cleared before the next new picture, and what it held is prepared again" {
+test "memo on: a full memo evicts the least recently used picture while keeping hot entries cached" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -212,12 +212,15 @@ test "memo on: a full memo is cleared before the next new picture, and what it h
     defer r.stop();
     var cx: errors.Cx = .{ .a = a };
     _ = try ask(&r, a, &cx, &.{ "one", "two" });
-    _ = try ask(&r, a, &cx, &.{ "one", "two" });
+    _ = try ask(&r, a, &cx, &.{ "one", "two" }); // "two" is MRU, "one" is LRU
     try std.testing.expectEqual(@as(usize, 2), fake.prepares);
     try std.testing.expectEqual(@as(u64, 0), r.srv.memo.?.clears);
-    _ = try ask(&r, a, &cx, &.{"three"}); // full: cleared, then "three" alone
+    _ = try ask(&r, a, &cx, &.{"three"}); // full: evicts LRU "one", keeps "two" + "three"
     try std.testing.expectEqual(@as(u64, 1), r.srv.memo.?.clears);
-    try std.testing.expectEqual(@as(usize, 1), r.srv.memo.?.count(std.testing.io));
+    try std.testing.expectEqual(@as(usize, 2), r.srv.memo.?.count(std.testing.io));
+    // "two" is still a hit (no prepare); "one" was evicted and prepares again (evicting "three")
+    _ = try ask(&r, a, &cx, &.{"two"});
+    try std.testing.expectEqual(@as(usize, 3), fake.prepares);
     const got = try ask(&r, a, &cx, &.{"one"});
     try std.testing.expectEqual(@as(usize, 4), fake.prepares);
     try std.testing.expectEqualStrings("one", got.images[0].source);
@@ -248,8 +251,9 @@ test "memo on: each request's log line counts its pictures as hits and misses, a
     try expectTally(try ask(&r, a, &cx, &.{ "one", "two", "one" }), 1, 2, 2);
     try expectTally(try ask(&r, a, &cx, &.{ "one", "two", "one" }), 3, 0, 2);
     try expectTally(try ask(&r, a, &cx, &.{ "three", "one" }), 1, 1, 3);
-    // full: "four" clears the memo, then "one" is new again
-    try expectTally(try ask(&r, a, &cx, &.{ "four", "one", "two" }), 0, 3, 3);
-    try std.testing.expectEqual(@as(u64, 1), r.srv.memo.?.clears);
-    try std.testing.expectEqual(@as(usize, 2 + 1 + 3), fake.prepares);
+    // LRU order before "four": ["two" (oldest), "three", "one" (newest)].
+    // "four" evicts "two" (miss), then "one" hits, then "two" misses and evicts "three".
+    try expectTally(try ask(&r, a, &cx, &.{ "four", "one", "two" }), 1, 2, 3);
+    try std.testing.expectEqual(@as(u64, 2), r.srv.memo.?.clears);
+    try std.testing.expectEqual(@as(usize, 2 + 1 + 2), fake.prepares);
 }

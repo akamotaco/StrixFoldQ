@@ -571,9 +571,10 @@ class ClusterCollector:
         n1_sys["cpu_pct"] = self._compute_cpu_pct("node1", n1_sys.pop("cpu_stat", []))
         n1_rdma_sum = self._annotate_rdma_rates("node1", now, n1_rdma)
         r1 = collect_local_rank1(want_kernel)
-        if r1["kernel_logs"] is not None:
-            self._kernel_logs["node1"] = r1["kernel_logs"]
-        self._rank_logs["rank1"] = r1["rank1_log_tail"]
+        with self._lock:
+            if r1["kernel_logs"] is not None:
+                self._kernel_logs["node1"] = r1["kernel_logs"]
+            self._rank_logs["rank1"] = r1["rank1_log_tail"]
 
         node1_data = {
             "ips": n1_ips,
@@ -603,9 +604,10 @@ class ClusterCollector:
             if n0_llm.get("llm_metrics"):
                 llm_metrics = parse_prometheus_metrics(n0_llm["llm_metrics"])
             proxy_active = bool(n0_llm.get("proxy_active"))
-            if n0_llm.get("kernel_logs") is not None:
-                self._kernel_logs["node0"] = n0_llm["kernel_logs"]
-            self._rank_logs["rank0"] = n0_llm.get("rank0_log_tail") or []
+            with self._lock:
+                if n0_llm.get("kernel_logs") is not None:
+                    self._kernel_logs["node0"] = n0_llm["kernel_logs"]
+                self._rank_logs["rank0"] = n0_llm.get("rank0_log_tail") or []
 
             node0_data = {
                 "ips": n0_raw["ips"],
@@ -622,7 +624,10 @@ class ClusterCollector:
         self._probe_relay_and_proxy(node0_lan_ip)
 
         # 3. Parse rank0/rank1 logs + compute rolling counter rates
-        logs_info = parse_rank_logs(self._rank_logs["rank0"], self._rank_logs["rank1"])
+        with self._lock:
+            r0_lines = list(self._rank_logs["rank0"])
+            r1_lines = list(self._rank_logs["rank1"])
+        logs_info = parse_rank_logs(r0_lines, r1_lines)
 
         live_dec = 0.0
         live_pre = 0.0
@@ -847,7 +852,9 @@ class ClusterCollector:
                 sys.stderr.write(f"[monitor] collector error: {exc}\n")
                 sys.stderr.flush()
             dt = time.monotonic() - t0
-            wait = max(0.15, self.interval_s - dt)
+            with self._lock:
+                iv = self.interval_s
+            wait = max(0.15, iv - dt)
             self._wake.wait(wait)
             self._wake.clear()
 
@@ -904,9 +911,38 @@ class ClusterCollector:
 # HTTP Server
 # ---------------------------------------------------------------------------
 
+def _sanitize_json(obj: Any) -> Any:
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else 0.0
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
+
+
+def _json_dumps(obj: Any, **kwargs: Any) -> str:
+    return json.dumps(_sanitize_json(obj), allow_nan=False, **kwargs)
+
+
 def make_handler(collector: ClusterCollector):
+    html_cache: dict[str, Any] = {"mtime": -1, "data": b""}
+    html_lock = threading.Lock()
+
+    def _get_html() -> bytes:
+        st = HTML_PATH.stat()
+        with html_lock:
+            if html_cache["mtime"] != st.st_mtime_ns:
+                html_cache["data"] = HTML_PATH.read_bytes()
+                html_cache["mtime"] = st.st_mtime_ns
+            return html_cache["data"]
+
     class DashboardHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+
+        def setup(self) -> None:
+            self.connection.settimeout(30.0)
+            super().setup()
 
         def log_message(self, format: str, *args: Any) -> None:
             return  # quiet access log
@@ -930,11 +966,12 @@ def make_handler(collector: ClusterCollector):
                     if "interval_s" in data:
                         new_iv = collector.set_interval(float(data["interval_s"]))
                     else:
-                        new_iv = collector.interval_s
-                    body = json.dumps({"ok": True, "interval_s": new_iv}).encode("utf-8")
+                        with collector._lock:
+                            new_iv = collector.interval_s
+                    body = _json_dumps({"ok": True, "interval_s": new_iv}).encode("utf-8")
                     self._send_bytes(200, "application/json; charset=utf-8", body)
                 except Exception as exc:
-                    body = json.dumps({"ok": False, "error": str(exc)}).encode("utf-8")
+                    body = _json_dumps({"ok": False, "error": str(exc)}).encode("utf-8")
                     self._send_bytes(400, "application/json; charset=utf-8", body)
                 return
             self._send_bytes(404, "application/json", b'{"error":"not found"}\n')
@@ -944,7 +981,7 @@ def make_handler(collector: ClusterCollector):
             path = parts.path
             try:
                 if path in ("/", "/index.html"):
-                    html = HTML_PATH.read_bytes()
+                    html = _get_html()
                     self._send_bytes(200, "text/html; charset=utf-8", html)
                     return
 
@@ -953,7 +990,7 @@ def make_handler(collector: ClusterCollector):
                     return
 
                 if path == "/api/snapshot":
-                    body = json.dumps(collector.get_snapshot_payload(), ensure_ascii=False).encode("utf-8")
+                    body = _json_dumps(collector.get_snapshot_payload(), ensure_ascii=False).encode("utf-8")
                     self._send_bytes(200, "application/json; charset=utf-8", body)
                     return
 
@@ -961,7 +998,7 @@ def make_handler(collector: ClusterCollector):
                     qs = parse_qs(parts.query)
                     src = (qs.get("source") or ["alerts"])[0]
                     rows = collector.get_logs(src)
-                    body = json.dumps({"source": src, "lines": rows}, ensure_ascii=False).encode("utf-8")
+                    body = _json_dumps({"source": src, "lines": rows}, ensure_ascii=False).encode("utf-8")
                     self._send_bytes(200, "application/json; charset=utf-8", body)
                     return
 
@@ -971,7 +1008,7 @@ def make_handler(collector: ClusterCollector):
                     lim_s = (qs.get("limit") or [""])[0]
                     lim = int(lim_s) if lim_s.isdigit() else None
                     data = collector.usage.query_usage(gran, limit=lim)
-                    body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+                    body = _json_dumps(data, ensure_ascii=False).encode("utf-8")
                     self._send_bytes(200, "application/json; charset=utf-8", body)
                     return
 
@@ -980,7 +1017,7 @@ def make_handler(collector: ClusterCollector):
                     lim_s = (qs.get("limit") or ["100"])[0]
                     lim = int(lim_s) if lim_s.isdigit() else 100
                     rows = collector.usage.query_recent_requests(limit=lim)
-                    body = json.dumps({"count": len(rows), "requests": rows}, ensure_ascii=False).encode("utf-8")
+                    body = _json_dumps({"count": len(rows), "requests": rows}, ensure_ascii=False).encode("utf-8")
                     self._send_bytes(200, "application/json; charset=utf-8", body)
                     return
 
@@ -1006,6 +1043,7 @@ def make_handler(collector: ClusterCollector):
                     return
 
                 if path == "/api/stream":
+                    self.connection.settimeout(60.0)
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                     self.send_header("Cache-Control", "no-cache")
@@ -1014,7 +1052,7 @@ def make_handler(collector: ClusterCollector):
                     self.end_headers()
                     # Initial full history burst
                     seq, init_payload = collector.get_snapshot_with_seq()
-                    init_msg = f"event: init\ndata: {json.dumps(init_payload, ensure_ascii=False)}\n\n".encode("utf-8")
+                    init_msg = f"event: init\ndata: {_json_dumps(init_payload, ensure_ascii=False)}\n\n".encode("utf-8")
                     self.wfile.write(init_msg)
                     self.wfile.flush()
                     while not collector._stop.is_set():
@@ -1025,7 +1063,7 @@ def make_handler(collector: ClusterCollector):
                             self.wfile.write(b": keepalive\n\n")
                             self.wfile.flush()
                             continue
-                        msg = f"event: tick\ndata: {json.dumps(delta, ensure_ascii=False)}\n\n".encode("utf-8")
+                        msg = f"event: tick\ndata: {_json_dumps(delta, ensure_ascii=False)}\n\n".encode("utf-8")
                         self.wfile.write(msg)
                         self.wfile.flush()
                     return
@@ -1035,7 +1073,7 @@ def make_handler(collector: ClusterCollector):
                 return
             except Exception as exc:
                 try:
-                    err = json.dumps({"error": str(exc)}).encode("utf-8")
+                    err = _json_dumps({"error": str(exc)}).encode("utf-8")
                     self._send_bytes(500, "application/json", err)
                 except Exception:
                     pass
@@ -1066,10 +1104,14 @@ def main() -> None:
     print(f"[strixfold-dashboard] listening on http://{args.host}:{args.port} (LAN: http://{lan_ip}:{args.port})", flush=True)
 
     def _on_signal(signum: int, _frame: Any) -> None:
+        # Never acquire locks/condvars inside a signal handler (can deadlock if the interrupted thread holds them).
         collector._stop.set()
-        with collector._cond:
-            collector._cond.notify_all()
-        threading.Thread(target=httpd.shutdown, daemon=True).start()
+        collector._wake.set()
+        def _shutdown() -> None:
+            with collector._cond:
+                collector._cond.notify_all()
+            httpd.shutdown()
+        threading.Thread(target=_shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)

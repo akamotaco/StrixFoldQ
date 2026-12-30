@@ -55,9 +55,10 @@ fn renderNormalizedIds(srv: *Server, cx: *Cx, messages: Value, tools: []const Va
 }
 
 /// A request's prompt: raw text or ids for a completion, else the chat template's, with its history length.
-pub fn prepare(srv: *Server, cx: *Cx, input: chat.Input, thinking: bool, effort: ?[]const u8) errors.Refused!Rendered {
+/// Temporary template/DOM allocations go into `cx.a`; retained outputs (`ids`, `images`, fresh payloads) go into `keep_a`.
+pub fn prepareInto(srv: *Server, cx: *Cx, keep_a: std.mem.Allocator, input: chat.Input, thinking: bool, effort: ?[]const u8) errors.Refused!Rendered {
     if (input.prompt) |p| switch (p) {
-        .text => |t| return .{ .ids = srv.text.encode(cx.a, t, true) catch |e| switch (e) {
+        .text => |t| return .{ .ids = srv.text.encode(keep_a, t, true) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Template => return cx.fail(.server, "the tokenizer cannot encode this prompt", .{}),
         } },
@@ -69,7 +70,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: chat.Input, thinking: bool, effort:
         const ready = try messages_mod.toolArguments(cx, tagged, srv.dialect);
         const raw = try renderPreparedIds(srv, cx, ready, input.tools, thinking, effort, true);
         const raw_history = try renderPreparedIds(srv, cx, ready, input.tools, thinking, effort, false);
-        var r = try spans(srv, cx, raw, input.images);
+        var r = try spans(srv, cx, keep_a, raw, input.images);
         r.history_len = expandedAt(raw, historyLen(raw, raw_history), vision.token, r.images);
         return r;
     }
@@ -77,7 +78,13 @@ pub fn prepare(srv: *Server, cx: *Cx, input: chat.Input, thinking: bool, effort:
     const ready = try messages_mod.toolArguments(cx, normalized, srv.dialect);
     const prompt = try renderPreparedIds(srv, cx, ready, input.tools, thinking, effort, true);
     const history = try renderPreparedIds(srv, cx, ready, input.tools, thinking, effort, false);
-    return .{ .ids = prompt, .history_len = historyLen(prompt, history) };
+    const ids = if (keep_a.ptr == cx.a.ptr and keep_a.vtable == cx.a.vtable) prompt else try keep_a.dupe(u32, prompt);
+    return .{ .ids = ids, .history_len = historyLen(prompt, history) };
+}
+
+/// A request's prompt, keeping its outputs in `cx.a`.
+pub fn prepare(srv: *Server, cx: *Cx, input: chat.Input, thinking: bool, effort: ?[]const u8) errors.Refused!Rendered {
+    return prepareInto(srv, cx, cx.a, input, thinking, effort);
 }
 
 /// The prompt's history length: the generation-free rendering when it is the prompt's prefix (0: none).
@@ -124,7 +131,7 @@ pub fn renderImages(srv: *Server, cx: *Cx, messages: Value, tools: []const Value
     const vision = srv.info.vision orelse return cx.refuse("image input: this engine has no vision hook");
     const tagged = try imageIdentities(cx, messages, vision.placeholder, images.len);
     const ids = try renderNormalizedIds(srv, cx, tagged, tools, thinking, effort, generation);
-    return spans(srv, cx, ids, images);
+    return spans(srv, cx, cx.a, ids, images);
 }
 
 /// Identity travels inside paired image delimiters until rendering has established the final order.
@@ -155,10 +162,10 @@ fn imageIdentities(cx: *Cx, messages: Value, placeholder: []const u8, count: usi
 
 /// Each image placeholder of the rendered prompt as its image's span (the vision family's prepare: the span's length and
 /// the payload the engine reads), the images in prompt order. Memo on: one log line of its lookups, refused or not.
-fn spans(srv: *Server, cx: *Cx, ids: []const u32, images: []const []const u8) errors.Refused!Rendered {
+fn spans(srv: *Server, cx: *Cx, keep_a: std.mem.Allocator, ids: []const u32, images: []const []const u8) errors.Refused!Rendered {
     var tally: image_memo.Tally = .{};
-    const memo = srv.memo orelse return placeSpans(srv, cx, ids, images, &tally); // memo off: the tally is never read
-    const placed = placeSpans(srv, cx, ids, images, &tally);
+    const memo = srv.memo orelse return placeSpans(srv, cx, keep_a, ids, images, &tally); // memo off: the tally is never read
+    const placed = placeSpans(srv, cx, keep_a, ids, images, &tally);
     if (images.len > 0) {
         tally.entries = memo.count(srv.io);
         tally.log();
@@ -169,10 +176,11 @@ fn spans(srv: *Server, cx: *Cx, ids: []const u32, images: []const []const u8) er
 }
 
 /// `spans` without the log line; each memo lookup counted in `tally`.
-fn placeSpans(srv: *Server, cx: *Cx, ids: []const u32, images: []const []const u8, tally: *image_memo.Tally) errors.Refused!Rendered {
+fn placeSpans(srv: *Server, cx: *Cx, keep_a: std.mem.Allocator, ids: []const u32, images: []const []const u8, tally: *image_memo.Tally) errors.Refused!Rendered {
     const vision = srv.info.vision orelse return cx.refuse("this server accepts text only; image, audio and video inputs are unsupported");
     var out: std.ArrayList(u32) = .empty;
     var placed: std.ArrayList(api.Image) = .empty;
+    try placed.ensureTotalCapacityPrecise(keep_a, images.len);
     const used = try cx.a.alloc(bool, images.len);
     @memset(used, false);
     var cursor: usize = 0;
@@ -194,8 +202,8 @@ fn placeSpans(srv: *Server, cx: *Cx, ids: []const u32, images: []const []const u
         if (k >= images.len or used[k]) return cx.refuse("image input: unknown or repeated image identity");
         used[k] = true;
         cursor = end + 1;
-        const pic = if (srv.memo) |memo| try memoized(srv.io, srv.gpa, memo, vision, cx, images[k], tally, &fresh_bytes) else try prepared(vision, cx, images[k]);
-        try placed.append(cx.a, .{ .at = @intCast(out.items.len), .tokens = pic.tokens, .bytes = pic.bytes, .source = pic.source, .digest = pic.digest });
+        const pic = if (srv.memo) |memo| try memoized(srv.io, srv.gpa, memo, vision, cx, keep_a, images[k], tally, &fresh_bytes) else try prepared(vision, cx, keep_a, images[k]);
+        try placed.append(keep_a, .{ .at = @intCast(out.items.len), .tokens = pic.tokens, .bytes = pic.bytes, .source = pic.source, .digest = pic.digest });
         try out.appendNTimes(cx.a, vision.token, pic.tokens);
         // the limits refuse at the picture that crosses them, before any later one is decoded
         pixels += pic.pixels;
@@ -205,16 +213,17 @@ fn placeSpans(srv: *Server, cx: *Cx, ids: []const u32, images: []const []const u
         if (vision.max_tokens > 0 and tokens > vision.max_tokens) return cx.fail(.request, "image input: the images take {d} image tokens by image {d} of {d}, more than the {d} this engine holds per request; send fewer or smaller images", .{ tokens, n, images.len, vision.max_tokens });
     }
     if (placed.items.len != images.len) return cx.refuse("image input: the prompt holds fewer image placeholders than images");
-    return .{ .ids = out.items, .images = placed.items };
+    const final_ids = if (keep_a.ptr == cx.a.ptr and keep_a.vtable == cx.a.vtable) out.items else try keep_a.dupe(u32, out.items);
+    return .{ .ids = final_ids, .images = placed.items };
 }
 
 /// A picture as its span carries it: the payload (`bytes`), or with the memo `source` for the encoder to prepare.
 const Picture = struct { tokens: u32, pixels: u64, bytes: []const u8, source: []const u8 = &.{}, digest: api.prompt_cache.Digest };
 
-/// The picture prepared here, its payload in the request's arena (the path without the memo).
-fn prepared(vision: api.Vision, cx: *Cx, source: []const u8) errors.Refused!Picture {
+/// The picture prepared here, its payload in `keep_a` (the path without the memo).
+fn prepared(vision: api.Vision, cx: *Cx, keep_a: std.mem.Allocator, source: []const u8) errors.Refused!Picture {
     var problem: []const u8 = "";
-    const prep = vision.prepare(vision.ctx, cx.a, source, &problem) catch |e| switch (e) {
+    const prep = vision.prepare(vision.ctx, keep_a, source, &problem) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.BadImage => return cx.refuse(problem),
     };
@@ -227,8 +236,8 @@ fn prepared(vision: api.Vision, cx: *Cx, source: []const u8) errors.Refused!Pict
 pub const max_fresh_payload_bytes: usize = 128 << 20;
 
 /// By the memo: a known picture is never prepared here (span carries `source` only); a new picture is prepared once
-/// and its payload kept in `cx.a` up to `max_fresh_payload_bytes` so the encoder skips a redundant second prepare.
-fn memoized(io: std.Io, gpa: std.mem.Allocator, memo: *image_memo.Memo, vision: api.Vision, cx: *Cx, source: []const u8, tally: *image_memo.Tally, fresh_bytes: *usize) errors.Refused!Picture {
+/// and its payload kept in `keep_a` up to `max_fresh_payload_bytes` so the encoder skips a redundant second prepare.
+fn memoized(io: std.Io, gpa: std.mem.Allocator, memo: *image_memo.Memo, vision: api.Vision, cx: *Cx, keep_a: std.mem.Allocator, source: []const u8, tally: *image_memo.Tally, fresh_bytes: *usize) errors.Refused!Picture {
     const k = image_memo.Memo.key(source);
     if (memo.get(io, k)) |e| {
         tally.hits += 1;
@@ -237,7 +246,7 @@ fn memoized(io: std.Io, gpa: std.mem.Allocator, memo: *image_memo.Memo, vision: 
     tally.misses += 1; // a refused picture is a miss
     if (fresh_bytes.* < max_fresh_payload_bytes) {
         var problem: []const u8 = "";
-        const prep = vision.prepare(vision.ctx, cx.a, source, &problem) catch |err| switch (err) {
+        const prep = vision.prepare(vision.ctx, keep_a, source, &problem) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.BadImage => return cx.refuse(problem),
         };

@@ -338,6 +338,7 @@ pub const Tower = struct {
         unf: u64, // bf16 [l, 9216]
         a1: u64, // bf16 [l, 5120]
         rows: u64, // bf16 [l, 5120]: the aligner's output
+        span: u64, // bf16 [span_tokens, 5120]: the span rows output (disjoint from rows)
         xi8: u64 = 0, // int8 [max(n * 2816, l * 9216)]
         xsc: u64 = 0, // fp32 [max(n, l)]
         qi8: u64 = 0, // int8 [n, 1024]
@@ -352,34 +353,37 @@ pub const Tower = struct {
 
         fn plan(base: u64, n: usize, l: usize, is_w8a8: bool) Work {
             var at: usize = 0;
+            const span_sz = align256((2 * l + 2) * model_dim * 2);
             if (is_w8a8) {
                 const cos_p = base + at;
                 at += align256(n * 32 * 4);
                 const sin_p = base + at;
                 at += align256(n * 32 * 4);
+                // w.x (blocks) and w.rows (final aligner w2 output) never overlap: share one buffer (-10 MiB GTT).
                 const x_p = base + at;
-                at += align256(n * dim * 2);
-                const attn_p = base + at;
-                at += align256(n * dim * 2);
-                const rows_p = base + at;
-                at += align256(l * model_dim * 2);
+                at += align256(@max(n * dim * 2, l * model_dim * 2));
                 const xi8_p = base + at;
                 at += align256(@max(n * inter, l * unfold_dim));
                 const xsc_p = base + at;
                 at += align256(@max(n, l) * 4);
 
-                // Disjoint scratch arena shared across patch_embed, attention, MLP, and aligner phases.
+                // Disjoint scratch arena shared across patch_embed, attention, MLP, aligner, and spanRows phases:
+                // - w.attn (= w.h) sits past max(attn_blk_sz, unf_sz) inside the gu_sz (99 MiB) footprint (-18 MiB GTT).
+                // - w.span sits at scratch (disjoint from w.rows at x_p) eliminating Vision.span (-10.5 MiB GTT).
                 const scratch = base + at;
                 const patches_sz = align256(n * patch_in * 2);
                 const qkv_sz = align256(n * 3 * dim * 2);
                 const qk_i8_sz = align256(n * dim);
                 const qk_sc_sz = align256(n * heads * 4);
                 const attn_blk_sz = qkv_sz + qk_i8_sz * 2 + qk_sc_sz * 2;
+                const attn_sz = align256(n * dim * 2);
                 const gu_sz = align256(n * 2 * inter * 2);
                 const unf_sz = align256(l * unfold_dim * 2);
                 const a1_sz = align256(l * model_dim * 2);
                 const aligner_blk_sz = unf_sz + a1_sz;
-                at += @max(patches_sz, @max(gu_sz, @max(attn_blk_sz, aligner_blk_sz)));
+                const attn_off = @max(attn_blk_sz, unf_sz);
+                const attn_p = scratch + attn_off;
+                at += @max(patches_sz, @max(gu_sz, @max(attn_off + attn_sz, @max(aligner_blk_sz, span_sz))));
 
                 const qi8_p = scratch + qkv_sz;
                 const ki8_p = qi8_p + qk_i8_sz;
@@ -398,7 +402,8 @@ pub const Tower = struct {
                     .sin = sin_p,
                     .unf = scratch,
                     .a1 = scratch + unf_sz,
-                    .rows = rows_p,
+                    .rows = x_p,
+                    .span = scratch,
                     .xi8 = xi8_p,
                     .xsc = xsc_p,
                     .qi8 = qi8_p,
@@ -408,13 +413,13 @@ pub const Tower = struct {
                     .bytes = at,
                 };
             }
-            const sizes = [_]usize{ n * patch_in * 2, n * dim * 2, n * dim * 2, n * 3 * dim * 2, n * dim * 2, n * dim * 2, n * 2 * inter * 2, n * inter * 2, n * 32 * 4, n * 32 * 4, l * unfold_dim * 2, l * model_dim * 2, l * model_dim * 2 };
+            const sizes = [_]usize{ n * patch_in * 2, n * dim * 2, n * dim * 2, n * 3 * dim * 2, n * dim * 2, n * dim * 2, n * 2 * inter * 2, n * inter * 2, n * 32 * 4, n * 32 * 4, l * unfold_dim * 2, l * model_dim * 2, l * model_dim * 2, span_sz };
             var p: [sizes.len]u64 = undefined;
             for (sizes, 0..) |s, i| {
                 p[i] = base + at;
                 at += align256(s);
             }
-            return .{ .patches = p[0], .x = p[1], .h = p[2], .qkv = p[3], .attn = p[4], .tmp = p[5], .gu = p[6], .mid = p[7], .cos = p[8], .sin = p[9], .unf = p[10], .a1 = p[11], .rows = p[12], .bytes = at };
+            return .{ .patches = p[0], .x = p[1], .h = p[2], .qkv = p[3], .attn = p[4], .tmp = p[5], .gu = p[6], .mid = p[7], .cos = p[8], .sin = p[9], .unf = p[10], .a1 = p[11], .rows = p[12], .span = p[13], .bytes = at };
         }
     };
 
@@ -520,6 +525,13 @@ pub const Tower = struct {
     /// The span's rows bf16 [span tokens, 5120] into `out`: the delimiters around encode's `rows`.
     pub fn spanRows(tw: *Tower, g: picture.Grid, rows: u64, out: u64) !void {
         try span(tw.k, tw.stream, rows, tw.image_start, tw.image_newline, tw.image_end, out, g.n_llm_w, g.n_llm_h);
+    }
+
+    /// Writes span rows into the tower's own disjoint scratch buffer (eliminating a separate 10.5 MiB Vision.span BO).
+    pub fn spanRowsInWork(tw: *Tower, g: picture.Grid, rows: u64) !u64 {
+        const w = Work.plan(tw.work.?.ptr, g.patches(), g.n_llm_h * g.n_llm_w, tw.w8a8);
+        try tw.spanRows(g, rows, w.span);
+        return w.span;
     }
 };
 

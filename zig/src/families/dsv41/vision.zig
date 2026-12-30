@@ -22,7 +22,6 @@ pub const Vision = struct {
     cfg: picture.Config = .{},
     tower: vit.Tower,
     kernels: vit.Kernels = undefined, // the kit's vision.* kernels
-    span: gpu.DeviceBuffer, // bf16 [max_tokens, 5120]: a picture's span rows
     pil: ?*pil.Pil = null, // the formats picture.zig does not decode (null: no python3 with Pillow here)
     own: ?gpu.Stream = null, // the tower's stream, apart from the model's (its encoder thread's)
 
@@ -31,7 +30,7 @@ pub const Vision = struct {
         if (m.w.layers.len == 0 or m.w.layers[0].gate_b_vl == 0) return error.NoVisionKit; // (model.zig loads the bias)
         const v = try gpa.create(Vision);
         errdefer gpa.destroy(v);
-        v.* = .{ .gpa = gpa, .m = m, .tower = undefined, .span = undefined };
+        v.* = .{ .gpa = gpa, .m = m, .tower = undefined };
         v.kernels = (try hip_load.vision(m.kit)) orelse return error.NoVisionKernels;
         const d = m.ctx.d;
         v.own = try gpu.Stream.init(d, true);
@@ -40,8 +39,6 @@ pub const Vision = struct {
         errdefer v.tower.close();
         const cells = vit.maxCells(v.cfg.max_tokens);
         try v.tower.reserve(cells * v.cfg.ratio * v.cfg.ratio, cells);
-        v.span = try gpu.DeviceBuffer.alloc(d, v.cfg.max_tokens * vit.model_dim * 2);
-        errdefer v.span.free();
         std.debug.print("{{\"vision\": \"HIP tower: {d} MiB on the device (weights and workspace for {d} patches)\"}}\n", .{ v.tower.bytes() >> 20, cells * v.cfg.ratio * v.cfg.ratio });
         v.pil = pil.Pil.start(gpa, io) catch |err| blk: {
             std.debug.print("{{\"vision\": \"no Pillow ({s}): images other than PNG are refused\"}}\n", .{@errorName(err)});
@@ -53,7 +50,6 @@ pub const Vision = struct {
 
     pub fn close(v: *Vision) void {
         if (v.pil) |p| p.stop(v.gpa);
-        v.span.free();
         v.tower.close();
         if (v.own) |*s| s.deinit();
         v.gpa.destroy(v);
@@ -141,13 +137,13 @@ pub const Vision = struct {
         var paced: Paced = if (pace) |p| .{ .v = v, .pace = p } else undefined;
         const probe: ?vit.Probe = if (pace != null) .{ .ctx = &paced, .f = Paced.after } else null;
         const at = try v.tower.encode(g, patches, probe);
-        try v.tower.spanRows(g, at, v.span.ptr);
+        const span_ptr = try v.tower.spanRowsInWork(g, at);
         const t = g.spanTokens();
         const bytes = t * vit.model_dim * 2;
         try v.tower.stream.synchronize();
         const from = out.items.len;
         try out.resize(gpa, from + bytes);
-        try gpu.copyD2H(v.m.ctx.d, out.items[from..], v.span.ptr);
+        try gpu.copyD2H(v.m.ctx.d, out.items[from..], span_ptr);
         return t;
     }
 };

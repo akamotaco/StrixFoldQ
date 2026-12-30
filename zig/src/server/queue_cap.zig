@@ -93,14 +93,20 @@ pub const Ticket = struct {
     pub fn charge(t: *Ticket) bool {
         const g = t.gate;
         const now: u64 = if (t.arena) |ar| ar.queryCapacity() else 0;
+        var added: u64 = 0;
         if (now > t.bytes) {
-            _ = g.bytes.fetchAdd(now - t.bytes, .acq_rel);
+            added = now - t.bytes;
+            _ = g.bytes.fetchAdd(added, .acq_rel);
             t.bytes = now;
         }
         const cap = g.limits.bytes orelse return true;
         if (g.count.load(.acquire) <= g.lanes) return true;
         if (g.bytes.load(.acquire) <= cap) return true;
         g.note(&g.refused_bytes, "held");
+        if (added > 0) {
+            _ = g.bytes.fetchSub(added, .acq_rel);
+            t.bytes -= added;
+        }
         return false;
     }
 
@@ -121,7 +127,9 @@ pub fn charge(cx: *Cx) errors.Refused!void {
     const t = current orelse return;
     if (t.charge()) return;
     const g = t.gate;
-    return cx.fail(.queue_full, "the server's requests in flight hold {d} MiB, past its cap of {d} MiB; retry after {d} s", .{ g.bytes.load(.acquire) >> 20, (g.limits.bytes orelse 0) >> 20, g.limits.retry_s });
+    const uncharged: u64 = if (t.arena) |ar| ar.queryCapacity() -| t.bytes else 0;
+    const total = g.bytes.load(.acquire) + uncharged;
+    return cx.fail(.queue_full, "the server's requests in flight hold {d} MiB, past its cap of {d} MiB; retry after {d} s", .{ total >> 20, (g.limits.bytes orelse 0) >> 20, g.limits.retry_s });
 }
 
 /// The message of a request refused at its head: lanes + waiting are in flight already.

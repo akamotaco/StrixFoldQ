@@ -67,7 +67,7 @@ def check_auth(headers: dict[str, str], valid_keys: list[str]) -> bool:
     return any(hmac.compare_digest(cand, k) for k in valid_keys)
 
 
-async def send_json(writer: asyncio.StreamWriter, status: int, reason: str, payload: dict) -> None:
+async def send_json(writer: asyncio.StreamWriter, status: int, reason: str, payload: dict, head_only: bool = False) -> None:
     body = json.dumps(payload).encode("utf-8")
     resp = (
         f"HTTP/1.1 {status} {reason}\r\n"
@@ -75,8 +75,8 @@ async def send_json(writer: asyncio.StreamWriter, status: int, reason: str, payl
         f"Content-Length: {len(body)}\r\n"
         f"Access-Control-Allow-Origin: *\r\n"
         f"Connection: close\r\n\r\n"
-    ).encode("ascii") + body
-    writer.write(resp)
+    ).encode("ascii")
+    writer.write(resp if head_only else resp + body)
     await writer.drain()
 
 
@@ -96,16 +96,23 @@ async def relay_chunked_body(reader: asyncio.StreamReader, up_writer: asyncio.St
         except ValueError as exc:
             raise ProtocolError(f"Invalid chunk size: {chunk_hex!r}") from exc
         if chunk_len == 0:
+            trailer_bytes = 0
             while True:
                 trailer = await reader.readline()
+                if not trailer:
+                    raise EOFError("Premature EOF in chunked trailers")
+                trailer_bytes += len(trailer)
+                if trailer_bytes > 65536:
+                    raise ProtocolError("Chunked request trailers exceed 64 KiB limit")
                 if up_writer.is_closing():
                     raise BrokenPipeError("Upstream closed during chunked trailer")
                 up_writer.write(trailer)
-                if trailer in (b"\r\n", b"\n", b""):
+                if trailer in (b"\r\n", b"\n"):
                     break
             await up_writer.drain()
             break
         rem = chunk_len + 2  # payload + CRLF
+        pending = 0
         while rem > 0:
             data = await reader.read(min(CHUNK_SIZE, rem))
             if not data:
@@ -114,7 +121,12 @@ async def relay_chunked_body(reader: asyncio.StreamReader, up_writer: asyncio.St
                 raise BrokenPipeError("Upstream closed during chunked body")
             up_writer.write(data)
             rem -= len(data)
-        await up_writer.drain()
+            pending += len(data)
+            if pending >= 256 * 1024:
+                await up_writer.drain()
+                pending = 0
+        if pending > 0:
+            await up_writer.drain()
 
 
 async def relay_fixed_body(reader: asyncio.StreamReader, up_writer: asyncio.StreamWriter, length: int) -> None:
@@ -192,7 +204,8 @@ class ProxyServer:
                 return
 
             # /health stays open for lightweight liveness checks (proxies status only)
-            if path_only == "/health" and method == "GET":
+            if path_only == "/health" and method in ("GET", "HEAD"):
+                head_only = method == "HEAD"
                 is_tls = writer.get_extra_info("ssl_object") is not None
                 uw: asyncio.StreamWriter | None = None
                 try:
@@ -203,11 +216,11 @@ class ProxyServer:
                     await uw.drain()
                     status_line = await asyncio.wait_for(ur.readline(), timeout=3.0)
                     if b" 200 " in status_line:
-                        await send_json(writer, 200, "OK", {"status": "ok", "tls": is_tls})
+                        await send_json(writer, 200, "OK", {"status": "ok", "tls": is_tls}, head_only=head_only)
                     else:
-                        await send_json(writer, 503, "Service Unavailable", {"status": "backend_not_ready", "tls": is_tls})
+                        await send_json(writer, 503, "Service Unavailable", {"status": "backend_not_ready", "tls": is_tls}, head_only=head_only)
                 except Exception:
-                    await send_json(writer, 503, "Service Unavailable", {"status": "backend_offline", "tls": is_tls})
+                    await send_json(writer, 503, "Service Unavailable", {"status": "backend_offline", "tls": is_tls}, head_only=head_only)
                 finally:
                     if uw is not None:
                         try:
@@ -311,22 +324,59 @@ class ProxyServer:
                 except ValueError:
                     resp_cl = None
 
-            if resp_cl is not None:
-                rem = resp_cl
-                while rem > 0:
-                    data = await asyncio.wait_for(up_reader.read(min(CHUNK_SIZE, rem)), timeout=UPSTREAM_TIMEOUT)
-                    if not data:
-                        break
-                    writer.write(data)
-                    await asyncio.wait_for(writer.drain(), timeout=60.0)
-                    rem -= len(data)
-            else:
-                while True:
-                    data = await asyncio.wait_for(up_reader.read(CHUNK_SIZE), timeout=UPSTREAM_TIMEOUT)
-                    if not data:
-                        break
-                    writer.write(data)
-                    await asyncio.wait_for(writer.drain(), timeout=60.0)
+            # Stream upstream response body back to client immediately (zero buffering for SSE),
+            # watching client EOF so aborted SSE/long-prefill requests immediately close upstream.
+            async def _watch_client_eof() -> None:
+                try:
+                    while True:
+                        chunk = await reader.read(1)
+                        if not chunk:
+                            return
+                except Exception:
+                    return
+
+            async def _read_up(nbytes: int) -> bytes:
+                read_task = asyncio.create_task(up_reader.read(nbytes))
+                if not body_complete or eof_task is None:
+                    try:
+                        return await asyncio.wait_for(read_task, timeout=UPSTREAM_TIMEOUT)
+                    except BaseException:
+                        read_task.cancel()
+                        raise
+                done, _ = await asyncio.wait({read_task, eof_task}, timeout=UPSTREAM_TIMEOUT, return_when=asyncio.FIRST_COMPLETED)
+                if not done:
+                    read_task.cancel()
+                    raise asyncio.TimeoutError()
+                if eof_task in done and read_task not in done:
+                    read_task.cancel()
+                    raise ConnectionResetError("Client closed connection during upstream stream")
+                return await read_task
+
+            eof_task: asyncio.Task[None] | None = asyncio.create_task(_watch_client_eof()) if body_complete else None
+            try:
+                if resp_cl is not None:
+                    rem = resp_cl
+                    while rem > 0:
+                        data = await _read_up(min(CHUNK_SIZE, rem))
+                        if not data:
+                            break
+                        writer.write(data)
+                        await asyncio.wait_for(writer.drain(), timeout=60.0)
+                        rem -= len(data)
+                else:
+                    while True:
+                        data = await _read_up(CHUNK_SIZE)
+                        if not data:
+                            break
+                        writer.write(data)
+                        await asyncio.wait_for(writer.drain(), timeout=60.0)
+            finally:
+                if eof_task is not None and not eof_task.done():
+                    eof_task.cancel()
+                    try:
+                        await eof_task
+                    except BaseException:
+                        pass
 
             if not body_complete:
                 await graceful_early_close(reader, writer)

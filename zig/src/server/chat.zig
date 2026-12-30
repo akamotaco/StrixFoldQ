@@ -79,6 +79,7 @@ const Mailbox = struct {
     cached: ?u32 = null,
     prefilled_ns: ?i96 = null,
     finished: bool = false,
+    oom: bool = false,
     reason: api.Reason = .stop,
     stats: api.Stats = .{},
     widths: []u32 = &.{},
@@ -95,9 +96,16 @@ const Mailbox = struct {
                 m.cached = cached;
                 m.prefilled_ns = std.Io.Clock.awake.now(m.io).toNanoseconds();
             },
-            .tokens => |t| {
-                m.tokens.appendSlice(m.gpa, t) catch {};
-                m.chunks.append(m.gpa, m.tokens.items.len) catch {};
+            .tokens => |t| if (!m.oom) {
+                const prev_len = m.tokens.items.len;
+                if (m.tokens.appendSlice(m.gpa, t)) |_| {
+                    m.chunks.append(m.gpa, m.tokens.items.len) catch {
+                        m.tokens.shrinkRetainingCapacity(prev_len);
+                        m.oom = true;
+                    };
+                } else |_| {
+                    m.oom = true;
+                }
             },
             .finished => |f| {
                 m.finished = true;
@@ -185,13 +193,11 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
     var thinking = flag(f, "enable_thinking") orelse srv.config.enable_thinking;
     if (input.prompt != null) thinking = false;
     const effort = srv.effortFor(if (f.get("reasoning_effort")) |e| (if (e == .string) e.string else null) else null);
-    // renders run in a scratch arena freed on return: a waiting request holds body, parse and ids (images: kept)
+    // renders always run in a scratch arena freed on return; retained ids, image spans, and fresh payloads go into `a`.
     var scratch: std.heap.ArenaAllocator = .init(srv.gpa);
     defer scratch.deinit();
-    const own = input.images.len > 0;
-    var scx: Cx = .{ .a = if (own) a else scratch.allocator() };
-    const drawn = prompt_mod.prepare(srv, &scx, input, thinking, effort) catch |e| return relay(cx, &scx, e);
-    const rendered: prompt_mod.Rendered = .{ .ids = if (own) drawn.ids else try a.dupe(u32, drawn.ids), .history_len = drawn.history_len, .images = drawn.images };
+    var scx: Cx = .{ .a = scratch.allocator() };
+    const rendered = prompt_mod.prepareInto(srv, &scx, a, input, thinking, effort) catch |e| return relay(cx, &scx, e);
     if (gone.check()) return error.Cancelled;
     if (rendered.ids.len == 0) return cx.refuse("rendered prompt is empty");
     const window: i64 = srv.info.context_window;
@@ -246,12 +252,13 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
         } else srv.config.thinking_budget;
         const explicit_budget: u32 = if (raw_budget > 0) @intCast(@min(raw_budget, std.math.maxInt(u32))) else 0;
         const auto: bool = if (f.field("thinking_budget_auto")) |av| (if (av == .bool) av.bool else srv.config.thinking_budget_auto) else srv.config.thinking_budget_auto;
-        const budget: u32 = if (srv.think_close.len > 0) api.resolveThinkBudget(explicit_budget, request.max_tokens, srv.think_close.len, auto) else 0;
+        const close_toks = if (request.structure != null and request.structure.?.kind != .calls) srv.think_close_bare else srv.think_close;
+        const budget: u32 = if (close_toks.len > 0) api.resolveThinkBudget(explicit_budget, request.max_tokens, close_toks.len, auto) else 0;
         const mode: api.ThinkBudgetMode = if (f.field("thinking_budget_mode")) |mv|
             (if (mv == .string and std.mem.eql(u8, mv.string, "soft")) .soft else .hard)
         else
             srv.config.thinking_budget_mode;
-        if ((budget > 0 or request.loop_guard) and srv.think_close.len > 0) {
+        if ((budget > 0 or request.loop_guard) and close_toks.len > 0) {
             if (budget > 0) {
                 request.think_budget = budget;
                 if (mode == .soft and srv.think_soft_cue.len > 0) {
@@ -264,7 +271,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
                     }
                 }
             }
-            request.think_close = srv.think_close;
+            request.think_close = close_toks;
             request.think_end = srv.think_close_end;
         }
     }
@@ -550,7 +557,10 @@ const Generation = struct {
             m.mutex.lockUncancelable(m.io);
             var chunk: ?[]u32 = null;
             var ended = false;
-            if (g.chunk_index < m.chunks.items.len) {
+            var oom = false;
+            if (m.oom) {
+                oom = true;
+            } else if (g.chunk_index < m.chunks.items.len) {
                 const end = m.chunks.items[g.chunk_index];
                 chunk = g.a.dupe(u32, m.tokens.items[g.consumed..end]) catch |e| {
                     m.mutex.unlock(m.io);
@@ -564,6 +574,10 @@ const Generation = struct {
                 m.cond.waitTimeout(m.io, &m.mutex, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } }) catch {};
             }
             m.mutex.unlock(m.io);
+            if (oom) {
+                g.cancel();
+                return error.OutOfMemory;
+            }
             if (ended) {
                 g.engine_done = true;
                 return;

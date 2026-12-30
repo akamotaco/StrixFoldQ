@@ -171,7 +171,7 @@ __device__ __forceinline__ bool tf_ds_coll_stage_phase(
     tf_ds_lds_sync();
     if (threadIdx.x == 0) {
         const bool last = (gridDim.x == 1u) ||
-            (__hip_atomic_fetch_add(&s->staged, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT) + 1u == gridDim.x);
+            (__hip_atomic_fetch_add(&s->staged, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u == gridDim.x);
         if (last) {
             if (gridDim.x > 1u) __hip_atomic_store(&s->staged, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
             s->slot[slot].bytes = bytes;
@@ -186,6 +186,8 @@ __device__ __forceinline__ bool tf_ds_coll_stage_phase(
     if constexpr (WaitDone) {
         tf_ds_lds_sync();
         if (!go) return false;
+        // All 8 waves across both CUs of the WGP must acquire host writes before reading `rx`.
+        __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
     }
     q_out = q;
     slot_out = slot;
@@ -202,7 +204,7 @@ __device__ __forceinline__ void tf_ds_coll_collect_copy_release(
     }
     if (threadIdx.x == 0) {
         const bool last = (gridDim.x == 1u) ||
-            (__hip_atomic_fetch_add(&s->collected, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT) + 1u == gridDim.x);
+            (__hip_atomic_fetch_add(&s->collected, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u == gridDim.x);
         if (last) {
             if (gridDim.x > 1u) __hip_atomic_store(&s->collected, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
             __hip_atomic_store(&s->slot[slot].consumed, q, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
@@ -234,6 +236,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_coll_collect(tf_ds_coll_
     }
     tf_ds_lds_sync();
     if (!go) return;
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
     tf_ds_coll_collect_copy_release(s, rx, peer, bytes, slot_bytes, q_s, slot_s);
 }
 

@@ -30,13 +30,24 @@ pub const Tally = struct {
     }
 };
 
-/// Only good preparations are remembered; at `cap` entries it is cleared whole before the next new one (one log line).
+/// Only good preparations are remembered; at `cap` entries, the least recently used entry is evicted in O(1).
 pub const Memo = struct {
+    const none: u32 = std.math.maxInt(u32);
+    const Node = struct {
+        key: Digest,
+        entry: Entry,
+        prev: u32 = none,
+        next: u32 = none,
+    };
+
     gpa: std.mem.Allocator,
     cap: u32,
     mutex: std.Io.Mutex = .init,
-    map: std.AutoHashMapUnmanaged(Digest, Entry) = .empty,
-    /// Times it was cleared for being full.
+    map: std.AutoHashMapUnmanaged(Digest, u32) = .empty,
+    nodes: std.ArrayList(Node) = .empty,
+    head: u32 = none, // most recently used
+    tail: u32 = none, // least recently used
+    /// Times an entry was evicted because the memo reached `cap`.
     clears: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator, cap: u32) Memo {
@@ -45,6 +56,7 @@ pub const Memo = struct {
 
     pub fn deinit(m: *Memo) void {
         m.map.deinit(m.gpa);
+        m.nodes.deinit(m.gpa);
     }
 
     /// The memo's key for a picture: the BLAKE3-256 of its source bytes (the image file as the request sent it).
@@ -54,23 +66,59 @@ pub const Memo = struct {
         return out;
     }
 
+    fn moveToFront(m: *Memo, idx: u32) void {
+        if (m.head == idx) return;
+        const n = &m.nodes.items[idx];
+        if (n.prev != none) m.nodes.items[n.prev].next = n.next;
+        if (n.next != none) m.nodes.items[n.next].prev = n.prev;
+        if (m.tail == idx) m.tail = n.prev;
+        n.prev = none;
+        n.next = m.head;
+        if (m.head != none) m.nodes.items[m.head].prev = idx else m.tail = idx;
+        m.head = idx;
+    }
+
     pub fn get(m: *Memo, io: std.Io, k: Digest) ?Entry {
         m.mutex.lockUncancelable(io);
         defer m.mutex.unlock(io);
-        return m.map.get(k);
+        const idx = m.map.get(k) orelse return null;
+        m.moveToFront(idx);
+        return m.nodes.items[idx].entry;
     }
 
-    /// Remembers `e` under `k`; full (and `k` new): everything is forgotten first. Out of memory: not remembered.
+    /// Remembers `e` under `k`; full (and `k` new): evicts the least recently used entry. Out of memory: not remembered.
     pub fn put(m: *Memo, io: std.Io, k: Digest, e: Entry) void {
         if (m.cap == 0) return;
         m.mutex.lockUncancelable(io);
         defer m.mutex.unlock(io);
-        if (m.map.count() >= m.cap and !m.map.contains(k)) {
-            m.map.clearRetainingCapacity();
-            m.clears += 1;
-            log.line("image memo: {d} pictures remembered, the most --vision-image-memo allows; cleared (time {d})", .{ m.cap, m.clears });
+        if (m.map.get(k)) |idx| {
+            m.nodes.items[idx].entry = e;
+            m.moveToFront(idx);
+            return;
         }
-        m.map.put(m.gpa, k, e) catch {};
+        if (m.nodes.items.len < m.cap) {
+            const idx: u32 = @intCast(m.nodes.items.len);
+            m.nodes.append(m.gpa, .{ .key = k, .entry = e, .prev = none, .next = m.head }) catch return;
+            m.map.put(m.gpa, k, idx) catch {
+                _ = m.nodes.pop();
+                return;
+            };
+            if (m.head != none) m.nodes.items[m.head].prev = idx else m.tail = idx;
+            m.head = idx;
+            return;
+        }
+        // Full: evict LRU tail and reuse its node slot in-place (zero reallocation).
+        const victim = m.tail;
+        const old_key = m.nodes.items[victim].key;
+        _ = m.map.remove(old_key);
+        m.nodes.items[victim].key = k;
+        m.nodes.items[victim].entry = e;
+        m.map.putAssumeCapacity(k, victim);
+        m.moveToFront(victim);
+        m.clears += 1;
+        if (std.math.isPowerOfTwo(m.clears)) {
+            log.line("image memo: {d} pictures remembered, evicting LRU entries (eviction {d})", .{ m.cap, m.clears });
+        }
     }
 
     pub fn count(m: *Memo, io: std.Io) usize {
@@ -80,7 +128,7 @@ pub const Memo = struct {
     }
 };
 
-test "a memo remembers by source, keeps the newest value, and clears whole when full" {
+test "a memo remembers by source, keeps the newest value, and evicts the least recently used entry when full" {
     const io = std.testing.io;
     var m: Memo = .init(std.testing.allocator, 2);
     defer m.deinit();
@@ -91,15 +139,16 @@ test "a memo remembers by source, keeps the newest value, and clears whole when 
     m.put(io, a, .{ .tokens = 1, .pixels = 10, .digest = Memo.key("pa") });
     m.put(io, b, .{ .tokens = 2, .pixels = 20, .digest = Memo.key("pb") });
     try std.testing.expectEqual(@as(u32, 1), m.get(io, a).?.tokens);
-    // full, but `a` is already there: no clear
+    // full, but `a` is already there: no eviction, `a` becomes MRU (`b` is LRU)
     m.put(io, a, .{ .tokens = 3, .pixels = 30, .digest = Memo.key("pa") });
     try std.testing.expectEqual(@as(u64, 0), m.clears);
     try std.testing.expectEqual(@as(u32, 3), m.get(io, a).?.tokens);
-    // full and `c` new: cleared, then `c` alone
+    // full and `c` new: LRU `b` evicted, hot `a` stays cached alongside `c`
     m.put(io, c, .{ .tokens = 4, .pixels = 40, .digest = Memo.key("pc") });
     try std.testing.expectEqual(@as(u64, 1), m.clears);
-    try std.testing.expectEqual(@as(usize, 1), m.count(io));
-    try std.testing.expect(m.get(io, a) == null and m.get(io, b) == null);
+    try std.testing.expectEqual(@as(usize, 2), m.count(io));
+    try std.testing.expect(m.get(io, b) == null);
+    try std.testing.expectEqual(@as(u32, 3), m.get(io, a).?.tokens);
     try std.testing.expectEqualSlices(u8, &Memo.key("pc"), &m.get(io, c).?.digest);
 }
 

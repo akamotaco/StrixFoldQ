@@ -59,8 +59,15 @@ validate_node_arg() {
 }
 
 check_llm_stopped() {
-  if pgrep -f 'tensorfold-native|tf-dsv41-lanes' >/dev/null 2>&1; then
-    die "StrixFold LLM process is running. Stop it cleanly first (e.g. ~/llm.sh stop)."
+  if pgrep -f 'tensorfold-native|tf-dsv41-lanes|warpgrid' >/dev/null 2>&1; then
+    die "LLM process is running (StrixFold/WarpGrid). Stop it cleanly first (e.g. ~/llm.sh stop)."
+  fi
+}
+
+unload_mod() {
+  local mod="$1"
+  if lsmod | awk '{print $1}' | grep -qx "$mod"; then
+    rmmod "$mod" || die "Failed to unload kernel module '${mod}' (still in use — stop any RDMA/LLM clients or reboot)."
   fi
 }
 
@@ -375,9 +382,10 @@ cmd_install() {
   info "=== [${node}] 4/6: Installing thunderbolt_ibverbs DKMS ==="
   dkms_name="$(awk -F '"' '/^PACKAGE_NAME=/ { print $2; exit }' "${DONNER_DIR}/dkms.conf")"
   dkms_ver="$(awk -F '"' '/^PACKAGE_VERSION=/ { print $2; exit }' "${DONNER_DIR}/dkms.conf")"
-  dkms status "${dkms_name}/${dkms_ver}" 2>/dev/null | grep -q . && \
-    dkms remove "${dkms_name}/${dkms_ver}" --all >/dev/null || true
-  rm -rf "/usr/src/${dkms_name}-${dkms_ver}"
+  while read -r pkg; do
+    [ -n "$pkg" ] && dkms remove "$pkg" --all >/dev/null || true
+  done < <(dkms status 2>/dev/null | awk -F'[,:]' -v n="${dkms_name}" '$1 ~ ("^" n "/") {gsub(/ /, "", $1); print $1}' | sort -u)
+  rm -rf "/usr/src/${dkms_name}-"*
   cp -a "$DONNER_DIR" "/usr/src/${dkms_name}-${dkms_ver}"
   rm -rf "/usr/src/${dkms_name}-${dkms_ver}/.git"
   chown -R root:root "/usr/src/${dkms_name}-${dkms_ver}"
@@ -410,9 +418,9 @@ cmd_activate() {
   check_llm_stopped
 
   write_modprobe_and_net "$node"
-  rmmod thunderbolt_ibverbs 2>/dev/null || true
-  rmmod thunderbolt_net 2>/dev/null || true
-  rmmod thunderbolt 2>/dev/null || true
+  unload_mod thunderbolt_ibverbs
+  unload_mod thunderbolt_net
+  unload_mod thunderbolt
   if [ -x /usr/local/sbin/gtr9-usb4-h2h ]; then
     /usr/local/sbin/gtr9-usb4-h2h apply --no-wait || { modprobe thunderbolt; modprobe thunderbolt_ibverbs; }
   else
@@ -447,9 +455,9 @@ cmd_update_ringfix() {
   dkms install "thunderbolt-ringfix/${pkgver}" -k "$kver"
   update-initramfs -u -k "$kver"
 
-  rmmod thunderbolt_ibverbs 2>/dev/null || true
-  rmmod thunderbolt_net 2>/dev/null || true
-  rmmod thunderbolt 2>/dev/null || true
+  unload_mod thunderbolt_ibverbs
+  unload_mod thunderbolt_net
+  unload_mod thunderbolt
   if [ -x /usr/local/sbin/gtr9-usb4-h2h ]; then
     /usr/local/sbin/gtr9-usb4-h2h apply --no-wait || { modprobe thunderbolt; modprobe thunderbolt_ibverbs; }
   else
@@ -474,9 +482,10 @@ cmd_update_ibverbs() {
   dkms_name="$(awk -F '"' '/^PACKAGE_NAME=/ { print $2; exit }' "${DONNER_DIR}/dkms.conf")"
   dkms_ver="$(awk -F '"' '/^PACKAGE_VERSION=/ { print $2; exit }' "${DONNER_DIR}/dkms.conf")"
 
-  dkms status "${dkms_name}/${dkms_ver}" 2>/dev/null | grep -q . && \
-    dkms remove "${dkms_name}/${dkms_ver}" --all >/dev/null || true
-  rm -rf "/usr/src/${dkms_name}-${dkms_ver}"
+  while read -r pkg; do
+    [ -n "$pkg" ] && dkms remove "$pkg" --all >/dev/null || true
+  done < <(dkms status 2>/dev/null | awk -F'[,:]' -v n="${dkms_name}" '$1 ~ ("^" n "/") {gsub(/ /, "", $1); print $1}' | sort -u)
+  rm -rf "/usr/src/${dkms_name}-"*
   cp -a "$DONNER_DIR" "/usr/src/${dkms_name}-${dkms_ver}"
   rm -rf "/usr/src/${dkms_name}-${dkms_ver}/.git"
   chown -R root:root "/usr/src/${dkms_name}-${dkms_ver}"
@@ -484,7 +493,7 @@ cmd_update_ibverbs() {
   dkms install "${dkms_name}/${dkms_ver}" -k "$kver"
   update-initramfs -u -k "$kver"
 
-  rmmod thunderbolt_ibverbs 2>/dev/null || true
+  unload_mod thunderbolt_ibverbs
   if [ -x /usr/local/sbin/gtr9-usb4-h2h ]; then
     /usr/local/sbin/gtr9-usb4-h2h apply --no-wait || { modprobe thunderbolt; modprobe thunderbolt_ibverbs; }
   else
@@ -523,8 +532,9 @@ cmd_rollback() {
 
   local kver
   kver="$(uname -r)"
-  info "=== [${node}] 1/4: Restoring modprobe / tbv0 / udev / h2h ==="
-  rm -f "$MODPROBE_CONF" "$MODLOAD_CONF" "$TBV_NETDEV" "$TBV_NETWORK" "$UDEV_DST"
+  info "=== [${node}] 1/4: Restoring modprobe / tbv0 / ${CTRL_IFACE} / udev / h2h ==="
+  rm -f "$MODPROBE_CONF" "$MODLOAD_CONF" "$TBV_NETDEV" "$TBV_NETWORK" "$CTRL_10G_NETWORK" "$UDEV_DST"
+  networkctl reload 2>/dev/null || true
   if [ -f /usr/local/sbin/gtr9-usb4-h2h.bak.pre-rdma ]; then
     mv -f /usr/local/sbin/gtr9-usb4-h2h.bak.pre-rdma /usr/local/sbin/gtr9-usb4-h2h
   fi
