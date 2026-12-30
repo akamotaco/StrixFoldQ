@@ -1,0 +1,224 @@
+ibdev+path: spread QP control frames across sibling cables and repost control RX early
+
+Under sustained dual-cable bidirectional RDMA load (e.g., ib_write_bw -b at
+110-125 Gbps across 4 rails), native data writes stripe evenly across all
+ready rails (primary peer + sibling peers via
+tbv_collect_native_data_paths_for_qp_locked), but
+tbv_select_native_control_path_for_qp_locked() only walked tqp->rail->peer
+(the primary cable's 2 rails).
+
+As a result, 100% of QP control frames (SEND_ACK, RDMA_READ_ACK, RECV_CREDIT)
+landed exclusively on the primary cable's 2 RX rings while consuming zero data
+credits. Inside ring_work(), SEND_ACK handlers contended on tqp->ack_lock and
+ran tbv_cancel_send_ctx_packets() (acquiring state->lock and scanning all 4
+paths) while holding RX descriptors out of the NHI ring, causing primary-only
+AMD NHI RX FIFO overruns (RING_DESC_CRC_ERROR / RING_DESC_BUFFER_OVERRUN)
+while the sibling cable remained at 0 lost frames.
+
+Fix three contributing pieces in native mode:
+1. tbv_select_native_control_path_for_qp_locked(): collect all ready data
+   paths across both primary and sibling peers so QP control frames balance
+   across all 4 rails.
+2. TBV_NATIVE_DATA_OP_SEND_ACK handler: release tqp->ack_lock before calling
+   tbv_cancel_send_ctx_packets() on retried/errored sends so sibling RX
+   ring_work() workers do not stall behind cross-path TX queue scans.
+3. tbv_path_rx_complete(): for small non-data control frames
+   (<= TBV_CONTROL_FRAME_SIZE, consumes_rx_credit == false), copy the frame to
+   the stack and repost the RX descriptor to the NHI ring before invoking
+   tbv_ibdev_rx_frame().
+
+--- a/kernel/ibdev.c
++++ b/kernel/ibdev.c
+@@ -1875,40 +1875,41 @@
+ tbv_select_native_control_path_for_qp_locked(struct tbv_qp *tqp,
+ 					     struct tbv_path *rx_path)
+ {
+-	struct tbv_peer *peer = tqp->rail->peer;
+-	struct tbv_rail *rail;
+-	struct tbv_rail *best = NULL;
++	struct tbv_path *paths[TBV_NATIVE_MAX_DATA_PATHS] = {};
++	struct tbv_path *best = NULL;
+ 	u32 best_data_score = U32_MAX;
+ 	u32 best_control_score = U32_MAX;
++	u32 path_count;
++	u32 i;
+ 
+ 	lockdep_assert_held(&tqp->owner->lock);
+ 
+-	list_for_each_entry(rail, &peer->rails, node) {
++	path_count = tbv_collect_native_data_paths_for_qp_locked(
++		tqp, paths, ARRAY_SIZE(paths));
++	for (i = 0; i < path_count; i++) {
++		struct tbv_path *path = paths[i];
+ 		u32 data_score;
+ 		u32 control_score;
+ 
+-		if (!tbv_rail_get_data_ready_locked(rail))
+-			continue;
+-
+-		tbv_native_control_path_score(&rail->path, &data_score,
++		tbv_native_control_path_score(path, &data_score,
+ 					      &control_score);
+ 		if (!best || data_score < best_data_score ||
+ 		    (data_score == best_data_score &&
+ 		     (control_score < best_control_score ||
+ 		      (control_score == best_control_score && rx_path &&
+-		       &best->path == rx_path && &rail->path != rx_path)))) {
++		       best == rx_path && path != rx_path)))) {
+ 			if (best)
+-				tbv_rail_put(best);
+-			best = rail;
++				tbv_rail_put(best->rail);
++			best = path;
+ 			best_data_score = data_score;
+ 			best_control_score = control_score;
+ 			continue;
+ 		}
+ 
+-		tbv_rail_put(rail);
++		tbv_rail_put(path->rail);
+ 	}
+ 
+-	return best ? &best->path : NULL;
++	return best;
+ }
+ 
+ static struct tbv_qp *tbv_path_get_gsi_qp(struct tbv_path *path)
+@@ -2718,7 +2719,8 @@
+ 	}
+ }
+ 
+-static bool tbv_send_complete(struct tbv_send_ctx *send, int status)
++static bool tbv_send_complete_opts(struct tbv_send_ctx *send, int status,
++				   bool cancel_packets)
+ {
+ 	struct tbv_qp *tqp = send->tqp;
+ 	unsigned long flags;
+@@ -2741,7 +2743,7 @@
+ 	 * send reference. Skip the cancel walk then; it scans the whole path
+ 	 * queue and every ring slot under the path's TX lock.
+ 	 */
+-	if (status || send->retries || send->rnr_retries)
++	if (cancel_packets && (status || send->retries || send->rnr_retries))
+ 		tbv_cancel_send_ctx_packets(send);
+ 
+ 	if (send->signaled || status) {
+@@ -2769,6 +2771,11 @@
+ 	return true;
+ }
+ 
++static bool tbv_send_complete(struct tbv_send_ctx *send, int status)
++{
++	return tbv_send_complete_opts(send, status, true);
++}
++
+ static bool tbv_send_is_completed(struct tbv_send_ctx *send)
+ {
+ 	unsigned long flags;
+@@ -8053,6 +8060,7 @@
+ 
+ 	if (hdr->opcode == TBV_NATIVE_DATA_OP_SEND_ACK) {
+ 		LIST_HEAD(acked);
++		LIST_HEAD(cancel_sends);
+ 		struct tbv_send_ctx *matched_send = NULL;
+ 		int status;
+ 		bool saw_ack = false;
+@@ -8102,6 +8110,7 @@
+ 			struct tbv_send_ctx *send =
+ 				list_first_entry(&acked, struct tbv_send_ctx,
+ 						 node);
++			bool did_complete;
+ 
+ 			list_del_init(&send->node);
+ 			completed_ack = true;
+@@ -8109,10 +8118,25 @@
+ 				completed_error = true;
+ 			if (send->completion_status == -EAGAIN)
+ 				atomic64_inc(&state->data_wr_rnr_retry_exhausted);
+-			tbv_send_complete(send, send->completion_status);
+-			tbv_send_ctx_put(send);
++			did_complete = tbv_send_complete_opts(
++				send, send->completion_status, false);
++			if (did_complete &&
++			    (send->completion_status || send->retries ||
++			     send->rnr_retries))
++				list_add_tail(&send->node, &cancel_sends);
++			else
++				tbv_send_ctx_put(send);
+ 		}
+ 		mutex_unlock(&tqp->ack_lock);
++		while (!list_empty(&cancel_sends)) {
++			struct tbv_send_ctx *send =
++				list_first_entry(&cancel_sends,
++						 struct tbv_send_ctx, node);
++
++			list_del_init(&send->node);
++			tbv_cancel_send_ctx_packets(send);
++			tbv_send_ctx_put(send);
++		}
+ 		if (completed_error && completed_ack)
+ 			tbv_qp_mark_error(tqp);
+ 		tbv_qp_put(tqp);
+--- a/kernel/path.c
++++ b/kernel/path.c
+@@ -1118,6 +1118,7 @@
+ 	u32 add_remote_credits = 0;
+ 	u16 credit_seq_word = 0;
+ 	bool was_raw_payload;
++	bool reposted = false;
+ 
+ 	if (canceled) {
+ 		if (state)
+@@ -1217,12 +1218,35 @@
+ 								     f->buf);
+ 					tbv_path_rx_start_raw(path, &hdr);
+ 				}
++			} else if (!ret &&
++				   tbv_native_data_consumes_rx_credit(hdr.opcode)) {
++				return_rx_credits = 1 +
++					tbv_path_rx_note_seq(path, f->buf);
++				tbv_ibdev_rx_frame(state, path, f->buf, len);
++			} else if (len <= TBV_CONTROL_FRAME_SIZE) {
++				u8 ctrl_copy[TBV_CONTROL_FRAME_SIZE];
++
++				/*
++				 * Return the RX descriptor to the NHI ring
++				 * before invoking verbs control handlers
++				 * (SEND_ACK/RECV_CREDIT) that may contend on
++				 * tqp->ack_lock or cancel retried sends.
++				 */
++				memcpy(ctrl_copy, f->buf, len);
++				if (path->state == TBV_PATH_RING_STARTED ||
++				    path->state == TBV_PATH_TUNNEL_ENABLED) {
++					int rret = tbv_path_post_rx_frame(f);
++
++					if (rret) {
++						pr_warn_ratelimited("RX repost failed ret=%d\n",
++								    rret);
++						atomic64_inc(&state->data_rx_repost_failed);
++						atomic64_inc(&path->data_rx_repost_failed);
++					}
++					reposted = true;
++				}
++				tbv_ibdev_rx_frame(state, path, ctrl_copy, len);
+ 			} else {
+-				if (!ret &&
+-				    tbv_native_data_consumes_rx_credit(hdr.opcode))
+-					return_rx_credits = 1 +
+-						tbv_path_rx_note_seq(path,
+-								     f->buf);
+ 				tbv_ibdev_rx_frame(state, path, f->buf, len);
+ 			}
+ 		}
+@@ -1231,8 +1255,9 @@
+ 	}
+ 
+ repost:
+-	if (path->state == TBV_PATH_RING_STARTED ||
+-	    path->state == TBV_PATH_TUNNEL_ENABLED) {
++	if (!reposted &&
++	    (path->state == TBV_PATH_RING_STARTED ||
++	     path->state == TBV_PATH_TUNNEL_ENABLED)) {
+ 		int ret = tbv_path_post_rx_frame(f);
+ 
+ 		if (ret) {

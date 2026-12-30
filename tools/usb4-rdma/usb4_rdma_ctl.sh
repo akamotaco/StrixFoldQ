@@ -4,7 +4,7 @@
 #
 # Usage:
 #   ./usb4_rdma_ctl.sh status                        # Read-only diagnostics (modules, links, IOMMU, RDMA)
-#   ./usb4_rdma_ctl.sh build                         # Build donnerkeule + 0001/0006/0007 + Linux 7.0 ringfix (0003/0005) + provider .deb
+#   ./usb4_rdma_ctl.sh build                         # Build donnerkeule + 0001/0006/0007/0008 + Linux 7.0 ringfix (0003/0005) + provider .deb
 #   ./usb4_rdma_ctl.sh sync-node0                    # Rsync staged build artifacts to PEER_SSH (default: node0-lan)
 #   sudo ./usb4_rdma_ctl.sh install <node0|node1>    # Install DKMS + provider + tbv0 + 10GbE ctrl (reboot after both nodes)
 #   sudo ./usb4_rdma_ctl.sh activate <node0|node1>   # Live-switch module/h2h without reboot (after install)
@@ -164,7 +164,7 @@ cmd_build() {
 
   mkdir -p "$SRC_DIR" "$OUT_DIR"
 
-  info "=== [2/4] Preparing gufo-org/donnerkeule + 0001/0006/0007 patches ==="
+  info "=== [2/4] Preparing gufo-org/donnerkeule + 0001/0006/0007/0008 patches ==="
   if [ ! -d "${DONNER_DIR}/.git" ]; then
     git clone --depth 1 "$DONNER_REPO" "$DONNER_DIR"
   else
@@ -175,7 +175,8 @@ cmd_build() {
   for p in \
     "${PATCH_DIR}/0001-ibdev-set-byte-len-rdma-write-with-imm.patch" \
     "${PATCH_DIR}/0006-donnerkeule-credit-recovery-and-build-job-cancel.patch" \
-    "${PATCH_DIR}/0007-donnerkeule-queue-small-sends-on-eagain.patch"; do
+    "${PATCH_DIR}/0007-donnerkeule-queue-small-sends-on-eagain.patch" \
+    "${PATCH_DIR}/0008-donnerkeule-spread-control-paths-and-repost-ctrl-rx.patch"; do
     pname="$(basename "$p")"
     if patch -d "$DONNER_DIR" -p1 -s --dry-run -R -f < "$p" >/dev/null 2>&1; then
       ok "${pname} already applied"

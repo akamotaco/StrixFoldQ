@@ -159,15 +159,25 @@ Linux 7.0 enables Kexec Handover (`KHO`), reserving ~13.3 GiB of CMA memory per 
 - **Fix (both nodes)**: Add `kho=off` to `GRUB_CMDLINE_LINUX_DEFAULT`, run `sudo update-grub && sudo reboot`, and verify `CmaFree: 0 kB` in `/proc/meminfo`.
 
 ### 2. USB4 40 Gbps Cable Downshifting to 20 Gbps or Dropping Frames
-Marginal USB4 cables may train at `10.0 Gb/s × 2` (`20 Gbps`) or drop frames under sustained bidirectional traffic.
+Marginal USB4 cables (or uncertified/incompatible **Thunderbolt 5 80G/120G** cables whose USB PD 3.1 Gen 4 eMarker confuses USB4 v1 / Parade `PS8833` retimers) may train at `10.0 Gb/s × 2` (`20 Gbps`), miss retimer `2.2`, or drop frames under sustained bidirectional traffic.
 - **Check**: Run `./tools/dsv41-hip/usb4_cable_test.sh node0-lan 10.42.0.1` and confirm both rails stay at `20.0 Gb/s × 2` with `0` lost frames.
-- **Fix**: Flip one end of the suspect USB-C connector 180° first (retimer/pin-pair asymmetry can cause `crc` drops in one orientation) and re-test; if still failing, replace with a short (0.3–0.8 m) USB-IF / TB4 certified passive 40G/80G cable.
+- **Fix**: Flip one end of the suspect USB-C connector 180° first (retimer/pin-pair asymmetry can cause `crc` drops in one orientation) and re-test; if still failing, prefer short (**0.3–0.8 m**) USB-IF / Intel **USB4 40G or TB4 certified passive** cables rather than TB5 cables (Strix Halo hardware is capped at 40 Gbps USB4 v1 per port).
 
-### 3. Cluster Stops When Closing the Last SSH Session
+### 3. USB4-over-RDMA Primary-Cable Frame Drops Under Bidirectional Stress (`ib_write_bw -b`)
+In stock `gufo-org/donnerkeule`, native data striping spreads across all 4 rails (both cables), but `tbv_select_native_control_path_for_qp_locked()` only walks `tqp->rail->peer` (the primary cable's 2 rails). Under 110–125 Gbps bidirectional stress, all `SEND_ACK` control frames land on the primary cable's RX rings, contending on `tqp->ack_lock` inside `ring_work()` and causing AMD NHI RX FIFO overruns (`hw_flags=0xb/0xf`, `crc=1`, `overrun=1`) exclusively on whichever cable was passed to `ib_write_bw -d`, while the secondary cable reports `0` lost frames.
+- **Distinguish driver vs. bad cable (without unplugging)**: Re-run `ib_write_bw -b` using the *other* cable's `usb4_rdma*` pair as `-d`. If `rx_lost_frames` moves to the newly chosen primary cable while the previously failing cable drops to `0`, both physical cables are healthy and the drops are caused by this driver bottleneck.
+- **Fix (both nodes)**: Apply patch [`0008-donnerkeule-spread-control-paths-and-repost-ctrl-rx.patch`](tools/usb4-rdma/patches/0008-donnerkeule-spread-control-paths-and-repost-ctrl-rx.patch) (spreads QP control frames across sibling cables, drops `tqp->ack_lock` before `tbv_cancel_send_ctx_packets()`, and reposts small control RX descriptors before invoking `tbv_ibdev_rx_frame()`), sync to `node0`, and live-reload DKMS:
+  ```bash
+  cd tools/usb4-rdma && ./usb4_rdma_ctl.sh build && ./usb4_rdma_ctl.sh sync-node0
+  sudo ./usb4_rdma_ctl.sh update-ibverbs node1
+  ssh -t node0-lan "sudo $(pwd)/usb4_rdma_ctl.sh update-ibverbs node0"
+  ```
+
+### 4. Cluster Stops When Closing the Last SSH Session
 With `SPAWN_UNIT=1`, ranks run inside `user@<uid>.service`, which exits on logout unless lingering is enabled.
 - **Fix (both nodes)**: `sudo loginctl enable-linger "$USER"` (verify `Linger=yes` via `loginctl show-user "$USER" -p Linger`).
 
-### 4. Random 2–5 s Inference Stalls (`kcompactd` / KFD `userptr` Eviction)
+### 5. Random 2–5 s Inference Stalls (`kcompactd` / KFD `userptr` Eviction)
 With ~111 GiB pinned in GPU GTT, Ubuntu's default proactive compaction and THP defrag trigger `amdgpu_amdkfd_restore_userptr_worker` queue evictions.
 - **Fix (both nodes, live & persistent)**:
   ```bash
