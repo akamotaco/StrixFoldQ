@@ -331,7 +331,7 @@ pub const Store = struct {
             return false;
         }
         while (s.entries.items.len > 0) { // room: spare storage this save can take, else new storage inside the budget
-            if (s.family.vtable.reuses) |f| if (f(s.family.ptr, at)) break;
+            if (s.held + bytes <= s.budget) if (s.family.vtable.reuses) |f| if (f(s.family.ptr, at)) break;
             const free_ = s.spare();
             if (s.held + free_ + bytes <= s.budget) break;
             if (free_ > 0) {

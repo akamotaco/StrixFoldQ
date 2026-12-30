@@ -560,3 +560,74 @@ test "a state that lost its rows: an earlier one resumes, and the lost one leave
     try std.testing.expectEqual(@as(usize, 1), f.live);
     try std.testing.expectEqual(@as(u32, 2), s.find(&t2, &.{}).?.at);
 }
+
+test "slab-pooled spare slots never allow held bytes to exceed budget on non-multiple budgets" {
+    const gpa = std.testing.allocator;
+    const SlabFam = struct {
+        gpa: std.mem.Allocator,
+        slot_bytes: u64 = 100,
+        slab_slots: usize = 4,
+        free_slots: usize = 0,
+        slabs: usize = 0,
+        live: usize = 0,
+
+        fn of(ptr: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ptr));
+        }
+        fn bytesFn(ptr: *anyopaque, _: u32) u64 {
+            return of(ptr).slot_bytes;
+        }
+        fn saveFn(ptr: *anyopaque, _: ?*anyopaque, _: u32) anyerror!pc.Saved {
+            const f = of(ptr);
+            if (f.free_slots == 0) {
+                f.slabs += 1;
+                f.free_slots += f.slab_slots;
+            }
+            f.free_slots -= 1;
+            f.live += 1;
+            return try f.gpa.create(u8);
+        }
+        fn restoreFn(_: *anyopaque, _: ?*anyopaque, _: pc.Saved) anyerror!void {}
+        fn dropFn(ptr: *anyopaque, saved: pc.Saved) void {
+            const f = of(ptr);
+            const p: *u8 = @ptrCast(@alignCast(saved));
+            f.gpa.destroy(p);
+            f.live -= 1;
+            f.free_slots += 1;
+        }
+        fn spareFn(ptr: *anyopaque) u64 {
+            const f = of(ptr);
+            return @as(u64, f.free_slots) * f.slot_bytes;
+        }
+        fn reusesFn(ptr: *anyopaque, _: u32) bool {
+            return of(ptr).free_slots > 0;
+        }
+        fn snapshots(f: *@This()) pc.Snapshots {
+            return .{ .ptr = f, .vtable = &.{ .bytes = bytesFn, .save = saveFn, .restore = restoreFn, .drop = dropFn, .spare = spareFn, .reuses = reusesFn } };
+        }
+    };
+
+    var fam: SlabFam = .{ .gpa = gpa };
+    // Budget = 300 (3 slots) while slab size = 4 slots (1 trailing unused slot after 3 saves).
+    var s = Store.init(gpa, fam.snapshots(), .{ .min_prompt = 0 }, 300);
+    defer s.deinit();
+
+    var p1 = [_]u32{ 1, 2, 3, 4, 5 };
+    var p2 = [_]u32{ 2, 2, 3, 4, 5 };
+    var p3 = [_]u32{ 3, 2, 3, 4, 5 };
+    var p4 = [_]u32{ 4, 2, 3, 4, 5 };
+    try std.testing.expect(s.keep(&p1, 2, null, &.{}));
+    try std.testing.expect(s.keep(&p2, 2, null, &.{}));
+    try std.testing.expect(s.keep(&p3, 2, null, &.{}));
+    try std.testing.expectEqual(@as(u64, 300), s.held);
+    try std.testing.expectEqual(@as(usize, 1), fam.slabs);
+    try std.testing.expectEqual(@as(usize, 1), fam.free_slots); // 1 trailing unused slab slot
+    try std.testing.expectEqual(@as(u64, 0), s.counts.evicted);
+
+    // 4th distinct state must evict 1 victim despite free_slots > 0 so s.held never exceeds budget (300).
+    try std.testing.expect(s.keep(&p4, 2, null, &.{}));
+    try std.testing.expectEqual(@as(u64, 300), s.held);
+    try std.testing.expectEqual(@as(usize, 3), s.entries.items.len);
+    try std.testing.expectEqual(@as(u64, 1), s.counts.evicted);
+    try std.testing.expectEqual(@as(usize, 1), fam.slabs); // still 1 slab, no over-allocation
+}

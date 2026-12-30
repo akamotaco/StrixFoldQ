@@ -136,8 +136,13 @@ pub const SampleKey = tri_aux.MarkovKey;
 /// The drafter pass's CUDA graphs (BatchDraftGraph), one a (streams, steps, race): every pointer it reads is fixed
 /// and every per-pass value (ids, positions, slots, the pick lists, the keys) is uploaded ahead of the replay.
 pub const PassGraphs = struct {
+    /// Default LRU cap for drafter pass graphs (4 streams x 3 steps x 2 race = 24 covers full working set).
+    /// Override via `TF_DS_PGRAPHS_MAX` (0: unbounded).
+    pub const default_max_entries: usize = 24;
+
     gpa: std.mem.Allocator,
-    map: std.AutoHashMapUnmanaged(Key, gpu.graph.Exec) = .empty,
+    cache: dc.LruExecMap(Key, void, gpu.graph.Exec) = .{},
+    max_entries: usize = default_max_entries,
 
     pub const Key = struct { streams: u32, steps: u32, race: bool = false };
 
@@ -146,19 +151,21 @@ pub const PassGraphs = struct {
     }
 
     pub fn deinit(g: *PassGraphs) void {
-        var it = g.map.valueIterator();
-        while (it.next()) |x| x.deinit();
-        g.map.deinit(g.gpa);
+        g.cache.deinit(g.gpa);
         g.* = undefined;
     }
 
     pub fn count(g: *const PassGraphs) usize {
-        return g.map.count();
+        return g.cache.count();
+    }
+
+    fn syncStream(s: gpu.Stream) anyerror!void {
+        try s.synchronize();
     }
 
     fn run(g: *PassGraphs, dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, N: usize, steps: usize, race: bool) !void {
         const key: Key = .{ .streams = @intCast(N), .steps = @intCast(steps), .race = race };
-        if (g.map.getPtr(key)) |x| return x.launchOn(e.s);
+        if (g.cache.getHit(key)) |x| return x.exec.launchOn(e.s);
         try gpu.graph.beginCapture(e.s, .thread_local);
         dr.body(e, ch, pool, N, steps, race, null) catch |err| {
             if (gpu.graph.endCapture(e.s)) |got| {
@@ -170,8 +177,10 @@ pub const PassGraphs = struct {
         var graph = try gpu.graph.endCapture(e.s);
         defer graph.deinit();
         var exec = try graph.instantiate();
-        errdefer exec.deinit();
-        try g.map.put(g.gpa, key, exec);
+        var stored = false;
+        errdefer if (!stored) exec.deinit();
+        try g.cache.put(g.gpa, g.max_entries, key, exec, {}, e.s, syncStream);
+        stored = true;
         try exec.launchOn(e.s);
     }
 };

@@ -221,6 +221,88 @@ pub fn tryDecodeMoeFused(
     return .{ .ran = true, .used_f16 = use_f16 };
 }
 
+/// Bounded LRU map for captured HIP/CUDA graph executables (`round.Graphs` and `draft.PassGraphs`).
+/// In ROCm 10.1, multi-stream captured `hipGraphExec` instances (e.g., `L2_PREFETCH=1` + segment scheduling)
+/// pin ~8 MiB of `mem_info_preempt_used` slabs per cached graph; evicting cold graphs after stream sync
+/// bounds memory permanently while keeping hot decode widths/buckets resident. `max_entries == 0` is unbounded.
+pub fn LruExecMap(comptime KeyType: type, comptime MetaType: type, comptime ExecType: type) type {
+    return struct {
+        pub const Slot = struct {
+            exec: ExecType,
+            meta: MetaType,
+            last_used: u64,
+        };
+
+        map: std.AutoHashMapUnmanaged(KeyType, Slot) = .empty,
+        use_tick: u64 = 0,
+        evicted: u64 = 0,
+
+        pub fn count(self: *const @This()) usize {
+            return self.map.count();
+        }
+
+        pub fn deinit(self: *@This(), gpa: std.mem.Allocator) void {
+            var it = self.map.valueIterator();
+            while (it.next()) |slot| slot.exec.deinit();
+            self.map.deinit(gpa);
+            self.* = .{};
+        }
+
+        pub fn getHit(self: *@This(), key: KeyType) ?*Slot {
+            const slot = self.map.getPtr(key) orelse return null;
+            self.use_tick += 1;
+            slot.last_used = self.use_tick;
+            return slot;
+        }
+
+        pub fn put(
+            self: *@This(),
+            gpa: std.mem.Allocator,
+            max_entries: usize,
+            key: KeyType,
+            exec: ExecType,
+            meta: MetaType,
+            sync_ctx: anytype,
+            comptime sync_fn: fn (@TypeOf(sync_ctx)) anyerror!void,
+        ) !void {
+            if (self.map.getPtr(key)) |existing| {
+                try sync_fn(sync_ctx);
+                existing.exec.deinit();
+                self.use_tick += 1;
+                existing.* = .{ .exec = exec, .meta = meta, .last_used = self.use_tick };
+                return;
+            }
+            if (max_entries > 0 and self.map.count() >= max_entries) {
+                // Synchronize the GPU stream once before destroying any evicted graph exec so no in-flight launch is freed.
+                try sync_fn(sync_ctx);
+                while (self.map.count() >= max_entries) {
+                    var victim_key: KeyType = undefined;
+                    var victim_tick: u64 = std.math.maxInt(u64);
+                    var found = false;
+                    var it = self.map.iterator();
+                    while (it.next()) |kv| {
+                        if (!found or kv.value_ptr.last_used < victim_tick) {
+                            found = true;
+                            victim_key = kv.key_ptr.*;
+                            victim_tick = kv.value_ptr.last_used;
+                        }
+                    }
+                    if (!found) break;
+                    var removed = self.map.fetchRemove(victim_key).?.value;
+                    removed.exec.deinit();
+                    self.evicted += 1;
+                }
+                self.use_tick += 1;
+                self.map.putAssumeCapacity(key, .{ .exec = exec, .meta = meta, .last_used = self.use_tick });
+                return;
+            }
+            try self.map.ensureUnusedCapacity(gpa, 1);
+            self.use_tick += 1;
+            self.map.putAssumeCapacity(key, .{ .exec = exec, .meta = meta, .last_used = self.use_tick });
+        }
+    };
+}
+
 test "Scope3 and parseBoolEnv parse valid and reject invalid settings" {
     try std.testing.expectEqual(Scope3.off, try parseScope3(null));
     try std.testing.expectEqual(Scope3.off, try parseScope3(""));
@@ -236,4 +318,78 @@ test "Scope3 and parseBoolEnv parse valid and reject invalid settings" {
     try std.testing.expectError(error.BadSetting, parseBoolEnv("yes", false));
     try std.testing.expectEqual(@as(usize, 6), evenRows(5));
     try std.testing.expectEqual(@as(usize, 6), evenRows(6));
+}
+
+test "LruExecMap evicts least-recently-used exec strictly after stream sync and supports unbounded cap=0" {
+    const Log = struct {
+        events: [16]i32 = @splat(0),
+        len: usize = 0,
+        fail_sync: bool = false,
+        fn push(self: *@This(), code: i32) void {
+            self.events[self.len] = code;
+            self.len += 1;
+        }
+    };
+    const MockExec = struct {
+        id: i32,
+        log: *Log,
+        pub fn deinit(self: *@This()) void {
+            self.log.push(self.id);
+        }
+    };
+    const syncFn = struct {
+        fn sync(l: *Log) anyerror!void {
+            if (l.fail_sync) return error.GpuFailed;
+            l.push(-1); // marker for stream sync
+        }
+    }.sync;
+
+    const gpa = std.testing.allocator;
+    // 1) Bounded LRU (cap=3): hit refreshes recency; sync precedes deinit on eviction.
+    {
+        var log: Log = .{};
+        var m: LruExecMap(u32, u32, MockExec) = .{};
+        try m.put(gpa, 3, 10, .{ .id = 10, .log = &log }, 100, &log, syncFn);
+        try m.put(gpa, 3, 20, .{ .id = 20, .log = &log }, 200, &log, syncFn);
+        try m.put(gpa, 3, 30, .{ .id = 30, .log = &log }, 300, &log, syncFn);
+        try std.testing.expectEqual(@as(usize, 0), log.len); // no sync or eviction below cap
+
+        // Touch key 10 so key 20 becomes LRU.
+        try std.testing.expectEqual(@as(u32, 100), m.getHit(10).?.meta);
+        try m.put(gpa, 3, 40, .{ .id = 40, .log = &log }, 400, &log, syncFn);
+        try std.testing.expectEqual(@as(usize, 3), m.count());
+        try std.testing.expectEqual(@as(u64, 1), m.evicted);
+        try std.testing.expect(m.getHit(20) == null);
+        try std.testing.expect(m.getHit(10) != null);
+        try std.testing.expect(m.getHit(30) != null);
+        try std.testing.expect(m.getHit(40) != null);
+        // Exact order: sync (-1) strictly before deinit(20).
+        try std.testing.expectEqual(@as(usize, 2), log.len);
+        try std.testing.expectEqual(@as(i32, -1), log.events[0]);
+        try std.testing.expectEqual(@as(i32, 20), log.events[1]);
+
+        // Sync failure leaves map intact and evicts nothing.
+        log.fail_sync = true;
+        try std.testing.expectError(error.GpuFailed, m.put(gpa, 3, 50, .{ .id = 50, .log = &log }, 500, &log, syncFn));
+        try std.testing.expectEqual(@as(usize, 3), m.count());
+        try std.testing.expectEqual(@as(u64, 1), m.evicted);
+
+        // deinit destroys the 3 remaining execs once each.
+        m.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 5), log.len);
+        try std.testing.expectEqual(@as(usize, 0), m.count());
+    }
+    // 2) Unbounded (cap=0): never syncs or evicts.
+    {
+        var log: Log = .{};
+        var m: LruExecMap(u32, void, MockExec) = .{};
+        for (1..7) |i| {
+            try m.put(gpa, 0, @intCast(i), .{ .id = @intCast(i), .log = &log }, {}, &log, syncFn);
+        }
+        try std.testing.expectEqual(@as(usize, 6), m.count());
+        try std.testing.expectEqual(@as(u64, 0), m.evicted);
+        try std.testing.expectEqual(@as(usize, 0), log.len);
+        m.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 6), log.len);
+    }
 }

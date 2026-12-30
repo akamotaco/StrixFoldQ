@@ -278,6 +278,7 @@ serve_env() {
   [ -n "${ROUND_LOGITS_SHA:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_ROUND_LOGITS_SHA="$ROUND_LOGITS_SHA")
   [ -n "${DECODE_LOGITS_DIR:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_DECODE_LOGITS_DIR="$DECODE_LOGITS_DIR")
   [ -n "${GRAPHS_EAGER:-}" ] && SERVE_ENV+=(TF_DS_GRAPHS_EAGER="$GRAPHS_EAGER")
+  [ -n "${GRAPHS_MAX:-}" ] && SERVE_ENV+=(TF_DS_GRAPHS_MAX="$GRAPHS_MAX")
   # the prefetch's forked stream overlaps the graph's main branch only with HIP's segment scheduling (a debug variable)
   [ "$L2_PREFETCH" = 1 ] && SERVE_ENV+=(DEBUG_HIP_GRAPH_SEGMENT_SCHEDULING=1)
   [ -n "${L2_PREFETCH_MIB:-}" ] && SERVE_ENV+=(TF_DS_L2_PREFETCH_MIB="$L2_PREFETCH_MIB")

@@ -1016,8 +1016,13 @@ const Carry = struct {
 /// its (rows, bucket, stretch) comes up and replayed after, with what it leaves. The same launches with the same
 /// arguments as the eager round, so the same bytes.
 pub const Graphs = struct {
+    /// Default LRU cap: 48 stretch graphs = 16 active `(rows, bucket, head_mode)` decode sets x 3 stretches
+    /// (~384 MiB max preempt slabs vs 1.6+ GiB unbounded over long uptime). Override via `TF_DS_GRAPHS_MAX` (0: unbounded).
+    pub const default_max_entries: usize = 48;
+
     gpa: std.mem.Allocator,
-    map: std.AutoHashMapUnmanaged(Key, Entry) = .empty,
+    cache: dc.LruExecMap(Key, Meta, gpu.graph.Exec) = .{},
+    max_entries: usize = default_max_entries,
     /// Since open: stretches captured, stretches run from a capture, stretches run eagerly in a forced-eager round.
     captured: u64 = 0,
     replayed: u64 = 0,
@@ -1028,30 +1033,37 @@ pub const Graphs = struct {
     eager_every: u64 = 0,
 
     pub const Key = struct { rows: u32, bucket: u64, stretch: u32, head_mode: HeadMode = .full };
-    const Entry = struct { exec: gpu.graph.Exec, start: Carry, end: Carry };
+    const Meta = struct { start: Carry, end: Carry };
 
     pub fn init(gpa: std.mem.Allocator) Graphs {
         return .{ .gpa = gpa };
     }
 
     pub fn deinit(g: *Graphs) void {
-        var it = g.map.valueIterator();
-        while (it.next()) |en| en.exec.deinit();
-        g.map.deinit(g.gpa);
+        g.cache.deinit(g.gpa);
         g.* = undefined;
     }
 
-    /// The captured stretches.
+    /// The captured stretches currently cached.
     pub fn count(g: *const Graphs) usize {
-        return g.map.count();
+        return g.cache.count();
+    }
+
+    /// The captured stretches evicted by the LRU cap.
+    pub fn evicted(g: *const Graphs) u64 {
+        return g.cache.evicted;
+    }
+
+    fn syncStream(s: gpu.Stream) anyerror!void {
+        try s.synchronize();
     }
 
     fn run(g: *Graphs, key: Key, e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, cy: *Carry, li: usize, end: usize) !void {
-        if (g.map.getPtr(key)) |en| {
-            if (!std.meta.eql(en.start, cy.*)) return error.GraphStateMismatch;
+        if (g.cache.getHit(key)) |en| {
+            if (!std.meta.eql(en.meta.start, cy.*)) return error.GraphStateMismatch;
             try en.exec.launchOn(e.s);
             g.replayed += 1;
-            cy.* = en.end;
+            cy.* = en.meta.end;
             rd.kk = cy.kk;
             rd.has_cand = cy.has_cand;
             rd.has_cblk = cy.has_cblk;
@@ -1072,8 +1084,10 @@ pub const Graphs = struct {
         var graph = try gpu.graph.endCapture(e.s);
         defer graph.deinit();
         var exec = try graph.instantiate();
-        errdefer exec.deinit();
-        try g.map.put(g.gpa, key, .{ .exec = exec, .start = start, .end = cy.* });
+        var stored = false;
+        errdefer if (!stored) exec.deinit();
+        try g.cache.put(g.gpa, g.max_entries, key, exec, .{ .start = start, .end = cy.* }, e.s, syncStream);
+        stored = true;
         g.captured += 1;
         try exec.launchOn(e.s);
     }

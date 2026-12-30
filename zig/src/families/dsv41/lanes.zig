@@ -670,6 +670,98 @@ const Telemetry = struct {
 
 extern "c" fn exp(x: f64) f64;
 
+/// A sub-allocated prompt-cache snapshot slice inside a packed GPU slab (`SnapPool`).
+pub const SnapSlot = struct {
+    ptr: u64,
+    len: usize,
+};
+
+/// Packed multi-slot slab pool for prompt-cache snapshots (shared by rank 0 `Lanes` and rank 1 `Held`).
+/// On AMD KFD/TTM, individual `hipMalloc(6.375 MiB)` calls round up to 8 MiB (+25.5% / ~260 MiB wasted across
+/// 160 states at `PROMPT_CACHE_GIB=1.0`). Progressive slab sizing (`4, 4, 8, 16, 16, ...` slots) keeps tiny budgets
+/// compact while landing `0.5 GiB` (80 slots) and `1.0 GiB` (160 slots) on exact 16-slot `102.0 MiB` (2 MiB-aligned)
+/// slabs with 0 bytes of padding waste and zero `hipFree` calls on drop.
+pub fn SnapPool(comptime Slab: type) type {
+    return struct {
+        pub const stride_align: usize = 256;
+
+        slabs: std.ArrayList(Slab) = .empty,
+        free_slots: std.ArrayList(SnapSlot) = .empty,
+        total_slots: usize = 0,
+
+        /// Progressive slab sizes: 4 (25.5 MiB), 4 (51 MiB cum.), 8 (102 MiB cum.), then 16 (102 MiB each).
+        pub fn nextSlabSlots(slab_index: usize) usize {
+            return switch (slab_index) {
+                0, 1 => 4,
+                2 => 8,
+                else => 16,
+            };
+        }
+
+        pub fn hasFree(p: *const @This()) bool {
+            return p.free_slots.items.len > 0;
+        }
+
+        pub fn popFree(p: *@This()) ?SnapSlot {
+            return p.free_slots.pop();
+        }
+
+        pub fn spareBytes(p: *const @This(), slot_bytes: usize) u64 {
+            return @as(u64, p.free_slots.items.len) * slot_bytes;
+        }
+
+        pub fn slabCount(p: *const @This()) usize {
+            return p.slabs.items.len;
+        }
+
+        pub fn take(
+            p: *@This(),
+            gpa: std.mem.Allocator,
+            slot_bytes: usize,
+            alloc_ctx: anytype,
+            comptime alloc_fn: fn (@TypeOf(alloc_ctx), usize) anyerror!Slab,
+        ) !SnapSlot {
+            if (p.free_slots.pop()) |s| return s;
+            const stride = std.mem.alignForward(usize, slot_bytes, stride_align);
+            const n = nextSlabSlots(p.slabs.items.len);
+            try p.slabs.ensureUnusedCapacity(gpa, 1);
+            // Pre-reserve full capacity for all allocated slots so `park()` can never fail with host OOM.
+            try p.free_slots.ensureTotalCapacity(gpa, p.total_slots + n);
+            const slab = try alloc_fn(alloc_ctx, n * stride);
+            p.slabs.appendAssumeCapacity(slab);
+            p.total_slots += n;
+            // Push slots n-1..1 in reverse so subsequent pops hand out ascending addresses.
+            var i: usize = n;
+            while (i > 1) {
+                i -= 1;
+                p.free_slots.appendAssumeCapacity(.{ .ptr = slab.ptr + i * stride, .len = slot_bytes });
+            }
+            return .{ .ptr = slab.ptr, .len = slot_bytes };
+        }
+
+        pub fn park(p: *@This(), gpa: std.mem.Allocator, slot: SnapSlot) void {
+            if (p.free_slots.items.len < p.free_slots.capacity) {
+                p.free_slots.appendAssumeCapacity(slot);
+            } else {
+                p.free_slots.append(gpa, slot) catch {};
+            }
+        }
+
+        pub fn deinit(p: *@This(), gpa: std.mem.Allocator, free_gpu: bool) void {
+            if (free_gpu) {
+                for (p.slabs.items) |*s| s.free();
+            }
+            p.slabs.deinit(gpa);
+            p.free_slots.deinit(gpa);
+            p.total_slots = 0;
+        }
+    };
+}
+
+fn allocDeviceSlab(d: *const gpu.Driver, bytes: usize) anyerror!gpu.DeviceBuffer {
+    return gpu.DeviceBuffer.alloc(d, bytes);
+}
+
 /// A kept prompt state (the prompt cache's saved state, kept at a chunk end the prompt pass reached before its
 /// replay): the slot's own part on the device (Model.snapCopy), and the extent its compressed rows stay in,
 /// [base, base + at), held back from placement while it lives. Stale: a placement needed that room (its restore fails
@@ -678,7 +770,7 @@ pub const Snap = struct {
     id: u64,
     at: usize,
     base: usize,
-    buf: gpu.DeviceBuffer,
+    buf: SnapSlot,
     stale: bool = false,
     wanted: u64 = 0, // when a request first waited for the live stream that holds these rows (placeKept; 0: none)
     end: usize = 0, // the extent end of the stream that kept it (placement holds [base, end) back while room allows)
@@ -818,7 +910,7 @@ pub const Lanes = struct {
     drawn: [ring]u32 = undefined,
     next: u64 = 0,
     snaps: std.ArrayList(*Snap) = .empty, // kept prompt states, least recently used first (made, or last resumed)
-    snap_free: std.ArrayList(gpu.DeviceBuffer) = .empty, // dropped snapBytes() buffers kept for reuse on next snapSave (avoids hipFree/hipMalloc TTM order-9 compaction stalls)
+    snap_pool: SnapPool(gpu.DeviceBuffer) = .{}, // packed multi-slot GPU slabs + parked free slots (zero hipFree on drop, zero 2 MiB KFD rounding waste)
     next_snap: u64 = 1,
     next_seq: u64 = 0, // the requests whose prompt logits were read (round_sha's keys)
     /// The tokenizer's bytes for structured output (native.zig loads it); null: requests with a structure refused.
@@ -844,12 +936,10 @@ pub const Lanes = struct {
         // Join any background Engram read-ahead thread before freeing `self.seqs` (it reads `seqs[slot].items`).
         self.m.joinAhead();
         for (self.snaps.items) |sn| {
-            sn.buf.free();
             self.gpa.destroy(sn);
         }
         self.snaps.deinit(self.gpa);
-        for (self.snap_free.items) |*b| b.free();
-        self.snap_free.deinit(self.gpa);
+        self.snap_pool.deinit(self.gpa, true);
         for ([_]?Fill{ self.fill, self.held }) |f| if (f) |x| self.gpa.free(x.spans);
         if (self.peer != null) self.send(.done) catch {};
         if (self.disk) |d| d.close(); // (its queued writes finish first, as rank 1's do after done)
@@ -1856,23 +1946,20 @@ pub const Lanes = struct {
 
     pub fn snapSpareFn(ptr: *anyopaque) u64 {
         const self = of(ptr);
-        return @as(u64, self.snap_free.items.len) * self.m.snapBytes();
+        return self.snap_pool.spareBytes(self.m.snapBytes());
     }
 
     pub fn snapReusesFn(ptr: *anyopaque, _: u32) bool {
-        return of(ptr).snap_free.items.len > 0;
+        return of(ptr).snap_pool.hasFree();
     }
 
-    fn takeSnapBuf(self: *Lanes) !gpu.DeviceBuffer {
-        if (self.snap_free.pop()) |b| return b;
-        return gpu.DeviceBuffer.alloc(self.m.ctx.d, self.m.snapBytes());
+    fn takeSnapBuf(self: *Lanes) !SnapSlot {
+        if (self.snap_pool.popFree()) |s| return s;
+        return self.snap_pool.take(self.gpa, self.m.snapBytes(), self.m.ctx.d, allocDeviceSlab);
     }
 
-    fn parkSnapBuf(self: *Lanes, buf: gpu.DeviceBuffer) void {
-        self.snap_free.append(self.gpa, buf) catch {
-            var b = buf;
-            b.free();
-        };
+    fn parkSnapBuf(self: *Lanes, buf: SnapSlot) void {
+        self.snap_pool.park(self.gpa, buf);
     }
 
     /// The live state at `at` (the pass stands at that chunk end): the slot's own part copied, the extent's rows kept.
@@ -2449,12 +2536,13 @@ fn deviceFatal(err: anyerror) bool {
     return err == error.GpuContextFailed or err == error.DeviceFault;
 }
 
-/// What follow holds on this rank's GPU: rank 0's kept states (this rank's part), dropped snapshot buffers parked
-/// for reuse on the next snap_save (avoiding hipFree/hipMalloc TTM compaction stalls), and the sf-disk tier (GPU scratch).
-fn Held(comptime Buffer: type, comptime Tier: type) type {
+/// What follow holds on this rank's GPU: rank 0's kept states (this rank's part), packed GPU slabs & dropped
+/// snapshot slots parked for reuse on the next snap_save (avoiding hipFree/hipMalloc TTM compaction stalls and
+/// 2 MiB KFD BO rounding waste), and the sf-disk tier (GPU scratch).
+fn Held(comptime Slab: type, comptime Tier: type) type {
     return struct {
-        kept: std.AutoHashMapUnmanaged(u64, Buffer) = .empty,
-        free_bufs: std.ArrayList(Buffer) = .empty,
+        kept: std.AutoHashMapUnmanaged(u64, SnapSlot) = .empty,
+        pool: SnapPool(Slab) = .{},
         disk: ?*Tier = null,
         device_failed: bool = false, // a GPU free or a tier close could wait on the failed device: they are skipped
 
@@ -2470,46 +2558,52 @@ fn Held(comptime Buffer: type, comptime Tier: type) type {
             return error.GpuContextFailed;
         }
 
-        /// Reuse a parked snapshot buffer if one is free; null tells the caller to allocate.
-        fn take(h: *@This()) ?Buffer {
-            return h.free_bufs.pop();
+        /// Reuse a parked snapshot slot if one is free, else allocate the next packed GPU slab.
+        fn take(
+            h: *@This(),
+            gpa: std.mem.Allocator,
+            slot_bytes: usize,
+            alloc_ctx: anytype,
+            comptime alloc_fn: fn (@TypeOf(alloc_ctx), usize) anyerror!Slab,
+        ) !SnapSlot {
+            return h.pool.take(gpa, slot_bytes, alloc_ctx, alloc_fn);
         }
 
-        /// Park a healthy snapshot buffer for reuse on the next snap_save; fall back to freeing it on host OOM.
-        fn park(h: *@This(), gpa: std.mem.Allocator, buf: Buffer) void {
-            h.free_bufs.append(gpa, buf) catch {
-                var b = buf;
-                b.free();
-            };
+        /// Park a healthy snapshot slot for reuse on the next snap_save (infallible for pool-allocated slots).
+        fn park(h: *@This(), gpa: std.mem.Allocator, slot: SnapSlot) void {
+            h.pool.park(gpa, slot);
         }
 
-        /// Rank 0 dropped kept state `id`: its buffer parked for reuse, on a healthy device only.
+        /// Rank 0 dropped kept state `id`: its slot parked for reuse, on a healthy device only.
         fn drop(h: *@This(), gpa: std.mem.Allocator, m: anytype, id: u64) !void {
             try h.healthy(m);
             if (h.kept.fetchRemove(id)) |kv| h.park(gpa, kv.value);
         }
 
-        /// The tier closed and all buffers (kept and parked) freed, unless the device failed; host memory either way.
+        /// The tier closed and all backing slabs freed, unless the device failed; host memory either way.
         fn release(h: *@This(), gpa: std.mem.Allocator) void {
             if (!h.device_failed) {
                 if (h.disk) |d| d.close();
-                var ki = h.kept.valueIterator();
-                while (ki.next()) |b| b.free();
-                for (h.free_bufs.items) |*b| b.free();
             }
             h.kept.deinit(gpa);
-            h.free_bufs.deinit(gpa);
+            h.pool.deinit(gpa, !h.device_failed);
         }
     };
 }
 
 test "after a device failure the follower frees no kept state and leaves its disk tier open; else each once" {
-    const Buf = struct {
+    const Slab = struct {
+        ptr: u64,
         frees: *usize,
         pub fn free(b: *@This()) void {
             b.frees.* += 1;
         }
     };
+    const allocSlab = struct {
+        fn f(ctx: *usize, _: usize) anyerror!Slab {
+            return .{ .ptr = 0x1000_0000, .frees = ctx };
+        }
+    }.f;
     const Tier = struct {
         closes: usize = 0,
         pub fn close(t: *@This()) void {
@@ -2526,12 +2620,13 @@ test "after a device failure the follower frees no kept state and leaves its dis
     for (cases) |c| {
         var frees: usize = 0;
         var tier: Tier = .{};
-        var h: Held(Buf, Tier) = .{ .disk = &tier };
-        try h.kept.put(gpa, 1, .{ .frees = &frees });
-        try h.kept.put(gpa, 2, .{ .frees = &frees });
+        var h: Held(Slab, Tier) = .{ .disk = &tier };
+        try h.kept.put(gpa, 1, try h.take(gpa, 4096, &frees, allocSlab));
+        try h.kept.put(gpa, 2, try h.take(gpa, 4096, &frees, allocSlab));
+        try std.testing.expectEqual(@as(usize, 1), h.pool.slabCount()); // 2 slots packed into 1 slab
         h.ended(c.err, c.failed);
         h.release(gpa);
-        try std.testing.expectEqual(@as(usize, if (c.frees) 2 else 0), frees);
+        try std.testing.expectEqual(@as(usize, if (c.frees) 1 else 0), frees);
         try std.testing.expectEqual(@as(usize, if (c.frees) 1 else 0), tier.closes);
     }
 }
@@ -2546,12 +2641,18 @@ fn followEnd(held: anytype, m: anytype, result: anyerror!void) !void {
 }
 
 test "a device that failed under a swallowed disk error: the follower's end and a state's drop free nothing" {
-    const Buf = struct {
+    const Slab = struct {
+        ptr: u64,
         frees: *usize,
         pub fn free(b: *@This()) void {
             b.frees.* += 1;
         }
     };
+    const allocSlab = struct {
+        fn f(ctx: *usize, _: usize) anyerror!Slab {
+            return .{ .ptr = 0x2000_0000, .frees = ctx };
+        }
+    }.f;
     const Tier = struct {
         closes: usize = 0,
         pub fn close(t: *@This()) void {
@@ -2566,7 +2667,7 @@ test "a device that failed under a swallowed disk error: the follower's end and 
             return d.failed;
         }
     };
-    const H = Held(Buf, Tier);
+    const H = Held(Slab, Tier);
     const gpa = std.testing.allocator;
     const Case = enum { shutdown, drop, check, healthy };
     for ([_]Case{ .shutdown, .drop, .check, .healthy }) |case| {
@@ -2574,8 +2675,8 @@ test "a device that failed under a swallowed disk error: the follower's end and 
         var tier: Tier = .{};
         var dev: Device = .{};
         var h: H = .{ .disk = &tier };
-        try h.kept.put(gpa, 1, .{ .frees = &frees });
-        try h.kept.put(gpa, 2, .{ .frees = &frees });
+        try h.kept.put(gpa, 1, try h.take(gpa, 4096, &frees, allocSlab));
+        try h.kept.put(gpa, 2, try h.take(gpa, 4096, &frees, allocSlab));
         try h.healthy(&dev); // a disk step on a healthy device: follow goes on
         // the tier's write or load meets a device fault and reports it as its own result (false, .bad): no error here
         dev.failed = case != .healthy;
@@ -2598,26 +2699,41 @@ test "a device that failed under a swallowed disk error: the follower's end and 
             .healthy => {
                 try h.drop(gpa, &dev, 1);
                 try std.testing.expectEqual(@as(usize, 0), frees); // parked for reuse until release
-                try std.testing.expectEqual(@as(usize, 1), h.free_bufs.items.len);
+                try std.testing.expectEqual(@as(usize, 3), h.pool.free_slots.items.len); // 2 unused from 4-slot slab + 1 dropped
                 try h.drop(gpa, &dev, 1); // (no such state now)
                 try followEnd(&h, &dev, {});
             },
         }
         try std.testing.expectEqual(case != .healthy, h.device_failed);
         h.release(gpa);
-        try std.testing.expectEqual(@as(usize, if (case == .healthy) 2 else 0), frees);
+        try std.testing.expectEqual(@as(usize, if (case == .healthy) 1 else 0), frees);
         try std.testing.expectEqual(@as(usize, if (case == .healthy) 1 else 0), tier.closes);
     }
 }
 
 test "follower reuses dropped snapshot buffers without freeing and skips parked frees on device failure" {
-    const Buf = struct {
-        tag: u64,
-        frees: *usize,
+    const AllocCtx = struct {
+        next_ptr: u64 = 0x1000_0000,
+        allocs: usize = 0,
+        frees: usize = 0,
+        bytes_total: usize = 0,
+    };
+    const Slab = struct {
+        ptr: u64,
+        ctx: *AllocCtx,
         pub fn free(b: *@This()) void {
-            b.frees.* += 1;
+            b.ctx.frees += 1;
         }
     };
+    const allocSlab = struct {
+        fn f(ctx: *AllocCtx, bytes: usize) anyerror!Slab {
+            const p = ctx.next_ptr;
+            ctx.next_ptr += bytes + 0x1000;
+            ctx.allocs += 1;
+            ctx.bytes_total += bytes;
+            return .{ .ptr = p, .ctx = ctx };
+        }
+    }.f;
     const Tier = struct {
         pub fn close(_: *@This()) void {}
     };
@@ -2628,39 +2744,106 @@ test "follower reuses dropped snapshot buffers without freeing and skips parked 
         }
     };
     const gpa = std.testing.allocator;
-    // Healthy reuse: drop parks buffer, take returns the exact buffer with 0 frees, release frees all once.
+    // Healthy reuse: drop parks slot, take returns the exact parked slot with 0 frees, release frees slabs once.
     {
-        var frees: usize = 0;
+        var ctx: AllocCtx = .{};
         var dev: Device = .{};
-        var h: Held(Buf, Tier) = .{};
-        try h.kept.put(gpa, 10, .{ .tag = 0xAA, .frees = &frees });
-        try h.kept.put(gpa, 11, .{ .tag = 0xBB, .frees = &frees });
+        var h: Held(Slab, Tier) = .{};
+        // Take all 4 slots of slab 0 so free_slots empties cleanly.
+        for (0..4) |k| try h.kept.put(gpa, 10 + k, try h.take(gpa, 4096, &ctx, allocSlab));
+        try std.testing.expectEqual(@as(usize, 1), ctx.allocs);
+        try std.testing.expect(!h.pool.hasFree());
+        const dropped_ptr = h.kept.get(10).?.ptr;
         try h.drop(gpa, &dev, 10);
-        try std.testing.expectEqual(@as(usize, 0), frees);
+        try std.testing.expectEqual(@as(usize, 0), ctx.frees);
         try std.testing.expect(!h.kept.contains(10));
-        const reused = h.take() orelse return error.ExpectedParkedBuffer;
-        try std.testing.expectEqual(@as(u64, 0xAA), reused.tag);
-        try std.testing.expectEqual(@as(?Buf, null), h.take());
-        try h.kept.put(gpa, 12, reused);
+        const reused = try h.take(gpa, 4096, &ctx, allocSlab);
+        try std.testing.expectEqual(dropped_ptr, reused.ptr);
+        try std.testing.expectEqual(@as(usize, 1), ctx.allocs); // reused parked slot without new slab
+        try h.kept.put(gpa, 20, reused);
         try h.drop(gpa, &dev, 11);
-        try std.testing.expectEqual(@as(usize, 0), frees);
+        try std.testing.expectEqual(@as(usize, 0), ctx.frees);
         h.release(gpa);
-        try std.testing.expectEqual(@as(usize, 2), frees); // 1 kept (id 12) + 1 parked (0xBB)
+        try std.testing.expectEqual(@as(usize, 1), ctx.frees); // 1 backing slab freed once
     }
-    // Fault after healthy drop: neither kept nor parked buffers are freed on release.
+    // Fault after healthy drop: backing slabs are not freed on release.
     {
-        var frees: usize = 0;
+        var ctx: AllocCtx = .{};
         var dev: Device = .{};
-        var h: Held(Buf, Tier) = .{};
-        try h.kept.put(gpa, 1, .{ .tag = 1, .frees = &frees });
-        try h.kept.put(gpa, 2, .{ .tag = 2, .frees = &frees });
+        var h: Held(Slab, Tier) = .{};
+        try h.kept.put(gpa, 1, try h.take(gpa, 4096, &ctx, allocSlab));
+        try h.kept.put(gpa, 2, try h.take(gpa, 4096, &ctx, allocSlab));
         try h.drop(gpa, &dev, 1);
-        try std.testing.expectEqual(@as(usize, 1), h.free_bufs.items.len);
         dev.failed = true;
         try std.testing.expectError(error.GpuContextFailed, followEnd(&h, &dev, {}));
         h.release(gpa);
-        try std.testing.expectEqual(@as(usize, 0), frees);
+        try std.testing.expectEqual(@as(usize, 0), ctx.frees);
     }
+}
+
+test "SnapPool packs 160 x 6.375 MiB snapshots into 12 slabs (exact 2 MiB-aligned 102 MiB steady-state slabs)" {
+    const AllocCtx = struct {
+        next_ptr: u64 = 0x1_0000_0000,
+        sizes: [16]usize = @splat(0),
+        allocs: usize = 0,
+        frees: usize = 0,
+    };
+    const Slab = struct {
+        ptr: u64,
+        ctx: *AllocCtx,
+        pub fn free(s: *@This()) void {
+            s.ctx.frees += 1;
+        }
+    };
+    const allocSlab = struct {
+        fn f(ctx: *AllocCtx, bytes: usize) anyerror!Slab {
+            const p = ctx.next_ptr;
+            ctx.sizes[ctx.allocs] = bytes;
+            ctx.allocs += 1;
+            ctx.next_ptr += bytes;
+            return .{ .ptr = p, .ctx = ctx };
+        }
+    }.f;
+
+    const gpa = std.testing.allocator;
+    const snap_bytes: usize = 6_684_672; // exact FitQ 2.0 6.375 MiB snapshot size
+    var ctx: AllocCtx = .{};
+    var pool: SnapPool(Slab) = .{};
+    var slots: [160]SnapSlot = undefined;
+
+    for (&slots) |*sl| {
+        sl.* = try pool.take(gpa, snap_bytes, &ctx, allocSlab);
+        try std.testing.expectEqual(@as(usize, 0), sl.ptr % SnapPool(Slab).stride_align);
+        try std.testing.expectEqual(snap_bytes, sl.len);
+    }
+    // 4 + 4 + 8 + 9*16 = 160 slots across 12 slabs, 0 spare left.
+    try std.testing.expectEqual(@as(usize, 12), ctx.allocs);
+    try std.testing.expectEqual(@as(usize, 4 * snap_bytes), ctx.sizes[0]);
+    try std.testing.expectEqual(@as(usize, 4 * snap_bytes), ctx.sizes[1]);
+    try std.testing.expectEqual(@as(usize, 8 * snap_bytes), ctx.sizes[2]);
+    for (3..12) |k| {
+        try std.testing.expectEqual(@as(usize, 16 * snap_bytes), ctx.sizes[k]);
+        try std.testing.expectEqual(@as(usize, 0), ctx.sizes[k] % (2 << 20)); // exact 2 MiB KFD multiple
+    }
+    try std.testing.expect(!pool.hasFree());
+    try std.testing.expectEqual(@as(u64, 0), pool.spareBytes(snap_bytes));
+
+    // Verify all 160 slot pointers are distinct and non-overlapping.
+    for (slots, 0..) |a, i| {
+        for (slots[i + 1 ..]) |b| {
+            try std.testing.expect(a.ptr + snap_bytes <= b.ptr or b.ptr + snap_bytes <= a.ptr);
+        }
+    }
+
+    // Parking and retaking 50 slots allocates 0 new slabs and frees 0 slabs.
+    for (slots[0..50]) |s| pool.park(gpa, s);
+    try std.testing.expectEqual(@as(u64, 50 * snap_bytes), pool.spareBytes(snap_bytes));
+    for (0..50) |_| _ = try pool.take(gpa, snap_bytes, &ctx, allocSlab);
+    try std.testing.expectEqual(@as(usize, 12), ctx.allocs);
+    try std.testing.expectEqual(@as(usize, 0), ctx.frees);
+
+    pool.deinit(gpa, true);
+    try std.testing.expectEqual(@as(usize, 12), ctx.frees);
 }
 
 /// A GPU runtime call's failure without a sticky fault's result (HIP's GpuFailed, CUDA's CudaFailed).
@@ -2937,7 +3120,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 const s: usize = try r.int(u32);
                 try r.end();
                 if (s >= max_streams) return error.BadSlot;
-                const b = held.take() orelse try gpu.DeviceBuffer.alloc(m.ctx.d, m.snapBytes());
+                const b = try held.take(gpa, m.snapBytes(), m.ctx.d, allocDeviceSlab);
                 m.snapCopy(s, b.ptr, true) catch |err| {
                     try refused(m, err); // (a failed device's buffer is left: its free could wait on it)
                     held.park(gpa, b);
@@ -4551,23 +4734,23 @@ test "rank 0 prompt cache parks dropped snapshot buffers for reuse and reports s
 
     var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
     defer ln.snaps.deinit(gpa);
-    defer ln.snap_free.deinit(gpa);
+    defer ln.snap_pool.deinit(gpa, false);
 
     const sn = try gpa.create(Snap);
-    sn.* = .{ .id = 7, .at = model.chunk_rows, .base = 0, .buf = .{ .d = undefined, .ptr = 0x123400, .len = expected_bytes } };
+    sn.* = .{ .id = 7, .at = model.chunk_rows, .base = 0, .buf = .{ .ptr = 0x123400, .len = expected_bytes } };
     try ln.snaps.append(gpa, sn);
 
     try std.testing.expect(!Lanes.snapReusesFn(&ln, model.chunk_rows));
     try std.testing.expectEqual(@as(u64, 0), Lanes.snapSpareFn(&ln));
 
-    // Dropping a snapshot parks its device buffer instead of calling hipFree.
+    // Dropping a snapshot parks its device slot instead of calling hipFree.
     Lanes.snapDropFn(&ln, sn);
     try std.testing.expectEqual(@as(usize, 0), ln.snaps.items.len);
-    try std.testing.expectEqual(@as(usize, 1), ln.snap_free.items.len);
+    try std.testing.expectEqual(@as(usize, 1), ln.snap_pool.free_slots.items.len);
     try std.testing.expect(Lanes.snapReusesFn(&ln, model.chunk_rows));
     try std.testing.expectEqual(@as(u64, expected_bytes), Lanes.snapSpareFn(&ln));
 
-    // Next save pops the exact parked buffer without invoking hipMalloc.
+    // Next save pops the exact parked slot without invoking hipMalloc.
     const reused = try ln.takeSnapBuf();
     try std.testing.expectEqual(@as(u64, 0x123400), reused.ptr);
     try std.testing.expectEqual(expected_bytes, reused.len);
