@@ -97,6 +97,36 @@ class DashboardServerParserTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_pcache_fail_hist_vs_active_alert(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            col = ds.ClusterCollector("node0-lan", 2.0, "", db_path=os.path.join(tmp, "u.sqlite"))
+            try:
+                ok_node = {
+                    "usb4": [{"ok40": True}, {"ok40": True}],
+                    "rdma": [{"dev": "usb4_rdma0", "state": "ACTIVE"}],
+                    "rdma_summary": {"lost_total": 0},
+                    "sys": {"thermal": {"temp_c": 45.0}, "cma_free_gib": 0.0, "non_cma_avail_gib": 6.0, "h2h_applied": True},
+                }
+                llm = {"online": True, "proxy_active": True}
+
+                # 1. Existing cumulative failed=1 on startup -> info (no warn)
+                a1 = col._build_alerts(1000.0, ok_node, ok_node, "", llm, {"prompt_cache": {"failed": 1, "refused": 0}})
+                self.assertEqual([(a["sev"], a["code"]) for a in a1], [("info", "PCACHE_FAIL_HIST")])
+
+                # 2. Increment 1 -> 2 -> active warn for 60s
+                a2 = col._build_alerts(1010.0, ok_node, ok_node, "", llm, {"prompt_cache": {"failed": 2, "refused": 0}})
+                self.assertEqual([(a["sev"], a["code"]) for a in a2], [("warn", "PCACHE_FAIL_ACTIVE")])
+
+                # 3. After >60s with no further increase -> relaxes back to info
+                a3 = col._build_alerts(1075.0, ok_node, ok_node, "", llm, {"prompt_cache": {"failed": 2, "refused": 0}})
+                self.assertEqual([(a["sev"], a["code"]) for a in a3], [("info", "PCACHE_FAIL_HIST")])
+
+                # 4. Counter reset after LLM restart -> alert clears
+                a4 = col._build_alerts(1080.0, ok_node, ok_node, "", llm, {"prompt_cache": {"failed": 0, "refused": 0}})
+                self.assertEqual(a4, [])
+            finally:
+                col.usage.close()
+
 
 if __name__ == "__main__":
     unittest.main()

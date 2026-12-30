@@ -312,6 +312,8 @@ class ClusterCollector:
         self._prev_cpu: dict[str, list[int]] = {}
         self._prev_rdma: dict[str, tuple[float, dict[str, tuple[int, int, int]]]] = {}
         self._lost_events: deque[tuple[float, str, int]] = deque(maxlen=60)
+        self._prev_pcache_failed: int | None = None
+        self._pcache_fail_events: deque[tuple[float, int]] = deque(maxlen=60)
 
         self._kernel_logs: dict[str, list[str]] = {"node1": [], "node0": []}
         self._rank_logs: dict[str, list[str]] = {"rank0": [], "rank1": []}
@@ -543,10 +545,27 @@ class ClusterCollector:
         if self._relay_status.get("url") and self._relay_status.get("ok") is False:
             add("warn", "RELAY_DOWN", "외부 공인 HTTPS 릴레이 응답 없음", f"{self._relay_status['url']}: {self._relay_status['status']}")
 
-        # Prompt cache failures
+        # Prompt cache failures (distinguish recent 60s spikes from historical cumulative count)
         pc = logs_info.get("prompt_cache") or {}
-        if pc.get("failed", 0) > 0:
-            add("warn", "PCACHE_FAIL", f"Prompt Cache 실패 {pc['failed']}건", f"refused={pc.get('refused', 0)}")
+        pc_failed = int(pc.get("failed", 0) or 0)
+        pc_refused = int(pc.get("refused", 0) or 0)
+        if self._prev_pcache_failed is None:
+            self._prev_pcache_failed = pc_failed
+        elif pc_failed > self._prev_pcache_failed:
+            self._pcache_fail_events.append((now, pc_failed - self._prev_pcache_failed))
+            self._prev_pcache_failed = pc_failed
+        elif pc_failed < self._prev_pcache_failed:
+            self._pcache_fail_events.clear()
+            self._prev_pcache_failed = pc_failed
+
+        recent_pc_fail = [e for e in self._pcache_fail_events if (now - e[0]) <= 60.0]
+        if recent_pc_fail:
+            delta = sum(e[1] for e in recent_pc_fail)
+            add("warn", "PCACHE_FAIL_ACTIVE", f"Prompt Cache 복원 실패 증가 중 (+{delta}건 / 최근 60초)", f"누적 failed={pc_failed}, refused={pc_refused}")
+        elif pc_failed > 0:
+            add("info", "PCACHE_FAIL_HIST", f"누적 Prompt Cache 복원 실패: {pc_failed}건 (현재 증가 없음)", f"refused={pc_refused} — 풀 자리 충돌 시 sf-disk가 자동 대체 복원")
+        if pc_refused > 0:
+            add("warn", "PCACHE_REFUSED", f"Prompt Cache 예산 초과 거절 {pc_refused}건", "PROMPT_CACHE_GIB 상향 검토")
 
         # Log issues
         issues = logs_info.get("log_issues") or []
