@@ -158,10 +158,10 @@ Real repository source code context + Python coding task (`tg200`, `temperature=
 Linux 7.0 enables Kexec Handover (`KHO`), reserving ~13.3 GiB of CMA memory per node that AMDGPU GTT cannot allocate.
 - **Fix (both nodes)**: Add `kho=off` to `GRUB_CMDLINE_LINUX_DEFAULT`, run `sudo update-grub && sudo reboot`, and verify `CmaFree: 0 kB` in `/proc/meminfo`.
 
-### 2. USB4 40 Gbps Cable Downshifting to 20 Gbps or Dropping Frames
-Marginal USB4 cables (or uncertified/incompatible **Thunderbolt 5 80G/120G** cables whose USB PD 3.1 Gen 4 eMarker confuses USB4 v1 / Parade `PS8833` retimers) may train at `10.0 Gb/s × 2` (`20 Gbps`), miss retimer `2.2`, or drop frames under sustained bidirectional traffic.
-- **Check**: Run `./tools/dsv41-hip/usb4_cable_test.sh node0-lan 10.42.0.1` and confirm both rails stay at `20.0 Gb/s × 2` with `0` lost frames.
-- **Fix**: Flip one end of the suspect USB-C connector 180° first (retimer/pin-pair asymmetry can cause `crc` drops in one orientation) and re-test; if still failing, prefer short (**0.3–0.8 m**) USB-IF / Intel **USB4 40G or TB4 certified passive** cables rather than TB5 cables (Strix Halo hardware is capped at 40 Gbps USB4 v1 per port).
+### 2. USB4 40 Gbps Cable Not Linking, Downshifting to 20 Gbps, or Dropping Frames
+Marginal USB4 cables (or uncertified/incompatible **Thunderbolt 5 80G/120G** cables whose USB PD 3.1 Gen 4 eMarker confuses USB4 v1 / Parade `PS8833` retimers) may fail to enumerate on cold boot (`link=none`), train at `10.0 Gb/s × 2` (`20 Gbps`), miss retimer `2.2`, or drop frames under sustained bidirectional traffic.
+- **Check**: Run `./tools/dsv41-hip/usb4_cable_test.sh node0-lan 10.42.0.1` and confirm both rails (`0-2`, `1-2`) stay at `20.0 Gb/s × 2` with `0` lost frames.
+- **Fix**: Flip one end of the suspect USB-C connector 180° first (retimer/pin-pair asymmetry can cause `20 Gbps` fallback or `crc` drops in one orientation) and re-test; if still failing, prefer short (**0.3–0.8 m**) USB-IF / Intel **USB4 40G or TB4 certified passive** cables rather than TB5 cables (Strix Halo hardware is capped at 40 Gbps USB4 v1 per port).
 
 ### 3. USB4-over-RDMA Primary-Cable Frame Drops Under Bidirectional Stress (`ib_write_bw -b`)
 In stock `gufo-org/donnerkeule`, native data striping spreads across all 4 rails (both cables), but `tbv_select_native_control_path_for_qp_locked()` only walks `tqp->rail->peer` (the primary cable's 2 rails). Under 110–125 Gbps bidirectional stress, all `SEND_ACK` control frames land on the primary cable's RX rings, contending on `tqp->ack_lock` inside `ring_work()` and causing AMD NHI RX FIFO overruns (`hw_flags=0xb/0xf`, `crc=1`, `overrun=1`) exclusively on whichever cable was passed to `ib_write_bw -d`, while the secondary cable reports `0` lost frames.

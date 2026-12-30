@@ -38,7 +38,7 @@ link, and a port that works for a USB4 drive may still refuse one. What owners h
 - **GMKtec EVO-X2:** one USB4 port on the front and one on the back. An owner cabled front to front and back to back.
 - **Bosgame M5:** both of its USB4 ports link, but at Gen 2 until both ends are unplugged and plugged back in
   ([The USB4 links](BOSGAME-M5.md#the-usb4-links)).
-- **Cables:** use cables rated for 40 Gb/s or more. A Framework Desktop owner found the cable made the difference.
+- **Cables:** prefer short (**0.3–0.8 m**) certified **USB4 40 Gb/s or Thunderbolt 4 passive** cables. A Framework Desktop owner found the cable made the difference, and some **Thunderbolt 5 (80/120 Gb/s)** cables misnegotiate with Strix Halo's USB4 v1 / Parade `PS8833` retimers (`link=none`, `20 Gb/s` fallback, missing retimer `2.2`, or CRC frame drops — see [`README.md` Troubleshooting §2](../README.md#5-troubleshooting)).
 
 To see where a link stands:
 
