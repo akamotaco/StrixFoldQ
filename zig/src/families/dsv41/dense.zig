@@ -62,14 +62,19 @@ fn packWmmaArgs(l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows:
     return a;
 }
 
-/// Prompt-chunk dense GEMM: native gfx1151 WMMA BF16->FP32/BF16 when aligned (no hipBLAS fallback on prefill).
+/// Enable native WMMA for BF16-output dense prefill (`comp_wkv` r=1, `idx_wk`).
+/// Defaults to `false` so every dense BF16-output prefill matches baseline `hipBLAS GemmEx` 0-bit exactly;
+/// FP32-output dense prefill (`comp_wkv`/`comp_wgate` r=2) always uses 0-bit exact double-buffered WMMA.
+pub var use_bf16_wmma: bool = false;
+
+/// Prompt-chunk dense GEMM: native gfx1151 WMMA for FP32 output (0-bit exact to baseline), hipBLAS GemmEx for BF16 output unless `use_bf16_wmma`.
 pub fn gemmOut(dk: ?*const Kernels, s: gpu.Stream, b: *blas.Blas, l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows: usize, accumulate: bool, out_bf16: bool) !void {
     if (l.dense == 0) return error.NotDense;
     if (rows == 0) return;
     if (l.k == 0 or l.n == 0 or ldx < l.k or ldy < l.n) return error.UnsupportedShape;
     if (comptime gpu.backend == .hip) {
         const aligned = l.k % 32 == 0 and ldx % 8 == 0 and l.dense % 16 == 0 and x % 16 == 0;
-        if (aligned and (!out_bf16 or !accumulate)) {
+        if (aligned and (!out_bf16 or (use_bf16_wmma and !accumulate))) {
             if (dk) |k| {
                 const g128 = ((rows + 127) / 128) * ((l.n + 127) / 128);
                 const want_64 = g128 < 32 or (rows <= 64 and l.n < 8192);

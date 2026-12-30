@@ -4824,6 +4824,9 @@ fn wave4cPrefillGate0(r: *Receipt, e: *const Env) !void {
             try dsv41.dense.gemv(&dk, e.s, lin, d_x.ptr, sh.k, d_y_ref.ptr, sh.n, sh.m, false);
             try dsv41.dense.gemmOut(&dk, e.s, &fake_blas, lin, d_x.ptr, sh.k, d_y_wmma.ptr, sh.n, sh.m, false, false);
             try dsv41.dense.gemvBf16(&dk, e.s, lin, d_x.ptr, sh.k, d_yb_ref.ptr, sh.n, sh.m);
+            const prev_bf16_wmma = dsv41.dense.use_bf16_wmma;
+            dsv41.dense.use_bf16_wmma = true;
+            defer dsv41.dense.use_bf16_wmma = prev_bf16_wmma;
             try dsv41.dense.gemmOut(&dk, e.s, &fake_blas, lin, d_x.ptr, sh.k, d_yb_wmma.ptr, sh.n, sh.m, false, true);
 
             const y_ref = try e.gpa.alloc(f32, sh.m * sh.n);

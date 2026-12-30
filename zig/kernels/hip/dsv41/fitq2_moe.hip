@@ -173,23 +173,32 @@ static __device__ __forceinline__ Fq2CodePlan MakeFq2PlanC(uint32_t code, int r)
     }
 }
 
-template <uint32_t Code>
+template <uint32_t Code, bool NT = false>
 static __device__ __forceinline__ Fq2Raw2 Fq2FetchRawC(
     tf_ds_cgptr_t<uint32_t> tile, int r, Fq2CodePlan plan) {
+    auto ld = [&](int idx) -> uint32_t {
+        if constexpr (NT) return __builtin_nontemporal_load(&tile[idx]);
+        else return tile[idx];
+    };
     if constexpr (Code == kMoeFq3p5) {
-        return {(r < 12) ? tile[r] : 0u, tile[12 + r]};
+        return {(r < 12) ? ld(r) : 0u, ld(12 + r)};
     } else if constexpr (Code == kMoeFq3) {
-        return {tile[r], (r < 8) ? tile[16 + r] : 0u};
+        return {ld(r), (r < 8) ? ld(16 + r) : 0u};
     } else if constexpr (Code == kMoeFq4) {
-        return {tile[r], tile[16 + r]};
+        return {ld(r), ld(16 + r)};
     } else if constexpr (Code == kMoeFq2p5) {
-        return {tile[r], (r < 4) ? tile[16 + r] : 0u};
+        return {ld(r), (r < 4) ? ld(16 + r) : 0u};
     } else if constexpr (Code == kMoeFq2) {
-        return {tile[r], 0u};
+        return {ld(r), 0u};
     } else if constexpr (Code == kMoeFq1p75) {
-        return {(r < 14) ? tile[r] : 0u, 0u};
+        return {(r < 14) ? ld(r) : 0u, 0u};
     } else if constexpr (Code == kMoeFq1p5) {
-        return {(r < 12) ? tile[r] : 0u, 0u};
+        return {(r < 12) ? ld(r) : 0u, 0u};
+    } else if constexpr (NT) {
+        const uint32_t cfg = plan.load_cfg;
+        const uint32_t w0 = (cfg & 1u) ? ld(r) : 0u;
+        const uint32_t w1 = (cfg & 2u) ? ld(static_cast<int>((cfg >> 8) + static_cast<uint32_t>(r))) : 0u;
+        return {w0, w1};
     } else {
         return Fq2FetchRaw(tile, r, plan);
     }
@@ -518,11 +527,13 @@ static __device__ __forceinline__ float Fq2WaveTotSc(
     return tf_ds_wave_sum(acc);
 }
 
-/* Decode Block-128 grouped row accumulator (wave-uniform code, 2x software-pipelined across all m = 1..8).
- * Each K-split owns every KSplit-th Block-128 (8 tiles of 16 weights = 128 elements).
- * Factored-centre sum_sc is computed once outside the K-loop via Fq2WaveTotSc (-8 VGPRs, zero in-loop act_sum).
- * Passing `rows_token` pointer instead of an 8-element SGPR array eliminates SGPR->VGPR spills on gateup_dec! */
-template <int KSplit, int MaxGroup, bool ContiguousRows, uint32_t Code, bool SpecM34 = false>
+/* Decode Block-128 grouped row accumulator (wave-uniform code, 0-bit row-invariant across m = 1..8).
+ * Wave 5:
+ *   - Non-temporal loads (`NT=true`) on cold routed expert streams (`856+428 MiB >> 32 MiB MALL`) bypass L0/L1/L2/MALL,
+ *     keeping `act_v4` pinned in L1 and preserving `l2_prefetch` next-layer weights in the 32 MiB MALL.
+ *   - 2-tile `rw`-only lookahead + 1-tile `av` + cross-block prefetch (`b -> b + KSplit`) + unrolled `dt=0..7` on
+ *     `m == 1` (all specialized codes) and `m == 2` (`fq3p5/fq3/fq4/fq2`) eliminates `dt==7` pipeline drain stalls with 0 spills! */
+template <int KSplit, int MaxGroup, bool ContiguousRows, uint32_t Code, bool SpecM34 = false, bool NT = true, bool M2Mlp = false>
 static __device__ __forceinline__ void Fq2MoeDecAccum(
     uint32_t code_uni, uint32_t w_uni_rt,
     tf_ds_cgptr_t<uint32_t> e_streams,
@@ -540,38 +551,63 @@ static __device__ __forceinline__ void Fq2MoeDecAccum(
         if constexpr (ContiguousRows) return start_pos + static_cast<uint32_t>(i);
         return static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(rows_token[start_pos + static_cast<uint32_t>(i)]));
     };
+    auto tilePtr = [&](uint32_t b_idx, uint32_t dt) -> tf_ds_cgptr_t<uint32_t> {
+        return e_streams + row_base + static_cast<uint64_t>((b_idx << 3) + dt) * w_uni;
+    };
+    constexpr bool kSpecCode = (Code != 0u);
+
     if (m == 1) {
         const uint32_t row_idx = rowAt(0);
         const uint64_t act_row = static_cast<uint64_t>(row_idx) * nt_k;
         const uint64_t blk_row = static_cast<uint64_t>(row_idx) * n_blk;
         float fa = 0.0f;
+        const uint32_t total_steps = (n_blk > ks_uni)
+            ? ((n_blk - ks_uni + static_cast<uint32_t>(KSplit) - 1u) / static_cast<uint32_t>(KSplit))
+            : 0u;
+        if (total_steps == 0u) return;
+        const uint32_t b0 = ks_uni;
+        Fq2Raw2 rw0 = Fq2FetchRawC<Code, NT>(tilePtr(b0, 0u), r, plan);
+        Fq2Raw2 rw1 = Fq2FetchRawC<Code, NT>(tilePtr(b0, 1u), r, plan);
+        tf_ds_u32x4_t av0 = act_v4[act_row + (b0 << 3)];
 #pragma clang loop unroll(disable)
-        for (uint32_t b = ks_uni; b < n_blk; b += static_cast<uint32_t>(KSplit)) {
+        for (uint32_t sb = 0; sb < total_steps; ++sb) {
+            const uint32_t b = ks_uni + sb * static_cast<uint32_t>(KSplit);
+            const uint32_t b_nxt = b + static_cast<uint32_t>(KSplit);
+            const bool has_next_b = (sb + 1u < total_steps);
             int32_t acc = 0;
-            const uint32_t tj_base = b << 3;
-            tf_ds_cgptr_t<uint32_t> tptr = e_streams + row_base + static_cast<uint64_t>(tj_base) * w_uni;
-            Fq2Raw2 rw_cur = Fq2FetchRawC<Code>(tptr, r, plan);
-            tf_ds_u32x4_t av_cur = act_v4[act_row + tj_base];
-#pragma clang loop unroll(disable)
-            for (uint32_t dt = 0; dt < 8u; ++dt) {
-                Fq2Raw2 rw_nxt;
-                tf_ds_u32x4_t av_nxt;
-                if (dt + 1u < 8u) {
-                    rw_nxt = Fq2FetchRawC<Code>(tptr + static_cast<uint64_t>(dt + 1u) * w_uni, r, plan);
-                    av_nxt = act_v4[act_row + tj_base + dt + 1u];
+            const float sc = tf_ds_readfirstlane_f32(act_scale[blk_row + b]);
+            auto step_dt = [&](uint32_t dt) {
+                Fq2Raw2 rw_n;
+                tf_ds_u32x4_t av_n;
+                const bool rw_in = (dt < 6u);
+                const bool av_in = (dt < 7u);
+                if (rw_in || has_next_b) {
+                    const uint32_t nb = rw_in ? b : b_nxt;
+                    const uint32_t nd = rw_in ? (dt + 2u) : (dt - 6u);
+                    rw_n = Fq2FetchRawC<Code, NT>(tilePtr(nb, nd), r, plan);
+                }
+                if (av_in || has_next_b) {
+                    const uint32_t nb = av_in ? b : b_nxt;
+                    const uint32_t nd = av_in ? (dt + 1u) : 0u;
+                    av_n = act_v4[act_row + (nb << 3) + nd];
                 }
                 uint32_t q[4];
-                Fq2MoeDecodeFromRawC<Code>(code_uni, rw_cur, plan, r, half_base, q);
-                acc = tf_ds_sdot4(q[0], av_cur.x, acc);
-                acc = tf_ds_sdot4(q[1], av_cur.y, acc);
-                acc = tf_ds_sdot4(q[2], av_cur.z, acc);
-                acc = tf_ds_sdot4(q[3], av_cur.w, acc);
-                if (dt + 1u < 8u) {
-                    rw_cur = rw_nxt;
-                    av_cur = av_nxt;
-                }
+                Fq2MoeDecodeFromRawC<Code>(code_uni, rw0, plan, r, half_base, q);
+                acc = tf_ds_sdot4(q[0], av0.x, acc);
+                acc = tf_ds_sdot4(q[1], av0.y, acc);
+                acc = tf_ds_sdot4(q[2], av0.z, acc);
+                acc = tf_ds_sdot4(q[3], av0.w, acc);
+                rw0 = rw1;
+                if (rw_in || has_next_b) rw1 = rw_n;
+                if (av_in || has_next_b) av0 = av_n;
+            };
+            if constexpr (kSpecCode) {
+#pragma unroll
+                for (uint32_t dt = 0; dt < 8u; ++dt) step_dt(dt);
+            } else {
+#pragma clang loop unroll(disable)
+                for (uint32_t dt = 0; dt < 8u; ++dt) step_dt(dt);
             }
-            const float sc = tf_ds_readfirstlane_f32(act_scale[blk_row + b]);
             fa = fmaf(sc, static_cast<float>(acc), fa);
         }
         f_acc[0] = fa;
@@ -586,41 +622,96 @@ static __device__ __forceinline__ void Fq2MoeDecAccum(
         const uint64_t blk_row0 = static_cast<uint64_t>(tok0) * n_blk;
         const uint64_t blk_row1 = static_cast<uint64_t>(tok1) * n_blk;
         float fa0 = 0.0f, fa1 = 0.0f;
+        if constexpr (M2Mlp && (Code == kMoeFq3p5 || Code == kMoeFq3 || Code == kMoeFq4 || Code == kMoeFq2)) {
+            const uint32_t total_steps = (n_blk > ks_uni)
+                ? ((n_blk - ks_uni + static_cast<uint32_t>(KSplit) - 1u) / static_cast<uint32_t>(KSplit))
+                : 0u;
+            if (total_steps == 0u) return;
+            const uint32_t b0 = ks_uni;
+            Fq2Raw2 rw0 = Fq2FetchRawC<Code, NT>(tilePtr(b0, 0u), r, plan);
+            Fq2Raw2 rw1 = Fq2FetchRawC<Code, NT>(tilePtr(b0, 1u), r, plan);
+            tf_ds_u32x4_t av0 = act_v4[act_row0 + (b0 << 3)];
+            tf_ds_u32x4_t av1 = act_v4[act_row1 + (b0 << 3)];
 #pragma clang loop unroll(disable)
-        for (uint32_t b = ks_uni; b < n_blk; b += static_cast<uint32_t>(KSplit)) {
-            int32_t acc0 = 0, acc1 = 0;
-            const uint32_t tj_base = b << 3;
-            tf_ds_cgptr_t<uint32_t> tptr = e_streams + row_base + static_cast<uint64_t>(tj_base) * w_uni;
-            Fq2Raw2 rw_cur = Fq2FetchRawC<Code>(tptr, r, plan);
-            tf_ds_u32x4_t av0_cur = act_v4[act_row0 + tj_base];
-            tf_ds_u32x4_t av1_cur = act_v4[act_row1 + tj_base];
-#pragma clang loop unroll(disable)
-            for (uint32_t dt = 0; dt < 8u; ++dt) {
-                Fq2Raw2 rw_nxt;
-                tf_ds_u32x4_t av0_nxt, av1_nxt;
-                if (dt + 1u < 8u) {
-                    rw_nxt = Fq2FetchRawC<Code>(tptr + static_cast<uint64_t>(dt + 1u) * w_uni, r, plan);
-                    av0_nxt = act_v4[act_row0 + tj_base + dt + 1u];
-                    av1_nxt = act_v4[act_row1 + tj_base + dt + 1u];
+            for (uint32_t sb = 0; sb < total_steps; ++sb) {
+                const uint32_t b = ks_uni + sb * static_cast<uint32_t>(KSplit);
+                const uint32_t b_nxt = b + static_cast<uint32_t>(KSplit);
+                const bool has_next_b = (sb + 1u < total_steps);
+                int32_t acc0 = 0, acc1 = 0;
+#pragma unroll
+                for (uint32_t dt = 0; dt < 8u; ++dt) {
+                    Fq2Raw2 rw_n;
+                    tf_ds_u32x4_t av0_n, av1_n;
+                    const bool rw_in = (dt < 6u);
+                    const bool av_in = (dt < 7u);
+                    if (rw_in || has_next_b) {
+                        const uint32_t nb = rw_in ? b : b_nxt;
+                        const uint32_t nd = rw_in ? (dt + 2u) : (dt - 6u);
+                        rw_n = Fq2FetchRawC<Code, NT>(tilePtr(nb, nd), r, plan);
+                    }
+                    if (av_in || has_next_b) {
+                        const uint32_t nb = av_in ? b : b_nxt;
+                        const uint32_t nd = av_in ? (dt + 1u) : 0u;
+                        av0_n = act_v4[act_row0 + (nb << 3) + nd];
+                        av1_n = act_v4[act_row1 + (nb << 3) + nd];
+                    }
+                    uint32_t q[4];
+                    Fq2MoeDecodeFromRawC<Code>(code_uni, rw0, plan, r, half_base, q);
+                    acc0 = tf_ds_sdot4(q[0], av0.x, acc0);
+                    acc1 = tf_ds_sdot4(q[0], av1.x, acc1);
+                    acc0 = tf_ds_sdot4(q[1], av0.y, acc0);
+                    acc1 = tf_ds_sdot4(q[1], av1.y, acc1);
+                    acc0 = tf_ds_sdot4(q[2], av0.z, acc0);
+                    acc1 = tf_ds_sdot4(q[2], av1.z, acc1);
+                    acc0 = tf_ds_sdot4(q[3], av0.w, acc0);
+                    acc1 = tf_ds_sdot4(q[3], av1.w, acc1);
+                    rw0 = rw1;
+                    if (rw_in || has_next_b) rw1 = rw_n;
+                    if (av_in || has_next_b) {
+                        av0 = av0_n;
+                        av1 = av1_n;
+                    }
                 }
-                uint32_t q[4];
-                Fq2MoeDecodeFromRawC<Code>(code_uni, rw_cur, plan, r, half_base, q);
-                acc0 = tf_ds_sdot4(q[0], av0_cur.x, acc0);
-                acc1 = tf_ds_sdot4(q[0], av1_cur.x, acc1);
-                acc0 = tf_ds_sdot4(q[1], av0_cur.y, acc0);
-                acc1 = tf_ds_sdot4(q[1], av1_cur.y, acc1);
-                acc0 = tf_ds_sdot4(q[2], av0_cur.z, acc0);
-                acc1 = tf_ds_sdot4(q[2], av1_cur.z, acc1);
-                acc0 = tf_ds_sdot4(q[3], av0_cur.w, acc0);
-                acc1 = tf_ds_sdot4(q[3], av1_cur.w, acc1);
-                if (dt + 1u < 8u) {
-                    rw_cur = rw_nxt;
-                    av0_cur = av0_nxt;
-                    av1_cur = av1_nxt;
-                }
+                fa0 = fmaf(tf_ds_readfirstlane_f32(act_scale[blk_row0 + b]), static_cast<float>(acc0), fa0);
+                fa1 = fmaf(tf_ds_readfirstlane_f32(act_scale[blk_row1 + b]), static_cast<float>(acc1), fa1);
             }
-            fa0 = fmaf(tf_ds_readfirstlane_f32(act_scale[blk_row0 + b]), static_cast<float>(acc0), fa0);
-            fa1 = fmaf(tf_ds_readfirstlane_f32(act_scale[blk_row1 + b]), static_cast<float>(acc1), fa1);
+        } else {
+#pragma clang loop unroll(disable)
+            for (uint32_t b = ks_uni; b < n_blk; b += static_cast<uint32_t>(KSplit)) {
+                int32_t acc0 = 0, acc1 = 0;
+                const uint32_t tj_base = b << 3;
+                tf_ds_cgptr_t<uint32_t> tptr = e_streams + row_base + static_cast<uint64_t>(tj_base) * w_uni;
+                Fq2Raw2 rw_cur = Fq2FetchRawC<Code, NT>(tptr, r, plan);
+                tf_ds_u32x4_t av0_cur = act_v4[act_row0 + tj_base];
+                tf_ds_u32x4_t av1_cur = act_v4[act_row1 + tj_base];
+#pragma clang loop unroll(disable)
+                for (uint32_t dt = 0; dt < 8u; ++dt) {
+                    Fq2Raw2 rw_nxt;
+                    tf_ds_u32x4_t av0_nxt, av1_nxt;
+                    if (dt + 1u < 8u) {
+                        rw_nxt = Fq2FetchRawC<Code, NT>(tptr + static_cast<uint64_t>(dt + 1u) * w_uni, r, plan);
+                        av0_nxt = act_v4[act_row0 + tj_base + dt + 1u];
+                        av1_nxt = act_v4[act_row1 + tj_base + dt + 1u];
+                    }
+                    uint32_t q[4];
+                    Fq2MoeDecodeFromRawC<Code>(code_uni, rw_cur, plan, r, half_base, q);
+                    acc0 = tf_ds_sdot4(q[0], av0_cur.x, acc0);
+                    acc1 = tf_ds_sdot4(q[0], av1_cur.x, acc1);
+                    acc0 = tf_ds_sdot4(q[1], av0_cur.y, acc0);
+                    acc1 = tf_ds_sdot4(q[1], av1_cur.y, acc1);
+                    acc0 = tf_ds_sdot4(q[2], av0_cur.z, acc0);
+                    acc1 = tf_ds_sdot4(q[2], av1_cur.z, acc1);
+                    acc0 = tf_ds_sdot4(q[3], av0_cur.w, acc0);
+                    acc1 = tf_ds_sdot4(q[3], av1_cur.w, acc1);
+                    if (dt + 1u < 8u) {
+                        rw_cur = rw_nxt;
+                        av0_cur = av0_nxt;
+                        av1_cur = av1_nxt;
+                    }
+                }
+                fa0 = fmaf(tf_ds_readfirstlane_f32(act_scale[blk_row0 + b]), static_cast<float>(acc0), fa0);
+                fa1 = fmaf(tf_ds_readfirstlane_f32(act_scale[blk_row1 + b]), static_cast<float>(acc1), fa1);
+            }
         }
         f_acc[0] = fa0;
         f_acc[1] = fa1;
@@ -654,7 +745,7 @@ static __device__ __forceinline__ void Fq2MoeDecAccum(
                 int32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
                 const uint32_t tj_base = b << 3;
                 tf_ds_cgptr_t<uint32_t> tptr = e_streams + row_base + static_cast<uint64_t>(tj_base) * w_uni;
-                Fq2Raw2 rw_cur = Fq2FetchRawC<Code>(tptr, r, plan);
+                Fq2Raw2 rw_cur = Fq2FetchRawC<Code, NT>(tptr, r, plan);
                 tf_ds_u32x4_t av0 = act_v4[ar0 + tj_base];
                 tf_ds_u32x4_t av1 = act_v4[ar1 + tj_base];
                 tf_ds_u32x4_t av2 = act_v4[ar2 + tj_base];
@@ -665,7 +756,7 @@ static __device__ __forceinline__ void Fq2MoeDecAccum(
                     tf_ds_u32x4_t n0, n1, n2, n3;
                     if (dt + 1u < 8u) {
                         const uint32_t tjn = tj_base + dt + 1u;
-                        rw_nxt = Fq2FetchRawC<Code>(tptr + static_cast<uint64_t>(dt + 1u) * w_uni, r, plan);
+                        rw_nxt = Fq2FetchRawC<Code, NT>(tptr + static_cast<uint64_t>(dt + 1u) * w_uni, r, plan);
                         n0 = act_v4[ar0 + tjn];
                         n1 = act_v4[ar1 + tjn];
                         n2 = act_v4[ar2 + tjn];
@@ -706,12 +797,12 @@ static __device__ __forceinline__ void Fq2MoeDecAccum(
         for (int i = 0; i < MaxGroup; ++i) acc[i] = 0;
         const uint32_t tj_base = b << 3;
         tf_ds_cgptr_t<uint32_t> tptr = e_streams + row_base + static_cast<uint64_t>(tj_base) * w_uni;
-        Fq2Raw2 rw_cur = Fq2FetchRawC<Code>(tptr, r, plan);
+        Fq2Raw2 rw_cur = Fq2FetchRawC<Code, NT>(tptr, r, plan);
         tf_ds_u32x4_t av_cur = act_v4[static_cast<uint64_t>(tokOf(0)) * nt_k + tj_base];
 #pragma clang loop unroll(disable)
         for (uint32_t dt = 0; dt < 8u; ++dt) {
             Fq2Raw2 rw_nxt;
-            if (dt + 1u < 8u) rw_nxt = Fq2FetchRawC<Code>(tptr + static_cast<uint64_t>(dt + 1u) * w_uni, r, plan);
+            if (dt + 1u < 8u) rw_nxt = Fq2FetchRawC<Code, NT>(tptr + static_cast<uint64_t>(dt + 1u) * w_uni, r, plan);
             uint32_t q[4];
             Fq2MoeDecodeFromRawC<Code>(code_uni, rw_cur, plan, r, half_base, q);
             const uint32_t tj = tj_base + dt;
@@ -738,7 +829,7 @@ static __device__ __forceinline__ void Fq2MoeDecAccum(
     }
 }
 
-template <int KSplit, int MaxGroup, bool ContiguousRows, bool ExtraCodes = true>
+template <int KSplit, int MaxGroup, bool ContiguousRows, bool ExtraCodes = true, bool M2Mlp = true>
 static __device__ __forceinline__ void Fq2MoeDecAccumDispatch(
     uint32_t code_uni, uint32_t w_uni,
     tf_ds_cgptr_t<uint32_t> e_streams,
@@ -749,44 +840,44 @@ static __device__ __forceinline__ void Fq2MoeDecAccumDispatch(
     uint32_t ks_uni, float f_acc[MaxGroup]) {
     switch (code_uni) {
         case kMoeFq3p5:
-            Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, kMoeFq3p5, true>(
+            Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, kMoeFq3p5, true, true, M2Mlp>(
                 code_uni, 28u, e_streams, act_v4, act_scale, rows_token, start_pos, m, ti, r, half_base, lane, nt_k, n_blk, ks_uni, f_acc);
             break;
         case kMoeFq3:
-            Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, kMoeFq3, true>(
+            Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, kMoeFq3, true, true, M2Mlp>(
                 code_uni, 24u, e_streams, act_v4, act_scale, rows_token, start_pos, m, ti, r, half_base, lane, nt_k, n_blk, ks_uni, f_acc);
             break;
         case kMoeFq4:
-            Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, kMoeFq4, true>(
+            Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, kMoeFq4, true, true, M2Mlp>(
                 code_uni, 32u, e_streams, act_v4, act_scale, rows_token, start_pos, m, ti, r, half_base, lane, nt_k, n_blk, ks_uni, f_acc);
             break;
         case kMoeFq2:
-            Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, kMoeFq2, false>(
+            Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, kMoeFq2, false, true, M2Mlp>(
                 code_uni, 16u, e_streams, act_v4, act_scale, rows_token, start_pos, m, ti, r, half_base, lane, nt_k, n_blk, ks_uni, f_acc);
             break;
         case kMoeFq2p5:
             if constexpr (ExtraCodes) {
-                Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, kMoeFq2p5, false>(
+                Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, kMoeFq2p5, false, true, false>(
                     code_uni, 20u, e_streams, act_v4, act_scale, rows_token, start_pos, m, ti, r, half_base, lane, nt_k, n_blk, ks_uni, f_acc);
                 break;
             }
             [[fallthrough]];
         case kMoeFq1p75:
             if constexpr (ExtraCodes) {
-                Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, kMoeFq1p75, false>(
+                Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, kMoeFq1p75, false, true, false>(
                     code_uni, 14u, e_streams, act_v4, act_scale, rows_token, start_pos, m, ti, r, half_base, lane, nt_k, n_blk, ks_uni, f_acc);
                 break;
             }
             [[fallthrough]];
         case kMoeFq1p5:
             if constexpr (ExtraCodes) {
-                Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, kMoeFq1p5, false>(
+                Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, kMoeFq1p5, false, true, false>(
                     code_uni, 12u, e_streams, act_v4, act_scale, rows_token, start_pos, m, ti, r, half_base, lane, nt_k, n_blk, ks_uni, f_acc);
                 break;
             }
             [[fallthrough]];
         default:
-            Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, 0u, false>(
+            Fq2MoeDecAccum<KSplit, MaxGroup, ContiguousRows, 0u, false, true, false>(
                 code_uni, w_uni, e_streams, act_v4, act_scale, rows_token, start_pos, m, ti, r, half_base, lane, nt_k, n_blk, ks_uni, f_acc);
             break;
     }
@@ -1260,11 +1351,11 @@ static __device__ __forceinline__ void Fq2MoeGateupDecBody(tf_ds_fitq2_moe_args 
         const uint32_t ti = (pass ? (half_n >> 4) : 0u) + ti_base;
         float f_acc[kMaxGroup];
         if constexpr (FixedCode != 0u) {
-            Fq2MoeDecAccum<4, kMaxGroup, false, FixedCode, true>(
+            Fq2MoeDecAccum<4, kMaxGroup, false, FixedCode, true, true, true>(
                 code, w_tile, e_streams, act_v4, act_sc,
                 rows_token, start, m, ti, r_in_tile, half_base, lane, nt_k, n_blk, ks, f_acc);
         } else {
-            Fq2MoeDecAccumDispatch<4, kMaxGroup, false, false>(
+            Fq2MoeDecAccumDispatch<4, kMaxGroup, false, false, true>(
                 code, w_tile, e_streams, act_v4, act_sc,
                 rows_token, start, m, ti, r_in_tile, half_base, lane, nt_k, n_blk, ks, f_acc);
         }
@@ -1374,11 +1465,11 @@ static __device__ __forceinline__ void Fq2MoeDownDecBody(tf_ds_fitq2_moe_args a)
 
     float f_acc[kMaxGroup];
     if constexpr (FixedCode != 0u) {
-        Fq2MoeDecAccum<3, kMaxGroup, true, FixedCode, true>(
+        Fq2MoeDecAccum<3, kMaxGroup, true, FixedCode, true, true, true>(
             code, w_tile, e_streams, act_v4, act_sc,
             nullptr, start, m, ti, r_in_tile, half_base, lane, nt_k, n_blk, ks, f_acc);
     } else {
-        Fq2MoeDecAccumDispatch<3, kMaxGroup, true, false>(
+        Fq2MoeDecAccumDispatch<3, kMaxGroup, true, true, true>(
             code, w_tile, e_streams, act_v4, act_sc,
             nullptr, start, m, ti, r_in_tile, half_base, lane, nt_k, n_blk, ks, f_acc);
     }

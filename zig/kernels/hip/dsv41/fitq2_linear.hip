@@ -56,7 +56,7 @@ template <> struct Fq2RawTile<kFq5p5>    { uint32_t cw, wf0, wf1; };
 template <> struct Fq2RawTile<kFqPlain8> { uint32_t q0, q1, q2, q3; };
 template <> struct Fq2RawTile<kFqPlain4> { uint32_t p0, p1; };
 
-template <int Code>
+template <int Code, bool NT = false>
 static __device__ __forceinline__ Fq2RawTile<Code> Fq2FetchRaw(
     tf_ds_cgptr_t<uint32_t> tile, int r) {
     if constexpr (Code == kFq3p5) {
@@ -72,11 +72,23 @@ static __device__ __forceinline__ Fq2RawTile<Code> Fq2FetchRaw(
         const uint2 wf = reinterpret_cast<tf_ds_cgptr_t<uint2>>(tile + 12)[r];
         return {(r < 12) ? tile[r] : 0u, wf.x, wf.y};
     } else if constexpr (Code == kFqPlain4) {
-        const uint2 v = reinterpret_cast<tf_ds_cgptr_t<uint2>>(tile)[r];
-        return {v.x, v.y};
+        if constexpr (NT) {
+            const tf_ds_u32x2_t v = __builtin_nontemporal_load(
+                &reinterpret_cast<tf_ds_cgptr_t<tf_ds_u32x2_t>>(tile)[r]);
+            return {v.x, v.y};
+        } else {
+            const uint2 v = reinterpret_cast<tf_ds_cgptr_t<uint2>>(tile)[r];
+            return {v.x, v.y};
+        }
     } else {
-        const uint4 v = reinterpret_cast<tf_ds_cgptr_t<uint4>>(tile)[r];
-        return {v.x, v.y, v.z, v.w};
+        if constexpr (NT) {
+            const tf_ds_u32x4_t v = __builtin_nontemporal_load(
+                &reinterpret_cast<tf_ds_cgptr_t<tf_ds_u32x4_t>>(tile)[r]);
+            return {v.x, v.y, v.z, v.w};
+        } else {
+            const uint4 v = reinterpret_cast<tf_ds_cgptr_t<uint4>>(tile)[r];
+            return {v.x, v.y, v.z, v.w};
+        }
     }
 }
 
@@ -683,7 +695,7 @@ static __device__ __forceinline__ void Fq2DotRawTile(
     }
 }
 
-template <int Code, int MConst>
+template <int Code, int MConst, bool NT = false>
 static __device__ __forceinline__ void Fq2DecBlock128Loop(
     tf_ds_cgptr_t<uint32_t> row_tiles, tf_ds_cgptr_t<tf_ds_u32x4_t> act_v4,
     const float* __restrict__ act_scale, const int32_t* __restrict__ act_sum,
@@ -695,8 +707,8 @@ static __device__ __forceinline__ void Fq2DecBlock128Loop(
 
     tf_ds_cgptr_t<tf_ds_u32x4_t> act_r0 = act_v4 + static_cast<uint64_t>(r0) * nt_k;
     uint32_t b = blk_start;
-    Fq2RawTile<Code> c0 = Fq2FetchRaw<Code>(row_tiles + static_cast<uint64_t>((b << 3) + ks_uni) * kW, r_in_tile);
-    Fq2RawTile<Code> c1 = Fq2FetchRaw<Code>(row_tiles + static_cast<uint64_t>((b << 3) + ks_uni + 4u) * kW, r_in_tile);
+    Fq2RawTile<Code> c0 = Fq2FetchRaw<Code, NT>(row_tiles + static_cast<uint64_t>((b << 3) + ks_uni) * kW, r_in_tile);
+    Fq2RawTile<Code> c1 = Fq2FetchRaw<Code, NT>(row_tiles + static_cast<uint64_t>((b << 3) + ks_uni + 4u) * kW, r_in_tile);
 
 #pragma clang loop unroll(disable)
     for (uint32_t s = 0; s < n_blk; ++s) {
@@ -704,14 +716,14 @@ static __device__ __forceinline__ void Fq2DecBlock128Loop(
         const uint32_t bn = (b + 1u == n_blk) ? 0u : (b + 1u);
         Fq2RawTile<Code> n0{}, n1{};
         if (has_next) {
-            n0 = Fq2FetchRaw<Code>(row_tiles + static_cast<uint64_t>((bn << 3) + ks_uni) * kW, r_in_tile);
+            n0 = Fq2FetchRaw<Code, NT>(row_tiles + static_cast<uint64_t>((bn << 3) + ks_uni) * kW, r_in_tile);
         }
         int32_t i_acc[MConst];
 #pragma unroll
         for (int i = 0; i < MConst; ++i) i_acc[i] = 0;
         Fq2DotRawTile<Code, MConst>(c0, act_r0, nt_k, (b << 3) + ks_uni, r_in_tile, half_base, rr, i_acc);
         if (has_next) {
-            n1 = Fq2FetchRaw<Code>(row_tiles + static_cast<uint64_t>((bn << 3) + ks_uni + 4u) * kW, r_in_tile);
+            n1 = Fq2FetchRaw<Code, NT>(row_tiles + static_cast<uint64_t>((bn << 3) + ks_uni + 4u) * kW, r_in_tile);
         }
         Fq2DotRawTile<Code, MConst>(c1, act_r0, nt_k, (b << 3) + ks_uni + 4u, r_in_tile, half_base, rr, i_acc);
 
@@ -748,7 +760,7 @@ template <> struct Fq2DecEp<true> {
 /* 1-tile WMMA_I8 (16x16x16) decode accumulator for M = 9..16 (Par4 M=16 & lm_head rows>=9).
  * 4 ks x 4 wn (2 N-tiles/wave), ping-pong b[2][8][16] (4 KiB union with ep -> 0 extra LDS!),
  * zero LDS for weights A (register-direct Fq2UnpackTile!), 0-bit identical to sdot4 M=1! */
-template <int Code>
+template <int Code, bool NT = false>
 static __device__ __forceinline__ void Fq2DecWmma16Loop(
     const uint32_t* __restrict__ streams,
     tf_ds_cgptr_t<tf_ds_i32x4_t> act_i4,
@@ -780,7 +792,7 @@ static __device__ __forceinline__ void Fq2DecWmma16Loop(
     tf_ds_i32x4_t rx = v_rm
         ? act_i4[static_cast<uint64_t>(r0 + rm) * nt_k + (b << 3) + static_cast<uint32_t>(tk)]
         : tf_ds_i32x4_t{0, 0, 0, 0};
-    Fq2RawTile<Code> raw0 = Fq2FetchRaw<Code>(rt0 + static_cast<uint64_t>((b << 3) + ks_h) * kW, sub_lane);
+    Fq2RawTile<Code> raw0 = Fq2FetchRaw<Code, NT>(rt0 + static_cast<uint64_t>((b << 3) + ks_h) * kW, sub_lane);
 
 #pragma clang loop unroll(disable)
     for (uint32_t s = 0; s < n_blk; ++s) {
@@ -797,13 +809,13 @@ static __device__ __forceinline__ void Fq2DecWmma16Loop(
             // plain8 has 0 unpack ALU: direct uint4 loads keep live VGPRs minimal (<=96 even with RotQOut).
             const uint32_t tj0 = (b << 3) + ks;
             const uint32_t tj1 = tj0 + 4u;
-            Fq2RawTile<kFqPlain8> raw_nxt = Fq2FetchRaw<kFqPlain8>(rt0 + static_cast<uint64_t>(tj1) * kW, sub_lane);
+            Fq2RawTile<kFqPlain8> raw_nxt = Fq2FetchRaw<kFqPlain8, NT>(rt0 + static_cast<uint64_t>(tj1) * kW, sub_lane);
             const tf_ds_i32x4_t a00 = {static_cast<int>(raw0.q0), static_cast<int>(raw0.q1), static_cast<int>(raw0.q2), static_cast<int>(raw0.q3)};
             tf_ds_i32x8_t i_acc = {0, 0, 0, 0, 0, 0, 0, 0};
             i_acc = tf_ds_wmma_i8(a00, s_b[buf][ks][sl0], i_acc);
             __builtin_amdgcn_sched_barrier(0);
 
-            raw0 = Fq2FetchRaw<kFqPlain8>(rt1 + static_cast<uint64_t>(tj0) * kW, sub_lane);
+            raw0 = Fq2FetchRaw<kFqPlain8, NT>(rt1 + static_cast<uint64_t>(tj0) * kW, sub_lane);
             const tf_ds_i32x4_t a01 = {static_cast<int>(raw_nxt.q0), static_cast<int>(raw_nxt.q1), static_cast<int>(raw_nxt.q2), static_cast<int>(raw_nxt.q3)};
             i_acc = tf_ds_wmma_i8(a01, s_b[buf][ks + 4u][sl1], i_acc);
 
@@ -816,14 +828,14 @@ static __device__ __forceinline__ void Fq2DecWmma16Loop(
             }
             __builtin_amdgcn_sched_barrier(0);
 
-            raw_nxt = Fq2FetchRaw<kFqPlain8>(rt1 + static_cast<uint64_t>(tj1) * kW, sub_lane);
+            raw_nxt = Fq2FetchRaw<kFqPlain8, NT>(rt1 + static_cast<uint64_t>(tj1) * kW, sub_lane);
             const tf_ds_i32x4_t a10 = {static_cast<int>(raw0.q0), static_cast<int>(raw0.q1), static_cast<int>(raw0.q2), static_cast<int>(raw0.q3)};
             i_acc = {0, 0, 0, 0, 0, 0, 0, 0};
             i_acc = tf_ds_wmma_i8(a10, s_b[buf][ks][sl0], i_acc);
             __builtin_amdgcn_sched_barrier(0);
 
             if (has_next) {
-                raw0 = Fq2FetchRaw<kFqPlain8>(rt0 + static_cast<uint64_t>((bn << 3) + ks) * kW, sub_lane);
+                raw0 = Fq2FetchRaw<kFqPlain8, NT>(rt0 + static_cast<uint64_t>((bn << 3) + ks) * kW, sub_lane);
                 rx = v_rm
                     ? act_i4[static_cast<uint64_t>(r0 + rm) * nt_k + (bn << 3) + static_cast<uint32_t>(tk)]
                     : tf_ds_i32x4_t{0, 0, 0, 0};
@@ -858,11 +870,11 @@ static __device__ __forceinline__ void Fq2DecWmma16Loop(
             i_acc = tf_ds_wmma_i8(a00, s_b[buf][ks][sl0], i_acc);
             Fq2RawTile<Code> raw1{};
             if constexpr (kW <= 32u) {
-                raw1 = Fq2FetchRaw<Code>(rt1 + static_cast<uint64_t>(tj_h) * kW, sub_lane);
+                raw1 = Fq2FetchRaw<Code, NT>(rt1 + static_cast<uint64_t>(tj_h) * kW, sub_lane);
             }
             i_acc = tf_ds_wmma_i8(a01, s_b[buf][ks + 4u][sl1], i_acc);
             if constexpr (kW > 32u) {
-                raw1 = Fq2FetchRaw<Code>(rt1 + static_cast<uint64_t>(tj_h) * kW, sub_lane);
+                raw1 = Fq2FetchRaw<Code, NT>(rt1 + static_cast<uint64_t>(tj_h) * kW, sub_lane);
             }
 
             float sc = 0.0f;
@@ -898,13 +910,13 @@ static __device__ __forceinline__ void Fq2DecWmma16Loop(
             i_acc = tf_ds_wmma_i8(a10, s_b[buf][ks][sl0], i_acc);
             if constexpr (kW <= 32u) {
                 if (has_next) {
-                    raw0 = Fq2FetchRaw<Code>(rt0 + static_cast<uint64_t>((bn << 3) + ks_h) * kW, sub_lane);
+                    raw0 = Fq2FetchRaw<Code, NT>(rt0 + static_cast<uint64_t>((bn << 3) + ks_h) * kW, sub_lane);
                 }
             }
             i_acc = tf_ds_wmma_i8(a11, s_b[buf][ks + 4u][sl1], i_acc);
             if (has_next) {
                 if constexpr (kW > 32u) {
-                    raw0 = Fq2FetchRaw<Code>(rt0 + static_cast<uint64_t>((bn << 3) + ks_h) * kW, sub_lane);
+                    raw0 = Fq2FetchRaw<Code, NT>(rt0 + static_cast<uint64_t>((bn << 3) + ks_h) * kW, sub_lane);
                 }
                 rx = v_rm
                     ? act_i4[static_cast<uint64_t>(r0 + rm) * nt_k + (bn << 3) + static_cast<uint32_t>(tk)]
@@ -926,7 +938,7 @@ static __device__ __forceinline__ void Fq2DecWmma16Loop(
     tf_ds_lds_sync();
 }
 
-template <int Code, bool OutBf16, bool WithRope = false, bool HasRotOut = true, bool RotQOut = false, bool OutF16 = false>
+template <int Code, bool OutBf16, bool WithRope = false, bool HasRotOut = true, bool RotQOut = false, bool OutF16 = false, bool NT = false>
 static __device__ __forceinline__ void tf_ds_fq2_dec_body(
     const uint32_t* __restrict__ streams, const float* __restrict__ s_row,
     const uint32_t* __restrict__ out_signs, const int8_t* __restrict__ act_i8,
@@ -1006,7 +1018,7 @@ static __device__ __forceinline__ void tf_ds_fq2_dec_body(
         for (int r0 = 0; r0 < rows; r0 += 16) {
             const int rr = min(16, rows - r0);
             float f_w[2][8];
-            Fq2DecWmma16Loop<Code>(
+            Fq2DecWmma16Loop<Code, NT>(
                 streams, tf_ds_gconst<tf_ds_i32x4_t>(reinterpret_cast<uintptr_t>(act_i8)),
                 act_scale, act_sum, sh.b, blk_id, nt_k, n_blk, ks, blk_start,
                 tid, wn, sub_lane, half_base, r0, rr, c_shift, f_w);
@@ -1083,11 +1095,11 @@ static __device__ __forceinline__ void tf_ds_fq2_dec_body(
     const int rr = rows;
     float f_acc[8];
     if (rr == 1) {
-        Fq2DecBlock128Loop<Code, 1>(row_tiles, act_v4, act_scale, act_sum, nt_k, n_blk, ks, blk_start, r_in_tile, half_base, 0, rr, c_shift, f_acc);
+        Fq2DecBlock128Loop<Code, 1, NT>(row_tiles, act_v4, act_scale, act_sum, nt_k, n_blk, ks, blk_start, r_in_tile, half_base, 0, rr, c_shift, f_acc);
     } else if (rr <= 4) {
-        Fq2DecBlock128Loop<Code, 4>(row_tiles, act_v4, act_scale, act_sum, nt_k, n_blk, ks, blk_start, r_in_tile, half_base, 0, rr, c_shift, f_acc);
+        Fq2DecBlock128Loop<Code, 4, NT>(row_tiles, act_v4, act_scale, act_sum, nt_k, n_blk, ks, blk_start, r_in_tile, half_base, 0, rr, c_shift, f_acc);
     } else {
-        Fq2DecBlock128Loop<Code, 8>(row_tiles, act_v4, act_scale, act_sum, nt_k, n_blk, ks, blk_start, r_in_tile, half_base, 0, rr, c_shift, f_acc);
+        Fq2DecBlock128Loop<Code, 8, NT>(row_tiles, act_v4, act_scale, act_sum, nt_k, n_blk, ks, blk_start, r_in_tile, half_base, 0, rr, c_shift, f_acc);
     }
 
     const float sr_v = s_row[blk_id * 128u + static_cast<uint32_t>(row_local)] * unit;
@@ -1561,7 +1573,7 @@ tf_ds_fq2_head_plain8_f32(
     const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,
     float* y, int32_t n, int32_t k, int32_t rows, int64_t ldy,
     float unit, float c_shift, int32_t accumulate) {
-    tf_ds_fq2_dec_body<kFqPlain8, false, false, false>(
+    tf_ds_fq2_dec_body<kFqPlain8, false, false, false, false, false, true>(
         streams, s_row, out_signs, act_i8, act_scale, act_sum,
         y, n, k, rows, ldy, unit, c_shift, accumulate, blockIdx.x, 0u);
 }
@@ -1573,7 +1585,7 @@ tf_ds_fq2_head_plain4_f32(
     const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,
     float* y, int32_t n, int32_t k, int32_t rows, int64_t ldy,
     float unit, float c_shift, int32_t accumulate) {
-    tf_ds_fq2_dec_body<kFqPlain4, false, false, false>(
+    tf_ds_fq2_dec_body<kFqPlain4, false, false, false, false, false, true>(
         streams, s_row, out_signs, act_i8, act_scale, act_sum,
         y, n, k, rows, ldy, unit, c_shift, accumulate, blockIdx.x, 0u);
 }
@@ -1626,7 +1638,7 @@ tf_ds_fq2_head_plain8_m32_f32(
         tf_ds_i32x4_t rx = v_rm
             ? act_i4[static_cast<uint64_t>(r0 + rm) * nt_k + (b << 3) + static_cast<uint32_t>(tk)]
             : tf_ds_i32x4_t{0, 0, 0, 0};
-        Fq2RawTile<kFqPlain8> raw0 = Fq2FetchRaw<kFqPlain8>(rt0 + static_cast<uint64_t>((b << 3) + ks) * kW, sub_lane);
+        Fq2RawTile<kFqPlain8> raw0 = Fq2FetchRaw<kFqPlain8, true>(rt0 + static_cast<uint64_t>((b << 3) + ks) * kW, sub_lane);
 
 #pragma clang loop unroll(disable)
         for (uint32_t s = 0; s < n_blk; ++s) {
@@ -1640,7 +1652,7 @@ tf_ds_fq2_head_plain8_m32_f32(
             const uint32_t sl1 = static_cast<uint32_t>(sub_lane) ^ (ks + 4u);
             const uint32_t tj1 = (b << 3) + ks + 4u;
 
-            Fq2RawTile<kFqPlain8> raw1 = Fq2FetchRaw<kFqPlain8>(rt0 + static_cast<uint64_t>(tj1) * kW, sub_lane);
+            Fq2RawTile<kFqPlain8> raw1 = Fq2FetchRaw<kFqPlain8, true>(rt0 + static_cast<uint64_t>(tj1) * kW, sub_lane);
             const tf_ds_i32x4_t a0 = {static_cast<int>(raw0.q0), static_cast<int>(raw0.q1), static_cast<int>(raw0.q2), static_cast<int>(raw0.q3)};
             tf_ds_i32x8_t i0 = {0, 0, 0, 0, 0, 0, 0, 0};
             tf_ds_i32x8_t i1 = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -1648,7 +1660,7 @@ tf_ds_fq2_head_plain8_m32_f32(
             i1 = tf_ds_wmma_i8(a0, sh.b[buf][ks][16u | sl0], i1);
 
             if (has_next) {
-                raw0 = Fq2FetchRaw<kFqPlain8>(rt0 + static_cast<uint64_t>((bn << 3) + ks) * kW, sub_lane);
+                raw0 = Fq2FetchRaw<kFqPlain8, true>(rt0 + static_cast<uint64_t>((bn << 3) + ks) * kW, sub_lane);
                 rx = v_rm
                     ? act_i4[static_cast<uint64_t>(r0 + rm) * nt_k + (bn << 3) + static_cast<uint32_t>(tk)]
                     : tf_ds_i32x4_t{0, 0, 0, 0};
@@ -1766,7 +1778,7 @@ tf_ds_fq2_head_plain4_m32_f32(
         tf_ds_i32x4_t rx = v_rm
             ? act_i4[static_cast<uint64_t>(r0 + rm) * nt_k + (b << 3) + static_cast<uint32_t>(tk)]
             : tf_ds_i32x4_t{0, 0, 0, 0};
-        Fq2RawTile<kFqPlain4> raw0 = Fq2FetchRaw<kFqPlain4>(rt0 + static_cast<uint64_t>((b << 3) + k0) * kW, sub_lane);
+        Fq2RawTile<kFqPlain4> raw0 = Fq2FetchRaw<kFqPlain4, true>(rt0 + static_cast<uint64_t>((b << 3) + k0) * kW, sub_lane);
 
 #pragma clang loop unroll(disable)
         for (uint32_t s = 0; s < n_blk; ++s) {
@@ -1780,26 +1792,26 @@ tf_ds_fq2_head_plain4_m32_f32(
             tf_ds_i32x8_t i0 = {0, 0, 0, 0, 0, 0, 0, 0};
             tf_ds_i32x8_t i1 = {0, 0, 0, 0, 0, 0, 0, 0};
 
-            Fq2RawTile<kFqPlain4> raw1 = Fq2FetchRaw<kFqPlain4>(rt0 + static_cast<uint64_t>(base_k + 1u) * kW, sub_lane);
+            Fq2RawTile<kFqPlain4> raw1 = Fq2FetchRaw<kFqPlain4, true>(rt0 + static_cast<uint64_t>(base_k + 1u) * kW, sub_lane);
             const tf_ds_i32x4_t a0 = unpack_p4(raw0);
             const uint32_t sl0 = static_cast<uint32_t>(sub_lane) ^ (k0 + 0u);
             i0 = tf_ds_wmma_i8(a0, sh.b[buf][k0 + 0u][sl0], i0);
             i1 = tf_ds_wmma_i8(a0, sh.b[buf][k0 + 0u][16u | sl0], i1);
 
-            raw0 = Fq2FetchRaw<kFqPlain4>(rt0 + static_cast<uint64_t>(base_k + 2u) * kW, sub_lane);
+            raw0 = Fq2FetchRaw<kFqPlain4, true>(rt0 + static_cast<uint64_t>(base_k + 2u) * kW, sub_lane);
             const tf_ds_i32x4_t a1 = unpack_p4(raw1);
             const uint32_t sl1 = static_cast<uint32_t>(sub_lane) ^ (k0 + 1u);
             i0 = tf_ds_wmma_i8(a1, sh.b[buf][k0 + 1u][sl1], i0);
             i1 = tf_ds_wmma_i8(a1, sh.b[buf][k0 + 1u][16u | sl1], i1);
 
-            raw1 = Fq2FetchRaw<kFqPlain4>(rt0 + static_cast<uint64_t>(base_k + 3u) * kW, sub_lane);
+            raw1 = Fq2FetchRaw<kFqPlain4, true>(rt0 + static_cast<uint64_t>(base_k + 3u) * kW, sub_lane);
             const tf_ds_i32x4_t a2 = unpack_p4(raw0);
             const uint32_t sl2 = static_cast<uint32_t>(sub_lane) ^ (k0 + 2u);
             i0 = tf_ds_wmma_i8(a2, sh.b[buf][k0 + 2u][sl2], i0);
             i1 = tf_ds_wmma_i8(a2, sh.b[buf][k0 + 2u][16u | sl2], i1);
 
             if (has_next) {
-                raw0 = Fq2FetchRaw<kFqPlain4>(rt0 + static_cast<uint64_t>((bn << 3) + k0) * kW, sub_lane);
+                raw0 = Fq2FetchRaw<kFqPlain4, true>(rt0 + static_cast<uint64_t>((bn << 3) + k0) * kW, sub_lane);
                 rx = v_rm
                     ? act_i4[static_cast<uint64_t>(r0 + rm) * nt_k + (bn << 3) + static_cast<uint32_t>(tk)]
                     : tf_ds_i32x4_t{0, 0, 0, 0};
