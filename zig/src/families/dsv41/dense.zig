@@ -62,12 +62,13 @@ fn packWmmaArgs(l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows:
     return a;
 }
 
-/// Enable native WMMA for BF16-output dense prefill (`comp_wkv` r=1, `idx_wk`).
-/// Defaults to `false` so every dense BF16-output prefill matches baseline `hipBLAS GemmEx` 0-bit exactly;
-/// FP32-output dense prefill (`comp_wkv`/`comp_wgate` r=2) always uses 0-bit exact double-buffered WMMA.
-pub var use_bf16_wmma: bool = false;
+/// Enable native gfx1151 WMMA for BF16-output dense prefill (`comp_wkv` r=1, `idx_wk`).
+/// Defaults to `true` (override with `TF_DS_DENSE_BF16_WMMA=0` for 0-bit SHA parity against legacy hipBLAS baseline)
+/// so serving runs 100% native kernels without opening hipBLAS/rocBLAS/hipBLASLt (~380-410 MiB/node RAM saved and
+/// eliminates the ~3 s cold-load RDMA `slow exchange` stall on the first >16-token prompt).
+pub var use_bf16_wmma: bool = true;
 
-/// Prompt-chunk dense GEMM: native gfx1151 WMMA for FP32 output (0-bit exact to baseline), hipBLAS GemmEx for BF16 output unless `use_bf16_wmma`.
+/// Prompt-chunk dense GEMM: native gfx1151 WMMA for FP32 and BF16 output (hipBLAS GemmEx fallback only when disabled or unaligned).
 pub fn gemmOut(dk: ?*const Kernels, s: gpu.Stream, b: *blas.Blas, l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows: usize, accumulate: bool, out_bf16: bool) !void {
     if (l.dense == 0) return error.NotDense;
     if (rows == 0) return;

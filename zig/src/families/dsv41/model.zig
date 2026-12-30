@@ -322,6 +322,7 @@ pub const Model = struct {
         m.decode_fp16_gather = try dc.parseScope3(dc.envSlice("TF_DS_DECODE_FP16_GATHER"));
         tri_attn.attn_splits_par4 = try dc.parseScope3(dc.envSlice("TF_DS_ATTN_SPLITS_PAR4"));
         fitq_experts.prefill_down_bf16 = try dc.parseBoolEnv(dc.envSlice("TF_DS_MOE_PREFILL_BF16"), false);
+        dense.use_bf16_wmma = try dc.parseBoolEnv(dc.envSlice("TF_DS_DENSE_BF16_WMMA"), true);
         prompt.index_approx_mode = if (std.c.getenv("TF_DS_INDEX_APPROX")) |v| blk: {
             const s = std.mem.span(v);
             if (s.len == 0 or std.mem.eql(u8, s, "0")) break :blk 0;

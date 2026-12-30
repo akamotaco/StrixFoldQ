@@ -303,6 +303,7 @@ serve_env() {
   # the inline mixes, both ranks alike (the handshake's plan says hc_inline=1); nothing at all when off
   if [ "$HC_INLINE" = 1 ]; then SERVE_ENV+=(TF_DS_HC_INLINE=1); fi
   [ "${DECODE_DIRECT:-1}" = 0 ] && SERVE_ENV+=(TF_DS_DECODE_DIRECT=0)
+  [ "${DENSE_BF16_WMMA:-1}" = 0 ] && SERVE_ENV+=(TF_DS_DENSE_BF16_WMMA=0)
   [ "${MOE_PREFILL_BF16:-0}" != 0 ] && SERVE_ENV+=(TF_DS_MOE_PREFILL_BF16="$MOE_PREFILL_BF16")
   [ "${INDEX_APPROX:-0}" != 0 ] && SERVE_ENV+=(TF_DS_INDEX_APPROX="$INDEX_APPROX")
   [ "${DECODE_FP16_GATHER:-0}" != 0 ] && SERVE_ENV+=(TF_DS_DECODE_FP16_GATHER="$DECODE_FP16_GATHER")
