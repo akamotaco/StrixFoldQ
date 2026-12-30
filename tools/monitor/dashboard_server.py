@@ -939,10 +939,7 @@ def make_handler(collector: ClusterCollector):
 
     class DashboardHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
-
-        def setup(self) -> None:
-            self.connection.settimeout(30.0)
-            super().setup()
+        timeout = 30.0
 
         def log_message(self, format: str, *args: Any) -> None:
             return  # quiet access log
