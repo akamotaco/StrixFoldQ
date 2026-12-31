@@ -65,6 +65,8 @@ ssh -t node0-lan "sudo $(pwd)/usb4_rdma_ctl.sh rollback node0"
 | **Option 2+: 80G RDMA + `amd_iommu=off`** *(Phase 9C, 120W)* | **`74.2 / 115.29 Gbps`** | **`8.3 / 32.5 / 63.0 µs`** | **`86.43 tok/s`** | **`119.44 / 91.74`** | **`1,819 tok/s`** |
 | **Option 2+: 80G RDMA + `amd_iommu=off` + `140W` GTR9 Boost** *(Phase 9C)* | **`74.2 / 115.29 Gbps`** | **`8.3 / 32.5 / 63.0 µs`** | **`86.70 tok/s`** | **`119.46 / 93.21`** | **`1,888 tok/s`** |
 
+> **Cable Orientation & TB5 Peak Verified (`usb4_cable_test.sh --seconds 5`, patch `0008`, `amd_iommu=off`)**: Matching USB-C plug orientation (180° flip) on a quality **Thunderbolt 5** cable eliminated `>58,000` `crc=1 overrun=0` drops and achieved **`121.27 Gbps` (`4 MiB BIDIR`) · `115.01 Gbps` (`1 MiB BIDIR`) · `98.69 Gbps` (`256K BIDIR`) · `69.76 Gbps` (`4 MiB UNIDIR`)** with **`0` lost frames** across all 8 RDMA rails (~256 GB sustained, `0` kernel RX errors). Mark the top side of both plugs once verified, and verify cold-boot enumeration once when using TB5 cables.
+
 ## Credits & Attribution
 
 - **USB4-over-RDMA driver, 4-rail striping, `thunderbolt-ringfix` v3, and Strix Halo `amd_iommu=off` guidance**: [`gufo-org/donnerkeule`](https://github.com/gufo-org/donnerkeule) (Federico Izzo / `gufo-org`, see [`docs/STRIX_HALO_BOARDS.md`](https://github.com/gufo-org/donnerkeule/blob/main/docs/STRIX_HALO_BOARDS.md)), forked from [`hellas-ai/thunderbolt-ibverbs`](https://github.com/hellas-ai/thunderbolt-ibverbs) for [`neuhaus/gufo`](https://github.com/neuhaus/gufo) ([issue #24](https://github.com/neuhaus/gufo/issues/24)).

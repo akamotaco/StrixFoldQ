@@ -38,7 +38,7 @@ link, and a port that works for a USB4 drive may still refuse one. What owners h
 - **GMKtec EVO-X2:** one USB4 port on the front and one on the back. An owner cabled front to front and back to back.
 - **Bosgame M5:** both of its USB4 ports link, but at Gen 2 until both ends are unplugged and plugged back in
   ([The USB4 links](BOSGAME-M5.md#the-usb4-links)).
-- **Cables:** prefer short (**0.3–0.8 m**) certified **USB4 40 Gb/s or Thunderbolt 4 passive** cables. A Framework Desktop owner found the cable made the difference, and some **Thunderbolt 5 (80/120 Gb/s)** cables misnegotiate with Strix Halo's USB4 v1 / Parade `PS8833` retimers (`link=none`, `20 Gb/s` fallback, missing retimer `2.2`, or CRC frame drops — see [`README.md` Troubleshooting §2](../README.md#5-troubleshooting)).
+- **Cables:** prefer short (**0.3–0.8 m**) certified **USB4 40 Gb/s or Thunderbolt 4 passive** cables, and always verify **USB-C connector orientation (180° flip)** if you see `20 Gb/s` fallback or CRC drops. On Strix Halo's USB4 v1 / Parade `PS8833` retimers, **Thunderbolt 5 (80/120 Gb/s)** cables are orientation- and eMarker-sensitive (they can show `link=none` on cold boot, `20 Gb/s` fallback, or heavy `crc=1` loss in the wrong orientation), yet a quality TB5 cable matched to the clean USB-C orientation has been verified at **`121.27 Gb/s` bidirectional (`115.01 Gb/s` @ 1 MiB, `98.69 Gb/s` @ 256K) with `0` lost frames across all 8 RDMA rails** — mark the top face of each passing plug and verify cold-boot enumeration once (see [`README.md` Troubleshooting §2](../README.md#5-troubleshooting)).
 
 To see where a link stands:
 
