@@ -2555,24 +2555,52 @@ fn fitq2MoeGate0(r: *Receipt, e: *const Env) !void {
     const err_acc = relL2(got[0 .. ref_rows * D], ref_out[0 .. ref_rows * D]);
     try r.expect(err_acc < 1e-3, "fitq2_moe dec accumulate rel_err={e:.3}", .{err_acc});
 
-    // 3) Prefill M=70 FP32 down_out & BF16 down_out vs CPU ref (first 4 rows) + decode M=70 cross-check
+    // 3) Prefill M=230 FP32 & BF16 down_out: BM=64 vs CPU ref + 0-bit exact cross-check against BM=128 (gateup_pre128 + down_pre128)
     const saved_bf16 = dsv41.fitq_experts.prefill_down_bf16;
-    defer dsv41.fitq_experts.prefill_down_bf16 = saved_bf16;
+    const saved_bm128 = dsv41.fitq_experts.prefill_bm128_min_rows;
+    defer {
+        dsv41.fitq_experts.prefill_down_bf16 = saved_bf16;
+        dsv41.fitq_experts.prefill_bm128_min_rows = saved_bm128;
+    }
 
+    const got_bm128 = try e.gpa.alloc(f32, M_max * D);
+    defer e.gpa.free(got_bm128);
+
+    dsv41.fitq_experts.prefill_bm128_min_rows = M_max + 1;
     dsv41.fitq_experts.prefill_down_bf16 = false;
     try dsv41.fitq_experts.prompt(&fk, e.s, fex, sc, d_x.ptr, D, d_pick.ptr, d_wts.ptr, Stride, d_out.ptr, D, M_max, TopK, limit);
     try download(e, d_out, 0, got[0 .. M_max * D]);
     const err_pre_f32 = relL2(got[0 .. ref_rows * D], ref_out[0 .. ref_rows * D]);
-    try r.expect(err_pre_f32 < 1e-3, "fitq2_moe pre M=70 f32 rel_err={e:.3}", .{err_pre_f32});
+    try r.expect(err_pre_f32 < 1e-3, "fitq2_moe pre M=230 f32 rel_err={e:.3}", .{err_pre_f32});
     const pre_f32_all = try e.gpa.alloc(f64, M_max * D);
     defer e.gpa.free(pre_f32_all);
     for (0..M_max * D) |j| pre_f32_all[j] = got[j];
 
+    dsv41.fitq_experts.prefill_bm128_min_rows = 64;
+    try dsv41.fitq_experts.prompt(&fk, e.s, fex, sc, d_x.ptr, D, d_pick.ptr, d_wts.ptr, Stride, d_out.ptr, D, M_max, TopK, limit);
+    try download(e, d_out, 0, got_bm128[0 .. M_max * D]);
+    var diff_bm128_f32: usize = 0;
+    for (0..M_max * D) |j| {
+        if (@as(u32, @bitCast(got_bm128[j])) != @as(u32, @bitCast(got[j]))) diff_bm128_f32 += 1;
+    }
+    try r.expect(diff_bm128_f32 == 0, "fitq2_moe pre128 f32 0-bit diff={d}", .{diff_bm128_f32});
+
+    dsv41.fitq_experts.prefill_bm128_min_rows = M_max + 1;
     dsv41.fitq_experts.prefill_down_bf16 = true;
     try dsv41.fitq_experts.prompt(&fk, e.s, fex, sc, d_x.ptr, D, d_pick.ptr, d_wts.ptr, Stride, d_out.ptr, D, M_max, TopK, limit);
     try download(e, d_out, 0, got[0 .. M_max * D]);
     const err_pre_bf16 = relL2(got[0 .. M_max * D], pre_f32_all);
-    try r.expect(err_pre_bf16 < 1e-2, "fitq2_moe pre M=70 bf16 vs f32 rel_err={e:.3}", .{err_pre_bf16});
+    try r.expect(err_pre_bf16 < 1e-2, "fitq2_moe pre M=230 bf16 vs f32 rel_err={e:.3}", .{err_pre_bf16});
+
+    dsv41.fitq_experts.prefill_bm128_min_rows = 64;
+    try dsv41.fitq_experts.prompt(&fk, e.s, fex, sc, d_x.ptr, D, d_pick.ptr, d_wts.ptr, Stride, d_out.ptr, D, M_max, TopK, limit);
+    try download(e, d_out, 0, got_bm128[0 .. M_max * D]);
+    var diff_bm128_bf16: usize = 0;
+    for (0..M_max * D) |j| {
+        if (@as(u32, @bitCast(got_bm128[j])) != @as(u32, @bitCast(got[j]))) diff_bm128_bf16 += 1;
+    }
+    try r.expect(diff_bm128_bf16 == 0, "fitq2_moe pre128 bf16 0-bit diff={d}", .{diff_bm128_bf16});
+    dsv41.fitq_experts.prefill_bm128_min_rows = saved_bm128;
 
     // 4) Real-shape Pure FITQ 2.0 3.25bpw MoE GPU microbenchmark (E=384, D=5120, Inter=1152, TopK=6)
     var b_dec1_ms: f64 = 0.0;
@@ -2658,7 +2686,37 @@ fn fitq2MoeGate0(r: *Receipt, e: *const Env) !void {
         for (0..10) |_| try dsv41.fitq_experts.decode(&fk, e.s, bfex, bsc, d_bx.ptr, BD, d_bpick.ptr, d_bwts.ptr, BK, d_bo.ptr, BD, 16, BK, limit);
         try e.s.synchronize();
         b_dec16_ms = @as(f64, @floatFromInt(nowNs() - td16)) / 10.0e6;
-        // Prefill M=2048, M=4096 (warmup + 3 iters)
+        // Prefill M=1024, M=2048, M=4096 (BM=64 vs BM=128)
+        dsv41.fitq_experts.prefill_bm128_min_rows = 999999;
+        try dsv41.fitq_experts.prompt(&fk, e.s, bfex, bsc, d_bx.ptr, BD, d_bpick.ptr, d_bwts.ptr, BK, d_bo.ptr, BD, 2048, BK, limit);
+        try e.s.synchronize();
+        const tp2_64 = nowNs();
+        for (0..3) |_| try dsv41.fitq_experts.prompt(&fk, e.s, bfex, bsc, d_bx.ptr, BD, d_bpick.ptr, d_bwts.ptr, BK, d_bo.ptr, BD, 2048, BK, limit);
+        try e.s.synchronize();
+        const b_pre2k_64_ms = @as(f64, @floatFromInt(nowNs() - tp2_64)) / 3.0e6;
+        try dsv41.fitq_experts.prompt(&fk, e.s, bfex, bsc, d_bx.ptr, BD, d_bpick.ptr, d_bwts.ptr, BK, d_bo.ptr, BD, 4096, BK, limit);
+        try e.s.synchronize();
+        const tp4_64 = nowNs();
+        for (0..3) |_| try dsv41.fitq_experts.prompt(&fk, e.s, bfex, bsc, d_bx.ptr, BD, d_bpick.ptr, d_bwts.ptr, BK, d_bo.ptr, BD, 4096, BK, limit);
+        try e.s.synchronize();
+        const b_pre4k_64_ms = @as(f64, @floatFromInt(nowNs() - tp4_64)) / 3.0e6;
+
+        dsv41.fitq_experts.prefill_bm128_min_rows = 1024;
+        try dsv41.fitq_experts.prompt(&fk, e.s, bfex, bsc, d_bx.ptr, BD, d_bpick.ptr, d_bwts.ptr, BK, d_bo.ptr, BD, 1024, BK, limit);
+        try e.s.synchronize();
+        const tp1_128 = nowNs();
+        for (0..3) |_| try dsv41.fitq_experts.prompt(&fk, e.s, bfex, bsc, d_bx.ptr, BD, d_bpick.ptr, d_bwts.ptr, BK, d_bo.ptr, BD, 1024, BK, limit);
+        try e.s.synchronize();
+        const b_pre1k_128_ms = @as(f64, @floatFromInt(nowNs() - tp1_128)) / 3.0e6;
+        dsv41.fitq_experts.prefill_bm128_min_rows = 999999;
+        try dsv41.fitq_experts.prompt(&fk, e.s, bfex, bsc, d_bx.ptr, BD, d_bpick.ptr, d_bwts.ptr, BK, d_bo.ptr, BD, 1024, BK, limit);
+        try e.s.synchronize();
+        const tp1_64 = nowNs();
+        for (0..3) |_| try dsv41.fitq_experts.prompt(&fk, e.s, bfex, bsc, d_bx.ptr, BD, d_bpick.ptr, d_bwts.ptr, BK, d_bo.ptr, BD, 1024, BK, limit);
+        try e.s.synchronize();
+        const b_pre1k_64_ms = @as(f64, @floatFromInt(nowNs() - tp1_64)) / 3.0e6;
+
+        dsv41.fitq_experts.prefill_bm128_min_rows = saved_bm128;
         try dsv41.fitq_experts.prompt(&fk, e.s, bfex, bsc, d_bx.ptr, BD, d_bpick.ptr, d_bwts.ptr, BK, d_bo.ptr, BD, 2048, BK, limit);
         try e.s.synchronize();
         const tp2 = nowNs();
@@ -2671,6 +2729,9 @@ fn fitq2MoeGate0(r: *Receipt, e: *const Env) !void {
         for (0..3) |_| try dsv41.fitq_experts.prompt(&fk, e.s, bfex, bsc, d_bx.ptr, BD, d_bpick.ptr, d_bwts.ptr, BK, d_bo.ptr, BD, 4096, BK, limit);
         try e.s.synchronize();
         b_pre4k_ms = @as(f64, @floatFromInt(nowNs() - tp4)) / 3.0e6;
+        r.note("fitq2_moe BM64 vs BM128: M1024={d:.2}/{d:.2}ms M2048={d:.2}/{d:.2}ms M4096={d:.2}/{d:.2}ms", .{
+            b_pre1k_64_ms, b_pre1k_128_ms, b_pre2k_64_ms, b_pre2k_ms, b_pre4k_64_ms, b_pre4k_ms,
+        });
     }
 
     r.note("Gate 0 PASS: fitq2_moe ALL 10 codes (fq0p75..fq4) dec M=1/4/12 ({e:.2}/{e:.2}, 0-bit row0 inv, acc={e:.2}), pre M=230 f32={e:.2} bf16={e:.2} | 3.25bpw(E=384) M1={d:.3}ms M5={d:.3}ms M16={d:.3}ms M2048={d:.2}ms M4096={d:.2}ms", .{ err_d1, err_d4, err_acc, err_pre_f32, err_pre_bf16, b_dec1_ms, b_dec5_ms, b_dec16_ms, b_pre2k_ms, b_pre4k_ms });
@@ -3172,6 +3233,39 @@ fn fitq2OptGate0(r: *Receipt, e: *const Env) !void {
                 for (0..m * N1p) |j| { f1f[j] = @floatCast(bf16ToF64(g1f[j])); f1r[j] = bf16ToF64(g1r[j]); }
                 for (0..m * N2p) |j| { f2f[j] = @floatCast(bf16ToF64(g2f[j])); f2r[j] = bf16ToF64(g2r[j]); }
                 try r.expect(relL2(f1f, f1r) < 1e-3 and relL2(f2f, f2r) < 1e-3, "pairSmallBf16 plain8 distinct M={d}", .{m});
+            }
+            // 0-bit exact check for fused prefill plain8 pair2 (M=48 -> pre_plain8_pair2_bf16, M=130 -> pre128_plain8_pair2_bf16)
+            {
+                const Mpp: usize = 130;
+                const h_xpp = try e.gpa.alloc(u16, Mpp * Kp); defer e.gpa.free(h_xpp);
+                for (h_xpp) |*v| v.* = f32ToBf16((rnd.float(f32) - 0.5) * 1.4);
+                var d_xpp = try upload(e, h_xpp); defer d_xpp.free();
+                const sz_pp = dsv41.fitq_linear.Scratch.sizes(Mpp, 16);
+                var d_ppi8 = try gpu.DeviceBuffer.alloc(e.d, sz_pp[0]); defer d_ppi8.free();
+                var d_ppsc = try gpu.DeviceBuffer.alloc(e.d, sz_pp[1]); defer d_ppsc.free();
+                var d_ppsm = try gpu.DeviceBuffer.alloc(e.d, sz_pp[2]); defer d_ppsm.free();
+                const sc_pp: dsv41.fitq_linear.Scratch = .{ .cap = Mpp, .x_rot_cap = 0, .act_i8 = d_ppi8.ptr, .act_scale = d_ppsc.ptr, .act_sum = d_ppsm.ptr, .x_rot = 0 };
+                var d_p1f = try gpu.DeviceBuffer.alloc(e.d, Mpp * N1p * 2); defer d_p1f.free();
+                var d_p2f = try gpu.DeviceBuffer.alloc(e.d, Mpp * N2p * 2); defer d_p2f.free();
+                var d_p1r = try gpu.DeviceBuffer.alloc(e.d, Mpp * N1p * 2); defer d_p1r.free();
+                var d_p2r = try gpu.DeviceBuffer.alloc(e.d, Mpp * N2p * 2); defer d_p2r.free();
+                const hp1f = try e.gpa.alloc(u16, Mpp * N1p); defer e.gpa.free(hp1f);
+                const hp2f = try e.gpa.alloc(u16, Mpp * N2p); defer e.gpa.free(hp2f);
+                const hp1r = try e.gpa.alloc(u16, Mpp * N1p); defer e.gpa.free(hp1r);
+                const hp2r = try e.gpa.alloc(u16, Mpp * N2p); defer e.gpa.free(hp2r);
+                for ([_]usize{ 48, 130 }) |mp| {
+                    try r.expect(dsv41.fitq_linear.canPairPrePlain8Bf16(&fql, lp1, lp2, sc_pp, mp), "canPairPrePlain8Bf16 M={d}", .{mp});
+                    const sc_pp2 = try dsv41.fitq_linear.rotQuant2B128(&fql, e.s, lp1.fitq.?.sign_in, lp2.fitq.?.sign_in, sc_pp, d_xpp.ptr, Kp, mp, Kp);
+                    try dsv41.fitq_linear.pairPrePlain8Bf16PreRotated(&fql, e.s, lp1, lp2, sc_pp, sc_pp2, d_p1f.ptr, N1p, d_p2f.ptr, N2p, mp);
+                    try dsv41.fitq_linear.linearPreRotated(&fql, e.s, lp1, sc_pp, d_p1r.ptr, N1p, mp, true, false);
+                    try dsv41.fitq_linear.linearPreRotated(&fql, e.s, lp2, sc_pp2, d_p2r.ptr, N2p, mp, true, false);
+                    try download(e, d_p1f, 0, hp1f[0 .. mp * N1p]);
+                    try download(e, d_p2f, 0, hp2f[0 .. mp * N2p]);
+                    try download(e, d_p1r, 0, hp1r[0 .. mp * N1p]);
+                    try download(e, d_p2r, 0, hp2r[0 .. mp * N2p]);
+                    try r.expect(std.mem.eql(u16, hp1f[0 .. mp * N1p], hp1r[0 .. mp * N1p]), "pairPrePlain8Bf16 p1 0-bit diff M={d}", .{mp});
+                    try r.expect(std.mem.eql(u16, hp2f[0 .. mp * N2p], hp2r[0 .. mp * N2p]), "pairPrePlain8Bf16 p2 0-bit diff M={d}", .{mp});
+                }
             }
             // Microbench wq_a+wkv fused vs unfused at M=5 & M=16
             for ([_]usize{ 5, 16 }) |m| {

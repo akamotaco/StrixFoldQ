@@ -255,7 +255,7 @@ pub fn escape(c: *Ctx, x: Value) Error!Value {
 }
 
 /// CPython's float floor division and modulo, signed like the divisor.
-fn floatDivmod(a: f64, b: f64) [2]f64 {
+pub fn floatDivmod(a: f64, b: f64) [2]f64 {
     var mod = @rem(a, b);
     var div = (a - mod) / b;
     if (mod != 0) {
@@ -270,6 +270,17 @@ fn floatDivmod(a: f64, b: f64) [2]f64 {
         if (div - floor_div > 0.5) floor_div += 1.0;
     } else floor_div = std.math.copysign(@as(f64, 0), a / b);
     return .{ floor_div, mod };
+}
+
+/// Python integer modulo (b != 0), safe for negative divisors and minInt(i64).
+pub fn pyMod(a: i64, b: i64) i64 {
+    if (b > 0) return @mod(a, b);
+    if (b == std.math.minInt(i64)) {
+        if (a == 0 or a == std.math.minInt(i64)) return 0;
+        return if (a < 0) a else a + b;
+    }
+    const r = @mod(a, -b);
+    return if (r == 0) 0 else r + b;
 }
 
 fn arith(c: *Ctx, op: ast.BinOp, l: Value, r: Value) Error!Value {
@@ -291,7 +302,7 @@ fn arith(c: *Ctx, op: ast.BinOp, l: Value, r: Value) Error!Value {
             .sub => std.math.sub(i64, a, b),
             .mul => std.math.mul(i64, a, b),
             .floordiv => if (a == std.math.minInt(i64) and b == -1) error.Overflow else @divFloor(a, b),
-            .mod => @mod(a, b),
+            .mod => pyMod(a, b),
             .pow => std.math.powi(i64, a, b),
             .div => unreachable,
         } catch return rt.fail("integer overflow", .{});

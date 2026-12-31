@@ -35,6 +35,7 @@ pub const Settings = struct {
         if (!(gib > 0)) return null;
         var s: Settings = .{ .dir = undefined, .budget = @intFromFloat(gib * (1 << 30)) };
         s.dir = if (get("TF_DS_PROMPT_DISK_DIR")) |d| (if (d.len > 0) try a.dupe(u8, d) else null) orelse try defaultDir(a, get) else try defaultDir(a, get);
+        errdefer a.free(s.dir);
         if (try number(f64, get("TF_DS_PROMPT_DISK_FLOOR_GIB"))) |v| s.floor = @intFromFloat(@max(v, 0) * (1 << 30));
         if (try number(u64, get("TF_DS_PROMPT_DISK_QUEUE_MIB"))) |v| s.queue = v << 20;
         if (try number(u32, get("TF_DS_PROMPT_DISK_MIN_TOKENS"))) |v| s.min_tokens = @max(v, block_tokens);

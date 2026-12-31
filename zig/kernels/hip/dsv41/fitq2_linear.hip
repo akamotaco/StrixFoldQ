@@ -1154,7 +1154,8 @@ static __device__ __forceinline__ void tf_ds_fq2_pre_body(
     void* __restrict__ y, int32_t m, int32_t n, int32_t k, int64_t ldy,
     float unit, float c_shift, int32_t accumulate, uint32_t out_col_base,
     const float* __restrict__ cos_t = nullptr, const float* __restrict__ sin_t = nullptr,
-    const int64_t* __restrict__ pos = nullptr, int32_t rd = 0) {
+    const int64_t* __restrict__ pos = nullptr, int32_t rd = 0,
+    int32_t bid_override = -1) {
     constexpr uint32_t kW = Fq2TileWords<Code>();
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
@@ -1165,7 +1166,7 @@ static __device__ __forceinline__ void tf_ds_fq2_pre_body(
 
     const int num_m = (m + 63) >> 6;
     const int num_n = n >> 7;
-    const int bid = blockIdx.x;
+    const int bid = (bid_override >= 0) ? bid_override : static_cast<int>(blockIdx.x);
     int tile_m, tile_n;
     if (!tf_ds_tile_swizzle(bid, num_m, num_n, 8, tile_m, tile_n)) return;
 
@@ -1402,6 +1403,26 @@ DEFINE_FQ2_KERNELS(fq5,    kFq5)
 DEFINE_FQ2_KERNELS(fq5p5,  kFq5p5)
 DEFINE_FQ2_KERNELS(fq6,    kFq6)
 DEFINE_FQ2_KERNELS(plain8, kFqPlain8)
+
+/* Fused single-launch dual-output BM=64 prefill for plain8 BF16 pairs (e.g. wq_a + wkv for M=25..64, 0-bit exact). */
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(256, 256)))
+tf_ds_fq2_pre_plain8_pair2_bf16(
+    const uint32_t* streams1, const float* s_row1, const uint32_t* out_signs1,
+    const int8_t* act_i8_1, const float* act_scale_1, __hip_bfloat16* y1,
+    const uint32_t* streams2, const float* s_row2, const uint32_t* out_signs2,
+    const int8_t* act_i8_2, const float* act_scale_2, __hip_bfloat16* y2,
+    int32_t m, int32_t n1, int32_t n2, int32_t k, int64_t ldy1, int64_t ldy2,
+    float unit1, float unit2) {
+    const int tiles1 = ((m + 63) >> 6) * (n1 >> 7);
+    const int bid = static_cast<int>(blockIdx.x);
+    const bool is2 = (bid >= tiles1);
+    tf_ds_fq2_pre_body<kFqPlain8, true, false, true>(
+        is2 ? streams2 : streams1, is2 ? s_row2 : s_row1, is2 ? out_signs2 : out_signs1,
+        is2 ? act_i8_2 : act_i8_1, is2 ? act_scale_2 : act_scale_1, nullptr,
+        is2 ? y2 : y1, m, is2 ? n2 : n1, k, is2 ? ldy2 : ldy1,
+        is2 ? unit2 : unit1, 0.0f, 0, 0u,
+        nullptr, nullptr, nullptr, 0, is2 ? (bid - tiles1) : bid);
+}
 
 /* Phase 3A: FP16-output decode linears (10-bit mantissa 2-byte RDMA AllGather wire payload for wo_b). */
 #define DEFINE_FQ2_DEC_F16(NAME, CODE, MIN_WV)                                                      \
@@ -2998,7 +3019,8 @@ static __device__ __forceinline__ void tf_ds_fq2_pre_wide_body(
     const int64_t* __restrict__ pos = nullptr, int32_t rd = 0,
     const uint32_t* __restrict__ sign_in_next = nullptr,
     float* __restrict__ out_act_scale = nullptr, int32_t* __restrict__ out_act_sum = nullptr,
-    const float* __restrict__ add_src = nullptr) {
+    const float* __restrict__ add_src = nullptr,
+    int32_t bid_override = -1) {
     constexpr int BM = 128;
     constexpr uint32_t kW = Fq2TileWords<Code>();
     constexpr int WaveM = 32;
@@ -3015,7 +3037,7 @@ static __device__ __forceinline__ void tf_ds_fq2_pre_wide_body(
 
     const int num_m = (m + BM - 1) / BM;
     const int num_n = n >> 7;
-    const int bid = blockIdx.x;
+    const int bid = (bid_override >= 0) ? bid_override : static_cast<int>(blockIdx.x);
     int tile_m, tile_n;
     // Stage 5b: when N >> M (e.g. engram_wkv N=12800 vs M=4096, wq_b N=16384 vs M=4096), sweep M within small
     // N-groups so the smaller activation matrix stays MALL-resident and each weight tile streams once from DRAM.
@@ -3270,6 +3292,26 @@ DEFINE_FQ2_PRE_WIDE(fq5,    kFq5,      12)
 DEFINE_FQ2_PRE_WIDE(fq5p5,  kFq5p5,    12)
 DEFINE_FQ2_PRE_WIDE(fq6,    kFq6,      12)
 DEFINE_FQ2_PRE_WIDE(plain8, kFqPlain8, 12)
+/* Fused single-launch dual-output BM=128 prefill for plain8 BF16 pairs (wq_a + wkv for M>64, 0-bit exact). */
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(12, 16)))
+tf_ds_fq2_pre128_plain8_pair2_bf16(
+    const uint32_t* streams1, const float* s_row1, const uint32_t* out_signs1,
+    const int8_t* act_i8_1, const float* act_scale_1, __hip_bfloat16* y1,
+    const uint32_t* streams2, const float* s_row2, const uint32_t* out_signs2,
+    const int8_t* act_i8_2, const float* act_scale_2, __hip_bfloat16* y2,
+    int32_t m, int32_t n1, int32_t n2, int32_t k, int64_t ldy1, int64_t ldy2,
+    float unit1, float unit2) {
+    const int tiles1 = ((m + 127) >> 7) * (n1 >> 7);
+    const int bid = static_cast<int>(blockIdx.x);
+    const bool is2 = (bid >= tiles1);
+    tf_ds_fq2_pre_wide_body<kFqPlain8, true, false>(
+        is2 ? streams2 : streams1, is2 ? s_row2 : s_row1, is2 ? out_signs2 : out_signs1,
+        is2 ? act_i8_2 : act_i8_1, is2 ? act_scale_2 : act_scale_1, nullptr,
+        is2 ? y2 : y1, m, is2 ? n2 : n1, k, is2 ? ldy2 : ldy1,
+        is2 ? unit2 : unit1, 0.0f, 0, 0u,
+        nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr, nullptr,
+        is2 ? (bid - tiles1) : bid);
+}
 extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(12, 16)))
 tf_ds_fq2_pre128_plain8_add_bf16(
     const uint32_t* streams, const float* s_row, const uint32_t* out_signs,

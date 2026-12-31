@@ -162,26 +162,27 @@ class TunnelClient:
                 await ws_send(writer, send_lock, OP_BINARY, pack_tunnel_msg(mtype, sid, payload), mask=True)
 
             async def handle_stream(sid: int, meta: dict, body_q: asyncio.Queue[bytes | None]) -> None:
-                method = str(meta.get("method", "GET"))
-                path = str(meta.get("path", "/"))
-                headers = [(str(k), str(v)) for k, v in meta.get("headers", [])]
-                headers = strip_hop_headers(headers)
-                if self.local_api_key:
-                    headers = [(k, v) for k, v in headers if k.lower() not in ("authorization", "x-api-key")]
-                    headers.append(("Authorization", f"Bearer {self.local_api_key}"))
-                    if path.startswith("/v1/messages"):
-                        headers.append(("x-api-key", self.local_api_key))
-
+                up_w: asyncio.StreamWriter | None = None
                 try:
-                    up_r, up_w = await asyncio.wait_for(
-                        open_upstream_connection(self._l_host, self._l_port, ssl_ctx=self._local_ssl_ctx()),
-                        timeout=10.0,
-                    )
-                except Exception as exc:
-                    await send_tunnel(MSG_STREAM_ERR, sid, f"local upstream unreachable: {exc}".encode("utf-8"))
-                    return
+                    method = str(meta.get("method", "GET"))
+                    path = str(meta.get("path", "/"))
+                    headers = [(str(k), str(v)) for k, v in meta.get("headers", [])]
+                    headers = strip_hop_headers(headers)
+                    if self.local_api_key:
+                        headers = [(k, v) for k, v in headers if k.lower() not in ("authorization", "x-api-key")]
+                        headers.append(("Authorization", f"Bearer {self.local_api_key}"))
+                        if path.startswith("/v1/messages"):
+                            headers.append(("x-api-key", self.local_api_key))
 
-                try:
+                    try:
+                        up_r, up_w = await asyncio.wait_for(
+                            open_upstream_connection(self._l_host, self._l_port, ssl_ctx=self._local_ssl_ctx()),
+                            timeout=10.0,
+                        )
+                    except Exception as exc:
+                        await send_tunnel(MSG_STREAM_ERR, sid, f"local upstream unreachable: {exc}".encode("utf-8"))
+                        return
+
                     # Peek first body item so GET/empty requests avoid chunked header
                     first = await body_q.get()
                     has_body = first is not None
@@ -241,7 +242,7 @@ class TunnelClient:
                 except asyncio.CancelledError:
                     return
                 except Exception as exc:
-                    log.warning("Stream %d error (%s %s): %s", sid, method, path, exc)
+                    log.warning("Stream %d error (%s %s): %s", sid, meta.get("method", "GET"), meta.get("path", "/"), exc)
                     try:
                         await send_tunnel(MSG_STREAM_ERR, sid, str(exc).encode("utf-8"))
                     except Exception:
@@ -249,11 +250,12 @@ class TunnelClient:
                 finally:
                     req_queues.pop(sid, None)
                     active_tasks.pop(sid, None)
-                    try:
-                        up_w.close()
-                        await up_w.wait_closed()
-                    except Exception:
-                        pass
+                    if up_w is not None:
+                        try:
+                            up_w.close()
+                            await up_w.wait_closed()
+                        except Exception:
+                            pass
 
             async def ping_loop() -> None:
                 try:

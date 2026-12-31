@@ -408,7 +408,7 @@ static __device__ __forceinline__ Fq2MidA8 Fq2MidA8Layout(const tf_ds_fitq2_moe_
 template <bool Prefill>
 static __device__ __forceinline__ void Fq2RouteBlock(
     tf_ds_fitq2_moe_args a, uint32_t s_cnt[512], uint32_t s_off[512],
-    uint32_t s_wave_c[16], uint32_t s_wave_g[16]) {
+    uint32_t s_wave_c[16], uint32_t s_wave_g[16], uint32_t* s_wave_g128 = nullptr) {
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
@@ -434,46 +434,65 @@ static __device__ __forceinline__ void Fq2RouteBlock(
     tf_ds_lds_sync();
 
     const uint32_t cnt = (static_cast<uint32_t>(tid) < a.e_local) ? s_cnt[tid] : 0u;
+    const bool hybrid = Prefill && (a.max_group == 192u);
     const uint32_t chunk = a.max_group;
-    const uint32_t ng = (cnt > 0u) ? ((cnt + chunk - 1u) / chunk) : 0u;
+    uint32_t ng = 0u;
+    uint32_t ng128 = 0u;
+    if (hybrid) {
+        ng128 = cnt >> 7;
+        const uint32_t rem = cnt & 127u;
+        if (rem > 64u) ng128 += 1u;
+        else if (rem > 0u) ng = 1u;
+    } else {
+        ng = (cnt > 0u) ? ((cnt + chunk - 1u) / chunk) : 0u;
+    }
     uint32_t scan_c = cnt;
     uint32_t scan_g = ng;
+    uint32_t scan_g128 = ng128;
 #pragma unroll
     for (int off = 1; off < 32; off <<= 1) {
         const uint32_t up_c = __shfl_up(scan_c, off, 32);
         const uint32_t up_g = __shfl_up(scan_g, off, 32);
+        const uint32_t up_g128 = __shfl_up(scan_g128, off, 32);
         if (lane >= off) {
             scan_c += up_c;
             scan_g += up_g;
+            scan_g128 += up_g128;
         }
     }
     if (lane == 31) {
         s_wave_c[wave] = scan_c;
         s_wave_g[wave] = scan_g;
+        if (hybrid) s_wave_g128[wave] = scan_g128;
     }
     tf_ds_lds_sync();
 
     if (wave == 0) {
         uint32_t wc = (lane < 16) ? s_wave_c[lane] : 0u;
         uint32_t wg = (lane < 16) ? s_wave_g[lane] : 0u;
+        uint32_t wg128 = (hybrid && lane < 16) ? s_wave_g128[lane] : 0u;
 #pragma unroll
         for (int off = 1; off < 16; off <<= 1) {
             const uint32_t up_c = __shfl_up(wc, off, 32);
             const uint32_t up_g = __shfl_up(wg, off, 32);
+            const uint32_t up_g128 = __shfl_up(wg128, off, 32);
             if (lane >= off) {
                 wc += up_c;
                 wg += up_g;
+                wg128 += up_g128;
             }
         }
         if (lane < 16) {
             s_wave_c[lane] = wc;
             s_wave_g[lane] = wg;
+            if (hybrid) s_wave_g128[lane] = wg128;
         }
     }
     tf_ds_lds_sync();
 
     const uint32_t c_excl = ((wave > 0) ? s_wave_c[wave - 1] : 0u) + scan_c - cnt;
     const uint32_t g_excl = ((wave > 0) ? s_wave_g[wave - 1] : 0u) + scan_g - ng;
+    const uint32_t g128_excl = hybrid ? (((wave > 0) ? s_wave_g128[wave - 1] : 0u) + scan_g128 - ng128) : 0u;
     s_off[tid] = c_excl;
     s_cnt[tid] = 0u;
     if constexpr (Prefill) {
@@ -485,9 +504,17 @@ static __device__ __forceinline__ void Fq2RouteBlock(
             bounds[a.e_local] = static_cast<int32_t>(s_wave_c[15]);
             counters[0] = s_wave_g[15];
             counters[1] = s_wave_c[15];
+            if (hybrid) counters[3] = s_wave_g128[15];
         }
-        for (uint32_t k = 0; k < ng; ++k)
-            tiles[g_excl + k] = static_cast<int32_t>(static_cast<uint32_t>(tid) | (k << 16));
+        if (hybrid) {
+            if (ng > 0u)
+                tiles[g_excl] = static_cast<int32_t>(static_cast<uint32_t>(tid) | ((ng128 * 2u) << 16));
+            for (uint32_t k = 0; k < ng128; ++k)
+                tiles[a.e_local + g128_excl + k] = static_cast<int32_t>(static_cast<uint32_t>(tid) | (k << 16));
+        } else {
+            for (uint32_t k = 0; k < ng; ++k)
+                tiles[g_excl + k] = static_cast<int32_t>(static_cast<uint32_t>(tid) | (k << 16));
+        }
     } else {
         tf_ds_gptr_t<tf_ds_u32x2_t> groups = tf_ds_gmut<tf_ds_u32x2_t>(a.groups);
         if (tid == 511) {
@@ -1075,7 +1102,7 @@ static __device__ __forceinline__ void Fq2DownPreBody(tf_ds_fitq2_moe_args a) {
         const Fq2CodePlan plan = MakeFq2PlanC<Code>(code, sub_lane);
         tf_ds_cgptr_t<uint32_t> row_w = tf_ds_gconst<uint32_t>(a.down_streams) + e_off +
                                         static_cast<uint64_t>(blk * 8u + dec_ti) * nt_k * w_tile;
-        Fq2Raw2 rw = Fq2FetchRawC<Code>(row_w + static_cast<uint64_t>(dec_dt) * w_tile, sub_lane, plan);
+        Fq2Raw2 rw = Fq2FetchRawC<Code, true>(row_w + static_cast<uint64_t>(dec_dt) * w_tile, sub_lane, plan);
         int32x4_t rx = v_rm
             ? act_v4[static_cast<uint64_t>(row0 + static_cast<int32_t>(rm)) * nt_k + dt_ld]
             : int32x4_t{0, 0, 0, 0};
@@ -1093,7 +1120,7 @@ static __device__ __forceinline__ void Fq2DownPreBody(tf_ds_fitq2_moe_args a) {
 
             if (step + 1u < total_steps) {
                 const uint32_t tj_n = (step + 1u) << 1;
-                rw = Fq2FetchRawC<Code>(row_w + static_cast<uint64_t>(tj_n + dec_dt) * w_tile, sub_lane, plan);
+                rw = Fq2FetchRawC<Code, true>(row_w + static_cast<uint64_t>(tj_n + dec_dt) * w_tile, sub_lane, plan);
                 rx = v_rm
                     ? act_v4[static_cast<uint64_t>(row0 + static_cast<int32_t>(rm)) * nt_k + tj_n + dt_ld]
                     : int32x4_t{0, 0, 0, 0};
@@ -1214,15 +1241,250 @@ static __device__ __forceinline__ void Fq2DownPreBody(tf_ds_fitq2_moe_args a) {
                     const uint64_t out_base = static_cast<uint64_t>(row0 + out_ml) * a.d + blk * 128u;
                     if constexpr (Bf16Out) {
                         const tf_ds_u32x2_t p = PackBf16x4(v[0], v[1], v[2], v[3]);
-                        reinterpret_cast<tf_ds_gptr_t<tf_ds_u32x2_t>>(tf_ds_gmut<uint16_t>(a.down_out) + out_base)[lane] = p;
+                        tf_ds_gptr_t<tf_ds_u32x2_t> dst16 = reinterpret_cast<tf_ds_gptr_t<tf_ds_u32x2_t>>(tf_ds_gmut<uint16_t>(a.down_out) + out_base) + lane;
+                        if (a.rows > 256u) tf_ds_nt_store(p, dst16);
+                        else *dst16 = p;
                     } else {
                         const tf_ds_f32x4_t p = {v[0], v[1], v[2], v[3]};
-                        reinterpret_cast<tf_ds_gptr_t<tf_ds_f32x4_t>>(tf_ds_gmut<float>(a.down_out) + out_base)[lane] = p;
+                        tf_ds_gptr_t<tf_ds_f32x4_t> dst32 = reinterpret_cast<tf_ds_gptr_t<tf_ds_f32x4_t>>(tf_ds_gmut<float>(a.down_out) + out_base) + lane;
+                        if (a.rows > 256u) tf_ds_nt_store(p, dst32);
+                        else *dst32 = p;
                     }
                 }
             }
             if (base_m + 16 < m_rows) tf_ds_lds_sync();
         }
+    }
+}
+
+template <bool Bf16Out>
+static __device__ __forceinline__ void Fq2DownPre128Body(tf_ds_fitq2_moe_args a) {
+    if (blockIdx.y >= __builtin_amdgcn_readfirstlane(tf_ds_gconst<uint32_t>(a.counters)[0])) return;
+
+    const uint32_t blk = blockIdx.x;
+    const int32_t tile_code = __builtin_amdgcn_readfirstlane(tf_ds_gconst<int32_t>(a.groups)[blockIdx.y]);
+    const uint32_t tile_u = static_cast<uint32_t>(tile_code);
+    const uint32_t le = tile_u & 0xFFFFu;
+    const uint32_t t_idx = tile_u >> 16;
+    const int tid = threadIdx.x;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int wm = wave >> 2;   // 0..3 (32 tokens = 2 tok-tiles per M-wave -> BM=128)
+    const int wn = wave & 3;    // 0..3 (32 cols = 2 N-tiles per N-wave -> BN=128)
+    const int lane = tid & 31;
+    const int sub_lane = lane & 15;
+    const int half_id = lane >> 4;
+    const int half_base = lane & 16;
+
+    tf_ds_cgptr_t<int32_t> bounds = tf_ds_gconst<int32_t>(a.bounds);
+    const int32_t b_start = __builtin_amdgcn_readfirstlane(bounds[le]);
+    const int32_t b_end = __builtin_amdgcn_readfirstlane(bounds[le + 1u]);
+    const int32_t row0 = b_start + static_cast<int32_t>(t_idx * 128u);
+    const int m_rows = min(128, max(0, static_cast<int>(b_end - row0)));
+    if (m_rows <= 0) return;
+
+    const tf_ds_fq2_expert_desc dsc = tf_ds_gconst<tf_ds_fq2_expert_desc>(a.desc)[le];
+    const uint32_t code = __builtin_amdgcn_readfirstlane(dsc.dn_code);
+    const uint32_t w_tile_rt = __builtin_amdgcn_readfirstlane(Fq2MoeTileWords(code));
+    const float unit = tf_ds_readfirstlane_f32(dsc.dn_unit);
+    const float centre = tf_ds_readfirstlane_f32(dsc.dn_centre);
+    const uint64_t e_off = dsc.dn_word_off;
+
+    const uint32_t nt_k = a.inter >> 4;
+    const uint32_t n_blk = a.inter >> 7;
+    const int jb = wm * 2;
+    const int nb = wn * 2;
+
+    // Exact 32,768 B LDS -> 3 WGs/WGP (12w/SIMD), BK=64 double-buffered ping-pong (2 barriers/Block-128!)
+    __shared__ union {
+        struct {
+            int32x4_t b[4][8][16];  // 8,192 B (BM=128 x BK=64)
+            int32x4_t a[4][8][16];  // 8,192 B (BN=128 x BK=64)
+        } p128[2];                  // 32,768 B
+        float epi[64][128];         // 32,768 B (64 rows/pass -> 2 passes for 128 rows!)
+    } sh;
+
+    const uint32_t hw = static_cast<uint32_t>(tid >> 4); // 0..31 (8 ti x 4 dt)
+    const uint32_t dec_ti = hw & 7u;
+    const uint32_t dec_dt0 = hw >> 3;
+    const uint32_t rm = static_cast<uint32_t>(tid) >> 2; // 0..127 (all 512 threads active!)
+    const uint32_t dt_b = static_cast<uint32_t>(tid) & 3u;
+    const bool v_rm = (static_cast<int>(rm) < m_rows);
+
+    const Fq2MidA8 ma = Fq2MidA8Layout(a);
+    tf_ds_cgptr_t<int32x4_t> act_v4 = tf_ds_gconst<int32x4_t>(ma.i8_addr);
+    tf_ds_cgptr_t<float> act_sc = tf_ds_gconst<float>(ma.sc_addr);
+    tf_ds_cgptr_t<int32_t> act_sm = tf_ds_gconst<int32_t>(ma.sm_addr);
+
+    float f_acc[2][2][8];
+    float sum_sc[2] = {0.0f, 0.0f};
+#pragma unroll
+    for (int im = 0; im < 2; ++im)
+#pragma unroll
+        for (int in = 0; in < 2; ++in)
+#pragma unroll
+            for (int l = 0; l < 8; ++l) f_acc[im][in][l] = 0.0f;
+
+    const int live_tok_tiles = (m_rows + 15) >> 4;
+    const int my_tiles = min(2, max(0, live_tok_tiles - wm * 2));
+
+    auto run_half_wmma = [&](int buf, int32x8_t blk_acc[2][2]) {
+        if (my_tiles > 0) {
+#pragma unroll
+            for (uint32_t d = 0; d < 4u; ++d) {
+                const uint32_t sl = static_cast<uint32_t>(sub_lane) ^ (d << 1);
+                const int32x4_t b0 = sh.p128[buf].b[d][jb + 0][sl];
+                const int32x4_t b1 = (my_tiles > 1) ? sh.p128[buf].b[d][jb + 1][sl] : int32x4_t{0, 0, 0, 0};
+                const int32x4_t a0 = sh.p128[buf].a[d][nb + 0][sub_lane];
+                __builtin_amdgcn_sched_barrier(0);
+                blk_acc[0][0] = tf_ds_wmma_i8(a0, b0, blk_acc[0][0]);
+                if (my_tiles > 1) blk_acc[1][0] = tf_ds_wmma_i8(a0, b1, blk_acc[1][0]);
+                __builtin_amdgcn_sched_barrier(0);
+                const int32x4_t a1 = sh.p128[buf].a[d][nb + 1][sub_lane];
+                __builtin_amdgcn_sched_barrier(0);
+                blk_acc[0][1] = tf_ds_wmma_i8(a1, b0, blk_acc[0][1]);
+                if (my_tiles > 1) blk_acc[1][1] = tf_ds_wmma_i8(a1, b1, blk_acc[1][1]);
+                __builtin_amdgcn_sched_barrier(0);
+            }
+        }
+    };
+
+    auto run_loop = [&]<uint32_t Code>() {
+        const uint32_t w_tile = (Code != 0u) ? Fq2TileWordsC<Code>(Code) : w_tile_rt;
+        const Fq2CodePlan plan = MakeFq2PlanC<Code>(code, sub_lane);
+        tf_ds_cgptr_t<uint32_t> row_w = tf_ds_gconst<uint32_t>(a.down_streams) + e_off +
+                                        static_cast<uint64_t>(blk * 8u + dec_ti) * nt_k * w_tile;
+        Fq2Raw2 rw{};
+        int32x4_t rx;
+        auto prefetch_half = [&](uint32_t tj_base) {
+            rw = Fq2FetchRawC<Code, true>(row_w + static_cast<uint64_t>(tj_base + dec_dt0) * w_tile, sub_lane, plan);
+            rx = v_rm
+                ? act_v4[static_cast<uint64_t>(row0 + static_cast<int32_t>(rm)) * nt_k + tj_base + dt_b]
+                : int32x4_t{0, 0, 0, 0};
+        };
+        auto stage_half = [&](int buf) {
+            sh.p128[buf].b[dt_b][rm >> 4][(rm & 15u) ^ (dt_b << 1)] = rx;
+            uint32_t qw[4];
+            Fq2MoeDecodeFromRawC<Code>(code, rw, plan, sub_lane, half_base, qw);
+            sh.p128[buf].a[dec_dt0][dec_ti][sub_lane] = {
+                static_cast<int>(qw[0]), static_cast<int>(qw[1]), static_cast<int>(qw[2]), static_cast<int>(qw[3])};
+        };
+
+        prefetch_half(0u);
+        stage_half(0);
+        tf_ds_lds_sync();
+
+#pragma clang loop unroll(disable)
+        for (uint32_t b = 0; b < n_blk; ++b) {
+            prefetch_half((b << 3) + 4u);
+
+            int32x8_t blk_acc[2][2];
+#pragma unroll
+            for (int im = 0; im < 2; ++im)
+#pragma unroll
+                for (int in = 0; in < 2; ++in) blk_acc[im][in] = {0, 0, 0, 0, 0, 0, 0, 0};
+            run_half_wmma(0, blk_acc);
+
+            stage_half(1);
+            tf_ds_lds_sync();
+
+            float sc_cur[2] = {0.0f, 0.0f};
+            int32_t sm_cur[2] = {0, 0};
+#pragma unroll
+            for (int im = 0; im < 2; ++im) {
+                const int ml = wm * 32 + im * 16 + sub_lane;
+                if (ml < m_rows) {
+                    const uint64_t bidx = static_cast<uint64_t>(row0 + ml) * n_blk + b;
+                    sc_cur[im] = act_sc[bidx];
+                    sm_cur[im] = act_sm[bidx];
+                }
+            }
+            if (b + 1u < n_blk) prefetch_half((b + 1u) << 3);
+
+            run_half_wmma(1, blk_acc);
+
+#pragma unroll
+            for (int im = 0; im < 2; ++im) {
+                const float sc = sc_cur[im];
+                sum_sc[im] = fmaf(sc, static_cast<float>(sm_cur[im]), sum_sc[im]);
+#pragma unroll
+                for (int in = 0; in < 2; ++in)
+#pragma unroll
+                    for (int l = 0; l < 8; ++l) {
+                        f_acc[im][in][l] = fmaf(sc, static_cast<float>(blk_acc[im][in][l]), f_acc[im][in][l]);
+                    }
+            }
+
+            if (b + 1u < n_blk) {
+                stage_half(0);
+                tf_ds_lds_sync();
+            }
+        }
+    };
+
+    switch (code) {
+        case kMoeFq3p5:  run_loop.template operator()<kMoeFq3p5>();  break;
+        case kMoeFq3:    run_loop.template operator()<kMoeFq3>();    break;
+        case kMoeFq4:    run_loop.template operator()<kMoeFq4>();    break;
+        case kMoeFq2p5:  run_loop.template operator()<kMoeFq2p5>();  break;
+        case kMoeFq2:    run_loop.template operator()<kMoeFq2>();    break;
+        default:         run_loop.template operator()<0u>();         break;
+    }
+    tf_ds_lds_sync();
+
+    tf_ds_cgptr_t<float> sr_e = tf_ds_gconst<float>(a.down_s_row) + static_cast<uint64_t>(le) * a.d + blk * 128u;
+    float sr_reg[2][8];
+#pragma unroll
+    for (int in = 0; in < 2; ++in) {
+#pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            sr_reg[in][l] = sr_e[(nb + in) * 16 + 2 * l + half_id];
+        }
+    }
+
+    tf_ds_cgptr_t<uint32_t> os_e = tf_ds_gconst<uint32_t>(a.down_out_signs) +
+                                   static_cast<uint64_t>(le) * ((a.d + 31u) >> 5);
+
+#pragma unroll
+    for (int im = 0; im < 2; ++im) {
+        if (im == 1 && m_rows <= 16) break;
+        const int ml = wm * 32 + im * 16 + sub_lane;
+        if (ml < m_rows) {
+            const int epi_r = wm * 16 + sub_lane;
+            const int sw_epi = (sub_lane & 7) << 2;
+            float* dst = sh.epi[epi_r];
+            const float ct = centre * sum_sc[im];
+#pragma unroll
+            for (int in = 0; in < 2; ++in) {
+#pragma unroll
+                for (int l = 0; l < 8; ++l) {
+                    const int rl = (nb + in) * 16 + 2 * l + half_id;
+                    dst[rl ^ sw_epi] = (f_acc[im][in][l] - ct) * unit * sr_reg[in][l];
+                }
+            }
+        }
+        tf_ds_lds_sync();
+#pragma clang loop unroll(disable)
+        for (int u = 0; u < 4; ++u) {
+            const int epi_r = wave * 4 + u;
+            const int out_ml = (epi_r >> 4) * 32 + im * 16 + (epi_r & 15);
+            if (out_ml < m_rows) {
+                float v[4];
+                UnrotateOut128Reg(sh.epi[epi_r], os_e, blk * 128u, lane, v, epi_r & 7);
+                const uint64_t out_base = static_cast<uint64_t>(row0 + out_ml) * a.d + blk * 128u;
+                if constexpr (Bf16Out) {
+                    const tf_ds_u32x2_t p = PackBf16x4(v[0], v[1], v[2], v[3]);
+                    tf_ds_gptr_t<tf_ds_u32x2_t> dst16 = reinterpret_cast<tf_ds_gptr_t<tf_ds_u32x2_t>>(tf_ds_gmut<uint16_t>(a.down_out) + out_base) + lane;
+                    if (a.rows > 256u) tf_ds_nt_store(p, dst16);
+                    else *dst16 = p;
+                } else {
+                    const tf_ds_f32x4_t p = {v[0], v[1], v[2], v[3]};
+                    tf_ds_gptr_t<tf_ds_f32x4_t> dst32 = reinterpret_cast<tf_ds_gptr_t<tf_ds_f32x4_t>>(tf_ds_gmut<float>(a.down_out) + out_base) + lane;
+                    if (a.rows > 256u) tf_ds_nt_store(p, dst32);
+                    else *dst32 = p;
+                }
+            }
+        }
+        if (im == 0 && m_rows > 16) tf_ds_lds_sync();
     }
 }
 
@@ -1459,13 +1721,14 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_fq2_moe_route_dec_fused(
     Fq2RouteBlock<false>(moe, sh.moe.cnt, sh.moe.off, sh.moe.wc, sh.moe.wg);
 }
 
-/* 4. Prefill Routing & 64-Row Tile Builder. Grid: (1, 1, 1), Block: 512. */
+/* 4. Prefill Routing & 64/128-Row Tile Builder. Grid: (1, 1, 1), Block: 512. */
 extern "C" __global__ void __launch_bounds__(512) tf_ds_fq2_moe_pre_route(tf_ds_fitq2_moe_args a) {
     __shared__ uint32_t s_cnt[512];
     __shared__ uint32_t s_off[512];
     __shared__ uint32_t s_wave_c[16];
     __shared__ uint32_t s_wave_t[16];
-    Fq2RouteBlock<true>(a, s_cnt, s_off, s_wave_c, s_wave_t);
+    __shared__ uint32_t s_wave_t128[16];
+    Fq2RouteBlock<true>(a, s_cnt, s_off, s_wave_c, s_wave_t, s_wave_t128);
 }
 
 /* 5. Grouped Decode Gate+Up 128-row KSplit4 2-Pass (FITQ 2.0 mixed-code, Block-128 A8, FP32 s_row).
@@ -1682,8 +1945,9 @@ extern "C" __global__ void __launch_bounds__(384) tf_ds_fq2_moe_down_dec_fq2(tf_
     Fq2MoeDownDecBody<kMoeFq2>(a);
 }
 
-/* 7. Prefill Compacted Gate+Up 64-token Tile WMMA (2wm x 8wn, BM=64, BN=128, BK=64, 17,664 B LDS -> 3 WGs/WGP = 12w/SIMD).
- * Single-decoder step loop + compile-time fq3p5/fq3/fq4 specialization + tf_ds_lds_sync() (zero vmcnt(0) prefetch stalls!).
+/* 7. Prefill Compacted Gate+Up 64-token Tile WMMA (2wm x 8wn, BM=64, BN=128, BK=64, 32,768 B LDS -> 3 WGs/WGP = 12w/SIMD).
+ * Single-decoder step loop + compile-time fq3p5/fq3/fq4/fq2p5/fq2 specialization + tf_ds_lds_sync() +
+ * hoisted act_sc/act_sm latency hiding + zero s_tok/s_sr LDS & prologue barrier (0-bit exact).
  * Grid: (inter / 128, max_tiles, 1), Block: 512. */
 extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(12, 16))) tf_ds_fq2_moe_gateup_pre(tf_ds_fitq2_moe_args a) {
     if (blockIdx.y >= __builtin_amdgcn_readfirstlane(tf_ds_gconst<uint32_t>(a.counters)[0])) return;
@@ -1794,7 +2058,7 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
         tf_ds_cgptr_t<uint32_t> row_g = e_streams + static_cast<uint64_t>(blk * 8u + dec_ti) * nt_k * w_tile;
         const uint64_t up_off = static_cast<uint64_t>(half_n >> 4) * nt_k * w_tile;
 
-        Fq2Raw2 rw = Fq2FetchRawC<Code>(row_g + static_cast<uint64_t>(dec_dt) * w_tile, sub_lane, plan);
+        Fq2Raw2 rw = Fq2FetchRawC<Code, true>(row_g + static_cast<uint64_t>(dec_dt) * w_tile, sub_lane, plan);
         int32x4_t rx = v_mld ? act_v4[static_cast<uint64_t>(tok_mld) * nt_k + dt_b] : int32x4_t{0, 0, 0, 0};
         float sc_b[2] = {0.0f, 0.0f};
         const uint32_t n_halves = n_blk << 1;
@@ -1816,7 +2080,7 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
             sh.k.a[0][dec_dt][dec_ti][sub_lane] = {
                 static_cast<int>(q[0]), static_cast<int>(q[1]), static_cast<int>(q[2]), static_cast<int>(q[3])};
             tf_ds_lds_sync();
-            rw = Fq2FetchRawC<Code>(row_g + half_off + static_cast<uint64_t>(tj0 + 4u + dec_dt) * w_tile, sub_lane, plan);
+            rw = Fq2FetchRawC<Code, true>(row_g + half_off + static_cast<uint64_t>(tj0 + 4u + dec_dt) * w_tile, sub_lane, plan);
             int32x8_t blk_acc[2] = {{0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0}};
             run_half_wmma(0u, 0u, b_buf, blk_acc);
 
@@ -1826,10 +2090,10 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
                 static_cast<int>(q[0]), static_cast<int>(q[1]), static_cast<int>(q[2]), static_cast<int>(q[3])};
             tf_ds_lds_sync();
             if (gu == 0u) {
-                rw = Fq2FetchRawC<Code>(row_g + up_off + static_cast<uint64_t>(tj0 + dec_dt) * w_tile, sub_lane, plan);
+                rw = Fq2FetchRawC<Code, true>(row_g + up_off + static_cast<uint64_t>(tj0 + dec_dt) * w_tile, sub_lane, plan);
             } else if (b + 1u < n_blk) {
                 const uint32_t tj_n = (b + 1u) << 3;
-                rw = Fq2FetchRawC<Code>(row_g + static_cast<uint64_t>(tj_n + dec_dt) * w_tile, sub_lane, plan);
+                rw = Fq2FetchRawC<Code, true>(row_g + static_cast<uint64_t>(tj_n + dec_dt) * w_tile, sub_lane, plan);
                 rx = v_mld ? act_v4[static_cast<uint64_t>(tok_mld) * nt_k + tj_n + dt_b] : int32x4_t{0, 0, 0, 0};
             }
             run_half_wmma(4u, 1u, b_buf, blk_acc);
@@ -1927,6 +2191,311 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
     }
 }
 
+/* 7b. Wide Prefill Compacted Gate+Up 128-token Tile WMMA (4wm x 4wn, BM=128, BN=128, BK=128, 32,768 B LDS, 2M x 2N/wave).
+ * Doubles weight reuse vs BM=64 for hot experts (>64 tokens), cuts barriers/WMMA by 4x, boosts WMMA/LDS from 0.67 -> 1.0,
+ * and hides act_sc/act_sm loads behind 32 WMMAs/half (0-bit exact to tf_ds_fq2_moe_gateup_pre!).
+ * Grid: (inter / 128, max_tiles, 1), Block: 512. */
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(8, 16))) tf_ds_fq2_moe_gateup_pre128(tf_ds_fitq2_moe_args a) {
+    if (blockIdx.y >= __builtin_amdgcn_readfirstlane(tf_ds_gconst<uint32_t>(a.counters)[0])) return;
+
+    const uint32_t blk = blockIdx.x;
+    const int32_t tile_code = __builtin_amdgcn_readfirstlane(tf_ds_gconst<int32_t>(a.groups)[blockIdx.y]);
+    const uint32_t tile_u = static_cast<uint32_t>(tile_code);
+    const uint32_t le = tile_u & 0xFFFFu;
+    const uint32_t t_idx = tile_u >> 16;
+    const int tid = threadIdx.x;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int wm = wave >> 2;   // 0..3 (32 tokens = 2 tok-tiles per M-wave -> BM=128)
+    const int wn = wave & 3;    // 0..3 (32 cols = 2 N-tiles per N-wave -> BN=128)
+    const int lane = tid & 31;
+    const int sub_lane = lane & 15;
+    const int half_id = lane >> 4;
+    const int half_base = lane & 16;
+
+    tf_ds_cgptr_t<int32_t> bounds = tf_ds_gconst<int32_t>(a.bounds);
+    const int32_t b_start = __builtin_amdgcn_readfirstlane(bounds[le]);
+    const int32_t b_end = __builtin_amdgcn_readfirstlane(bounds[le + 1u]);
+    const int32_t row0 = b_start + static_cast<int32_t>(t_idx * 128u);
+    const int m_rows = min(128, max(0, static_cast<int>(b_end - row0)));
+    if (m_rows <= 0) return;
+
+    const tf_ds_fq2_expert_desc dsc = tf_ds_gconst<tf_ds_fq2_expert_desc>(a.desc)[le];
+    const uint32_t code = __builtin_amdgcn_readfirstlane(dsc.gu_code);
+    const uint32_t w_tile_rt = __builtin_amdgcn_readfirstlane(Fq2MoeTileWords(code));
+    const float unit = tf_ds_readfirstlane_f32(dsc.gu_unit);
+    const float centre = tf_ds_readfirstlane_f32(dsc.gu_centre);
+    const uint64_t e_off = dsc.gu_word_off;
+
+    const uint32_t half_n = a.inter;
+    const uint32_t full_n = half_n * 2u;
+    const uint32_t nt_k = a.d >> 4;
+    const uint32_t n_blk = a.d >> 7;
+    const int jb = wm * 2;
+    const int nb = wn * 2;
+
+    __shared__ union {
+        struct {
+            int32x4_t b[8][8][16]; // 16,384 B (BM=128 x BK=128 = 1 exact Block-128!)
+            int32x4_t a[8][8][16]; // 16,384 B (BN=128 x BK=128: reused for Gate then Up!)
+        } k;
+        struct {
+            float g[32][128];      // 16,384 B
+            float u[32][128];      // 16,384 B
+        } epi;
+    } sh;
+
+    const uint32_t hw = static_cast<uint32_t>(tid >> 4); // 0..31
+    const uint32_t dec_ti = hw & 7u;                     // 0..7
+    const uint32_t dec_dt0 = hw >> 3;                    // 0..3
+    const uint32_t dec_dt1 = dec_dt0 + 4u;               // 4..7
+
+    const uint32_t rm0 = static_cast<uint32_t>(tid) >> 3; // 0..63
+    const uint32_t dt_b = static_cast<uint32_t>(tid) & 7u;
+    const uint32_t rm1 = rm0 + 64u;                       // 64..127
+    const bool v_rm0 = (static_cast<int>(rm0) < m_rows);
+    const bool v_rm1 = (static_cast<int>(rm1) < m_rows);
+
+    tf_ds_cgptr_t<int32_t> rows_token = tf_ds_gconst<int32_t>(a.rows_token);
+    const int32_t tok_rm0 = v_rm0 ? rows_token[row0 + static_cast<int32_t>(rm0)] : 0;
+    const int32_t tok_rm1 = v_rm1 ? rows_token[row0 + static_cast<int32_t>(rm1)] : 0;
+    int32_t tok_j[2];
+#pragma unroll
+    for (int im = 0; im < 2; ++im) {
+        const int ml = wm * 32 + im * 16 + sub_lane;
+        tok_j[im] = (ml < m_rows) ? rows_token[row0 + ml] : 0;
+    }
+
+    tf_ds_cgptr_t<int32x4_t> act_v4 = tf_ds_gconst<int32x4_t>(a.act_i8);
+    tf_ds_cgptr_t<float> act_sc = tf_ds_gconst<float>(a.act_scale);
+    tf_ds_cgptr_t<int32_t> act_sm = tf_ds_gconst<int32_t>(a.act_sum);
+
+    float fg[2][2][8];
+    float fu[2][2][8];
+    float sum_sc[2] = {0.0f, 0.0f};
+#pragma unroll
+    for (int im = 0; im < 2; ++im)
+#pragma unroll
+        for (int in = 0; in < 2; ++in)
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                fg[im][in][l] = 0.0f;
+                fu[im][in][l] = 0.0f;
+            }
+
+    const int live_tok_tiles = (m_rows + 15) >> 4;
+    const int my_tiles = min(2, max(0, live_tok_tiles - wm * 2));
+
+    auto run_wmma_blk = [&](int32x8_t i_acc[2][2]) {
+        if (my_tiles > 0) {
+#pragma unroll
+            for (uint32_t d = 0; d < 8u; ++d) {
+                const uint32_t sl = static_cast<uint32_t>(sub_lane) ^ d;
+                const int32x4_t a0 = sh.k.a[d][nb + 0][sub_lane];
+                const int32x4_t a1 = sh.k.a[d][nb + 1][sub_lane];
+                const int32x4_t b0 = sh.k.b[d][jb + 0][sl];
+                const int32x4_t b1 = (my_tiles > 1) ? sh.k.b[d][jb + 1][sl] : int32x4_t{0, 0, 0, 0};
+                __builtin_amdgcn_sched_barrier(0);
+                i_acc[0][0] = tf_ds_wmma_i8(a0, b0, i_acc[0][0]);
+                i_acc[0][1] = tf_ds_wmma_i8(a1, b0, i_acc[0][1]);
+                __builtin_amdgcn_sched_barrier(0);
+                if (my_tiles > 1) {
+                    i_acc[1][0] = tf_ds_wmma_i8(a0, b1, i_acc[1][0]);
+                    i_acc[1][1] = tf_ds_wmma_i8(a1, b1, i_acc[1][1]);
+                }
+                __builtin_amdgcn_sched_barrier(0);
+            }
+        }
+    };
+
+    auto run_loop = [&]<uint32_t Code>() {
+        const uint32_t w_tile = (Code != 0u) ? Fq2TileWordsC<Code>(Code) : w_tile_rt;
+        const Fq2CodePlan plan = MakeFq2PlanC<Code>(code, sub_lane);
+        tf_ds_cgptr_t<uint32_t> e_streams = tf_ds_gconst<uint32_t>(a.gu_streams) + e_off;
+        tf_ds_cgptr_t<uint32_t> row_g = e_streams + static_cast<uint64_t>(blk * 8u + dec_ti) * nt_k * w_tile;
+        const uint64_t up_off = static_cast<uint64_t>(half_n >> 4) * nt_k * w_tile;
+
+        Fq2Raw2 r_a = Fq2FetchRawC<Code, true>(row_g + static_cast<uint64_t>(dec_dt0) * w_tile, sub_lane, plan);
+        Fq2Raw2 r_b = Fq2FetchRawC<Code, true>(row_g + static_cast<uint64_t>(dec_dt1) * w_tile, sub_lane, plan);
+        int32x4_t rx0 = v_rm0 ? act_v4[static_cast<uint64_t>(tok_rm0) * nt_k + dt_b] : int32x4_t{0, 0, 0, 0};
+        int32x4_t rx1 = v_rm1 ? act_v4[static_cast<uint64_t>(tok_rm1) * nt_k + dt_b] : int32x4_t{0, 0, 0, 0};
+
+#pragma clang loop unroll(disable)
+        for (uint32_t b = 0; b < n_blk; ++b) {
+            const uint32_t tj0 = b << 3;
+            sh.k.b[dt_b][rm0 >> 4][(rm0 & 15u) ^ dt_b] = rx0;
+            sh.k.b[dt_b][rm1 >> 4][(rm1 & 15u) ^ dt_b] = rx1;
+            uint32_t q0[4], q1[4];
+            Fq2MoeDecodeFromRawC<Code>(code, r_a, plan, sub_lane, half_base, q0);
+            sh.k.a[dec_dt0][dec_ti][sub_lane] = {
+                static_cast<int>(q0[0]), static_cast<int>(q0[1]), static_cast<int>(q0[2]), static_cast<int>(q0[3])};
+            Fq2MoeDecodeFromRawC<Code>(code, r_b, plan, sub_lane, half_base, q1);
+            sh.k.a[dec_dt1][dec_ti][sub_lane] = {
+                static_cast<int>(q1[0]), static_cast<int>(q1[1]), static_cast<int>(q1[2]), static_cast<int>(q1[3])};
+            tf_ds_lds_sync();
+
+            float sc_im[2] = {0.0f, 0.0f};
+            int32_t sm_im[2] = {0, 0};
+#pragma unroll
+            for (int im = 0; im < 2; ++im) {
+                const int ml = wm * 32 + im * 16 + sub_lane;
+                if (ml < m_rows) {
+                    const uint64_t bidx = static_cast<uint64_t>(tok_j[im]) * n_blk + b;
+                    sc_im[im] = act_sc[bidx];
+                    sm_im[im] = act_sm[bidx];
+                }
+            }
+            r_a = Fq2FetchRawC<Code, true>(row_g + up_off + static_cast<uint64_t>(tj0 + dec_dt0) * w_tile, sub_lane, plan);
+            r_b = Fq2FetchRawC<Code, true>(row_g + up_off + static_cast<uint64_t>(tj0 + dec_dt1) * w_tile, sub_lane, plan);
+
+            {
+                int32x8_t i_acc[2][2];
+#pragma unroll
+                for (int im = 0; im < 2; ++im)
+#pragma unroll
+                    for (int in = 0; in < 2; ++in) i_acc[im][in] = {0, 0, 0, 0, 0, 0, 0, 0};
+                run_wmma_blk(i_acc);
+#pragma unroll
+                for (int im = 0; im < 2; ++im) {
+                    const int ml = wm * 32 + im * 16 + sub_lane;
+                    if (ml < m_rows) {
+                        const float sc = sc_im[im];
+                        sum_sc[im] = fmaf(sc, static_cast<float>(sm_im[im]), sum_sc[im]);
+#pragma unroll
+                        for (int in = 0; in < 2; ++in)
+#pragma unroll
+                            for (int l = 0; l < 8; ++l) {
+                                fg[im][in][l] = fmaf(sc, static_cast<float>(i_acc[im][in][l]), fg[im][in][l]);
+                            }
+                    }
+                }
+            }
+            tf_ds_lds_sync();
+
+            Fq2MoeDecodeFromRawC<Code>(code, r_a, plan, sub_lane, half_base, q0);
+            sh.k.a[dec_dt0][dec_ti][sub_lane] = {
+                static_cast<int>(q0[0]), static_cast<int>(q0[1]), static_cast<int>(q0[2]), static_cast<int>(q0[3])};
+            Fq2MoeDecodeFromRawC<Code>(code, r_b, plan, sub_lane, half_base, q1);
+            sh.k.a[dec_dt1][dec_ti][sub_lane] = {
+                static_cast<int>(q1[0]), static_cast<int>(q1[1]), static_cast<int>(q1[2]), static_cast<int>(q1[3])};
+            tf_ds_lds_sync();
+
+            if (b + 1u < n_blk) {
+                const uint32_t tj_n = (b + 1u) << 3;
+                r_a = Fq2FetchRawC<Code, true>(row_g + static_cast<uint64_t>(tj_n + dec_dt0) * w_tile, sub_lane, plan);
+                r_b = Fq2FetchRawC<Code, true>(row_g + static_cast<uint64_t>(tj_n + dec_dt1) * w_tile, sub_lane, plan);
+                rx0 = v_rm0 ? act_v4[static_cast<uint64_t>(tok_rm0) * nt_k + tj_n + dt_b] : int32x4_t{0, 0, 0, 0};
+                rx1 = v_rm1 ? act_v4[static_cast<uint64_t>(tok_rm1) * nt_k + tj_n + dt_b] : int32x4_t{0, 0, 0, 0};
+            }
+
+            {
+                int32x8_t i_acc[2][2];
+#pragma unroll
+                for (int im = 0; im < 2; ++im)
+#pragma unroll
+                    for (int in = 0; in < 2; ++in) i_acc[im][in] = {0, 0, 0, 0, 0, 0, 0, 0};
+                run_wmma_blk(i_acc);
+#pragma unroll
+                for (int im = 0; im < 2; ++im) {
+                    const int ml = wm * 32 + im * 16 + sub_lane;
+                    if (ml < m_rows) {
+                        const float sc = sc_im[im];
+#pragma unroll
+                        for (int in = 0; in < 2; ++in)
+#pragma unroll
+                            for (int l = 0; l < 8; ++l) {
+                                fu[im][in][l] = fmaf(sc, static_cast<float>(i_acc[im][in][l]), fu[im][in][l]);
+                            }
+                    }
+                }
+            }
+            tf_ds_lds_sync();
+        }
+    };
+
+    switch (code) {
+        case kMoeFq3p5:  run_loop.template operator()<kMoeFq3p5>();  break;
+        case kMoeFq3:    run_loop.template operator()<kMoeFq3>();    break;
+        case kMoeFq4:    run_loop.template operator()<kMoeFq4>();    break;
+        case kMoeFq2p5:  run_loop.template operator()<kMoeFq2p5>();  break;
+        case kMoeFq2:    run_loop.template operator()<kMoeFq2>();    break;
+        default:         run_loop.template operator()<0u>();         break;
+    }
+
+    tf_ds_cgptr_t<float> sr_e = tf_ds_gconst<float>(a.gu_s_row) + static_cast<uint64_t>(le) * full_n;
+    float sr_g[2][8], sr_u[2][8];
+#pragma unroll
+    for (int in = 0; in < 2; ++in) {
+#pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            const uint32_t c = static_cast<uint32_t>((nb + in) * 16 + 2 * l + half_id);
+            sr_g[in][l] = sr_e[blk * 128u + c];
+            sr_u[in][l] = sr_e[half_n + blk * 128u + c];
+        }
+    }
+
+    tf_ds_cgptr_t<uint32_t> os_e = tf_ds_gconst<uint32_t>(a.gu_out_signs) +
+                                   static_cast<uint64_t>(le) * ((full_n + 31u) >> 5);
+    tf_ds_cgptr_t<uint32_t> sig_dn = tf_ds_gconst<uint32_t>(a.down_sign_in) +
+                                     static_cast<uint64_t>(le) * (half_n >> 5);
+    const Fq2MidA8 ma = Fq2MidA8Layout(a);
+    const uint32_t n_mid_blk = half_n >> 7;
+    const uint32_t col0 = blk * 128u + static_cast<uint32_t>(lane) * 4u;
+
+    int epi_pass = 0;
+#pragma clang loop unroll(disable)
+    for (int wm_hi = 0; wm_hi < 2; ++wm_hi) {
+        if (wm_hi == 1 && m_rows <= 64) break;
+#pragma unroll
+        for (int im = 0; im < 2; ++im) {
+            if (wm_hi * 64 + im * 16 >= m_rows) continue;
+            if (epi_pass > 0) tf_ds_lds_sync();
+            ++epi_pass;
+            if ((wm >> 1) == wm_hi) {
+                const int ml = wm * 32 + im * 16 + sub_lane;
+                if (ml < m_rows) {
+                    const int epi_r = (wm & 1) * 16 + sub_lane;
+                    const uint32_t sw_epi = static_cast<uint32_t>((sub_lane & 7) << 2);
+                    const float ct = centre * sum_sc[im];
+                    float* dg = sh.epi.g[epi_r];
+                    float* du = sh.epi.u[epi_r];
+#pragma unroll
+                    for (int in = 0; in < 2; ++in) {
+#pragma unroll
+                        for (int l = 0; l < 8; ++l) {
+                            const uint32_t c = static_cast<uint32_t>((nb + in) * 16 + 2 * l + half_id);
+                            dg[c ^ sw_epi] = (fg[im][in][l] - ct) * unit * sr_g[in][l];
+                            du[c ^ sw_epi] = (fu[im][in][l] - ct) * unit * sr_u[in][l];
+                        }
+                    }
+                }
+            }
+            tf_ds_lds_sync();
+#pragma clang loop unroll(disable)
+            for (int u = 0; u < 2; ++u) {
+                const int epi_r = wave * 2 + u;
+                const int out_wm = wm_hi * 2 + (epi_r >> 4);
+                const int out_ml = out_wm * 32 + im * 16 + (epi_r & 15);
+                if (out_ml < m_rows) {
+                    float vg[4], vu[4];
+                    UnrotateOut128Reg(sh.epi.g[epi_r], os_e, blk * 128u, lane, vg, epi_r & 7);
+                    UnrotateOut128Reg(sh.epi.u[epi_r], os_e, half_n + blk * 128u, lane, vu, epi_r & 7);
+                    float v[4] = {
+                        tf_ds_act_swiglu_clamp(vg[0], vu[0], a.swiglu_limit),
+                        tf_ds_act_swiglu_clamp(vg[1], vu[1], a.swiglu_limit),
+                        tf_ds_act_swiglu_clamp(vg[2], vu[2], a.swiglu_limit),
+                        tf_ds_act_swiglu_clamp(vg[3], vu[3], a.swiglu_limit)};
+                    const uint64_t pos = static_cast<uint64_t>(row0 + out_ml);
+                    Fq2WaveQuantBlock128(
+                        v, sig_dn, col0,
+                        tf_ds_gmut<uint32_t>(ma.i8_addr) + pos * (half_n >> 2) + blk * 32u,
+                        tf_ds_gmut<float>(ma.sc_addr) + pos * n_mid_blk + blk,
+                        tf_ds_gmut<int32_t>(ma.sm_addr) + pos * n_mid_blk + blk, lane);
+                }
+            }
+        }
+    }
+}
+
 /* 8. Prefill Compacted Down 64-token Tile WMMA (FP32 and BF16 down_out, BK=32 ping-pong 12,288 B LDS -> 5 WGs/WGP).
  * Grid: (d / 128 = 40, max_tiles, 1), Block: 256. */
 extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(10, 16))) tf_ds_fq2_moe_down_pre(tf_ds_fitq2_moe_args a) {
@@ -1935,6 +2504,18 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(256, 256),
 
 extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(10, 16))) tf_ds_fq2_moe_down_pre_bf16(tf_ds_fitq2_moe_args a) {
     Fq2DownPreBody<true>(a);
+}
+
+/* 8b. Wide Prefill Compacted Down 128-token Tile WMMA (4wm x 4wn, BM=128, BN=128, BK=64 ping-pong 32,768 B LDS -> 3 WGs/WGP = 12w/SIMD).
+ * Halves weight reads/decodes for hot experts (>64 tokens), cuts barriers by 4x (18 vs 72 per 128 tokens),
+ * uses all 512 threads for activation loads, and uses 2-pass 64-row epilogue (0-bit exact to Fq2DownPreBody!).
+ * Grid: (d / 128 = 40, max_tiles, 1), Block: 512. */
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(12, 16))) tf_ds_fq2_moe_down_pre128(tf_ds_fitq2_moe_args a) {
+    Fq2DownPre128Body<false>(a);
+}
+
+extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(12, 16))) tf_ds_fq2_moe_down_pre128_bf16(tf_ds_fitq2_moe_args a) {
+    Fq2DownPre128Body<true>(a);
 }
 
 /* 9. Weighted Combine (FP32, FP32 accumulate, BF16). Grid: (((d/4)+255)/256, rows, 1), Block: 256. */

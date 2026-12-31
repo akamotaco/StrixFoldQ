@@ -64,19 +64,25 @@ pub const Tap = struct {
         }
 
         const t = try gpa.create(Tap);
-        errdefer gpa.destroy(t);
+        var init_done = false;
+        errdefer if (!init_done) gpa.destroy(t);
+        const dir_owned = try gpa.dupe(u8, dir_s);
+        errdefer if (!init_done) gpa.free(dir_owned);
+        var g_xchg = try gpu.DeviceBuffer.alloc(d, 2 * max_xchg_elems * 2);
+        errdefer if (!init_done) g_xchg.free();
         t.* = .{
             .gpa = gpa,
             .io = io,
             .d = d,
-            .dir = try gpa.dupe(u8, dir_s),
+            .dir = dir_owned,
             .rank = rank,
             .world = world,
             .layer_lo = lo,
             .layer_hi = hi,
             .capture_head = cap_head,
-            .g_xchg = try gpu.DeviceBuffer.alloc(d, 2 * max_xchg_elems * 2),
+            .g_xchg = g_xchg,
         };
+        init_done = true;
         errdefer t.deinitNoFlush();
 
         var total_bytes: usize = 0;
@@ -130,9 +136,11 @@ pub const Tap = struct {
         errdefer t.gpa.free(owned);
         var buf = try gpu.DeviceBuffer.alloc(t.d, bytes);
         errdefer buf.free();
+        try t.entries.ensureUnusedCapacity(t.gpa, 1);
+        try t.by_name.ensureUnusedCapacity(t.gpa, 1);
         const idx = t.entries.items.len;
-        try t.entries.append(t.gpa, .{ .name = owned, .k = k, .sharded = sharded, .buf = buf });
-        try t.by_name.put(t.gpa, owned, idx);
+        t.entries.appendAssumeCapacity(.{ .name = owned, .k = k, .sharded = sharded, .buf = buf });
+        t.by_name.putAssumeCapacity(owned, idx);
         return bytes;
     }
 

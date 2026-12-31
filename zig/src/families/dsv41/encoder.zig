@@ -400,15 +400,20 @@ pub const Encoder = struct {
                 e.unlock();
                 const is_cancelled = c.check(c.ptr);
                 e.lock();
-                if (is_cancelled) return error.Cancelled;
                 if (e.find(images) != j) {
                     rushed = false;
                     e.gate.clearRush(j);
                     return error.NotEncoded;
                 }
+                if (is_cancelled) return error.Cancelled;
                 if (j.state == .done or j.pics[k].ready or j.pics[k].skipped or j.err != null) break;
             }
             e.pic_done.waitTimeout(e.io, &e.mutex, .{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } }) catch {};
+            if (e.find(images) != j) {
+                rushed = false;
+                e.gate.clearRush(j);
+                return error.NotEncoded;
+            }
         }
         if (j.err) |err| return err;
         if (j.pics[k].skipped) try e.encodeNow(j, k, images[k]);

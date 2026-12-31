@@ -254,6 +254,7 @@ pub const Store = struct {
     fn fitting(s: *Store, a: Allocator, marks_: []const u32) ![]const u32 {
         defer a.free(marks_);
         var out: std.ArrayList(u32) = .empty;
+        errdefer out.deinit(a);
         for (marks_) |at| {
             const bytes = s.family.vtable.bytes(s.family.ptr, at);
             if (bytes <= s.budget) try out.append(a, at) else {
@@ -283,6 +284,7 @@ pub const Store = struct {
     pub fn marks(s: *const Store, a: Allocator, prompt: []const u32, from: u32, history_len: u32, shared: []const u32, starts: []const u32, previous: []const u32) ![]const u32 {
         if (prompt.len < s.rules.min_prompt) return &.{};
         var out: std.ArrayList(u32) = .empty;
+        errdefer out.deinit(a);
         var want: std.ArrayList(u32) = .empty;
         defer want.deinit(a);
         try want.append(a, history_len);
@@ -396,11 +398,16 @@ pub const Store = struct {
         const read = s.family.vtable.read orelse return have;
         const m = im.best(prompt, starts, s.rules.planned, if (have) |x| x.at else 0) orelse return have;
         const bytes = s.family.vtable.bytes(s.family.ptr, m.at);
-        while (bytes <= s.budget and s.held + s.spare() + bytes > s.budget) {
+        if (bytes > s.budget) return have;
+        while (s.held + s.spare() + bytes > s.budget) {
+            const free_ = s.spare();
+            if (free_ > 0) {
+                if (s.family.vtable.trim) |f| f(s.family.ptr, s.budget -| s.held -| bytes);
+                if (s.spare() < free_) continue;
+            }
             s.remove(s.victimBut(have, prompt) orelse return have);
             s.counts.evicted += 1;
         }
-        if (bytes > s.budget) return have;
         const e = s.gpa.create(Entry) catch return have;
         e.* = .{ .tokens = &.{}, .at = m.at, .saved = undefined, .bytes = bytes, .born = @intCast(prompt.len), .used = s.clock, .last = &.{}, .shared = true };
         e.tokens = s.gpa.dupe(u32, m.tokens) catch return s.drop(e, have, false);
@@ -411,9 +418,12 @@ pub const Store = struct {
             s.unlearn(im, key);
             return s.drop(e, have, false);
         };
+        const charged = if (s.family.vtable.charged) |f| f(s.family.ptr, e.saved) else bytes;
+        e.bytes = charged;
         im.touch(key);
         s.entries.append(s.gpa, e) catch return s.drop(e, have, true);
-        s.held += bytes;
+        s.held += charged;
+        if (s.family.vtable.trim) |f| f(s.family.ptr, s.budget -| s.held);
         if (!@import("builtin").is_test) std.log.info("prompt cache: read {d} learned tokens from disk", .{m.at});
         return e;
     }

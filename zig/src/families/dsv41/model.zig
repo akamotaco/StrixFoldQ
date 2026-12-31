@@ -322,6 +322,10 @@ pub const Model = struct {
         m.decode_fp16_gather = try dc.parseScope3(dc.envSlice("TF_DS_DECODE_FP16_GATHER"));
         tri_attn.attn_splits_par4 = try dc.parseScope3(dc.envSlice("TF_DS_ATTN_SPLITS_PAR4"));
         fitq_experts.prefill_down_bf16 = try dc.parseBoolEnv(dc.envSlice("TF_DS_MOE_PREFILL_BF16"), false);
+        fitq_experts.prefill_bm128_min_rows = if (std.c.getenv("TF_DS_MOE_PREFILL_BM128_MIN")) |v|
+            std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.BadSetting
+        else
+            1536;
         dense.use_bf16_wmma = try dc.parseBoolEnv(dc.envSlice("TF_DS_DENSE_BF16_WMMA"), true);
         prompt.index_approx_mode = if (std.c.getenv("TF_DS_INDEX_APPROX")) |v| blk: {
             const s = std.mem.span(v);
@@ -365,8 +369,8 @@ pub const Model = struct {
         // there for the peers' handshake
         const dev_caps = try ctx.caps();
         m.kit = try gpu.Kit.open(gpa, io, d, o.hip_kit orelse try std.fs.path.join(a, &.{ o.kit_dir, "hip" }), dev_caps.archName(), .{ .drafts = o.drafts, .engram = c.engram_layers.slice().len > 0, .graphs = o.graphs, .vision = o.modalities == .text_image and o.rank == 0 });
-        m.aux_which = try tri_aux.Which.fromEnv();
         errdefer m.kit.deinit();
+        m.aux_which = try tri_aux.Which.fromEnv();
 
         // the weights (and the DSpark blocks) from the lane's rank cache; released immediately after load.
         {
@@ -664,6 +668,8 @@ pub const Model = struct {
         errdefer if (m.graphs) |*g| g.deinit();
         if (o.side) try m.rd.useSide(&m.eng);
         if (o.prefetch) try m.rd.usePrefetch(&m.eng);
+        errdefer if (m.dr) |*dr| dr.deinit();
+        errdefer if (m.pgraphs) |*g| g.deinit();
         if (o.drafts) {
             if (hostMemInfo(io)) |hm| {
                 if (hm.nonCma() < 4 * (@as(u64, 1) << 30)) {
@@ -718,8 +724,6 @@ pub const Model = struct {
                 m.dr.?.graphs = &m.pgraphs.?;
             }
         }
-        errdefer if (m.dr) |*dr| dr.deinit();
-        errdefer if (m.pgraphs) |*g| g.deinit();
         try m.stream.synchronize();
         try ctx.synchronize(); // the setup's legacy-stream copies too
         // Once the 256-row FP16 Markov cache and INT8 slice are built and synchronized, free the 63.1 MiB FP16 table.
@@ -793,6 +797,7 @@ pub const Model = struct {
             }
         }
         // Engram host-RAM acceleration (OOM-guarded after arena, vision buf, and peer weights are allocated).
+        errdefer if (m.eh) |*eh| eh.unlockMemory();
         if (m.eh) |*eh| {
             const apst_keep = if (std.c.getenv("TF_DS_ENGRAM_APST_KEEP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
             eh.apst_keep = apst_keep;

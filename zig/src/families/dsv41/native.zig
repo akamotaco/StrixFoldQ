@@ -224,6 +224,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []
     });
     errdefer st.m.close();
     st.lanes = lanes_mod.Lanes.init(gpa, st.m);
+    errdefer st.lanes.deinit();
     // sf-disk: this rank's tier, reconciled with rank 1's before the server takes a request (off: nothing changes)
     try st.lanes.attachDisk();
     if (getenv("TF_DS_FIX_K")) |t| st.lanes.fix_k = std.fmt.parseInt(usize, t, 10) catch return error.BadFixK;
@@ -250,16 +251,14 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []
     st.encoder = null;
     if (st.vision) |v| {
         const enc = try gpa.create(encoder_mod.Encoder);
+        errdefer gpa.destroy(enc);
         enc.* = .init(gpa, io, v.encoderTower(), st.m.image_rows);
         enc.options = .{
             .rows_cache_bytes = mibBytes(getenv("TF_DS_IMAGE_ROWS_CACHE_MIB")) catch return error.BadImageRowsCache,
             .rows_budget_bytes = mibBytes(getenv("TF_DS_IMAGE_ROWS_BUDGET_MIB")) catch return error.BadImageRowsBudget,
             .stream_images = true,
         };
-        enc.start() catch |err| {
-            gpa.destroy(enc);
-            return err;
-        };
+        try enc.start();
         st.encoder = enc;
     }
     errdefer if (st.encoder) |enc| stopEncoder(gpa, enc);

@@ -81,11 +81,15 @@ pub const Pil = struct {
     }
 
     pub fn stop(p: *Pil, gpa: Allocator) void {
+        const had_child = p.child.stdin != null or p.child.stdout != null;
         if (p.child.stdin) |f| {
             f.close(p.io);
             p.child.stdin = null;
+        }
+        if (had_child) _ = p.child.wait(p.io) catch {};
+        if (p.child.stdout) |f| {
+            f.close(p.io);
             p.child.stdout = null;
-            _ = p.child.wait(p.io) catch {};
         }
         gpa.destroy(p);
     }

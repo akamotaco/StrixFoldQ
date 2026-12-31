@@ -118,8 +118,11 @@ pub const Prefetcher = struct {
         if (pf.s != null) return;
         var s = try gpu.Stream.init(e.d, true);
         errdefer s.deinit();
-        pf.fork = try gpu.Event.init(e.d, false);
-        pf.join = try gpu.Event.init(e.d, false);
+        var fork = try gpu.Event.init(e.d, false);
+        errdefer fork.deinit();
+        const join = try gpu.Event.init(e.d, false);
+        pf.fork = fork;
+        pf.join = join;
         pf.s = s;
         pf.out = false;
         pf.budget_bytes = readBudgetEnv();

@@ -513,9 +513,14 @@ const Compiler = struct {
             const full = if (ns != null and std.mem.indexOf(u8, name.string, "::") == null) try std.fmt.allocPrint(c.a, "{s}::{s}", .{ ns.?, name.string }) else name.string;
             try names.append(c.a, full);
             const saved = c.doc;
-            defer c.doc = saved;
+            const saved_refs = c.refs;
+            defer {
+                c.doc = saved;
+                c.refs = saved_refs;
+            }
             const schema_v = f.object.get("parameters") orelse Value{ .null = {} };
             c.doc = schema_v;
+            c.refs = .empty;
             try params.append(c.a, try c.parameters(schema_v));
         }
         const open = "\n\n<" ++ dsml ++ " calls>\n";
@@ -534,6 +539,11 @@ const Compiler = struct {
     const Modes = struct { raw: bool, json: bool, raw_enum: ?[]const []const u8 = null };
 
     fn modes(c: *Compiler, v: Value) Error!Modes {
+        return c.modesDepth(v, 0);
+    }
+
+    fn modesDepth(c: *Compiler, v: Value, depth: u32) Error!Modes {
+        if (depth > 64) return .{ .raw = true, .json = true };
         if (v != .object) return .{ .raw = true, .json = true };
         const o = v.object;
         if (o.get("$ref")) |r| {
@@ -543,7 +553,7 @@ const Compiler = struct {
             var it = std.mem.splitScalar(u8, r.string[1..], '/');
             if (r.string.len > 1) _ = it.next();
             while (it.next()) |part| at = if (at == .object) (at.object.get(part) orelse return .{ .raw = true, .json = true }) else return .{ .raw = true, .json = true };
-            return c.modes(at);
+            return c.modesDepth(at, depth + 1);
         }
         if (o.get("enum") orelse (if (o.get("const")) |k| Value{ .array = blk: {
             var arr: std.json.Array = .init(c.a);
@@ -561,7 +571,7 @@ const Compiler = struct {
         if (o.get("anyOf") orelse o.get("oneOf")) |alts| {
             var m: Modes = .{ .raw = false, .json = false };
             if (alts == .array) for (alts.array.items) |alt| {
-                const x = try c.modes(alt);
+                const x = try c.modesDepth(alt, depth + 1);
                 m.raw = m.raw or x.raw;
                 m.json = m.json or x.json or x.raw_enum != null;
             };

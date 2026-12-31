@@ -86,7 +86,7 @@ pub fn post(srv: *Server, conn: *Conn, a: Allocator) void {
         }
         break :blk .{ chat, body };
     };
-    var reply: Reply = .{ .a = a, .conn = conn, .model = openai.replyModel(srv, prepared[1]) };
+    var reply: Reply = .{ .gpa = srv.gpa, .a = a, .conn = conn, .model = openai.replyModel(srv, prepared[1]) };
     reply.init() catch return;
     var wire: Wire = .{ .reply = &reply };
     openai.run(srv, a, wire.out(), .{ .conn = conn }, true, prepared[0]);
@@ -153,6 +153,7 @@ const Pending = struct { kind: []const u8, text: []const u8 };
 
 /// Typed Messages events from chat chunks, each delta on a block of its own type.
 const Reply = struct {
+    gpa: Allocator,
     a: Allocator,
     conn: *Conn,
     model: []const u8,
@@ -339,7 +340,9 @@ const Reply = struct {
             }
             var complete = false;
             if (std.mem.endsWith(u8, std.mem.trimEnd(u8, args, " \t\r\n"), "}")) {
-                if (json.parseText(r.a, args) catch null) |res| complete = res == .ok and res.ok == .object;
+                var tmp: std.heap.ArenaAllocator = .init(r.gpa);
+                defer tmp.deinit();
+                if (json.parseText(tmp.allocator(), args) catch null) |res| complete = res == .ok and res.ok == .object;
             }
             if (!complete and !final) return;
             try r.close();

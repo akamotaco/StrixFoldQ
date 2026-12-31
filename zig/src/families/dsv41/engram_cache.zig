@@ -178,6 +178,7 @@ pub const LayerCache = struct {
     s_buf: []u8 = &.{},
     victim: []u8 = &.{},
     locked: bool = false,
+    locked_mask: u8 = 0,
     mutex: std.Io.Mutex = .init,
 
     pub fn init(gpa: std.mem.Allocator, budget_bytes: usize, row_w: usize, row_s: usize, store_s: bool) !LayerCache {
@@ -212,15 +213,18 @@ pub const LayerCache = struct {
 
     pub fn lockMemory(c: *LayerCache) usize {
         if (c.sets == 0) return 0;
-        if (c.locked) return c.bytesUsed();
+        if (c.locked_mask != 0) return c.lockedBytes();
         var got: usize = 0;
+        var mask: u8 = 0;
         var all_ok = true;
         const tb = std.mem.sliceAsBytes(c.tags);
         if (lockSlice(tb.ptr, tb.len)) {
             got += tb.len;
+            mask |= 1;
         } else all_ok = false;
         if (lockSlice(c.w_buf.ptr, c.w_buf.len)) {
             got += c.w_buf.len;
+            mask |= 2;
         } else {
             all_ok = false;
             std.log.warn("engram_cache: mlock failed for w_buf ({d} MiB); falling back to pre-faulted pages", .{c.w_buf.len >> 20});
@@ -230,6 +234,7 @@ pub const LayerCache = struct {
         if (c.store_s and c.s_buf.len > 0) {
             if (lockSlice(c.s_buf.ptr, c.s_buf.len)) {
                 got += c.s_buf.len;
+                mask |= 4;
             } else {
                 all_ok = false;
                 @memset(c.s_buf, 0);
@@ -237,20 +242,31 @@ pub const LayerCache = struct {
         }
         if (lockSlice(c.victim.ptr, c.victim.len)) {
             got += c.victim.len;
+            mask |= 8;
         } else all_ok = false;
+        c.locked_mask = mask;
         c.locked = all_ok and got > 0;
         return got;
     }
 
+    fn lockedBytes(c: *const LayerCache) usize {
+        var total: usize = 0;
+        if (c.locked_mask & 1 != 0) total += c.tags.len * @sizeOf(u64);
+        if (c.locked_mask & 2 != 0) total += c.w_buf.len;
+        if (c.locked_mask & 4 != 0) total += c.s_buf.len;
+        if (c.locked_mask & 8 != 0) total += c.victim.len;
+        return total;
+    }
+
     pub fn deinit(c: *LayerCache, gpa: std.mem.Allocator) void {
         if (c.sets > 0) {
-            if (c.locked) {
+            if (c.locked_mask & 1 != 0) {
                 const tb = std.mem.sliceAsBytes(c.tags);
                 unlockSlice(tb.ptr, tb.len);
-                unlockSlice(c.w_buf.ptr, c.w_buf.len);
-                if (c.store_s) unlockSlice(c.s_buf.ptr, c.s_buf.len);
-                unlockSlice(c.victim.ptr, c.victim.len);
             }
+            if (c.locked_mask & 2 != 0) unlockSlice(c.w_buf.ptr, c.w_buf.len);
+            if (c.locked_mask & 4 != 0) unlockSlice(c.s_buf.ptr, c.s_buf.len);
+            if (c.locked_mask & 8 != 0) unlockSlice(c.victim.ptr, c.victim.len);
             gpa.free(c.tags);
             gpa.free(c.w_buf);
             if (c.store_s) gpa.free(c.s_buf);

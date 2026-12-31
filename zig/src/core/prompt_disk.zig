@@ -215,6 +215,7 @@ pub const Tier = struct {
         try t.sub("b");
         errdefer t.freeIndex();
         try index.scan(t);
+        errdefer t.others.deinit(gpa);
         namespace.scanOthers(t, identity);
         t.thread = try std.Thread.spawn(.{}, writer.writer, .{t});
         return t;
@@ -368,6 +369,9 @@ pub const Tier = struct {
         const files = t.runFiles(missing) + (if (state) t.stateFile(kk) else 0);
         if (charge_ > t.queueRoom()) return t.skipped(.queue);
         if (t.freeBytes() < t.cfg.floor + files) return t.skipped(.floor);
+        var guarded = false;
+        var stands = false;
+        defer if (guarded) t.unguard(keys, !stands);
         if (t.bytes + t.others_bytes + files > t.cfg.budget) {
             namespace.sweepOthers(t, files);
             // the follower refuses what passes its budget; the leader evicts and tells it (plan.victims)
@@ -378,8 +382,7 @@ pub const Tier = struct {
                 for (keys) |k| if (t.blocks.getPtr(k)) |b| {
                     b.guard = true;
                 };
-                var stands = false;
-                defer t.unguard(keys, !stands);
+                guarded = true;
                 while (t.bytes + t.others_bytes + files > t.cfg.budget) {
                     const v = t.victim() orelse break;
                     try victims.append(gpa, v);
@@ -391,7 +394,6 @@ pub const Tier = struct {
                     p.victims = try victims.toOwnedSlice(gpa);
                     return p;
                 }
-                stands = true;
             }
         }
         // the plan stands: blocks pending, the state pending with its references, the queue reserved
@@ -407,6 +409,7 @@ pub const Tier = struct {
             gpa.free(out_victims);
             return e;
         };
+        stands = true;
         for (out_runs) |r| for (keys[r.first..][0..r.n]) |k| {
             t.blocks.putAssumeCapacity(k, .{ .bytes = head_bytes + t.block_bytes, .status = .pending });
             t.bytes += head_bytes + t.block_bytes;
@@ -432,7 +435,11 @@ pub const Tier = struct {
             b.guard = false;
             if (reclaim and b.refs == 0 and !b.pinned) t.forgetBlock(k, &del);
         };
-        t.pushDelete(&.{}, del.toOwnedSlice(t.gpa) catch &.{});
+        const owned = del.toOwnedSlice(t.gpa) catch {
+            del.deinit(t.gpa);
+            return;
+        };
+        t.pushDelete(&.{}, owned);
     }
 
     fn skipped(t: *Tier, why: Reason) Plan {
@@ -483,7 +490,11 @@ pub const Tier = struct {
         if (gone.items.len == 0) return;
         var del: std.ArrayList(Key) = .empty;
         for (gone.items) |k| t.forgetBlock(k, &del);
-        t.pushDelete(&.{}, del.toOwnedSlice(t.gpa) catch return);
+        const owned = del.toOwnedSlice(t.gpa) catch {
+            del.deinit(t.gpa);
+            return;
+        };
+        t.pushDelete(&.{}, owned);
     }
 
     /// A block found missing or corrupt: every state on disk that lists it goes (each would fail the same way).
@@ -520,7 +531,11 @@ pub const Tier = struct {
             del.deinit(t.gpa);
             return;
         };
-        t.pushDelete(states, del.toOwnedSlice(t.gpa) catch &.{});
+        const blocks: []Key = del.toOwnedSlice(t.gpa) catch blk: {
+            del.deinit(t.gpa);
+            break :blk &.{};
+        };
+        t.pushDelete(states, blocks);
     }
 
     fn forgetBlock(t: *Tier, key: Key, del: ?*std.ArrayList(Key)) void {

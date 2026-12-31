@@ -1236,7 +1236,7 @@ pub fn attnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
     ch.attn_rot_ready = false;
     var rot: ?tri_hc.FinishRot = null;
     var sc2: fitq_linear.Scratch = ch.attn_rot_sc2;
-    if (ch.n > 128) if (ch.fql) |fsc| {
+    if (ch.fql) |fsc| {
         if (fitq_linear.canPairRotPlain8(e.fql, lay.wq_a, lay.wkv, fsc, ch.n) and lay.wq_a.k == c.hidden) {
             const i8_off = std.mem.alignForward(usize, ch.n * c.hidden, 256);
             const sc_off = std.mem.alignForward(usize, ch.n * (c.hidden / 128) * 4, 256);
@@ -1247,6 +1247,7 @@ pub fn attnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
                 .act_scale = fsc.act_scale + sc_off,
                 .act_sum = fsc.act_sum,
                 .x_rot = fsc.x_rot,
+                .done_cnt = fsc.done_cnt,
             };
             rot = .{ .q2 = .{
                 .sign_in1 = lay.wq_a.fitq.?.sign_in,
@@ -1258,7 +1259,7 @@ pub fn attnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
                 .skip_out = !ch.keep_x and e.hin_tap == null and lay.comp_wkv == null and lay.idx_wq_b == null,
             } };
         }
-    };
+    }
     if (ch.pending) {
         const res = try tri_hc.hcPrePfRot(e.t, ch.h, lay.hc_attn[0], lay.hc_attn[1], lay.hc_attn[2], ch.pre, lay.attn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_a, ch.post, ch.comb, ch.part, .{ .gathered = ch.gm, .world = e.world, .h_out = chunkHAlt(ch) }, rot, ch.n, c.hidden);
         swapStreams(ch, res.src);
@@ -1339,8 +1340,12 @@ fn mmPair(
         if (fitq_linear.canPairRotPlain8(e.fql, l1, l2, fsc, ch.n)) {
             const fql = e.fql.?;
             const sc2 = try fitq_linear.rotQuant2B128(fql, e.s, l1.fitq.?.sign_in, l2.fitq.?.sign_in, fsc, x, ldx, ch.n, l1.k);
-            try fitq_linear.linearPreRotated(fql, e.s, l1, fsc, out1, os1, ch.n, dt1 == .bf16, false);
-            try fitq_linear.linearPreRotated(fql, e.s, l2, sc2, out2, os2, ch.n, dt2 == .bf16, false);
+            if (dt1 == .bf16 and dt2 == .bf16 and fitq_linear.canPairPrePlain8Bf16(e.fql, l1, l2, fsc, ch.n)) {
+                try fitq_linear.pairPrePlain8Bf16PreRotated(fql, e.s, l1, l2, fsc, sc2, out1, os1, out2, os2, ch.n);
+            } else {
+                try fitq_linear.linearPreRotated(fql, e.s, l1, fsc, out1, os1, ch.n, dt1 == .bf16, false);
+                try fitq_linear.linearPreRotated(fql, e.s, l2, sc2, out2, os2, ch.n, dt2 == .bf16, false);
+            }
             return;
         }
     }
@@ -1372,20 +1377,33 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     const below = floor > start -| (c.window - 1);
     const ring_mode = n <= ring_extra and !(replay_floor and below);
     const one_split = !ring_mode and n <= tri.decode_rows;
-    // attn_in: wq_a and wkv of x, one prompt GEMM each, or one group up to 128 rows
+    // attn_in: wq_a and wkv of x (fused with hc_finish_c_rot_q2 across all n >= 1, or mmPair / grouped fallback).
+    // Hoist idx_proj_h (-> ch.iw) immediately while ch.x is hot in the 32 MiB MALL (before wq_b evicts ch.x).
     if (e.hin_tap) |ht| try ht.recordAttnIn(e, li, ch.x, n, c.hidden);
+    const n_comp_end = if (lay.ratio != 0) (start + n) / lay.ratio else 0;
+    const idx_iw_done = lay.ratio != 0 and lay.idx_wq_b != null and n_comp_end > 0 and n_comp_end <= ch.max_comp;
+    if (idx_iw_done) try indexWeights(e, ch, lay, n);
     const attn_pre_rot = ch.attn_rot_ready and ch.attn_rot_n == n;
     ch.attn_rot_ready = false;
     if (attn_pre_rot) {
         const fql = e.fql.?;
         const fsc = ch.fql.?;
-        try fitq_linear.linearPreRotated(fql, e.s, lay.wq_a, fsc, ch.qa, lay.wq_a.n, n, true, false);
-        try fitq_linear.linearPreRotated(fql, e.s, lay.wkv, ch.attn_rot_sc2, ch.y, hd, n, true, false);
-    } else if (n > 128) {
+        if (n <= 24 and fitq_linear.canFusePairSmallBf16(e.fql, lay.wq_a, lay.wkv, fsc, n)) {
+            try fitq_linear.pairSmallBf16PreRotated(fql, e.s, lay.wq_a, lay.wkv, fsc, ch.attn_rot_sc2, ch.qa, lay.wq_a.n, ch.y, hd, n);
+        } else if (fitq_linear.canPairPrePlain8Bf16(e.fql, lay.wq_a, lay.wkv, fsc, n)) {
+            try fitq_linear.pairPrePlain8Bf16PreRotated(fql, e.s, lay.wq_a, lay.wkv, fsc, ch.attn_rot_sc2, ch.qa, lay.wq_a.n, ch.y, hd, n);
+        } else {
+            try fitq_linear.linearPreRotated(fql, e.s, lay.wq_a, fsc, ch.qa, lay.wq_a.n, n, true, false);
+            try fitq_linear.linearPreRotated(fql, e.s, lay.wkv, ch.attn_rot_sc2, ch.y, hd, n, true, false);
+        }
+    } else if (n > 24) {
         try mmPair(e, ch, lay.wq_a, lay.wkv, ch.x, c.hidden, ch.qa, .bf16, lay.wq_a.n, ch.y, .bf16, hd);
     } else {
         try grouped(e, ch, n, &.{ lay.wq_a, lay.wkv }, &.{ ch.x, ch.x }, &.{ c.hidden, c.hidden }, &.{ ch.qa, ch.y }, &.{ lay.wq_a.n, hd }, &.{ .bf16, .bf16 });
     }
+    // Hoist kvSourceUpdate (comp_wkv + comp_wgate reading ch.x) right after wq_a/wkv and before wq_b writes ch.q:
+    // keeps ch.x warm in MALL, leaves fql scratch free for idx_wk, and keeps ch.q hot into sparseAttn (0-bit exact).
+    if (lay.ratio != 0 and lay.comp_wkv != null and !kv_done) try kvSourceUpdate(e, ch, cs, sh, li);
     const fused_qnorm = e.hin_tap == null and ch.fql != null and n <= ch.fql.?.cap and fitq_linear.canFuseRmsnormRot256(e.fql, lay.wq_b, lay.wq_a.n);
     const fused_q_rope = fused_qnorm and fitq_linear.canFuseRope(e.fql, lay.wq_b, n, hd, rd);
     if (fused_qnorm) {
@@ -1449,9 +1467,7 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     var padded = false;
     if (lay.ratio != 0) {
         const r: usize = lay.ratio;
-        if (lay.comp_wkv != null and !kv_done) try kvSourceUpdate(e, ch, cs, sh, li);
         const src = sh.kv_layer orelse return error.NoKvSource;
-        const n_comp_end = (start + n) / r;
         // vis = (pos + 1) // ratio: the compressed entries row i may see (host-made: the same integers)
         if (!ch.up.vis_valid or ch.up.vis_start != start or ch.up.vis_n != n or ch.up.vis_ratio != r) {
             var vis_host: [4096]i64 = undefined;
@@ -1463,7 +1479,7 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
             ch.up.vis_n = n;
             ch.up.vis_ratio = r;
         }
-        if (lay.idx_wq_b) |wqb| try indexer(e, ch, cs, sh, li, wqb, src, n_comp_end, rope);
+        if (lay.idx_wq_b) |wqb| try indexer(e, ch, cs, sh, li, wqb, src, n_comp_end, rope, idx_iw_done);
         const kk = sh.kk orelse return error.NoIndexerSelection;
         comp = .{ .fp4 = .{ .codes = cs.comp_codes[src], .scales = cs.comp_scales[src] } };
         n_idx = kk;
@@ -1666,11 +1682,30 @@ fn visBlock(e: *const Engine, ch: *const Chunk, r0: usize, m: usize) !u64 {
     return ch.vis_blk;
 }
 
+/// Indexer head weights `ch.iw = bf16((x @ idx_proj_h^T) * indexScale)` (0-bit exact).
+fn indexWeights(e: *const Engine, ch: *const Chunk, lay: weights.Layer, n: usize) !void {
+    const c = e.c;
+    const ih = c.index_heads;
+    const idx_sc = exact.indexScale(c.index_head_dim, ih);
+    if (n <= tri.decode_rows) {
+        // a decode-sized chunk: fused row-invariant matmul + bf16_scale (0-bit exact to rowmm2 + bf16Scale)
+        try tri_norm.rowmmWts(e.t, ch.x, c.hidden, lay.idx_proj_h, idx_sc, ch.iw, n, c.hidden, ih);
+    } else if (!try tri_norm.gateLogitsBf16Scale(e.t, ch.x, lay.idx_proj_h, ch.iw, idx_sc, n, c.hidden, ih)) {
+        if (ch.wl == 0) return error.MissingKernel;
+        if (!try tri_norm.gateLogits(e.t, ch.x, lay.idx_proj_h, ch.wl, n, c.hidden, ih)) {
+            if (lay.idx_proj == 0) return error.MissingKernel;
+            try e.ops.toF32(e.s, ch.x, ch.xf, n * c.hidden);
+            try e.blas.xwT(ch.xf, lay.idx_proj, ch.wl, n, c.hidden, ih);
+        }
+        try e.exact.bf16Scale(e.s, ch.wl, ch.iw, n * ih, idx_sc);
+    }
+}
+
 /// The indexer of a layer with index queries (switch "prompt_keys", layers before the candidate source): the
 /// queries (idx_wq_b of q's latent, RoPE, fp4_qd's bytes), the heads' weights (x.float() @ idx_proj.t() through cuBLAS,
 /// or aux.gate_logits from the fp16 weight; to bf16, times idx_dim ** -0.5 * idx_heads ** -0.5), each row's int64 keys
 /// of the kv source's index keys and the top-k selection into cidx.
-fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, wqb: weights.Linear, src: usize, n_comp_end: usize, rope: Rope) !void {
+fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, wqb: weights.Linear, src: usize, n_comp_end: usize, rope: Rope, iw_done: bool) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     const n = ch.n;
@@ -1687,19 +1722,7 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
         // switch "idx": fp4_qd's bytes in one launch
         try tri_attn.fp4QdP2(e.t, ch.iq, ch.iq4, n * ih * id);
     }
-    const idx_sc = exact.indexScale(id, ih);
-    if (n <= tri.decode_rows) {
-        // a decode-sized chunk: fused row-invariant matmul + bf16_scale (0-bit exact to rowmm2 + bf16Scale)
-        try tri_norm.rowmmWts(e.t, ch.x, c.hidden, lay.idx_proj_h, idx_sc, ch.iw, n, c.hidden, ih);
-    } else if (!try tri_norm.gateLogitsBf16Scale(e.t, ch.x, lay.idx_proj_h, ch.iw, idx_sc, n, c.hidden, ih)) {
-        if (ch.wl == 0) return error.MissingKernel;
-        if (!try tri_norm.gateLogits(e.t, ch.x, lay.idx_proj_h, ch.wl, n, c.hidden, ih)) {
-            if (lay.idx_proj == 0) return error.MissingKernel;
-            try e.ops.toF32(e.s, ch.x, ch.xf, n * c.hidden);
-            try e.blas.xwT(ch.xf, lay.idx_proj, ch.wl, n, c.hidden, ih);
-        }
-        try e.exact.bf16Scale(e.s, ch.wl, ch.iw, n * ih, idx_sc);
-    }
+    if (!iw_done) try indexWeights(e, ch, lay, n);
     const kk = @min(c.index_topk, n_comp_end);
     const keyed = li != c.candidate_source and !(c.candidate_source < li) and kk & (kk - 1) == 0;
     const k: tri_index.IndexK = .{ .fp4 = .{ .codes = cs.idx_codes[src], .scales = cs.idx_scales[src] } };
@@ -1874,7 +1897,7 @@ pub fn ffnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
     const c = e.c;
     ch.moe_rot_ready = false;
     var rot: ?tri_hc.FinishRot = null;
-    if (ch.n >= fitq_experts.prefill_min_rows) if (lay.fitq_experts) |fex| if (ch.fitq) |fsc| {
+    if (ch.n > 0) if (lay.fitq_experts) |fex| if (ch.fitq) |fsc| {
         if (fex.desc != 0 and fex.gu_sign_in != 0 and ch.n <= fsc.cap and fex.d == c.hidden) {
             rot = .{ .q1 = .{
                 .sign_in = fex.gu_sign_in,
@@ -1927,8 +1950,55 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     const moe_pre_rot = ch.moe_rot_ready and ch.moe_rot_n == n;
     ch.moe_rot_ready = false;
     var fq2_shared_split = false;
+    var fq2_shared_done = false;
     if (n < fitq_experts.prefill_min_rows) {
-        try fitq_experts.decode(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
+        if (lay.shared) |sh| {
+            if (e.hin_tap == null and fex.gu_sign_in_hash != 0 and
+                sh.w1.fitq != null and sh.w1.fitq.?.sign_in_hash == fex.gu_sign_in_hash)
+            {
+                if (ch.fql) |fql_sc| {
+                    if (n > 32 and ch.sh_g != 0 and ch.sh_u != 0 and
+                        fitq_linear.canFuseSharedSwigluPre(e.fql, sh.w1, sh.w3, sh.w2, fql_sc, n))
+                    {
+                        // Single WHT128 A8 pass shared between FITQ 2.0 MoE decode (33..63 rows) and shared_experts.{w1,w3}.
+                        if (moe_pre_rot) {
+                            try fitq_experts.decodeFq2RouteOnly(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
+                        } else {
+                            try fitq_experts.decodeFq2Prep(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
+                        }
+                        try fitq_linear.sharedSwigluPreW13WithIn(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, .{
+                            .act_i8 = fsc.act_i8,
+                            .act_scale = fsc.act_scale,
+                            .act_sum = fsc.act_sum,
+                        }, ch.sh_g, ch.sh_u, n, c.swiglu_limit);
+                        try fitq_experts.decodeFq2RunPrepped(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit, false);
+                        fq2_shared_split = true;
+                    } else if (n <= 32 and fitq_linear.canFuseSharedSwiglu(e.fql, sh.w1, sh.w3, sh.w2, fql_sc, n)) {
+                        // Single WHT128 A8 pass shared between FITQ 2.0 MoE decode (1..32 rows) and fused shared_experts.
+                        if (moe_pre_rot) {
+                            try fitq_experts.decodeFq2RouteOnly(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
+                        } else {
+                            try fitq_experts.decodeFq2Prep(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
+                        }
+                        try fitq_experts.decodeFq2RunPrepped(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit, false);
+                        try fitq_linear.sharedSwigluFusedWithIn(e.fql.?, e.s, sh.w1, sh.w3, sh.w2, fql_sc, .{
+                            .act_i8 = fsc.act_i8,
+                            .act_scale = fsc.act_scale,
+                            .act_sum = fsc.act_sum,
+                        }, ch.moeOut(e), d, n, c.swiglu_limit, true);
+                        fq2_shared_done = true;
+                    }
+                }
+            }
+        }
+        if (!fq2_shared_split and !fq2_shared_done) {
+            if (moe_pre_rot) {
+                try fitq_experts.decodeFq2RouteOnly(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
+                try fitq_experts.decodeFq2RunPrepped(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit, false);
+            } else {
+                try fitq_experts.decode(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
+            }
+        }
     } else {
         if (lay.shared) |sh| {
             if (e.hin_tap == null and ch.sh_g != 0 and ch.sh_u != 0 and n > 32 and fex.gu_sign_in_hash != 0 and
@@ -1962,7 +2032,7 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     if (lay.shared) |sh| {
         if (fq2_shared_split) {
             try fitq_linear.sharedSwigluPreW2Finish(e.fql.?, e.s, sh.w1, sh.w2, ch.fql.?, ch.sh_g, ch.sh_u, ch.moeOut(e), d, n, true);
-        } else {
+        } else if (!fq2_shared_done) {
             try sharedExpert(e, ch, sh, ch.x, n, .{ .g = ch.sh_g, .u = ch.sh_u, .h = ch.sh_h }, ch.moeOut(e), n <= 20);
         }
         if (e.hin_tap) |ht| try ht.recordSharedW2In(e, li, ch.sh_h, n, sh.w1.n);

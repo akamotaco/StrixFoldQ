@@ -100,6 +100,11 @@ pub const params = struct {
     pub const FitqWoaDecT4Bf16 = extern struct { st0: u64, st1: u64, st2: u64, st3: u64, sr0: u64, sr1: u64, sr2: u64, sr3: u64, os0: u64, os1: u64, os2: u64, os3: u64, act_i8: u64, act_scale: u64, act_sum: u64, y: u64, n_group: i32, k: i32, groups: i32, rows: i32, ldy: i64, unit: f32, c_shift: f32 };
     pub const FitqLinPreT4F32 = extern struct { streams: u64, s_row: u64, out_signs: u64, act_i8: u64, act_scale: u64, act_sum: u64, y: u64, m: i32, n: i32, k: i32, ldy: i64, unit: f32, c_shift: f32, accumulate: i32 };
     pub const FitqLinPreT4Bf16 = extern struct { streams: u64, s_row: u64, out_signs: u64, act_i8: u64, act_scale: u64, act_sum: u64, y: u64, m: i32, n: i32, k: i32, ldy: i64, unit: f32, c_shift: f32 };
+    pub const FitqLinPrePairPlain8Bf16 = extern struct {
+        streams1: u64, s_row1: u64, out_signs1: u64, act_i8_1: u64, act_scale_1: u64, y1: u64,
+        streams2: u64, s_row2: u64, out_signs2: u64, act_i8_2: u64, act_scale_2: u64, y2: u64,
+        m: i32, n1: i32, n2: i32, k: i32, ldy1: i64, ldy2: i64, unit1: f32, unit2: f32,
+    };
     pub const FitqLinPreAddBf16 = extern struct { streams: u64, s_row: u64, out_signs: u64, act_i8: u64, act_scale: u64, act_sum: u64, add_src: u64, y: u64, m: i32, n: i32, k: i32, ldy: i64, unit: f32, c_shift: f32 };
     pub const FitqLinPreT4Bf16Rope = extern struct { streams: u64, s_row: u64, out_signs: u64, act_i8: u64, act_scale: u64, act_sum: u64, y: u64, cos_t: u64, sin_t: u64, pos: u64, m: i32, n: i32, k: i32, rd: i32, ldy: i64, unit: f32, c_shift: f32 };
     pub const Fitq2DecSmall2 = extern struct { streams1: u64, s_row1: u64, streams2: u64, s_row2: u64, act_i8: u64, act_scale: u64, act_sum: u64, y1_rot: u64, y2_rot: u64, n1: i32, n2: i32, k: i32, rows: i32, unit1: f32, unit2: f32, c_shift: f32 };
@@ -230,8 +235,11 @@ pub fn fitqExperts(kit: *const gpu.Kit) !?fitq_experts.Kernels {
         .down_dec = try bind(kit, "fitq2.moe.down_dec", p2),
         .down_dec_fq2 = try optional(kit, "fitq2.moe.down_dec_fq2", p2),
         .gateup_pre = try bind(kit, "fitq2.moe.gateup_pre", p2),
+        .gateup_pre128 = try optional(kit, "fitq2.moe.gateup_pre128", p2),
         .down_pre = try bind(kit, "fitq2.moe.down_pre", p2),
         .down_pre_bf16 = try optional(kit, "fitq2.moe.down_pre_bf16", p2),
+        .down_pre128 = try optional(kit, "fitq2.moe.down_pre128", p2),
+        .down_pre128_bf16 = try optional(kit, "fitq2.moe.down_pre128_bf16", p2),
         .combine = try bind(kit, "fitq2.moe.combine", p2),
         .combine_add = try optional(kit, "fitq2.moe.combine_add", p2),
         .combine_bf16 = try optional(kit, "fitq2.moe.combine_bf16", p2),
@@ -283,6 +291,7 @@ pub fn fitqLinear(kit: *const gpu.Kit) !?fitq_linear.Kernels {
         .fq2_dec_plain8_f16 = try optional(kit, "fitq2.lin.dec_plain8_f16", p.FitqLinDecT4Bf16),
         .fq2_pre_plain8_f32 = try optional(kit, "fitq2.lin.pre_plain8_f32", p.FitqLinPreT4F32),
         .fq2_pre_plain8_bf16 = try optional(kit, "fitq2.lin.pre_plain8_bf16", p.FitqLinPreT4Bf16),
+        .fq2_pre_plain8_pair2_bf16 = try optional(kit, "fitq2.lin.pre_plain8_pair2_bf16", p.FitqLinPrePairPlain8Bf16),
         .fq2_dec_fq3p5_bf16_rope = try optional(kit, "fitq2.lin.dec_fq3p5_bf16_rope", p.FitqLinDecT4Bf16Rope),
         .fq2_pre_fq3p5_bf16_rope = try optional(kit, "fitq2.lin.pre_fq3p5_bf16_rope", p.FitqLinPreT4Bf16Rope),
         .fq2_dec_fq4_bf16_rope = try optional(kit, "fitq2.lin.dec_fq4_bf16_rope", p.FitqLinDecT4Bf16Rope),
@@ -333,6 +342,7 @@ pub fn fitqLinear(kit: *const gpu.Kit) !?fitq_linear.Kernels {
         .fq2_pre128_fq6_bf16 = try optional(kit, "fitq2.lin.pre128_fq6_bf16", p.FitqLinPreT4Bf16),
         .fq2_pre128_plain8_f32 = try optional(kit, "fitq2.lin.pre128_plain8_f32", p.FitqLinPreT4F32),
         .fq2_pre128_plain8_bf16 = try optional(kit, "fitq2.lin.pre128_plain8_bf16", p.FitqLinPreT4Bf16),
+        .fq2_pre128_plain8_pair2_bf16 = try optional(kit, "fitq2.lin.pre128_plain8_pair2_bf16", p.FitqLinPrePairPlain8Bf16),
         .fq2_pre128_plain8_add_bf16 = try optional(kit, "fitq2.lin.pre128_plain8_add_bf16", p.FitqLinPreAddBf16),
         .fq2_pre128_fq3p5_bf16_rope = try optional(kit, "fitq2.lin.pre128_fq3p5_bf16_rope", p.FitqLinPreT4Bf16Rope),
         .fq2_pre128_fq4_bf16_rope = try optional(kit, "fitq2.lin.pre128_fq4_bf16_rope", p.FitqLinPreT4Bf16Rope),
@@ -761,8 +771,9 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     // fitq2_moe.hip routed MoE
     const fk2: fitq_experts.Kernels = .{
         .rot_in = fake(&n), .rot_in_route = fake(&n), .dec_route = fake(&n), .pre_route = fake(&n),
-        .gateup_dec = fake(&n), .down_dec = fake(&n), .gateup_pre = fake(&n),
-        .down_pre = fake(&n), .down_pre_bf16 = fake(&n), .combine = fake(&n), .combine_add = fake(&n), .combine_bf16 = fake(&n),
+        .gateup_dec = fake(&n), .down_dec = fake(&n), .gateup_pre = fake(&n), .gateup_pre128 = fake(&n),
+        .down_pre = fake(&n), .down_pre_bf16 = fake(&n), .down_pre128 = fake(&n), .down_pre128_bf16 = fake(&n),
+        .combine = fake(&n), .combine_add = fake(&n), .combine_bf16 = fake(&n),
     };
     const fsc_tp2: fitq_experts.Scratch = .{
         .cap = 128, .top_k = 6, .e_local = 384, .act_i8 = 0x200000, .act_scale = 0x210000, .act_sum = 0x220000,
@@ -804,6 +815,17 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(fitq_experts.prompt(&fk2, s, fex_fq2, fsc_tp2, 0x1000, 5120, 0x2000, 0x3000, 7, 0x4000, 5120, 64, 6, 10.0), .{
         .{ fk2.rot_in, F2 }, .{ fk2.pre_route, F2 }, .{ fk2.gateup_pre, F2 }, .{ fk2.down_pre_bf16.?, F2 }, .{ fk2.combine_bf16.?, F2 },
     });
+    const saved_bm128 = fitq_experts.prefill_bm128_min_rows;
+    defer fitq_experts.prefill_bm128_min_rows = saved_bm128;
+    fitq_experts.prefill_bm128_min_rows = 64;
+    fitq_experts.prefill_down_bf16 = false;
+    try expectPacked(fitq_experts.prompt(&fk2, s, fex_fq2, fsc_tp2, 0x1000, 5120, 0x2000, 0x3000, 7, 0x4000, 5120, 64, 6, 10.0), .{
+        .{ fk2.rot_in, F2 }, .{ fk2.pre_route, F2 }, .{ fk2.gateup_pre128.?, F2 }, .{ fk2.gateup_pre, F2 }, .{ fk2.down_pre128.?, F2 }, .{ fk2.down_pre, F2 }, .{ fk2.combine, F2 },
+    });
+    fitq_experts.prefill_down_bf16 = true;
+    try expectPacked(fitq_experts.prompt(&fk2, s, fex_fq2, fsc_tp2, 0x1000, 5120, 0x2000, 0x3000, 7, 0x4000, 5120, 64, 6, 10.0), .{
+        .{ fk2.rot_in, F2 }, .{ fk2.pre_route, F2 }, .{ fk2.gateup_pre128.?, F2 }, .{ fk2.gateup_pre, F2 }, .{ fk2.down_pre128_bf16.?, F2 }, .{ fk2.down_pre_bf16.?, F2 }, .{ fk2.combine_bf16.?, F2 },
+    });
     // fitq2_linear.hip: Pure FITQ 2.0 Block-128 linears & head
     const flk: fitq_linear.Kernels = .{
         .fq2_rot_q_b128 = fake(&n), .fq2_rot_q2_b128 = fake(&n), .fq2_rmsnorm_rot_q_b128 = fake(&n),
@@ -813,7 +835,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
         .fq2_dec_fq5_f32 = fake(&n), .fq2_dec_fq5_bf16 = fake(&n), .fq2_pre_fq5_f32 = fake(&n), .fq2_pre_fq5_bf16 = fake(&n),
         .fq2_dec_fq5p5_f32 = fake(&n), .fq2_dec_fq5p5_bf16 = fake(&n), .fq2_pre_fq5p5_f32 = fake(&n), .fq2_pre_fq5p5_bf16 = fake(&n),
         .fq2_dec_fq6_f32 = fake(&n), .fq2_dec_fq6_bf16 = fake(&n), .fq2_pre_fq6_f32 = fake(&n), .fq2_pre_fq6_bf16 = fake(&n),
-        .fq2_dec_plain8_f32 = fake(&n), .fq2_dec_plain8_bf16 = fake(&n), .fq2_pre_plain8_f32 = fake(&n), .fq2_pre_plain8_bf16 = fake(&n),
+        .fq2_dec_plain8_f32 = fake(&n), .fq2_dec_plain8_bf16 = fake(&n), .fq2_pre_plain8_f32 = fake(&n), .fq2_pre_plain8_bf16 = fake(&n), .fq2_pre_plain8_pair2_bf16 = fake(&n),
         .fq2_dec_fq3p5_bf16_rope = fake(&n), .fq2_pre_fq3p5_bf16_rope = fake(&n),
         .fq2_dec_fq4_bf16_rope = fake(&n), .fq2_pre_fq4_bf16_rope = fake(&n),
         .fq2_dec_fq5p5_bf16_rope = fake(&n), .fq2_pre_fq5p5_bf16_rope = fake(&n),
@@ -832,7 +854,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
         .fq2_pre128_fq5_f32 = fake(&n), .fq2_pre128_fq5_bf16 = fake(&n),
         .fq2_pre128_fq5p5_f32 = fake(&n), .fq2_pre128_fq5p5_bf16 = fake(&n),
         .fq2_pre128_fq6_f32 = fake(&n), .fq2_pre128_fq6_bf16 = fake(&n),
-        .fq2_pre128_plain8_f32 = fake(&n), .fq2_pre128_plain8_bf16 = fake(&n),
+        .fq2_pre128_plain8_f32 = fake(&n), .fq2_pre128_plain8_bf16 = fake(&n), .fq2_pre128_plain8_pair2_bf16 = fake(&n),
         .fq2_pre128_plain8_add_bf16 = fake(&n),
         .fq2_pre128_fq3p5_bf16_rope = fake(&n), .fq2_pre128_fq4_bf16_rope = fake(&n),
         .fq2_pre128_fq5p5_bf16_rope = fake(&n),
@@ -914,6 +936,8 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     const fq2_p8_wqa: weights.Linear = .{ .k = 5120, .n = 1280, .fitq = .{ .kind = .plain8_b128, .streams = 0x1000, .s_row = 0x2000, .out_signs = 0x3000, .sign_in = 0x4000, .sign_in_hash = 0x91, .rot_in = 128, .rot_out = 128, .unit = 1.0, .c_shift = 0.0, .stream_bytes = 6553600 } };
     const fq2_p8_wkv: weights.Linear = .{ .k = 5120, .n = 512, .fitq = .{ .kind = .plain8_b128, .streams = 0x5000, .s_row = 0x6000, .out_signs = 0x7000, .sign_in = 0x8000, .sign_in_hash = 0x92, .rot_in = 128, .rot_out = 128, .unit = 1.0, .c_shift = 0.0, .stream_bytes = 2621440 } };
     try expectPacked(fitq_linear.pairSmallBf16(&flk, s, fq2_p8_wqa, fq2_p8_wkv, flsc, 0x1000, 5120, 0x2000, 1280, 0x3000, 512, 6), .{ .{ flk.fq2_rot_q2_b128.?, p.FitqRotQ2 }, .{ flk.fq2_dec_small2_plain8.?, p.Fitq2DecSmall2Plain8 }, .{ flk.fq2_unrot2_bf16.?, p.Fitq2Unrot2Bf16 } });
+    try expectPacked(fitq_linear.pairPrePlain8Bf16PreRotated(&flk, s, fq2_p8_wqa, fq2_p8_wkv, flsc, flsc, 0x2000, 1280, 0x3000, 512, 48), .{.{ flk.fq2_pre_plain8_pair2_bf16.?, p.FitqLinPrePairPlain8Bf16 }});
+    try expectPacked(fitq_linear.pairPrePlain8Bf16PreRotated(&flk, s, fq2_p8_wqa, fq2_p8_wkv, flsc, flsc, 0x2000, 1280, 0x3000, 512, 128), .{.{ flk.fq2_pre128_plain8_pair2_bf16.?, p.FitqLinPrePairPlain8Bf16 }});
     // Wave 6B single-launch fused small2+unrot2 (plain8/fq4/fq5), small2+swiglu (fq4, R<=8), and route_dec_fused
     var flsc_fused = flsc;
     flsc_fused.done_cnt = 0x340000;

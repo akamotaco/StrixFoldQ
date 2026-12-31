@@ -944,6 +944,8 @@ pub const Lanes = struct {
         if (self.peer != null) self.send(.done) catch {};
         if (self.disk) |d| d.close(); // (its queued writes finish first, as rank 1's do after done)
         self.disk = null;
+        var st_it = self.streams.valueIterator();
+        while (st_it.next()) |lane| if (lane.grammar) |c| c.deinit();
         self.streams.deinit(self.gpa);
         for (&self.seqs) |*q| q.deinit(self.gpa);
         self.wire.deinit(self.gpa);

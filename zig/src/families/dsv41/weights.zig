@@ -222,8 +222,12 @@ const Loader = struct {
         var b = try gpu.DeviceBuffer.alloc(L.d, bytes.len);
         errdefer b.free();
         try b.upload(0, bytes);
-        try L.w.buffers.append(L.gpa, b);
-        try L.w.named.append(L.gpa, .{ .name = try L.gpa.dupe(u8, name), .ptr = b.ptr, .len = bytes.len });
+        const owned_name = try L.gpa.dupe(u8, name);
+        errdefer L.gpa.free(owned_name);
+        try L.w.buffers.ensureUnusedCapacity(L.gpa, 1);
+        try L.w.named.ensureUnusedCapacity(L.gpa, 1);
+        L.w.buffers.appendAssumeCapacity(b);
+        L.w.named.appendAssumeCapacity(.{ .name = owned_name, .ptr = b.ptr, .len = bytes.len });
         L.w.bytes += bytes.len;
         return b.ptr;
     }
@@ -382,8 +386,12 @@ const Loader = struct {
             // Optional sparse slice patch: `<key>|patch_ids` (i32 [M]) + `<key>|patch_data` (u8 [M, stride])
             if (c.override) |ov| try L.applySparsePatch(ov, key, e.bytes, null, &b);
         }
-        try L.w.buffers.append(L.gpa, b);
-        try L.w.named.append(L.gpa, .{ .name = try L.gpa.dupe(u8, name), .ptr = b.ptr, .len = @intCast(e.bytes) });
+        const owned_name = try L.gpa.dupe(u8, name);
+        errdefer L.gpa.free(owned_name);
+        try L.w.buffers.ensureUnusedCapacity(L.gpa, 1);
+        try L.w.named.ensureUnusedCapacity(L.gpa, 1);
+        L.w.buffers.appendAssumeCapacity(b);
+        L.w.named.appendAssumeCapacity(.{ .name = owned_name, .ptr = b.ptr, .len = @intCast(e.bytes) });
         L.w.bytes += e.bytes;
         return b.ptr;
     }
@@ -507,8 +515,12 @@ const Loader = struct {
         var b = try gpu.DeviceBuffer.alloc(L.d, @intCast(oe.bytes));
         errdefer b.free();
         try L.uploadEntryFromOverride(ov, oe, &b);
-        try L.w.buffers.append(L.gpa, b);
-        try L.w.named.append(L.gpa, .{ .name = try L.gpa.dupe(u8, name), .ptr = b.ptr, .len = @intCast(oe.bytes) });
+        const owned_name = try L.gpa.dupe(u8, name);
+        errdefer L.gpa.free(owned_name);
+        try L.w.buffers.ensureUnusedCapacity(L.gpa, 1);
+        try L.w.named.ensureUnusedCapacity(L.gpa, 1);
+        L.w.buffers.appendAssumeCapacity(b);
+        L.w.named.appendAssumeCapacity(.{ .name = owned_name, .ptr = b.ptr, .len = @intCast(oe.bytes) });
         L.w.bytes += oe.bytes;
         return b.ptr;
     }

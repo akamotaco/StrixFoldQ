@@ -9,6 +9,11 @@ const tri_aux = @import("tri_aux.zig");
 /// Threshold above which prompt chunks switch from decode group kernels to WMMA prefill tiles.
 pub const prefill_min_rows: usize = 64;
 
+/// Row threshold at or above which prefill routed MoE enables hybrid BM=64/BM=128 tile routing
+/// (`cnt > 64` -> `gateup_pre128` + `down_pre128[_bf16]`, remainder `1..64` -> `gateup_pre` + `down_pre[_bf16]`, 0-bit exact).
+/// Override via `TF_DS_MOE_PREFILL_BM128_MIN` (set > chunk cap to force pure BM=64).
+pub var prefill_bm128_min_rows: usize = 1536;
+
 /// TF_DS_MOE_PREFILL_BF16=1: store prefill routed-expert `down_out` in BF16 (accumulated in FP32 by combine_bf16).
 /// Saves 125.8 MiB scratch VRAM per rank at cap=2048 and cuts combine DRAM traffic by 50%.
 /// Decode (< prefill_min_rows) and `mid` stay FP32 0-bit identical.
@@ -79,8 +84,11 @@ pub const Kernels = struct {
     down_dec: gpu.Function,
     down_dec_fq2: ?gpu.Function = null,
     gateup_pre: gpu.Function,
+    gateup_pre128: ?gpu.Function = null,
     down_pre: gpu.Function,
     down_pre_bf16: ?gpu.Function = null,
+    down_pre128: ?gpu.Function = null,
+    down_pre128_bf16: ?gpu.Function = null,
     combine: gpu.Function,
     combine_add: ?gpu.Function = null,
     combine_bf16: ?gpu.Function = null,
@@ -278,17 +286,35 @@ pub fn promptFq2Prep(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, 
     try launchOne(k.rot_in, s, @intCast(rows), 1, 256, args);
 }
 
-/// FITQ 2.0 mixed-code Block-128 prefill route + fused WMMA(BM=64) gate_up+rot_mid + WMMA(BM=64) down + combine.
+/// FITQ 2.0 mixed-code Block-128 prefill route + fused WMMA(BM=64 or hybrid BM=64/128) gate_up+rot_mid + WMMA down + combine.
 pub fn promptFq2RunPrepped(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, sc: Scratch, x: u64, ldx: usize, pick: u64, wts: u64, pick_stride: usize, out: u64, ldo: usize, rows: usize, top_k: usize, limit: f32) !void {
     if (rows == 0) return;
     try validateFq2Shape(ex, sc, rows, top_k, ldo);
     const use_dn_bf16 = prefill_down_bf16 and k.down_pre_bf16 != null and k.combine_bf16 != null;
-    const args = makeFq2Args(ex, sc, x, ldx, pick, wts, pick_stride, out, ldo, rows, top_k, 64, limit);
+    const dn128_opt = if (use_dn_bf16) k.down_pre128_bf16 else k.down_pre128;
+    const dn64 = if (use_dn_bf16) k.down_pre_bf16.? else k.down_pre;
     const slots: u32 = @intCast(rows * top_k);
+    const use_hybrid = rows >= prefill_bm128_min_rows and slots >= 65 and k.gateup_pre128 != null and dn128_opt != null;
+    if (use_hybrid) {
+        const args64 = makeFq2Args(ex, sc, x, ldx, pick, wts, pick_stride, out, ldo, rows, top_k, 192, limit);
+        var args128 = args64;
+        args128.groups = sc.groups + @as(u64, ex.e_local) * 4;
+        args128.counters = sc.counters + 12; // counters[3] = n_tiles128
+        const max_tiles64: u32 = @min(slots, ex.e_local);
+        const max_tiles128: u32 = slots / 65;
+        try launchOne(k.pre_route, s, 1, 1, 512, args64);
+        try launchOne(k.gateup_pre128.?, s, ex.inter / 128, max_tiles128, 512, args128);
+        try launchOne(k.gateup_pre, s, ex.inter / 128, max_tiles64, 512, args64);
+        try launchOne(dn128_opt.?, s, ex.d / 128, max_tiles128, 512, args128);
+        try launchOne(dn64, s, ex.d / 128, max_tiles64, 256, args64);
+        try launchOne(if (use_dn_bf16) k.combine_bf16.? else k.combine, s, ((ex.d / 4) + 255) / 256, @intCast(rows), 256, args64);
+        return;
+    }
+    const args = makeFq2Args(ex, sc, x, ldx, pick, wts, pick_stride, out, ldo, rows, top_k, 64, limit);
     const max_tiles: u32 = @min(slots, ex.e_local + (slots + 63) / 64);
     try launchOne(k.pre_route, s, 1, 1, 512, args);
     try launchOne(k.gateup_pre, s, ex.inter / 128, max_tiles, 512, args);
-    try launchOne(if (use_dn_bf16) k.down_pre_bf16.? else k.down_pre, s, ex.d / 128, max_tiles, 256, args);
+    try launchOne(dn64, s, ex.d / 128, max_tiles, 256, args);
     try launchOne(if (use_dn_bf16) k.combine_bf16.? else k.combine, s, ((ex.d / 4) + 255) / 256, @intCast(rows), 256, args);
 }
 

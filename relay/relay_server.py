@@ -861,18 +861,18 @@ class RelayServer:
         hdr_map: dict[str, str],
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
-    ) -> None:
+    ) -> bool:
         if self.cfg.mode != "tunnel":
             await self._send_json(writer, 404, {"error": "Tunnel mode is disabled (UPSTREAM_URL != tunnel)"})
-            return
+            return False
         if not self._check_tunnel_token(hdr_map):
             log.warning("Rejected unauthorized tunnel connection from %s", self._client_ip(writer, hdr_map))
             await self._send_json(writer, 401, {"error": "Unauthorized tunnel token"})
-            return
+            return False
         ws_key = hdr_map.get("sec-websocket-key", "")
         if hdr_map.get("upgrade", "").lower() != "websocket" or not ws_key:
             await self._send_json(writer, 400, {"error": "Expected WebSocket upgrade"})
-            return
+            return False
 
         accept = ws_accept_key(ws_key)
         resp = (
@@ -896,6 +896,7 @@ class RelayServer:
         finally:
             if self.tunnel is session:
                 self.tunnel = None
+        return True
 
     # ---- Main HTTP Client Handler ----
 
@@ -915,8 +916,8 @@ class RelayServer:
 
             # 1) Outbound reverse tunnel WebSocket endpoint
             if method == "GET" and path == "/_tunnel":
-                close_writer = False
-                await self._handle_tunnel_upgrade(hdr_map, reader, writer)
+                if await self._handle_tunnel_upgrade(hdr_map, reader, writer):
+                    close_writer = False
                 return
 
             # 2) CORS preflight for OpenAI/Anthropic API clients

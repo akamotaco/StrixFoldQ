@@ -43,6 +43,8 @@ pub const Mode = enum { full, search };
 const max_nfa = 40_000;
 const max_dfa = 4096;
 const max_count = 1000;
+const max_depth: u32 = 128;
+const max_nfa_depth: u32 = 512;
 
 const Set = struct {
     ascii: std.StaticBitSet(128) = .empty,
@@ -75,6 +77,7 @@ const Parser = struct {
     a: Allocator,
     src: []const u8,
     at: usize = 0,
+    depth: u32 = 0,
     diag: *Diag,
 
     fn fail(p: *Parser, comptime fmt: []const u8, args: anytype) Error {
@@ -191,6 +194,9 @@ const Parser = struct {
         const c = p.peek().?;
         switch (c) {
             '(' => {
+                if (p.depth >= max_depth) return p.fail("regex is nested too deeply", .{});
+                p.depth += 1;
+                defer p.depth -= 1;
                 p.at += 1;
                 if (p.peek() == '?') {
                     if (p.at + 1 < p.src.len and p.src[p.at + 1] == ':') {
@@ -340,6 +346,7 @@ const Nfa = struct {
     a: Allocator,
     eps: std.ArrayList(std.ArrayList(u32)) = .empty,
     edges: std.ArrayList(std.ArrayList(Range)) = .empty,
+    depth: u32 = 0,
     diag: *Diag,
 
     const Frag = struct { start: u32, end: u32 };
@@ -386,6 +393,12 @@ const Nfa = struct {
     }
 
     fn build(n: *Nfa, ast: *const Ast) Error!Frag {
+        if (n.depth >= max_nfa_depth) {
+            n.diag.set("regex is nested too deeply", .{});
+            return error.Unsupported;
+        }
+        n.depth += 1;
+        defer n.depth -= 1;
         switch (ast.*) {
             .set => |s| {
                 const f: Frag = .{ .start = try n.state(), .end = try n.state() };
@@ -414,6 +427,10 @@ const Nfa = struct {
                 return .{ .start = start, .end = at };
             },
             .cat => |items| {
+                if (items.len == 0) {
+                    const s = try n.state();
+                    return .{ .start = s, .end = s };
+                }
                 var f = try n.build(items[0]);
                 for (items[1..]) |it| {
                     const g = try n.build(it);
