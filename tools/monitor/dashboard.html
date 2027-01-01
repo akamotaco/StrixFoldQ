@@ -308,7 +308,7 @@
       <div class="card">
         <div class="card-title"><span>실시간 Decode</span><span id="ov-streams" class="pill info">0/4</span></div>
         <div><span id="ov-dec" class="big c-green">0.0</span><span class="big-unit">tok/s</span></div>
-        <div id="ov-dec-sub" class="sub">세션 평균 - tok/s · 생성 중 0t</div>
+        <div id="ov-dec-sub" class="sub">오늘 평균 - tok/s · 생성 중 0t</div>
       </div>
       <div class="card">
         <div class="card-title"><span>DSpark MTP 채택률</span><span class="pill muted">TTFT</span></div>
@@ -379,7 +379,7 @@
       <div class="card">
         <div class="card-title"><span>Decode 속도</span><span id="inf-streams" class="pill info">0/4</span></div>
         <div><span id="inf-dec" class="big c-green">0.0</span><span class="big-unit">tok/s</span></div>
-        <div id="inf-dec-sub" class="sub">평균 - · 생성 중 0t</div>
+        <div id="inf-dec-sub" class="sub">오늘 평균 - tok/s · 생성 중 0t</div>
       </div>
       <div class="card">
         <div class="card-title"><span>MTP 채택률 · TTFT</span><span class="pill muted">Speculative</span></div>
@@ -1191,8 +1191,10 @@ function renderSnapshot(snap) {
   renderAlertsTo('logs-alerts-box', snap.alerts, false);
 
   // ---- TAB 1: OVERVIEW ----
+  const todayAvgDec = Number(today.avg_decode_tps || 0);
+  const todayAvgDecStr = todayAvgDec > 0 ? todayAvgDec.toFixed(1) : '-';
   $('ov-dec').textContent = Number(llm.live_decode_tok_s || 0).toFixed(1);
-  $('ov-dec-sub').textContent = `세션 평균 ${m.avg_decode_tok_s ?? '-'} tok/s · 생성 중 ${fmtInt(m.generation_tokens_running || 0)}t`;
+  $('ov-dec-sub').textContent = `오늘 평균 ${todayAvgDecStr} tok/s · 생성 중 ${fmtInt(m.generation_tokens_running || 0)}t`;
   $('ov-streams').textContent = `실행 ${m.requests_running ?? 0}/${llm.max_batch_size || 4}`;
   $('ov-streams').className = `pill ${(m.requests_running || 0) > 0 ? 'ok' : 'muted'}`;
 
@@ -1288,7 +1290,7 @@ function renderSnapshot(snap) {
 
   // ---- TAB 2: INFERENCE ----
   $('inf-dec').textContent = Number(llm.live_decode_tok_s || 0).toFixed(1);
-  $('inf-dec-sub').textContent = `평균 ${m.avg_decode_tok_s ?? '-'} tok/s · 생성 중 ${fmtInt(m.generation_tokens_running || 0)}t`;
+  $('inf-dec-sub').textContent = `오늘 평균 ${todayAvgDecStr} tok/s · 생성 중 ${fmtInt(m.generation_tokens_running || 0)}t`;
   $('inf-streams').textContent = `실행 ${m.requests_running ?? 0}/${llm.max_batch_size || 4}`;
   $('inf-streams').className = `pill ${(m.requests_running || 0) > 0 ? 'ok' : 'muted'}`;
 
