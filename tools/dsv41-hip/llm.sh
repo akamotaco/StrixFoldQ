@@ -3,7 +3,7 @@
 #
 # 사용법:
 #   ~/llm.sh                                                                                    (대화형 제어판 — DeepSeek / Mistral 5 Flash 양자 택일)
-#   ~/llm.sh start [deepseek] [wide|524k|1m|16k] [--fitq2|--fitq2-unbound|--stock|--unbound] [--prefill-chunk=8192|4096|2048] [--thermal=MODE] [...] (DeepSeek-V4.1-Flash Pure FITQ 2.0, StrixFold)
+#   ~/llm.sh start [deepseek] [wide|524k|1m|16k] [--fitq2|--fitq2-unbound|--stock|--unbound] [--exact|--mia-opt] [--expert-topp=0|0.85|0.90|draft:0.85] [--prefill-chunk=8192|4096|2048] [--thermal=MODE] [...] (DeepSeek-V4.1-Flash Pure FITQ 2.0, StrixFold)
 #   ~/llm.sh start mistral5 [--orig|--ablit] [--mtp|--no-mtp|--draft-k=N] [--spec-ngram] [--draft-nvfp4] [--ctx=32k|64k|131k] [--slots=1|2|4] [--chunk=512|1024] [--rdma|--tcp] [--temp=X] [--thinking-budget=N] [--reserve-answer=N] [--thermal=MODE]  (Mistral 5 Flash 422B FITQ 2.0 TP=2, WarpGrid)
 #   ~/llm.sh start [stock|unbound] [wide|524k|1m|16k]                                           (기존 순서도 호환)
 #   ~/llm.sh stop                                                   (안전 종료 — 실행 중인 DeepSeek/Mistral5 자동 감지)
@@ -474,6 +474,9 @@ cmd_status() {
           /^ENGRAM_ROW_CACHE_MIB_R0=/ {ecr0=$2}
           /^ENGRAM_ROW_CACHE_MIB_R1=/ {ecr1=$2}
           /^INDEX_APPROX=/            {idxa=$2}
+          /^EXPERT_TOPP=/             {etopp=$2}
+          /^DECODE_FP16_GATHER=/      {dfp16=$2}
+          /^ATTN_SPLITS_PAR4=/        {apar4=$2}
           END {
             fimg_s = (fimg == "1") ? "+img" : ""
             ci = (cutin != "" && cutin != "0") ? ("ON(" cutin "t/" (slice?slice:"1000") "ms" fimg_s ")") : ("OFF" fimg_s)
@@ -481,6 +484,11 @@ cmd_status() {
             r1 = (ecr1 != "" ? ecr1 : (ec != "" ? ec : "0"))
             ec_s = (r0 == r1) ? (r0 "MiB") : (r0 "/" r1 "MiB")
             idx_s = (idxa != "" && idxa != "0") ? ("M" idxa) : "OFF"
+            if ((etopp != "" && etopp != "0" && etopp != "off" && substr(etopp,1,6) != "draft:") || dfp16 == "1" || dfp16 == "all" || apar4 == "1" || apar4 == "all") {
+              dm_s = "MIA-OPT(topp=" (etopp != "" ? etopp : "0") ",f16=" (dfp16 != "" ? dfp16 : "draft") ",p4=" (apar4 != "" ? apar4 : "draft") ")"
+            } else {
+              dm_s = "EXACT(0-bit)"
+            }
             px_m = (imgpx != "" && imgpx != "0") ? int(imgpx / 1048576) : 128
             th_s = (think!=""?think:"0")
             tm = (tmode?tmode:"hard")
@@ -493,8 +501,8 @@ cmd_status() {
             if (rpen != "" && (rpen+0) != 1) pen_s = pen_s (pen_s?",":"") "r=" rpen
             if (pen_s == "") pen_s = "OFF"
             else pen_s = pen_s "/w" (pwin?pwin:"128")
-            printf "  프로필: CONTEXT=%s | POOL=%s | PARALLEL=%s | THINKING=%s | PEN=%s | IDX_APX=%s | IMG=%sT/%dMP(memo=%s,rc=%sM) | CACHE=%sG | CUT_IN=%s | BODY=%sM | ENGRAM=%s\n",
-              (ctx?ctx:"?"), (pool?pool:"?"), (par?par:"?"), th_s, pen_s, idx_s, (img?img:"4096"), px_m, (imemo?imemo:"0"), (irc?irc:"0"), (cache?cache:"0.5"), ci, (bmib?bmib:"32"), ec_s
+            printf "  프로필: MODE=%s | CONTEXT=%s | POOL=%s | PARALLEL=%s | THINKING=%s | PEN=%s | IDX_APX=%s | IMG=%sT/%dMP(memo=%s,rc=%sM) | CACHE=%sG | CUT_IN=%s | BODY=%sM | ENGRAM=%s\n",
+              dm_s, (ctx?ctx:"?"), (pool?pool:"?"), (par?par:"?"), th_s, pen_s, idx_s, (img?img:"4096"), px_m, (imemo?imemo:"0"), (irc?irc:"0"), (cache?cache:"0.5"), ci, (bmib?bmib:"32"), ec_s
           }' "$active_conf"
       fi
     else
@@ -735,6 +743,7 @@ build_profile_conf() {
   upsert_conf_key "$out_conf" "INDEX_APPROX" "$DEFAULT_INDEX_APPROX"
   upsert_conf_key "$out_conf" "DECODE_FP16_GATHER" "draft"
   upsert_conf_key "$out_conf" "ATTN_SPLITS_PAR4" "draft"
+  upsert_conf_key "$out_conf" "EXPERT_TOPP" "0"
   upsert_conf_key "$out_conf" "L2_PREFETCH" "1"
   upsert_conf_key "$out_conf" "L2_PREFETCH_MIB" "16"
   upsert_conf_key "$out_conf" "ENGRAM_PIN_SCALES" "1"
@@ -1135,6 +1144,8 @@ cmd_start() {
   local variant="fitq2"
   local is_unbound=0
   local profile="wide"
+  local decode_mode="exact"
+  local expert_topp_override=""
   local thermal_mode="off"
   local index_approx_opt="${INDEX_APPROX:-$DEFAULT_INDEX_APPROX}"
   local index_approx_val="$DEFAULT_INDEX_APPROX"
@@ -1181,6 +1192,9 @@ cmd_start() {
       16k|fast)                                                      profile="16k" ;;
       unbound-16k)                                                   is_unbound=1; profile="16k" ;;
       stock-16k)                                                     is_unbound=0; profile="16k" ;;
+      --exact|--0bit|--decode-mode=exact)                            decode_mode="exact" ;;
+      --mia-opt|--mia|--turbo|--decode-mode=mia-opt|--decode-mode=mia) decode_mode="mia-opt" ;;
+      --expert-topp=*)                                               expert_topp_override="${arg#--expert-topp=}" ;;
       --thermal=*)                  thermal_mode="${arg#--thermal=}" ;;
       --balanced|--balanced-120w)   thermal_mode="balanced-120w" ;;
       --thermal|--thermal-on|--boost-140w) thermal_mode="boost-140w" ;;
@@ -1227,11 +1241,50 @@ cmd_start() {
       --no-penalty|--no-penalties)                   freq_penalty="0"; pres_penalty="0"; rep_penalty="1.0" ;;
       "") ;;
       *)
-        err "알 수 없는 옵션/프로필: $arg (사용 가능: [wide|524k|1m|16k] [--fitq2|--fitq2-unbound|--stock|--unbound] [--thermal=off|boost-140w|summer-120w|summer-140w] [--prefill-chunk=8192|4096|2048|--chunk-8k|--chunk-4k|--chunk-2k] [--index-approx=0..5|off|safe|fast|--no-index-approx] [--thinking|--no-thinking] [--thinking-budget=N] [--thinking-budget-mode=hard|soft|--soft-cut|--hard-cut] [--thinking-budget-auto|--no-thinking-budget-auto] [--freq-penalty=X] [--pres-penalty=X] [--rep-penalty=X] [--penalty-window=N] [--no-penalty] [--cut-in=on|off|토큰수 | --no-cut-in] [--body-mib=32|128|512] [--image-tokens=32k|64k|96k|128k] [--max-pixels=128m|256m|512m|4g])"
+        err "알 수 없는 옵션/프로필: $arg (사용 가능: [wide|524k|1m|16k] [--fitq2|--fitq2-unbound|--stock|--unbound] [--exact|--mia-opt] [--expert-topp=0|0.85|0.90|draft:0.85] [--thermal=off|boost-140w|summer-120w|summer-140w] [--prefill-chunk=8192|4096|2048|--chunk-8k|--chunk-4k|--chunk-2k] [--index-approx=0..5|off|safe|fast|--no-index-approx] [--thinking|--no-thinking] [--thinking-budget=N] [--thinking-budget-mode=hard|soft|--soft-cut|--hard-cut] [--thinking-budget-auto|--no-thinking-budget-auto] [--freq-penalty=X] [--pres-penalty=X] [--rep-penalty=X] [--penalty-window=N] [--no-penalty] [--cut-in=on|off|토큰수 | --no-cut-in] [--body-mib=32|128|512] [--image-tokens=32k|64k|96k|128k] [--max-pixels=128m|256m|512m|4g])"
         return 2
         ;;
     esac
   done
+
+  local eff_expert_topp="0" eff_fp16_gather="draft" eff_attn_par4="draft"
+  if [ "$decode_mode" = "mia-opt" ]; then
+    eff_expert_topp="0.85"
+    eff_fp16_gather="1"
+    eff_attn_par4="1"
+  fi
+  if [ -n "$expert_topp_override" ]; then
+    case "${expert_topp_override,,}" in
+      0|0.0|off|none) eff_expert_topp="0" ;;
+      draft)          eff_expert_topp="draft:0.85" ;;
+      draft:*)
+        local pv="${expert_topp_override#*:}"
+        if [[ "$pv" =~ ^0\.[0-9]+$ ]] && awk -v p="$pv" 'BEGIN { exit !(p > 0 && p < 1) }'; then
+          eff_expert_topp="draft:${pv}"
+        else
+          err "알 수 없는 --expert-topp 값: '${expert_topp_override}' (예: 0 | 0.85 | 0.90 | draft:0.85)"
+          return 2
+        fi
+        ;;
+      all:*)
+        local pv="${expert_topp_override#*:}"
+        if [[ "$pv" =~ ^0\.[0-9]+$ ]] && awk -v p="$pv" 'BEGIN { exit !(p > 0 && p < 1) }'; then
+          eff_expert_topp="${pv}"
+        else
+          err "알 수 없는 --expert-topp 값: '${expert_topp_override}' (예: 0 | 0.85 | 0.90 | draft:0.85)"
+          return 2
+        fi
+        ;;
+      *)
+        if [[ "$expert_topp_override" =~ ^0\.[0-9]+$ ]] && awk -v p="$expert_topp_override" 'BEGIN { exit !(p > 0 && p < 1) }'; then
+          eff_expert_topp="${expert_topp_override}"
+        else
+          err "알 수 없는 --expert-topp 값: '${expert_topp_override}' (예: 0 | 0.85 | 0.90 | draft:0.85)"
+          return 2
+        fi
+        ;;
+    esac
+  fi
 
   if [ "$is_unbound" = "1" ]; then
     variant="fitq2-unbound"
@@ -1395,6 +1448,11 @@ cmd_start() {
   [ -x "$first_light" ] || { err "first_light.sh가 없습니다: $first_light"; return 1; }
 
   info "시작 모드: ${desc}"
+  if [ "$decode_mode" = "mia-opt" ] || ([ "$eff_expert_topp" != "0" ] && [[ "$eff_expert_topp" != draft:* ]]); then
+    info "디코드 정밀도/속도: Mia-opt 고속 모드 (비 0-bit · EXPERT_TOPP=${eff_expert_topp}, FP16_GATHER=${eff_fp16_gather}, ATTN_SPLITS_PAR4=${eff_attn_par4} | --exact 로 0-bit 복귀)"
+  else
+    info "디코드 정밀도/속도: Exact 0-bit 기본 모드 (AR == MTP 무손실 · 16-row copy-draft + prediction 지원 · --mia-opt 로 고속 모드 선택 가능)"
+  fi
   info "전력/팬 제어: $([ "$thermal_mode" = "off" ] && echo "OFF (기본 정숙 120W)" || echo "ON (${thermal_mode} — GTR9 Pro 전용)")"
   local idx_desc
   case "$index_approx_val" in
@@ -1445,6 +1503,9 @@ cmd_start() {
   fi
 
   apply_cut_in_to_conf "$conf" "$cut_in_tokens" "$body_limit_mib" "$max_image_pixels" "$max_image_tokens" "$thinking_val" "$thinking_budget_val" "$thinking_budget_mode" "$thinking_budget_auto" "$freq_penalty" "$pres_penalty" "$rep_penalty" "$penalty_window" "$index_approx_val"
+  upsert_conf_key "$conf" "EXPERT_TOPP" "$eff_expert_topp"
+  upsert_conf_key "$conf" "DECODE_FP16_GATHER" "$eff_fp16_gather"
+  upsert_conf_key "$conf" "ATTN_SPLITS_PAR4" "$eff_attn_par4"
 
   # 1. USB4 링크 확인 (RDMA / TCP 자동 감지 및 설정 정합)
   local tr_mode
@@ -1655,11 +1716,13 @@ menu_status_summary() {
     fi
   elif [ "$eng" = "strixfold" ]; then
     if [ -f "$ACTIVE_FILE" ] && [ -f "$(cat "$ACTIVE_FILE")" ]; then
-      local ac mname ctx pool var_tag prof_tag
+      local ac mname ctx pool var_tag prof_tag dm_tag etopp dfp16
       ac=$(cat "$ACTIVE_FILE")
       mname=$(awk -F= '/^SERVE_NAME=/{print $2}' "$ac")
       ctx=$(awk -F= '/^CONTEXT=/{print $2}' "$ac")
       pool=$(awk -F= '/^POOL=/{print $2}' "$ac")
+      etopp=$(awk -F= '/^EXPERT_TOPP=/{print $2}' "$ac")
+      dfp16=$(awk -F= '/^DECODE_FP16_GATHER=/{print $2}' "$ac")
       if echo "$ac" | grep -q "unbound"; then var_tag="Pure FITQ 2.0 Unbound"
       else var_tag="Pure FITQ 2.0 Stock"
       fi
@@ -1668,7 +1731,12 @@ menu_status_summary() {
       elif [ "${ctx:-0}" -le 32768 ]; then prof_tag="16K"
       else prof_tag="524K"
       fi
-      run_str="${c_green}실행 중${c_reset} [${var_tag} · ${prof_tag} · ${mname:-?}]"
+      if ([ -n "${etopp:-}" ] && [ "$etopp" != "0" ] && [[ "$etopp" != draft:* ]]) || [ "${dfp16:-}" = "1" ] || [ "${dfp16:-}" = "all" ]; then
+        dm_tag="Mia-opt(${etopp:-0})"
+      else
+        dm_tag="Exact 0-bit"
+      fi
+      run_str="${c_green}실행 중${c_reset} [${var_tag} · ${prof_tag} · ${dm_tag} · ${mname:-?}]"
     else
       run_str="${c_green}실행 중${c_reset}"
     fi
@@ -1739,18 +1807,35 @@ menu_start_deepseek() {
   local img_tok_arg="32k"
   local px_arg="4g"
   local idx_arg="3" chunk_arg="8192"
+  local dmode_arg="--exact"
 
   echo ""
   echo "  실행 옵션 (${variant} · ${prof}):"
-  echo "    1) 기본 권장값으로 바로 시작 (120W · 청크 8K · 인덱서 Mode 3 · 새치기 ON · Thinking OFF · 512MiB · 비전 스트리밍) [기본]"
-  echo "    2) 세부 옵션 직접 조정 (전력/팬 · 청크 · 인덱서 · Thinking · 새치기 · 이미지 · 본문 상한)"
+  echo "    1) 기본 권장값으로 바로 시작 (Exact 0-bit · 120W · 청크 8K · 인덱서 Mode 3 · 새치기 ON · Thinking OFF · 512MiB) [기본]"
+  echo "    2) Mia-opt 고속 모드로 바로 시작 (비 0-bit · EXPERT_TOPP=0.85 + FP16_GATHER=1 + ATTN_SPLITS_PAR4=1 · 코딩 +20% / Par4 +16%)"
+  echo "    3) 세부 옵션 직접 조정 (디코드 모드 · 전력/팬 · 청크 · 인덱서 · Thinking · 새치기 · 이미지 · 본문 상한)"
   echo "    0) 돌아가기"
   local optchoice
-  read -r -p "  옵션 선택 [1-2, 기본 1(바로 시작)]: " optchoice || return 0
+  read -r -p "  옵션 선택 [1-3, 기본 1(Exact 0-bit 바로 시작)]: " optchoice || return 0
   optchoice="${optchoice:-1}"
   case "$optchoice" in
-    1|fast|go|y|Y) ;;
-    2|custom|c)
+    1|exact|fast|go|y|Y) dmode_arg="--exact" ;;
+    2|mia|mia-opt|turbo) dmode_arg="--mia-opt" ;;
+    3|custom|c)
+      echo ""
+      echo "  디코드 정밀도 / 속도 모드 선택:"
+      echo "    1) Exact 0-bit (--exact)     — AR == MTP 무손실 · 16-row copy-draft + prediction  [기본]"
+      echo "    2) Mia-opt 고속 (--mia-opt)  — 비 0-bit · EXPERT_TOPP=0.85 + FP16_GATHER=1 + PAR4=1 (+16~24%)"
+      echo "    0) 취소"
+      local dmchoice
+      read -r -p "  디코드 모드 선택 [1-2, 기본 1(Exact)]: " dmchoice || return 0
+      dmchoice="${dmchoice:-1}"
+      case "$dmchoice" in
+        1|exact|0bit)    dmode_arg="--exact" ;;
+        2|mia|mia-opt)   dmode_arg="--mia-opt" ;;
+        0|q)             return 0 ;;
+        *) warn "잘못된 선택입니다: $dmchoice"; return 0 ;;
+      esac
       echo ""
       echo "  전력/팬 동적 제어 선택 (Beelink GTR9 Pro 전용 — 타 보드 선택 시 오류):"
       echo "    1) OFF           — 기본 정숙 (120W + BIOS 자동 팬)                     [기본]"
@@ -1888,14 +1973,14 @@ menu_start_deepseek() {
 
   if check_running; then
     local yn
-    read -r -p "  이미 실행 중입니다. 기존 서버를 중지하고 새 설정(${variant}/${prof}/thermal=${tmode}/chunk=${chunk_arg}/idx=${idx_arg}/cut-in=${cut_in_arg}/body=${body_arg}MiB/img=${img_tok_arg}·${px_arg})으로 전환할까요? [y/N]: " yn || return 0
+    read -r -p "  이미 실행 중입니다. 기존 서버를 중지하고 새 설정(${variant}/${prof}/${dmode_arg#--}/thermal=${tmode}/chunk=${chunk_arg}/idx=${idx_arg}/cut-in=${cut_in_arg}/body=${body_arg}MiB/img=${img_tok_arg}·${px_arg})으로 전환할까요? [y/N]: " yn || return 0
     case "$yn" in
       y|Y|yes|YES) cmd_stop || return 0 ;;
       *) info "전환을 취소했습니다."; return 0 ;;
     esac
   fi
 
-  cmd_start "$prof" "--${variant}" "--thermal=${tmode}" "--prefill-chunk=${chunk_arg}" "--index-approx=${idx_arg}" "--cut-in=${cut_in_arg}" "--body-mib=${body_arg}" "--image-tokens=${img_tok_arg}" "--max-pixels=${px_arg}" "${th_args[@]}" || true
+  cmd_start "$prof" "--${variant}" "$dmode_arg" "--thermal=${tmode}" "--prefill-chunk=${chunk_arg}" "--index-approx=${idx_arg}" "--cut-in=${cut_in_arg}" "--body-mib=${body_arg}" "--image-tokens=${img_tok_arg}" "--max-pixels=${px_arg}" "${th_args[@]}" || true
 }
 
 menu_start_mistral5() {
