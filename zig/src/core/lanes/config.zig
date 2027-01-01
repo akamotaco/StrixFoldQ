@@ -14,6 +14,7 @@ pub const default_prior = [_]f64{ 0.85, 0.75, 0.7, 0.65, 0.6, 0.55, 0.5, 0.5, 0.
 pub const Model = struct {
     exact_width: u32 = 1, // the widest window that reproduces one-token steps bit for bit
     first_copy_rows: u32 = 0, // a lone stream's first copy window (0: the exact width)
+    skip_draft_on_copy: bool = false, // eager-absorb backends need no neural draft pass when a copy round is queued next
     gpu_tokens: bool = false, // one-token rounds may run a step ahead (pipelined)
     mtp: bool = false, // a draft head is loaded
     speculate: bool = false, // the head can draft from a verify's rows
@@ -39,6 +40,7 @@ pub const Config = struct {
     max_copy: u32,
     first_copy: u32,
     base_width: u32,
+    skip_draft_on_copy: bool = false,
     family_mtp: bool,
     speculate_early: bool,
     pipelined: bool,
@@ -104,6 +106,7 @@ pub const Config = struct {
             .max_copy = max_copy,
             .first_copy = first_copy,
             .base_width = @min(width, first_copy + 1),
+            .skip_draft_on_copy = m.skip_draft_on_copy,
             .family_mtp = m.mtp and width >= 2 and m.speculate,
             .speculate_early = m.speculate_early,
             .pipelined = m.gpu_tokens,

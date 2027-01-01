@@ -26,7 +26,8 @@ const pair_exit = @import("pair_exit.zig");
 const pd = @import("core").prompt_disk;
 const image_key = lanes.image_key;
 const fill_spans = @import("fill_spans.zig");
-const Span = @import("prompt.zig").Span;
+const prompt = @import("prompt.zig");
+const Span = prompt.Span;
 const gpu = @import("gpu");
 /// The vision tower's type (vision.zig: CUDA's vit.zig, HIP's vit_hip.zig); an empty type in a build without one.
 pub const VisionTower = if (gpu.features.vision) @import("vision.zig").Vision else opaque {};
@@ -38,8 +39,12 @@ const Model = model.Model;
 const max_streams = model.max_streams;
 const max_rows = round.max_rows;
 
-/// A window of the pending row and the drafter's block: the widest one the gates checked row for row.
+/// A window of the pending row and the drafter's block: initial copy width and multi-stream base width.
 pub const window_rows = 6;
+/// Widest 0-bit exact single-stream verify window: bounded by `ring_extra` (16) so writing all window rows into
+/// the target sliding-window ring (`window + ring_extra`) and drafter ring (`window + draft.ring_extra`) never
+/// overwrites a slot read by row 0. Used by lone-stream copy-drafting ramp (`5 -> 11 -> 15` drafts = 16 rows).
+pub const max_window_rows = @min(prompt.ring_extra, draft.ring_extra);
 
 /// The image rows a fill_images frame carries at most.
 pub const image_piece = 1 << 20;
@@ -133,7 +138,7 @@ fn dumpRoundLogits(io: std.Io, dir: []const u8, seq: u64, nround: u64, at: u64, 
 }
 
 /// The longest round_sha line: its keys, then one quoted 64-hex digest a row of a window.
-const round_sha_line_max = 160 + window_rows * 68;
+const round_sha_line_max = 160 + max_window_rows * 68;
 
 /// round_sha's line for the window of rows row0 .. row0 + n of a round's logits (V fp32 a row), without a newline.
 fn roundShaLine(buf: []u8, seq: u64, nround: u64, at: u64, traced: []const f32, row0: usize, n: usize, V: usize) ![]u8 {
@@ -938,7 +943,7 @@ pub const Lanes = struct {
     step: u64 = 0,
     wire: Wire = .{},
     streams: std.AutoHashMapUnmanaged(*const lanes.Stream, Lane) = .empty,
-    wc: [window_rows]lanes.config.Cost = undefined, // the window costs (init)
+    wc: [max_window_rows]lanes.config.Cost = undefined, // the window costs (init)
     sc: [max_rows]lanes.config.Cost = undefined, // the shared forwards' costs (init)
     used: [max_streams]bool = @splat(false),
     seqs: [max_streams]std.ArrayList(i32) = @splat(.empty),
@@ -1008,14 +1013,17 @@ pub const Lanes = struct {
     /// windows in one forward of at most 16 rows (four streams), the drafter's chances, the served lane's round ms.
     pub fn facts(self: *const Lanes) lanes.Model {
         const drafting = self.m.drafting();
+        const exact_w: u32 = @intCast(@min(self.m.eng.round_rows, max_window_rows));
         return .{
-            .exact_width = window_rows,
+            .exact_width = exact_w,
+            .first_copy_rows = window_rows,
+            .skip_draft_on_copy = true,
             .gpu_tokens = false,
             .mtp = drafting,
             .speculate = drafting,
             .speculate_early = false,
             .drafts = if (self.m.dr) |dr| @intCast(dr.n) else 1,
-            .window_costs = self.wc[0..],
+            .window_costs = self.wc[0..exact_w],
             .mtp_step_ms = self.m.draft_ms,
             .streams_exact = true,
             .hidden_rows = true,
@@ -1626,11 +1634,12 @@ pub const Lanes = struct {
         if (windows.len > max_streams) return error.WindowTooWide;
         var ids: [max_streams][max_rows]i32 = undefined;
         var wins: [max_streams]Win = undefined;
+        const max_win = @min(m.eng.round_rows, max_window_rows);
         for (windows, 0..) |w, k| {
             if (w.parents != null) return error.TreesNotBuilt;
             const l = self.streams.getPtr(w.stream) orelse return error.UnknownStream;
             const rows = w.rows();
-            if (rows > window_rows) return error.WindowTooWide;
+            if (rows > max_win) return error.WindowTooWide;
             const start: usize = @intCast(w.stream.cache_len);
             for (w.positions, 0..) |p, r| if (p != start + 1 + r) return error.PositionMismatch;
             if (w.held > l.nheld) return error.HeldMismatch;

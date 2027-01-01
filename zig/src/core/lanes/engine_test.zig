@@ -470,3 +470,73 @@ test "frozen timing: the round loop learns no overhead from the clock" {
     try std.testing.expect(try overheadsAfter(false) > 0);
     try std.testing.expectEqual(@as(usize, 0), try overheadsAfter(true));
 }
+
+test "wide copy window ramps to 16 rows, skips draft pass on copy rounds, and matches plain" {
+    const prompt = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    // Ground truth from AR (drafts=false).
+    const plain = try runWithGeometry(&.{.{ .prompt = &prompt, .max_new = 96, .drafts = false }}, null, true);
+    defer free(plain);
+
+    const ms = [_]f64{ 32.2, 39.4, 44.8, 50.6, 55.8, 59.5, 64.5, 70.0, 75.5, 81.0, 86.0, 90.5, 94.5, 98.0, 101.0, 103.8 };
+    var costs: [16]@import("config.zig").Cost = undefined;
+    for (&costs, ms, 1..) |*c, value, width| c.* = .{ .width = @intCast(width), .ms = value };
+    var cfg = try Config.init(gpa, .{
+        .exact_width = 16,
+        .first_copy_rows = 6,
+        .skip_draft_on_copy = true,
+        .gpu_tokens = false,
+        .mtp = true,
+        .speculate = true,
+        .speculate_early = false,
+        .drafts = 5,
+        .window_costs = &costs,
+        .shared_costs = &costs,
+        .mtp_step_ms = 3.8,
+        .hidden_rows = true,
+        .batch_rows = 16,
+        .max_streams = 4,
+        .draft_probabilities = true,
+        .draft_streams = true,
+    }, 16, 15);
+    defer cfg.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 15), cfg.max_copy);
+    try std.testing.expectEqual(@as(u32, 5), cfg.first_copy);
+    try std.testing.expectEqual(@as(u32, 6), cfg.base_width);
+    try std.testing.expectEqual(@as(u32, 5), cfg.most_drafts);
+
+    var target: fake.Fake = .{ .gpa = gpa };
+    defer target.deinit();
+    var clock: fake.FixedClock = .{};
+    var engine = Engine.init(gpa, &cfg, target.backend(), clock.clock());
+    defer engine.deinit();
+    var prop = try SuffixLookup.init(gpa, .{ .min_match = 6 });
+    defer prop.deinit();
+    try prop.seedPrediction(plain[0]);
+    var s = try sm.Stream.init(gpa, .{
+        .id = "pred",
+        .prompt = &prompt,
+        .max_new = 96,
+        .eos = &.{96},
+        .sampling = null,
+        .drafts = true,
+        .proposer = prop.proposer(),
+        .think_budget = 0,
+        .think_close = &.{ 90, 91, 92 },
+        .think_end = 91,
+    });
+    defer s.deinit(gpa);
+    try engine.addStream(&s);
+    var max_copy_seen: u32 = 0;
+    while (engine.activeCount() > 0) {
+        try engine.step();
+        if (s.copy_width) |w| max_copy_seen = @max(max_copy_seen, w);
+    }
+
+    // 100% 0-bit identical output to AR, ramped to 15-token copy width (16-row windows), skipped neural draft on copy rounds.
+    try std.testing.expectEqualSlices(u32, plain[0], s.emitted());
+    try std.testing.expectEqual(@as(u32, 15), max_copy_seen);
+    try std.testing.expectEqual(@as(usize, 16), target.max_verify_rows);
+    try std.testing.expect(target.zero_depth_requests >= 5);
+    try std.testing.expect(target.positive_depth_requests <= 2);
+    try std.testing.expect(s.rounds <= 10); // 96 tokens in <=10 rounds vs >=16 rounds under window_rows=6
+}

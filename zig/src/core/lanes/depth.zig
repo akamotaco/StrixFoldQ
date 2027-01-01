@@ -58,6 +58,7 @@ pub const Rule = struct {
     mtp_step_ms: f64,
     plain_guard: bool,
     node_probabilities: bool,
+    skip_draft_on_copy: bool = false,
     batch_rows: u32,
     round_ms: Table = .{}, // a round's wall time by drafts, shared by every stream
     overhead: std.ArrayList(Overhead) = .empty, // a shared round's ms past its forward, by streams (insertion order)
@@ -214,7 +215,7 @@ pub const Rule = struct {
             break :blk if (granted <= 1) @min(cap, granted + r.k.draft_slack) else cap;
         } else try r.depth(who.*);
         if (who.forced) return 0;
-        if (d != 0 and probe.copy(probe.ptr, who)) return 1;
+        if (d != 0 and probe.copy(probe.ptr, who)) return if (r.skip_draft_on_copy) 0 else 1;
         return d;
     }
 
@@ -225,7 +226,8 @@ pub const Rule = struct {
                 const base_d: i64 = if (w.finished) 0 else @min(@as(i64, r.most_drafts), @max(0, w.draft_room - 1));
                 const granted: i64 = if (w.granted) |g| g else r.most_drafts;
                 const d = @min(base_d, granted + r.k.draft_slack);
-                o.* = if (w.forced) 0 else if (d != 0 and probe.copy(probe.ptr, w)) 1 else d;
+                const copy_d: i64 = if (r.skip_draft_on_copy) 0 else 1;
+                o.* = if (w.forced) 0 else if (d != 0 and probe.copy(probe.ptr, w)) copy_d else d;
             }
             return;
         }
@@ -321,4 +323,32 @@ test "q_decay relaxes stale unobserved tail EMAs toward live acceptance" {
     try std.testing.expect(s.p[1] == 0.2); // raw EMA untouched
     const eff1 = rule.effectiveRate(s, 1, s.p[0]);
     try std.testing.expect(eff1 > 0.70); // relaxed smoothly toward live extrapolation (~0.87 * 0.90)
+}
+
+test "skip_draft_on_copy suppresses neural draft pass when a copy round is queued next" {
+    const gpa = std.testing.allocator;
+    var fc: Table = .{};
+    defer fc.deinit(gpa);
+    const shared: Table = .{};
+    var st: ?State = null;
+    defer if (st) |*s| s.deinit(gpa);
+    var who: Who = .{ .state = &st, .draft_room = 100, .finished = false, .forced = false };
+    var dummy: u8 = 0;
+    const yes_copy: Probe = .{ .ptr = &dummy, .copy = struct {
+        fn f(_: *anyopaque, _: *const Who) bool {
+            return true;
+        }
+    }.f };
+    var r_keep: Rule = .{ .gpa = gpa, .prior = &.{ 0.8, 0.7 }, .most_drafts = 5, .family_costs = &fc, .shared_costs = &shared, .mtp_step_ms = 3.0, .plain_guard = false, .node_probabilities = true, .skip_draft_on_copy = false, .batch_rows = 16 };
+    defer r_keep.deinit();
+    var r_skip: Rule = .{ .gpa = gpa, .prior = &.{ 0.8, 0.7 }, .most_drafts = 5, .family_costs = &fc, .shared_costs = &shared, .mtp_step_ms = 3.0, .plain_guard = false, .node_probabilities = true, .skip_draft_on_copy = true, .batch_rows = 16 };
+    defer r_skip.deinit();
+    try std.testing.expectEqual(@as(i64, 1), try r_keep.headDepth(&who, null, yes_copy));
+    try std.testing.expectEqual(@as(i64, 0), try r_skip.headDepth(&who, null, yes_copy));
+    var whos = [_]Who{who};
+    var out = [_]i64{-1};
+    try r_keep.budgets(&whos, yes_copy, &out);
+    try std.testing.expectEqual(@as(i64, 1), out[0]);
+    try r_skip.budgets(&whos, yes_copy, &out);
+    try std.testing.expectEqual(@as(i64, 0), out[0]);
 }
