@@ -89,8 +89,8 @@ Copy `vision/*` into `~/models/tf-port/fitq2-325/vision/` (and `vision/gate_bias
 ln -sf ~/ai/StrixFold/tools/dsv41-hip/llm.sh ~/llm.sh
 ln -sf ~/ai/StrixFold/tools/dsv41-hip/cluster_power.sh ~/cluster_power.sh
 
-~/llm.sh start 524k --fitq2             # Stock Pure FITQ 2.0 (3.25 bpw)
-~/llm.sh start 524k --fitq2-unbound     # Unbound v2 sidecar (in-place patch)
+~/llm.sh start wide --fitq2             # Stock Pure FITQ 2.0 (3.25 bpw, 524K / 2M KV pool / 1.0G+64G cache)
+~/llm.sh start wide --fitq2-unbound     # Unbound v2 sidecar (in-place patch)
 ~/llm.sh test                           # Verify live streaming API response
 ~/cluster_power.sh off                  # Flush prefix cache & safely power off both boxes
 ```
@@ -162,7 +162,7 @@ Linux 7.0 enables Kexec Handover (`KHO`), reserving ~13.3 GiB of CMA memory per 
 Marginal USB4 cables — or **Thunderbolt 5 (80G/120G)** cables whose USB PD 3.1 Gen 4 eMarker / pin-pair asymmetry interacts sensitively with Strix Halo's USB4 v1 / Parade `PS8833` retimers — may fail to enumerate on cold boot (`link=none`), train at `10.0 Gb/s × 2` (`20 Gbps`), miss retimer `2.2`, or emit `hw_flags=0xb crc=1 overrun=0` frame drops under sustained bidirectional traffic.
 - **Check**: Stop the LLM service first (`~/llm.sh stop`), then run `./tools/dsv41-hip/usb4_cable_test.sh node0-lan 10.42.0.1 --seconds 5` and confirm both links (`0-2`, `1-2`) stay at `20.0 Gb/s × 2` with `0` lost frames (`lost=+0`) across all 8 RDMA rails.
 - **Fix (Connector Orientation Matters!)**: Always try **flipping one (or both) ends of the suspect USB-C connector 180°** before discarding a cable, and if hotplugging leaves a known-good link stuck at `20 Gbps`, run `sudo /usr/local/sbin/gtr9-usb4-h2h apply` on **both** nodes to ACPI-reset the USB4 host routers. Once a cable passes with `0` lost frames, **mark the top face of both USB-C plugs** (tape/dot) so you never lose the winning orientation.
-  - **Verified TB5 Field Case (`2 × Beelink GTR9 Pro`, `amd_iommu=off`, patch `0008`)**: A Thunderbolt 5 cable that initially suffered heavy physical CRC loss (`>58,000` `crc=1 overrun=0` drops in 20 s, collapsing `4 MiB BIDIR` to `36–66 Gbps`) jumped immediately after matching USB-C plug orientation to **`121.27 Gbps` (`4 MiB BIDIR`) · `115.01 Gbps` (`1 MiB BIDIR`) · `98.69 Gbps` (`256K BIDIR`) · `69.76 Gbps` (`4 MiB UNIDIR`)** with **`0` lost frames across all 8 RDMA rails (~256 GB sustained)** and `0` kernel RX errors.
+  - **Verified TB5 Field Case (`2 × Beelink GTR9 Pro`, `amd_iommu=off`, patch `0008`)**: A Thunderbolt 5 cable that initially suffered heavy physical CRC loss (`>58,000` `crc=1 overrun=0` drops in 20 s, collapsing `4 MiB BIDIR` to `36–66 Gbps`) jumped immediately after matching USB-C plug orientation to **`121.27 Gbps` (`4 MiB BIDIR`) · `115.01 Gbps` (`1 MiB BIDIR`) · `98.69 Gbps` (`256K BIDIR`) · `69.76 Gbps` (`4 MiB UNIDIR`)** with **`0` lost frames across all 8 RDMA rails (~256 GB sustained)** and `0` kernel RX errors. In subsequent **19-hour live TP=2 LLM serving** (~5.7 billion RDMA frames / ~22 TB transferred across both nodes), cumulative `rx_lost_frames` totaled just **14 frames** (`node0: 0/0/4/2`, `node1: 4/4/0/0` — a **99.4% reduction** vs. 2,462 before the orientation fix, with `0` host fallbacks).
   - If a cable still fails in all orientations (or shows cold-boot `link=none`), prefer short (**0.3–0.8 m**) USB-IF / Intel **USB4 40G or TB4 certified passive** cables (Strix Halo hardware is capped at 40 Gbps USB4 v1 per port; always verify cold-boot enumeration once when adopting a TB5 cable).
 
 ### 3. USB4-over-RDMA Primary-Cable Frame Drops Under Bidirectional Stress (`ib_write_bw -b`)
