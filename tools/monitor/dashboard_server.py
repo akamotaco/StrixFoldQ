@@ -33,7 +33,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -47,6 +47,17 @@ from node_probe import (  # noqa: E402
     rtxt as _rtxt,
 )
 from usage_store import DEFAULT_DB_PATH, DEFAULT_TZ, UsageStore  # noqa: E402
+from setup_bundle import (  # noqa: E402
+    API_KEY_PLACEHOLDER,
+    DEFAULT_BUNDLE_DIR,
+    DEFAULT_CA_CRT,
+    build_models_json,
+    detect_active_serving,
+    load_bundle_manifest,
+    render_install_ps1,
+    render_install_sh,
+    resolve_download_path,
+)
 
 HTML_PATH = HERE / "dashboard.html"
 STATE_DIR = Path.home() / ".config" / "strixfold"
@@ -944,9 +955,15 @@ def _json_dumps(obj: Any, **kwargs: Any) -> str:
     return json.dumps(_sanitize_json(obj), allow_nan=False, **kwargs)
 
 
-def make_handler(collector: ClusterCollector):
+def make_handler(
+    collector: ClusterCollector,
+    bundle_dir: Path = DEFAULT_BUNDLE_DIR,
+    ca_crt: Path = DEFAULT_CA_CRT,
+):
     html_cache: dict[str, Any] = {"mtime": -1, "data": b""}
     html_lock = threading.Lock()
+    bundle_dir = Path(bundle_dir)
+    ca_crt = Path(ca_crt)
 
     def _get_html() -> bytes:
         st = HTML_PATH.stat()
@@ -963,14 +980,59 @@ def make_handler(collector: ClusterCollector):
         def log_message(self, format: str, *args: Any) -> None:
             return  # quiet access log
 
-        def _send_bytes(self, code: int, ctype: str, data: bytes) -> None:
+        def _send_bytes(
+            self,
+            code: int,
+            ctype: str,
+            data: bytes,
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
             self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(data)
+
+        def _send_file_stream(self, file_path: Path, ctype: str, attachment_name: str | None = None) -> None:
+            size = file_path.stat().st_size
+            self.connection.settimeout(300.0)
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(size))
+            if attachment_name:
+                self.send_header("Content-Disposition", f'attachment; filename="{attachment_name}"')
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            with file_path.open("rb") as f:
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+
+        def _monitor_base_url(self) -> str:
+            proto = (self.headers.get("X-Forwarded-Proto") or "http").split(",")[0].strip().lower()
+            if proto not in ("http", "https"):
+                proto = "http"
+            host = (self.headers.get("Host") or "").strip()
+            if host and re.match(r"^[0-9A-Za-z.\-:\[\]]{1,128}$", host):
+                return f"{proto}://{host}"
+            with collector._lock:
+                snap = collector.latest if isinstance(collector.latest, dict) else {}
+            n1_ip = (((snap.get("node1") or {}).get("ips") or {}).get("lan") or "127.0.0.1").strip()
+            port = self.server.server_address[1]
+            return f"{proto}://{n1_ip}:{port}"
+
+        def _active_serving(self) -> dict[str, Any]:
+            with collector._lock:
+                snap = collector.latest if isinstance(collector.latest, dict) else {}
+            return detect_active_serving(snap, collector.relay_url)
 
         def do_POST(self) -> None:
             parts = urlsplit(self.path)
@@ -1058,6 +1120,95 @@ def make_handler(collector: ClusterCollector):
                     self.wfile.write(raw_csv)
                     return
 
+                if path == "/api/setup/info":
+                    payload = {
+                        "serving": self._active_serving(),
+                        "manifest": load_bundle_manifest(bundle_dir),
+                        "ca_crt_available": ca_crt.is_file(),
+                        "monitor_base_url": self._monitor_base_url(),
+                        "api_key_placeholder": API_KEY_PLACEHOLDER,
+                    }
+                    body = _json_dumps(payload, ensure_ascii=False).encode("utf-8")
+                    self._send_bytes(200, "application/json; charset=utf-8", body)
+                    return
+
+                if path == "/api/setup/models.json":
+                    qs = parse_qs(parts.query)
+                    proto = (qs.get("proto") or ["http"])[0]
+                    text_only = (qs.get("text_only") or ["0"])[0].lower() in ("1", "true", "yes")
+                    custom_ip = (qs.get("ip") or [""])[0]
+                    want_dl = (qs.get("download") or ["0"])[0].lower() in ("1", "true", "yes")
+                    models_obj = build_models_json(
+                        self._active_serving(),
+                        proto=proto,
+                        text_only=text_only,
+                        custom_ip=custom_ip,
+                    )
+                    body = (_json_dumps(models_obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+                    hdrs = {"Content-Disposition": 'attachment; filename="models.json"'} if want_dl else None
+                    self._send_bytes(200, "application/json; charset=utf-8", body, extra_headers=hdrs)
+                    return
+
+                if path == "/api/setup/ca.crt":
+                    if not ca_crt.is_file():
+                        self._send_bytes(404, "application/json", b'{"error":"ca.crt not available"}\n')
+                        return
+                    self._send_bytes(
+                        200,
+                        "application/x-x509-ca-cert",
+                        ca_crt.read_bytes(),
+                        extra_headers={"Content-Disposition": 'attachment; filename="strixfold-ca.crt"'},
+                    )
+                    return
+
+                if path == "/api/setup/install.sh":
+                    qs = parse_qs(parts.query)
+                    os_key = (qs.get("os") or ["linux-x64"])[0]
+                    proto = (qs.get("proto") or ["http"])[0]
+                    text_only = (qs.get("text_only") or ["0"])[0].lower() in ("1", "true", "yes")
+                    custom_ip = (qs.get("ip") or [""])[0]
+                    script = render_install_sh(
+                        self._monitor_base_url(),
+                        os_key=os_key,
+                        proto=proto,
+                        text_only=text_only,
+                        custom_ip=custom_ip,
+                    )
+                    self._send_bytes(200, "text/x-shellscript; charset=utf-8", script.encode("utf-8"))
+                    return
+
+                if path == "/api/setup/install.ps1":
+                    qs = parse_qs(parts.query)
+                    proto = (qs.get("proto") or ["http"])[0]
+                    text_only = (qs.get("text_only") or ["0"])[0].lower() in ("1", "true", "yes")
+                    custom_ip = (qs.get("ip") or [""])[0]
+                    script = render_install_ps1(
+                        self._monitor_base_url(),
+                        proto=proto,
+                        text_only=text_only,
+                        custom_ip=custom_ip,
+                    ).replace("\n", "\r\n")
+                    self._send_bytes(200, "text/plain; charset=utf-8", script.encode("utf-8"))
+                    return
+
+                if path.startswith("/api/setup/download/"):
+                    raw_name = unquote(path[len("/api/setup/download/"):])
+                    target = resolve_download_path(bundle_dir, raw_name)
+                    if target is None:
+                        self._send_bytes(404, "application/json", b'{"error":"bundle file not found"}\n')
+                        return
+                    name = target.name
+                    if name.endswith(".tar.gz"):
+                        ctype, att = "application/gzip", name
+                    elif name.endswith(".zip"):
+                        ctype, att = "application/zip", name
+                    elif name.endswith(".json"):
+                        ctype, att = "application/json; charset=utf-8", None
+                    else:
+                        ctype, att = "text/plain; charset=utf-8", None
+                    self._send_file_stream(target, ctype, attachment_name=att)
+                    return
+
                 if path == "/api/stream":
                     self.connection.settimeout(60.0)
                     self.send_response(200)
@@ -1106,6 +1257,8 @@ def main() -> None:
     parser.add_argument("--relay-url", default=os.environ.get("STRIXFOLD_RELAY_URL", ""))
     parser.add_argument("--db", default=os.environ.get("STRIXFOLD_DASH_DB", str(DEFAULT_DB_PATH)))
     parser.add_argument("--tz", default=os.environ.get("STRIXFOLD_DASH_TZ", DEFAULT_TZ))
+    parser.add_argument("--bundle-dir", default=os.environ.get("STRIXFOLD_PI_BUNDLE_DIR", str(DEFAULT_BUNDLE_DIR)))
+    parser.add_argument("--ca-crt", default=os.environ.get("STRIXFOLD_CA_CRT", str(DEFAULT_CA_CRT)))
     args = parser.parse_args()
 
     collector = ClusterCollector(args.node0, args.interval, args.relay_url, db_path=args.db, tz_name=args.tz)
@@ -1115,7 +1268,10 @@ def main() -> None:
 
     ThreadingHTTPServer.allow_reuse_address = True
     ThreadingHTTPServer.daemon_threads = True
-    httpd = ThreadingHTTPServer((args.host, args.port), make_handler(collector))
+    httpd = ThreadingHTTPServer(
+        (args.host, args.port),
+        make_handler(collector, bundle_dir=Path(args.bundle_dir), ca_crt=Path(args.ca_crt)),
+    )
     lan_ip = collect_local_ips().get("lan", "127.0.0.1")
     print(f"[strixfold-dashboard] listening on http://{args.host}:{args.port} (LAN: http://{lan_ip}:{args.port})", flush=True)
 

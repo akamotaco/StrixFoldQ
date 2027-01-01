@@ -59,7 +59,7 @@
     border: 1px solid var(--border); border-radius: 8px; padding: 2px; gap: 2px;
   }
   .spd-lbl { font-size: 11px; color: var(--muted); padding: 0 6px; }
-  button, input[type="text"], a.btn-link {
+  button, input[type="text"], input[type="password"], a.btn-link {
     background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
     border-radius: 8px; padding: 5px 10px; font-size: 12px; font-family: inherit;
     text-decoration: none; display: inline-flex; align-items: center; gap: 5px;
@@ -256,6 +256,53 @@
     gap: 10px; margin-bottom: 12px;
   }
   .btn-group { display: inline-flex; gap: 5px; flex-wrap: wrap; }
+
+  /* Setup tab */
+  .setup-form-grid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px;
+  }
+  @media (max-width: 900px) { .setup-form-grid { grid-template-columns: 1fr; } }
+  .setup-field label {
+    display: block; font-size: 11.5px; font-weight: 600; color: var(--muted);
+    margin-bottom: 6px;
+  }
+  .setup-key-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .setup-key-row input { flex: 1; min-width: 220px; font-family: var(--mono); padding: 7px 10px; }
+  .cmd-box {
+    background: #070b13; border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px 14px; font-family: var(--mono); font-size: 12.5px; line-height: 1.55;
+    color: #e2e8f0; overflow-x: auto; white-space: pre-wrap; word-break: break-all;
+    margin: 0;
+  }
+  .json-box {
+    background: #070b13; border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px 14px; font-family: var(--mono); font-size: 11.5px; line-height: 1.5;
+    color: #cbd5e1; max-height: 360px; overflow: auto; margin: 0;
+    white-space: pre;
+  }
+  .bundle-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding: 10px 12px; border-radius: 9px; background: var(--panel-2);
+    border: 1px solid rgba(34,48,74,.8); margin-bottom: 8px;
+  }
+  .bundle-item:last-child { margin-bottom: 0; }
+  .bundle-item.selected { border-color: rgba(56,189,248,.6); background: rgba(56,189,248,.07); }
+  .bundle-meta { font-family: var(--mono); font-size: 11.5px; color: var(--muted); margin-top: 3px; }
+  .setup-steps {
+    margin: 10px 0 0; padding-left: 18px; color: var(--muted); font-size: 12px; line-height: 1.65;
+  }
+  .setup-steps code { color: var(--cyan); font-family: var(--mono); font-size: 11.5px; }
+  .setup-note {
+    margin-top: 8px; padding: 8px 11px; border-radius: 8px;
+    background: rgba(56,189,248,.08); border: 1px solid rgba(56,189,248,.25);
+    color: #bae6fd; font-size: 12px;
+  }
+  .setup-warn {
+    margin-top: 8px; padding: 8px 11px; border-radius: 8px;
+    background: var(--amber-bg); border: 1px solid rgba(245,158,11,.35);
+    color: #fde68a; font-size: 12px;
+  }
+  button.copied { border-color: var(--green); color: var(--green); background: var(--green-bg); }
 </style>
 </head>
 <body>
@@ -290,6 +337,7 @@
     <button class="nav-tab" data-tab="system">🖥️ 시스템 · 네트워크 <span id="tab-badge-u4" class="badge">40G×2</span></button>
     <button class="nav-tab" data-tab="usage">📈 사용량 히스토리</button>
     <button class="nav-tab" data-tab="logs">🚨 로그 · 알림 <span id="tab-badge-log" class="badge">0</span></button>
+    <button class="nav-tab" data-tab="setup">🛠️ 셋업</button>
   </nav>
 
   <!-- =========================================================
@@ -600,6 +648,134 @@
     </div>
   </section>
 
+  <!-- =========================================================
+       TAB 6: SETUP (Intranet / Air-Gap Standalone Pi Agent)
+       ========================================================= -->
+  <section id="tab-setup" class="tab-panel">
+    <div class="grid-3">
+      <div class="card">
+        <div class="card-title"><span>현재 활성 모델 · 엔드포인트</span><span id="setup-llm-pill" class="pill muted">확인 중</span></div>
+        <div id="setup-model-id" class="big-md c-cyan" style="word-break:break-all">-</div>
+        <div id="setup-model-sub" class="sub">엔진 확인 중...</div>
+      </div>
+      <div class="card">
+        <div class="card-title"><span>Standalone 오프라인 번들</span><span id="setup-bundle-pill" class="pill muted">확인 중</span></div>
+        <div id="setup-pi-ver" class="big-md c-green">Pi -</div>
+        <div id="setup-bundle-sub" class="sub">Node.js · fd · ripgrep 내장 (외부 인터넷 불필요)</div>
+      </div>
+      <div class="card">
+        <div class="card-title"><span>온프레미스 배포 · 보안 정책</span><span class="pill ok">Air-Gap Ready</span></div>
+        <div class="big-md" style="font-size:18px;margin-top:4px">100% 인트라넷 · 키 미노출</div>
+        <div class="sub">Node 미설치 PC 지원 · 서버 실키 미포함 · 로컬 브라우저 치환 전용</div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:14px">
+      <div class="card-title">
+        <span>1. 설치 환경 옵션 (선택 시 아래 원라이너와 models.json이 즉시 갱신됩니다)</span>
+        <button id="btn-setup-reload">🔄 번들/모델 정보 갱신</button>
+      </div>
+      <div class="setup-form-grid">
+        <div class="setup-field">
+          <label>대상 OS / 아키텍처</label>
+          <div class="btn-group">
+            <button class="setup-os-btn active" data-os="linux-x64">🐧 Linux x64</button>
+            <button class="setup-os-btn" data-os="win-x64">🪟 Windows x64</button>
+            <button class="setup-os-btn" data-os="darwin-arm64">🍎 macOS Apple Silicon</button>
+          </div>
+        </div>
+        <div class="setup-field">
+          <label>API 연결 경로 (models.json baseUrl)</label>
+          <div class="btn-group">
+            <button class="setup-proto-btn active" data-proto="http">LAN HTTP (:8080)</button>
+            <button class="setup-proto-btn" data-proto="https">LAN HTTPS (:8443 · CA 포함)</button>
+            <button class="setup-proto-btn" id="btn-proto-relay" data-proto="relay">외부 Relay HTTPS</button>
+          </div>
+        </div>
+        <div class="setup-field">
+          <label>입력 모달리티</label>
+          <div class="btn-group">
+            <button class="setup-vis-btn active" data-textonly="0">Vision + Text (기본)</button>
+            <button class="setup-vis-btn" data-textonly="1">Text Only (텍스트 전용)</button>
+          </div>
+        </div>
+        <div class="setup-field">
+          <label>API 키 로컬 주입 (선택 · 브라우저 메모리에서만 치환되며 서버로 전송되지 않음)</label>
+          <div class="setup-key-row">
+            <input id="setup-api-key" type="password" placeholder="비워두면 YOUR_STRIXFOLD_API_KEY 유지" autocomplete="off" spellcheck="false" />
+            <button id="btn-key-toggle" type="button" title="입력한 키 표시/숨김">👁 표시</button>
+            <button id="btn-key-clear" type="button">지우기</button>
+          </div>
+        </div>
+      </div>
+      <div id="setup-https-note" class="setup-note" style="display:none">
+        🔐 <strong>LAN HTTPS 선택됨:</strong> 원라이너 설치 시 사설 루트 CA(<code>ca.crt</code>)를 <code>~/.pi/agent/ca.crt</code>에 함께 복사하며, <code>pi</code> 런처가 <code>NODE_EXTRA_CA_CERTS</code>를 자동 지정하므로 시스템 인증서 설정 없이 바로 HTTPS 연결됩니다.
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:14px">
+      <div class="card-title">
+        <span>2. 인트라넷 원라이너 원클릭 설치 <span id="setup-os-tag" class="pill info" style="margin-left:6px">Linux x64</span></span>
+        <div class="btn-group">
+          <span id="setup-key-status" class="pill muted">API 키: 플레이스홀더</span>
+          <button id="btn-copy-oneliner" type="button">📋 설치 명령 복사</button>
+        </div>
+      </div>
+      <pre id="setup-oneliner" class="cmd-box">불러오는 중...</pre>
+      <div id="setup-bundle-warn" class="setup-warn" style="display:none"></div>
+      <ol class="setup-steps">
+        <li>외부 인터넷 접속 없이 이 모니터링 서버(<code>:8899</code>)에서만 standalone 번들(Node.js + Pi + fd + rg)과 <code>SHA256SUMS.txt</code>를 내려받습니다.</li>
+        <li>SHA-256 무결성 검증 후 <code>~/.pi/agent/standalone/</code>(Windows: <code>%USERPROFILE%\.pi\agent\standalone\</code>)에 설치하고, 현재 클러스터에 맞춘 <code>models.json</code>을 배치합니다(기존 파일은 <code>.bak-*</code> 백업, <code>auth.json</code>/<code>sessions/</code> 미접촉).</li>
+        <li>설치 완료 후 새 터미널에서 <code>pi</code> 명령으로 즉시 실행할 수 있습니다 (<code>PI_OFFLINE=1</code>, <code>PI_SKIP_VERSION_CHECK=1</code> 자동 적용).</li>
+      </ol>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-title">
+          <span>3. 완전 폐쇄망 (USB / 수동) 오프라인 패키지 다운로드</span>
+          <div class="btn-group">
+            <a id="setup-sha-link" class="btn-link" href="/api/setup/download/SHA256SUMS.txt" target="_blank">📄 SHA256SUMS.txt</a>
+            <a id="setup-ca-link" class="btn-link" href="/api/setup/ca.crt" download="strixfold-ca.crt" style="display:none">🔐 ca.crt</a>
+          </div>
+        </div>
+        <div id="setup-bundles-list"><div class="sub">번들 목록 불러오는 중...</div></div>
+        <div class="setup-note" style="margin-top:12px">
+          <strong>USB / 오프라인 수동 설치 방법:</strong><br/>
+          • <strong>Linux / macOS:</strong> <code>tar -xzf pi-standalone-&lt;os&gt;.tar.gz &amp;&amp; cd pi-standalone-&lt;os&gt; &amp;&amp; STRIXFOLD_API_KEY="키" ./install.sh</code><br/>
+          • <strong>Windows PowerShell:</strong> <code>Expand-Archive pi-standalone-win-x64.zip -DestinationPath . ; cd pi-standalone-win-x64 ; $env:STRIXFOLD_API_KEY="키"; .\install.ps1</code>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>4. models.json 실시간 미리보기 &amp; 저장</span>
+          <div class="btn-group">
+            <button id="btn-copy-models" type="button">📋 JSON 복사</button>
+            <button id="btn-dl-models" type="button">⬇ models.json 저장</button>
+          </div>
+        </div>
+        <pre id="setup-models-pre" class="json-box">불러오는 중...</pre>
+        <div class="sub" style="margin-top:8px">
+          저장 경로: Linux/macOS <code>~/.pi/agent/models.json</code> (권한 <code>600</code> 권장) · Windows <code>%USERPROFILE%\.pi\agent\models.json</code>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>라이선스 · 재배포 고지 (100% Permissive · Zero Copyleft)</span>
+        <span id="setup-built-utc" class="pill muted">-</span>
+      </div>
+      <div id="setup-license-body" class="kv-list">
+        <div class="kv-row"><span class="k">Pi Coding Agent</span><span class="v">MIT License (Copyright © Earendil Inc. &amp; Mario Zechner)</span></div>
+        <div class="kv-row"><span class="k">Node.js Portable Runtime</span><span class="v">MIT License (node/LICENSE 포함)</span></div>
+        <div class="kv-row"><span class="k">fd · ripgrep (오프라인 검색 도구)</span><span class="v">MIT / Apache-2.0 / Unlicense · PCRE2 BSD-3-Clause</span></div>
+        <div class="kv-row"><span class="k">번들 고지 파일 &amp; 개인정보 제외</span><span class="v">각 패키지 내 LICENSE + THIRD_PARTY_NOTICES.txt 포함 · auth/세션/실키 0건</span></div>
+      </div>
+    </div>
+  </section>
+
 </div>
 <div id="chart-tip" class="chart-tip"></div>
 
@@ -620,6 +796,13 @@ const state = {
   usageMetric: 'gen_tokens',
   usageData: null,
   lastUsageFetch: 0,
+  setupInfo: null,
+  setupModelsBase: null,
+  setupOs: 'linux-x64',
+  setupProto: 'http',
+  setupTextOnly: false,
+  setupApiKey: '',
+  setupShowKey: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -654,7 +837,7 @@ const barColor = (pct, warn=75, crit=90) => pct >= crit ? 'var(--red)' : (pct >=
 
 /* ---------------- Tab Switching ---------------- */
 function switchTab(name, pushHash=true) {
-  const valid = ['overview', 'inference', 'system', 'usage', 'logs'];
+  const valid = ['overview', 'inference', 'system', 'usage', 'logs', 'setup'];
   if (!valid.includes(name)) name = 'overview';
   state.tab = name;
   hideChartTip();
@@ -663,6 +846,7 @@ function switchTab(name, pushHash=true) {
   if (pushHash && location.hash !== `#${name}`) history.replaceState(null, '', `#${name}`);
   if (name === 'logs') fetchLogs();
   if (name === 'usage') fetchUsage();
+  if (name === 'setup') fetchSetupInfo();
   requestAnimationFrame(() => {
     renderVisibleCharts();
     if (name === 'usage' && state.usageData) renderUsageChart();
@@ -1461,6 +1645,269 @@ function renderLogs() {
   }).join('');
 }
 
+/* ---------------- Setup Tab (Intranet Standalone Pi Agent) ---------------- */
+function detectClientOs() {
+  const ua = (navigator.userAgent || '').toLowerCase();
+  const plat = (navigator.platform || '').toLowerCase();
+  if (ua.includes('win') || plat.includes('win')) return 'win-x64';
+  if (ua.includes('mac') || plat.includes('mac')) return 'darwin-arm64';
+  return 'linux-x64';
+}
+state.setupOs = detectClientOs();
+
+async function copyText(text, btnEl) {
+  let ok = false;
+  if (navigator.clipboard && window.isSecureContext) {
+    try { await navigator.clipboard.writeText(text); ok = true; } catch (e) {}
+  }
+  if (!ok) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    try { ok = document.execCommand('copy'); } catch (e) {}
+    document.body.removeChild(ta);
+  }
+  if (ok && btnEl) {
+    const orig = btnEl.dataset.origText || btnEl.textContent;
+    btnEl.dataset.origText = orig;
+    btnEl.textContent = '✓ 복사됨';
+    btnEl.classList.add('copied');
+    clearTimeout(btnEl._copyTimer);
+    btnEl._copyTimer = setTimeout(() => {
+      btnEl.textContent = orig;
+      btnEl.classList.remove('copied');
+    }, 1600);
+  }
+}
+
+function shSingleQuote(s) {
+  return "'" + String(s).replace(/'/g, "'\"'\"'") + "'";
+}
+
+function psSingleQuote(s) {
+  return "'" + String(s).replace(/'/g, "''") + "'";
+}
+
+function maskKey(k) {
+  if (!k) return 'YOUR_STRIXFOLD_API_KEY';
+  if (k.length <= 6) return '••••••';
+  return k.slice(0, 3) + '••••••••' + k.slice(-3);
+}
+
+function buildEffectiveModelsObj(maskForDisplay=false) {
+  const base = state.setupModelsBase;
+  if (!base) return null;
+  const copy = JSON.parse(JSON.stringify(base));
+  const key = (state.setupApiKey || '').trim();
+  if (key && copy.providers && copy.providers.strixfold) {
+    copy.providers.strixfold.apiKey = (maskForDisplay && !state.setupShowKey) ? maskKey(key) : key;
+  }
+  return copy;
+}
+
+function buildOneLiner(maskForDisplay=false) {
+  const info = state.setupInfo;
+  const baseUrl = (info && info.monitor_base_url) ? info.monitor_base_url.replace(/\/+$/, '') : location.origin;
+  const params = new URLSearchParams();
+  if (state.setupOs !== 'win-x64') params.set('os', state.setupOs);
+  params.set('proto', state.setupProto);
+  if (state.setupTextOnly) params.set('text_only', '1');
+  const qs = params.toString();
+  const key = (state.setupApiKey || '').trim();
+  const shownKey = (maskForDisplay && !state.setupShowKey) ? maskKey(key) : key;
+
+  if (state.setupOs === 'win-x64') {
+    const url = `${baseUrl}/api/setup/install.ps1?${qs}`;
+    if (key) {
+      return `$env:STRIXFOLD_API_KEY=${psSingleQuote(shownKey)}; irm "${url}" | iex`;
+    }
+    return `irm "${url}" | iex`;
+  }
+  const url = `${baseUrl}/api/setup/install.sh?${qs}`;
+  if (key) {
+    return `STRIXFOLD_API_KEY=${shSingleQuote(shownKey)} curl -fsSL "${url}" | bash`;
+  }
+  return `curl -fsSL "${url}" | bash`;
+}
+
+async function fetchSetupModels() {
+  const params = new URLSearchParams({ proto: state.setupProto });
+  if (state.setupTextOnly) params.set('text_only', '1');
+  try {
+    const r = await fetch(`/api/setup/models.json?${params.toString()}`);
+    state.setupModelsBase = await r.json();
+    renderSetupDynamic();
+  } catch (e) {}
+}
+
+async function fetchSetupInfo() {
+  try {
+    const r = await fetch('/api/setup/info');
+    state.setupInfo = await r.json();
+    const srv = state.setupInfo.serving || {};
+    if (!srv.relay_base_url && state.setupProto === 'relay') state.setupProto = 'http';
+    if (!srv.supports_vision) state.setupTextOnly = true;
+    renderSetupStatic();
+    await fetchSetupModels();
+  } catch (e) {
+    $('setup-oneliner').textContent = '셋업 정보를 불러오지 못했습니다.';
+  }
+}
+
+function renderSetupStatic() {
+  const info = state.setupInfo;
+  if (!info) return;
+  const srv = info.serving || {};
+  const man = info.manifest || {};
+
+  $('setup-llm-pill').textContent = srv.llm_online ? 'ONLINE' : 'OFFLINE';
+  $('setup-llm-pill').className = `pill ${srv.llm_online ? 'ok' : 'warn'}`;
+  $('setup-model-id').textContent = srv.model_id || '-';
+  $('setup-model-sub').textContent = `${srv.engine || 'strixfold'} · ${Math.round((srv.context_window || 0) / 1024)}K · ${srv.supports_vision ? 'Vision+Text' : 'Text Only'} · LAN ${srv.node0_lan_ip || '-'}`;
+
+  $('setup-bundle-pill').textContent = man.ready ? '준비 완료' : '미빌드';
+  $('setup-bundle-pill').className = `pill ${man.ready ? 'ok' : 'warn'}`;
+  $('setup-pi-ver').textContent = man.pi_version ? `Pi v${man.pi_version}` : '미빌드';
+  $('setup-bundle-sub').textContent = man.ready
+    ? `Node ${man.node_version || '-'} · fd ${man.fd_version || '-'} · rg ${man.rg_version || '-'}`
+    : '서버에서 build_pi_bundle.py 실행 필요';
+  $('setup-built-utc').textContent = man.built_utc ? `빌드: ${man.built_utc}` : '빌드 정보 없음';
+
+  const relayBtn = $('btn-proto-relay');
+  if (relayBtn) {
+    relayBtn.disabled = !srv.relay_base_url;
+    relayBtn.style.opacity = srv.relay_base_url ? '1' : '0.45';
+    relayBtn.title = srv.relay_base_url ? srv.relay_base_url : '릴레이 URL 미설정';
+  }
+  document.querySelectorAll('.setup-vis-btn').forEach(b => {
+    if (b.dataset.textonly === '0') {
+      b.disabled = !srv.supports_vision;
+      b.style.opacity = srv.supports_vision ? '1' : '0.45';
+    }
+  });
+
+  $('setup-ca-link').style.display = info.ca_crt_available ? 'inline-flex' : 'none';
+  $('setup-sha-link').style.display = man.sha256sums_exists ? 'inline-flex' : 'none';
+
+  renderSetupBundlesList();
+  renderSetupDynamic();
+}
+
+function renderSetupBundlesList() {
+  const info = state.setupInfo;
+  const man = info?.manifest || {};
+  const list = man.bundles || [];
+  const box = $('setup-bundles-list');
+  if (!list.length) {
+    box.innerHTML = `<div class="setup-warn">빌드된 오프라인 번들이 없습니다. node1에서 <code>python3 ~/ai/StrixFold/tools/monitor/build_pi_bundle.py</code>를 실행하세요.</div>`;
+    return;
+  }
+  const icons = { 'linux-x64': '🐧', 'win-x64': '🪟', 'darwin-arm64': '🍎' };
+  box.innerHTML = list.map(b => {
+    const sel = b.os === state.setupOs;
+    const shaShort = (b.sha256 || '').slice(0, 16);
+    const dlBtn = b.exists
+      ? `<a class="btn-link" href="/api/setup/download/${encodeURIComponent(b.filename)}" download>⬇ 다운로드 (${b.size_mib} MiB)</a>`
+      : `<span class="pill warn">파일 없음</span>`;
+    return `<div class="bundle-item${sel ? ' selected' : ''}">
+      <div>
+        <div><strong>${icons[b.os] || '📦'} ${esc(b.label || b.os)}</strong> <span class="pill ${sel ? 'info' : 'muted'}" style="margin-left:4px">${esc(b.format || '')}</span></div>
+        <div class="bundle-meta" title="SHA-256: ${esc(b.sha256 || '')}">${esc(b.filename)} · sha256:${esc(shaShort)}…</div>
+      </div>
+      <div>${dlBtn}</div>
+    </div>`;
+  }).join('');
+}
+
+function renderSetupDynamic() {
+  document.querySelectorAll('.setup-os-btn').forEach(b => b.classList.toggle('active', b.dataset.os === state.setupOs));
+  document.querySelectorAll('.setup-proto-btn').forEach(b => b.classList.toggle('active', b.dataset.proto === state.setupProto));
+  document.querySelectorAll('.setup-vis-btn').forEach(b => b.classList.toggle('active', (b.dataset.textonly === '1') === state.setupTextOnly));
+
+  const osLabels = { 'linux-x64': 'Linux x64 (bash)', 'win-x64': 'Windows x64 (PowerShell)', 'darwin-arm64': 'macOS Apple Silicon (bash/zsh)' };
+  $('setup-os-tag').textContent = osLabels[state.setupOs] || state.setupOs;
+  $('setup-https-note').style.display = state.setupProto === 'https' ? 'block' : 'none';
+
+  const hasKey = !!(state.setupApiKey || '').trim();
+  $('setup-key-status').textContent = hasKey ? 'API 키: 로컬 주입됨 (브라우저 전용)' : 'API 키: 플레이스홀더';
+  $('setup-key-status').className = `pill ${hasKey ? 'ok' : 'muted'}`;
+
+  $('setup-oneliner').textContent = buildOneLiner(true);
+
+  const man = state.setupInfo?.manifest || {};
+  const match = (man.bundles || []).find(b => b.os === state.setupOs && b.exists);
+  const warnEl = $('setup-bundle-warn');
+  if (state.setupInfo && !match) {
+    warnEl.style.display = 'block';
+    warnEl.textContent = `⚠️ 선택한 OS(${state.setupOs})의 오프라인 번들이 아직 서버에 없습니다. build_pi_bundle.py 실행 후 사용할 수 있습니다.`;
+  } else {
+    warnEl.style.display = 'none';
+  }
+
+  const modelsView = buildEffectiveModelsObj(true);
+  $('setup-models-pre').textContent = modelsView ? JSON.stringify(modelsView, null, 2) : '불러오는 중...';
+
+  if (state.setupInfo) renderSetupBundlesList();
+}
+
+document.querySelectorAll('.setup-os-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    state.setupOs = btn.dataset.os;
+    renderSetupDynamic();
+  });
+});
+document.querySelectorAll('.setup-proto-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    if (btn.disabled) return;
+    state.setupProto = btn.dataset.proto;
+    fetchSetupModels();
+  });
+});
+document.querySelectorAll('.setup-vis-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    if (btn.disabled) return;
+    state.setupTextOnly = (btn.dataset.textonly === '1');
+    fetchSetupModels();
+  });
+});
+$('setup-api-key').addEventListener('input', (e) => {
+  state.setupApiKey = e.target.value;
+  renderSetupDynamic();
+});
+$('btn-key-toggle').addEventListener('click', () => {
+  state.setupShowKey = !state.setupShowKey;
+  $('setup-api-key').type = state.setupShowKey ? 'text' : 'password';
+  $('btn-key-toggle').textContent = state.setupShowKey ? '🙈 숨김' : '👁 표시';
+  renderSetupDynamic();
+});
+$('btn-key-clear').addEventListener('click', () => {
+  state.setupApiKey = '';
+  $('setup-api-key').value = '';
+  renderSetupDynamic();
+});
+$('btn-setup-reload').addEventListener('click', () => fetchSetupInfo());
+$('btn-copy-oneliner').addEventListener('click', (e) => {
+  copyText(buildOneLiner(false), e.currentTarget);
+});
+$('btn-copy-models').addEventListener('click', (e) => {
+  const obj = buildEffectiveModelsObj(false);
+  if (obj) copyText(JSON.stringify(obj, null, 2) + '\n', e.currentTarget);
+});
+$('btn-dl-models').addEventListener('click', () => {
+  const obj = buildEffectiveModelsObj(false);
+  if (!obj) return;
+  const blob = new Blob([JSON.stringify(obj, null, 2) + '\n'], { type: 'application/json;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'models.json';
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+});
+
 /* ---------------- Controls & Events ---------------- */
 function syncSpeedUI() {
   document.querySelectorAll('.spd-btn').forEach(b => {
@@ -1530,6 +1977,7 @@ $('btn-refresh').addEventListener('click', async () => {
   renderSnapshot(d.snapshot);
   if (state.tab === 'logs') fetchLogs();
   if (state.tab === 'usage') fetchUsage();
+  if (state.tab === 'setup') fetchSetupInfo();
 });
 
 function connectSSE() {
