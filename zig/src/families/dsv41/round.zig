@@ -879,11 +879,11 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         } else return error.UnsupportedProjection;
     }
     // the prefetch behind wo_b: the ffn mix's weights, the router, and the shared expert's weights
-    // (full 16 MiB budget so shared.{w1,w3,w2} warm in MALL before running ahead of routed MoE)
+    // (site O budget, defaults to TF_DS_L2_PREFETCH_MIB; override via TF_DS_L2_PREFETCH_O_MIB)
     const sh_g = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w1) else [2]u64{ 0, 0 };
     const sh_u = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w3) else [2]u64{ 0, 0 };
     const sh_d = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w2) else [2]u64{ 0, 0 };
-    try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, sh_g, sh_u, sh_d }, rd.pf.budget_bytes);
+    try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, sh_g, sh_u, sh_d }, rd.pf.o_bytes);
     return out_f16;
 }
 
@@ -900,6 +900,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, want_f16: bool
     const fsc = ch.fitq orelse return error.NoFitqScratch;
     const ffn_pre_rot = rd.ffn_rot_ready;
     rd.ffn_rot_ready = false;
+    const rd_topp = e.expertTopP(false);
     const fused_route = ffn_pre_rot and e.t.aux != null and e.t.aux.?.route != null and
         fitq_experts.canFuseRouteDec(fk, c.experts, c.top_k, sl, fex.e_local, R);
     if (fused_route) {
@@ -915,9 +916,10 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, want_f16: bool
             .slots = @intCast(sl),
             .kc = @intCast(kc),
             .rows = @intCast(R),
+            .topp = rd_topp,
         }, fex, fsc, rd.x, c.hidden, rd.moeOut(e), c.hidden, c.swiglu_limit);
     } else {
-        try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, lay.n_experts, rd.pick, rd.mw, R, c.experts, sl);
+        try tri_norm.routeTopP(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, lay.n_experts, rd.pick, rd.mw, R, c.experts, sl, rd_topp);
     }
     try rd.mark(e, .m_rt);
     const fused = try dc.tryDecodeMoeFused(
@@ -937,17 +939,17 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, want_f16: bool
         }
         if (lay.shared) |sh| try prompt.sharedExpert(e, ch, sh, rd.x, R, .{ .g = rd.sh_g, .u = rd.sh_u, .h = rd.sh_h }, rd.moeOut(e), true);
     }
-    // the prefetch behind the experts: the next layer's attention mix and input linears (an Engram layer: the first
-    // 4 MiB of its wkv), after the last layer the head
-    const pb = rd.pf.budget_bytes;
+    // the prefetch behind the experts: the next layer's attention mix and input linears (site X budget, override via
+    // TF_DS_L2_PREFETCH_X_MIB; an Engram layer: the first 1/4 of budget for its wkv), after the last layer the head
+    const xb = rd.pf.x_bytes;
     if (li + 1 < e.w.layers.len) {
         const nx = e.w.layers[li + 1];
         if (nx.engram_wkv) |ew| {
-            try rd.prefetch(e, &.{linearBytes(ew)}, pb / 4);
+            try rd.prefetch(e, &.{linearBytes(ew)}, xb / 4);
         } else {
-            try rd.prefetch(e, &.{ .{ nx.hc_attn[0], hcFnBytes(c) }, linearBytes(nx.wq_a), linearBytes(nx.wkv), if (nx.comp_wkv) |x| linearBytes(x) else .{ 0, 0 }, if (nx.comp_wgate) |x| linearBytes(x) else .{ 0, 0 }, linearBytes(nx.wq_b) }, pb);
+            try rd.prefetch(e, &.{ .{ nx.hc_attn[0], hcFnBytes(c) }, linearBytes(nx.wq_a), linearBytes(nx.wkv), if (nx.comp_wkv) |x| linearBytes(x) else .{ 0, 0 }, if (nx.comp_wgate) |x| linearBytes(x) else .{ 0, 0 }, linearBytes(nx.wq_b) }, xb);
         }
-    } else try rd.prefetch(e, &.{linearBytes(e.w.head)}, pb);
+    } else try rd.prefetch(e, &.{linearBytes(e.w.head)}, rd.pf.head_bytes);
     return fused.used_f16;
 }
 

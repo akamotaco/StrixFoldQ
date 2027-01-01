@@ -157,9 +157,16 @@ pub const Engine = struct {
     engram_peer: [2]?weights.Linear = .{ null, null },
     /// Phase 3A (TF_DS_DECODE_FP16_GATHER=0|draft|1): halve decode/draft attention & MoE RDMA AllGather payload to FP16.
     decode_fp16_gather: GatherScope = .off,
+    /// Optional router cumulative-weight top-p expert pruning (`TF_DS_EXPERT_TOPP=0|draft|draft:P|P`).
+    /// `.draft` guarantees 100% 0-bit exact Target output.
+    expert_topp: decode_common.ExpertTopP = .{},
 
     /// Phase 3A scope (`TF_DS_DECODE_FP16_GATHER=0|draft|1`): `.draft` guarantees 0-bit exact Target (KLD=0).
     pub const GatherScope = decode_common.Scope3;
+
+    pub fn expertTopP(e: *const Engine, is_draft: bool) f32 {
+        return e.expert_topp.activeFor(is_draft);
+    }
 
     /// A decode-size all-gather of `count` fp32 a rank into `dst`, rank after rank, at `site`.
     pub fn gatherF32(e: *const Engine, src: u64, dst: u64, count: usize, site: coll.Site) !void {

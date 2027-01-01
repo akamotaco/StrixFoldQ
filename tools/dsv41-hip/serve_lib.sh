@@ -289,6 +289,10 @@ serve_env() {
   # the prefetch's forked stream overlaps the graph's main branch only with HIP's segment scheduling (a debug variable)
   [ "$L2_PREFETCH" = 1 ] && SERVE_ENV+=(DEBUG_HIP_GRAPH_SEGMENT_SCHEDULING=1)
   [ -n "${L2_PREFETCH_MIB:-}" ] && SERVE_ENV+=(TF_DS_L2_PREFETCH_MIB="$L2_PREFETCH_MIB")
+  [ -n "${L2_PREFETCH_O_MIB:-}" ] && SERVE_ENV+=(TF_DS_L2_PREFETCH_O_MIB="$L2_PREFETCH_O_MIB")
+  [ -n "${L2_PREFETCH_X_MIB:-}" ] && SERVE_ENV+=(TF_DS_L2_PREFETCH_X_MIB="$L2_PREFETCH_X_MIB")
+  [ -n "${L2_PREFETCH_HEAD_MIB:-}" ] && SERVE_ENV+=(TF_DS_L2_PREFETCH_HEAD_MIB="$L2_PREFETCH_HEAD_MIB")
+  [ -n "${L2_PREFETCH_DRAFT_MIB:-}" ] && SERVE_ENV+=(TF_DS_L2_PREFETCH_DRAFT_MIB="$L2_PREFETCH_DRAFT_MIB")
   # the split doubles Chunk's cap-independent buffers (+474 MB at 16K, +0.62-0.68 GiB per rank at 63,488): serve.conf keeps it on (PREFILL_SPLIT_LARGE=1); LARGE=0 clears it above 16384
   if [ -n "${PREFILL_SPLIT:-}" ] && [ "$PREFILL_SPLIT" != 0 ] && [ "$CONTEXT" -gt 16384 ] && [ "${PREFILL_SPLIT_LARGE:-0}" != 1 ]; then
     echo "serve_lib: PREFILL_SPLIT off at CONTEXT $CONTEXT (> 16384, arena cost unmeasured; PREFILL_SPLIT_LARGE=1 keeps it)" >&2
@@ -308,6 +312,10 @@ serve_env() {
   [ "${INDEX_APPROX:-0}" != 0 ] && SERVE_ENV+=(TF_DS_INDEX_APPROX="$INDEX_APPROX")
   [ "${DECODE_FP16_GATHER:-0}" != 0 ] && SERVE_ENV+=(TF_DS_DECODE_FP16_GATHER="$DECODE_FP16_GATHER")
   [ "${ATTN_SPLITS_PAR4:-0}" != 0 ] && SERVE_ENV+=(TF_DS_ATTN_SPLITS_PAR4="$ATTN_SPLITS_PAR4")
+  [ -n "${EXPERT_TOPP:-}" ] && [ "${EXPERT_TOPP}" != 0 ] && [ "${EXPERT_TOPP}" != off ] && SERVE_ENV+=(TF_DS_EXPERT_TOPP="$EXPERT_TOPP")
+  [ "${DRAFT_CAL:-0}" = 1 ] && SERVE_ENV+=(TF_DS_DRAFT_CAL=1)
+  [ -n "${DRAFT_TEMP_FLOOR:-}" ] && [ "${DRAFT_TEMP_FLOOR}" != 0 ] && SERVE_ENV+=(TF_DS_DRAFT_TEMP_FLOOR="$DRAFT_TEMP_FLOOR")
+  [ -n "${DRAFT_TEMP_SCALE_TOPK:-}" ] && [ "${DRAFT_TEMP_SCALE_TOPK}" != 0 ] && SERVE_ENV+=(TF_DS_DRAFT_TEMP_SCALE_TOPK="$DRAFT_TEMP_SCALE_TOPK")
   # sf-disk, both ranks alike (the handshake compares " disk=1"); nothing at all when off
   if serve_disk_on; then
     mkdir -p "${PROMPT_DISK_DIR:-$HOME/strixfold-cache/prefix}" && chmod 700 "${PROMPT_DISK_DIR:-$HOME/strixfold-cache/prefix}" ||

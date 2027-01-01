@@ -470,11 +470,13 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_gather_compress2_rmsnorm_args, d) == 64, "d");
 TF_DS_ASSERT(offsetof(tf_ds_aux_gather_compress2_rmsnorm_args, pad0) == 68, "pad0");
 
 /* Phase 7B: 8-wave MoE router (aux_gate.hip, tf_ds_aux_route_parts_512), replacing Triton _route_parts (kc > 0) and
- * _route (kc == 0) for ne <= 512, topk <= 16, slots <= 32. Grid (rows, 1, 1), block 256. */
+ * _route (kc == 0) for ne <= 512, topk <= 16, slots <= 32. Grid (rows, 1, 1), block 256.
+ * `topp`: 0.0f = exact full top-k (0-bit identical); (0, 1) = cumulative-weight top-p expert pruning. */
 typedef struct {
     uint64_t src, bias, pick, wts;
     float scale;
-    int32_t shared_id, ne, topk, slots, kc, rows, pad0;
+    int32_t shared_id, ne, topk, slots, kc, rows;
+    float topp;
 } tf_ds_aux_route_args;
 TF_DS_ASSERT(sizeof(tf_ds_aux_route_args) == 64, "tf_ds_aux_route_args size");
 TF_DS_ASSERT(offsetof(tf_ds_aux_route_args, src) == 0, "src");
@@ -488,7 +490,7 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_route_args, topk) == 44, "topk");
 TF_DS_ASSERT(offsetof(tf_ds_aux_route_args, slots) == 48, "slots");
 TF_DS_ASSERT(offsetof(tf_ds_aux_route_args, kc) == 52, "kc");
 TF_DS_ASSERT(offsetof(tf_ds_aux_route_args, rows) == 56, "rows");
-TF_DS_ASSERT(offsetof(tf_ds_aux_route_args, pad0) == 60, "pad0");
+TF_DS_ASSERT(offsetof(tf_ds_aux_route_args, topp) == 60, "topp");
 
 /* Phase 9D: Native HIP MoE decode router partial matmul (aux_gate.hip, tf_ds_aux_rowmm_parts_e32 / _e32_w4), replacing
  * Triton _rowmm_parts bit-for-bit (0 ULP via exact in-lane FMA + RDNA3 DPP row_shr:8,4,2,1 + permlanex16).

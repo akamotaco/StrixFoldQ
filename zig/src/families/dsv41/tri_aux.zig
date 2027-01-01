@@ -295,6 +295,7 @@ pub const GatherCompress2RmsnormArgs = extern struct {
 };
 
 /// tf_ds_aux_route_args: 8-wave MoE top-k router (kc > 0: chunk partials S[R, kc, ne]; kc == 0: logits L[R, ne]).
+/// `topp`: 0.0 = exact full top-k (0-bit identical); (0, 1) = cumulative-weight top-p expert pruning.
 pub const RouteArgs = extern struct {
     src: u64,
     bias: u64,
@@ -307,7 +308,7 @@ pub const RouteArgs = extern struct {
     slots: i32,
     kc: i32,
     rows: i32,
-    pad0: i32 = 0,
+    topp: f32 = 0.0,
 };
 
 /// tf_ds_aux_rowmm_parts_args: MoE decode router partial matmul S[R, kc, N] (kc = K / 256), 0-bit exact to _rowmm_parts.

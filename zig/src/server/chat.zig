@@ -228,6 +228,12 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
     const sampling = try srv.resolveSampling(cx, f, input.temperature, rendered.ids);
     const draft_field = f.get("draft");
     const drafts = srv.config.use_drafts and !(draft_field != null and draft_field.? == .bool and !draft_field.?.bool);
+    const pred_ids: []const u32 = if (drafts) blk: {
+        const pred_text = try parsePredictionText(a, f.get("prediction"));
+        if (pred_text.len == 0) break :blk &.{};
+        const enc = srv.text.encode(a, pred_text, false) catch break :blk &.{};
+        break :blk enc[0..@min(enc.len, 65_536)];
+    } else &.{};
     var request: api.Request = .{
         .prompt = rendered.ids,
         .images = rendered.images,
@@ -241,6 +247,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
         // a cut just before the conversation's own text: fresh sessions resume their whole harness
         .chunks = try chunk_plan.withCut(a, try srv.chunks.starts(a, rendered.ids), if (srv.chunks.step > 0) @intCast(@max(system_len, 1) - 1) else 0, rendered.ids.len, srv.chunks.min_chunk),
         .tools_json = if (input.tools.len > 0) try json.stringify(a, .{ .array = @constCast(input.tools) }, .{ .ascii = false }) else "",
+        .prediction = pred_ids,
     };
     try srv.checkFeatures(cx, f, input.tools.len > 0, thinking, rendered.ids, input.tools, &request);
     request.loop_guard = srv.config.loop_guard;
@@ -278,6 +285,34 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
     // rendered and checked: what the request holds now is charged to the queue cap, which may refuse it (429)
     try queue_cap.charge(cx);
     return .{ .input = input, .request = request, .prompt_len = rendered.ids.len, .received = received, .thinking = thinking, .effort = effort, .sampled = if (sampling) |s| s.temperature > 0 else false, .drafts = drafts, .stops = stops_opt, .preparing = preparing };
+}
+
+/// Extract OpenAI Predicted Outputs text from `{"type":"content","content": string | [{"type":"text","text":...}]}`.
+/// Capped at 4 MiB; ignored gracefully on empty or unsupported shapes (zero impact on target output).
+fn parsePredictionText(a: Allocator, raw: ?Value) Allocator.Error![]const u8 {
+    const max_bytes: usize = 4 * 1024 * 1024;
+    const v = raw orelse return "";
+    if (v != .object) return "";
+    if (v.get("type")) |t| {
+        if (t != .string or !std.mem.eql(u8, t.string, "content")) return "";
+    }
+    const content = v.get("content") orelse return "";
+    switch (content) {
+        .string => |s| return s[0..@min(s.len, max_bytes)],
+        .array => |parts| {
+            var buf: std.ArrayList(u8) = .empty;
+            for (parts) |part| {
+                if (part != .object) continue;
+                const txt = part.get("text") orelse continue;
+                if (txt != .string or txt.string.len == 0) continue;
+                const rem = max_bytes -| buf.items.len;
+                if (rem == 0) break;
+                try buf.appendSlice(a, txt.string[0..@min(txt.string.len, rem)]);
+            }
+            return buf.items;
+        },
+        else => return "",
+    }
 }
 
 /// A refusal made in the scratch arena, copied into the request's before that arena goes.
@@ -762,4 +797,26 @@ pub fn tokenSha(tokens: []const u32) [12]u8 {
     const hex = std.fmt.bytesToHex(d[0..6].*, .lower);
     @memcpy(&out, &hex);
     return out;
+}
+
+test "parsePredictionText handles string, content parts array, and invalid shapes" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Absent / null -> empty
+    try std.testing.expectEqualStrings("", try parsePredictionText(a, null));
+    try std.testing.expectEqualStrings("", try parsePredictionText(a, .null));
+
+    // Standard string content
+    const p1 = (try json.parse(a, "{\"type\":\"content\",\"content\":\"def foo():\\n    return 1\"}")).ok;
+    try std.testing.expectEqualStrings("def foo():\n    return 1", try parsePredictionText(a, p1));
+
+    // Array of text parts
+    const p2 = (try json.parse(a, "{\"type\":\"content\",\"content\":[{\"type\":\"text\",\"text\":\"hello \"},{\"type\":\"text\",\"text\":\"world\"}]}")).ok;
+    try std.testing.expectEqualStrings("hello world", try parsePredictionText(a, p2));
+
+    // Unsupported type ignored cleanly
+    const p3 = (try json.parse(a, "{\"type\":\"other\",\"content\":\"ignored\"}")).ok;
+    try std.testing.expectEqualStrings("", try parsePredictionText(a, p3));
 }

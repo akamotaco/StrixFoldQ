@@ -188,11 +188,16 @@ pub fn rowmmGate(t: Tri, x: u64, xs: usize, w: u64, out: u64, rows: usize, k: us
 
 /// route: picks [R, SLOTS] i32 and weights [R, SLOTS] fp32 (shared expert last) from logits [R, NE] (kc 0) or chunk sums [R, kc, NE].
 pub fn route(t: Tri, logits: u64, kc: usize, bias: u64, topk: usize, scale: f32, shared_id: usize, pick: u64, wts: u64, rows: usize, ne: usize, slots: usize) !void {
+    return routeTopP(t, logits, kc, bias, topk, scale, shared_id, pick, wts, rows, ne, slots, 0.0);
+}
+
+/// routeTopP: same as `route`, with optional cumulative-weight expert top-p pruning (`topp == 0.0`: 0-bit exact).
+pub fn routeTopP(t: Tri, logits: u64, kc: usize, bias: u64, topk: usize, scale: f32, shared_id: usize, pick: u64, wts: u64, rows: usize, ne: usize, slots: usize, topp: f32) !void {
     if (t.aux) |ax| if (ax.route) |f| if (ne <= tri_aux.route_max_ne and topk <= tri_aux.route_max_topk and slots <= tri_aux.route_max_slots) {
         return t.runHipBlock("aux.route", f, .{ u(rows), 1, 1 }, tri_aux.route_block, tri_aux.RouteArgs{
             .src = logits, .bias = bias, .pick = pick, .wts = wts, .scale = scale,
             .shared_id = @intCast(shared_id), .ne = @intCast(ne), .topk = @intCast(topk),
-            .slots = @intCast(slots), .kc = @intCast(kc), .rows = @intCast(rows),
+            .slots = @intCast(slots), .kc = @intCast(kc), .rows = @intCast(rows), .topp = topp,
         });
     };
     if (kc > 0) return t.run("_route_parts", .{ u(rows), 1, 1 }, &.{

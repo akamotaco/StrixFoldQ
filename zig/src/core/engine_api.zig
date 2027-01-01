@@ -82,6 +82,8 @@ pub const Request = struct {
     think_end: ?u32 = null,
     /// The offered tools as JSON text, for drafters that propose a call's structure; empty: no tools.
     tools_json: []const u8 = "",
+    /// Optional OpenAI Predicted Outputs (`prediction`) token buffer seeded into the copy drafter (never enters prompt/KV).
+    prediction: []const u32 = &.{},
     /// Set only when ``Info`` says the engine enforces it.
     call: ?CallGate = null,
     structure: ?Structure = null,

@@ -176,6 +176,7 @@ pub const Model = struct {
     engram_shard: engram.Shard = .contiguous, // TF_DS_ENGRAM_SHARD=contiguous|interleaved (OPT-6)
     decode_direct: bool = true, // TF_DS_DECODE_DIRECT=0|1 (default 1: reuse direct_bufs[0..3] for decode/draft RDMA gathers, 0-bit exact)
     decode_fp16_gather: prompt.Engine.GatherScope = .off, // TF_DS_DECODE_FP16_GATHER=0|draft|1 (Phase 3A: FP16 decode/draft RDMA AllGather)
+    expert_topp: dc.ExpertTopP = .{}, // TF_DS_EXPERT_TOPP=0|draft|draft:P|P (draft = 0-bit exact Target)
     split_zip: bool = true, // TF_DS_PREFILL_SPLIT_ZIP=0: the halves one after the other (fillWhole), to compare with
     // TF_DS_WINDOW_LOGITS=DIR (every rank alike): the replay window's teacher-forced logits of each prompt, written by
     // rank 0 (dumpWindow); the head's columns and their gather for 16 rows, and the prompts dumped so far
@@ -320,6 +321,7 @@ pub const Model = struct {
         if (m.prefill_chunk > chunk_rows and m.split_min == 0) return error.BadSetting;
         m.decode_direct = try dc.parseBoolEnv(dc.envSlice("TF_DS_DECODE_DIRECT"), true);
         m.decode_fp16_gather = try dc.parseScope3(dc.envSlice("TF_DS_DECODE_FP16_GATHER"));
+        m.expert_topp = try dc.parseExpertTopP(dc.envSlice("TF_DS_EXPERT_TOPP"));
         tri_attn.attn_splits_par4 = try dc.parseScope3(dc.envSlice("TF_DS_ATTN_SPLITS_PAR4"));
         fitq_experts.prefill_down_bf16 = try dc.parseBoolEnv(dc.envSlice("TF_DS_MOE_PREFILL_BF16"), false);
         fitq_experts.prefill_bm128_min_rows = if (std.c.getenv("TF_DS_MOE_PREFILL_BM128_MIN")) |v|
@@ -529,7 +531,7 @@ pub const Model = struct {
 
         m.arena = try prompt.Arena.init(d, o.arena_bytes);
         errdefer m.arena.deinit();
-        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = &m.aux }, .blas = undefined, .comm = &m.coll, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .fk = if (m.fk) |*k| k else null, .fql = if (m.fql) |*k| k else null, .decode_fp16_gather = m.decode_fp16_gather };
+        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = &m.aux }, .blas = undefined, .comm = &m.coll, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .fk = if (m.fk) |*k| k else null, .fql = if (m.fql) |*k| k else null, .decode_fp16_gather = m.decode_fp16_gather, .expert_topp = m.expert_topp };
         m.eng.round_rows = o.round_rows;
         // Post-replayCut decoder scratch (sh.pool + sh.taps) only runs on <= c.window rows in serving
         // (unless TF_DS_WINDOW_LOGITS or TF_DS_CAPTURE_HIN_DIR requests full-chunk decoder rows; -176..432 MiB/node).
@@ -1033,6 +1035,7 @@ pub const Model = struct {
             .engram_shard = m.engram_shard,
             .decode_direct = m.decode_direct,
             .decode_fp16 = m.decode_fp16_gather,
+            .expert_topp = m.expert_topp,
             .attn_splits_par4 = tri_attn.attn_splits_par4,
             .moe_bf16 = fitq_experts.prefill_down_bf16,
             .idx_approx = prompt.index_approx_mode,
@@ -1091,6 +1094,7 @@ pub const Model = struct {
         engram_shard: engram.Shard = .contiguous, // TF_DS_ENGRAM_SHARD: " engram_shard=interleaved" only when interleaved
         decode_direct: bool = true, // TF_DS_DECODE_DIRECT=0: " decode_direct=0" only when explicitly disabled
         decode_fp16: prompt.Engine.GatherScope = .off, // TF_DS_DECODE_FP16_GATHER=0|draft|1
+        expert_topp: dc.ExpertTopP = .{}, // TF_DS_EXPERT_TOPP=0|draft|draft:P|P
         attn_splits_par4: tri_attn.Par4Splits = .off, // TF_DS_ATTN_SPLITS_PAR4=0|draft|1
         moe_bf16: bool = false, // TF_DS_MOE_PREFILL_BF16=1: " moe_bf16=1" only when enabled
         idx_approx: u8 = 0, // TF_DS_INDEX_APPROX=1..5: " idx_approx=M" only when enabled
@@ -1105,7 +1109,13 @@ pub const Model = struct {
         const img = if (p.image_rows != image_rows_default) try std.fmt.bufPrint(&ib, " image_tokens={d}", .{p.image_rows}) else "";
         var ab: [24]u8 = undefined;
         const apx = if (p.idx_approx != 0) try std.fmt.bufPrint(&ab, " idx_approx={d}", .{p.idx_approx}) else "";
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        var tb: [32]u8 = undefined;
+        const topp = switch (p.expert_topp.scope) {
+            .off => "",
+            .draft => try std.fmt.bufPrint(&tb, " expert_topp=draft:{d:.2}", .{p.expert_topp.p}),
+            .all => try std.fmt.bufPrint(&tb, " expert_topp={d:.2}", .{p.expert_topp.p}),
+        };
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
             kv_format,      p.strict, if (p.disk) " disk=1" else "",
@@ -1118,6 +1128,7 @@ pub const Model = struct {
                 .draft => " decode_fp16=draft",
                 .all => " decode_fp16=1",
             },
+            topp,
             switch (p.attn_splits_par4) {
                 .off => "",
                 .draft => " attn_splits_par4=draft",

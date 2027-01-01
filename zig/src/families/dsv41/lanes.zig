@@ -381,11 +381,44 @@ pub fn place(used: []const [2]usize, size: usize, cap: usize) ?usize {
     return null;
 }
 
-/// A stream's draft key at `position`: its verify draw's noise over temperature * draft_temperature, else greedy.
+var draft_temp_floor_cached: ?f64 = null;
+var draft_temp_topk_scale_cached: ?f64 = null;
+
+fn readNonNegEnvF64(name: [*:0]const u8) f64 {
+    const raw = std.c.getenv(name) orelse return 0.0;
+    const v = std.fmt.parseFloat(f64, std.mem.span(raw)) catch return 0.0;
+    return if (std.math.isFinite(v) and v > 0.0) v else 0.0;
+}
+
+fn draftTempFloor() f64 {
+    if (draft_temp_floor_cached) |v| return v;
+    const v = readNonNegEnvF64("TF_DS_DRAFT_TEMP_FLOOR");
+    draft_temp_floor_cached = v;
+    return v;
+}
+
+fn draftTempScaleTopK() f64 {
+    if (draft_temp_topk_scale_cached) |v| return v;
+    const v = readNonNegEnvF64("TF_DS_DRAFT_TEMP_SCALE_TOPK");
+    draft_temp_topk_scale_cached = v;
+    return v;
+}
+
+/// Pure regime-aware proposal temperature (0-bit exact Target): optional top_k scale override (top_k in 1..64)
+/// and proposal temperature floor to prevent double-sharpening at low request temperatures.
+pub fn draftTemperatureWith(temp: f64, top_k: u32, base_scale: f64, topk_scale: f64, floor: f64) f64 {
+    if (!(temp > 0.0) or !(base_scale > 0.0) or !std.math.isFinite(temp) or !std.math.isFinite(base_scale)) return 0.0;
+    const sc = if (top_k > 0 and top_k <= 64 and topk_scale > 0.0) topk_scale else base_scale;
+    const scaled = temp * sc;
+    if (floor > 0.0 and scaled < temp) return @min(temp, @max(floor, scaled));
+    return scaled;
+}
+
+/// A stream's draft key at `position`: its verify draw's noise over effective draft temperature, else greedy.
 pub fn draftKey(s: ?lanes.Sampling, position: u64) draft.SampleKey {
     const sm = s orelse return .{};
-    const t = sm.temperature * sm.draft_temperature;
-    if (!(sm.temperature > 0) or !(t > 0) or !std.math.isFinite(t)) return .{};
+    const t = draftTemperatureWith(sm.temperature, @intCast(@max(sm.top_k, 0)), sm.draft_temperature, draftTempScaleTopK(), draftTempFloor());
+    if (!(t > 0) or !std.math.isFinite(t)) return .{};
     const inv_t: f32 = @floatCast(1.0 / t);
     if (!(inv_t > 0) or !std.math.isFinite(inv_t)) return .{};
     return .{ .seed = sm.seed, .position = position, .inv_t = inv_t };
@@ -595,6 +628,11 @@ const Lane = struct {
     held: [draft.max_block]u32 = undefined,
     confs: [draft.max_block]f32 = undefined,
     nheld: usize = 0,
+    cal_pred: [draft.max_block]f64 = @splat(0.0),
+    cal_obs_ema: [draft.max_block]f64 = @splat(0.0),
+    cal_pred_ema: [draft.max_block]f64 = @splat(0.0),
+    cal_age: [draft.max_block]u32 = @splat(0),
+    cal_seen: [draft.max_block]bool = @splat(false),
     grammar: ?*grammar.Constraint = null, // the reply's structure (response_format, a required call)
     grammar_rows: u64 = 0, // rows drawn under it, and the host time those draws took (ns)
     grammar_ns: u64 = 0,
@@ -1677,6 +1715,11 @@ pub const Lanes = struct {
             }
             @memcpy(o.drafts[0..w.held], l.held[0..w.held]);
             @memcpy(o.drafts[w.held..][0..w.tokens.len], w.tokens);
+            if (draftCalEnabled() and w.held > 0) {
+                var acc: usize = 0;
+                while (acc < w.held and @as(u32, @intCast(ids[k][1 + acc])) == o.sampled[acc]) : (acc += 1) {}
+                observeLaneCal(l, w.held, acc);
+            }
             l.nheld = 0;
             l.tel.verified(w.stream.eos, w.stream.context.items.len - w.stream.prompt_len, w.stream.max_new, ids[k][0..w.rows()], o.sampled[0..w.rows()], @as(f64, @floatFromInt(m.now() - t0)) / 1e6);
             if (trace_rounds >= 2) {
@@ -1807,7 +1850,11 @@ pub const Lanes = struct {
             for (out, 0..) |*o, j| o.* = if (j < k) 1.0 else 0.0;
             return true;
         }
-        survivals(l.confs[0..out.len], out);
+        if (draftCalEnabled()) {
+            survivalsCalibrated(l.confs[0..out.len], l, out);
+        } else {
+            survivals(l.confs[0..out.len], out);
+        }
         return true;
     }
 
@@ -2491,12 +2538,87 @@ fn noteColl(m: *Model, step: u64, rank: u32, at: []const u8) void {
 }
 
 /// Prefix survivals: out[j] = the product of sigmoid(conf[i]) for i <= j, in float64 (libm's exp, as chooseK).
+var draft_cal_cached: ?bool = null;
+
+fn draftCalEnabled() bool {
+    if (draft_cal_cached) |v| return v;
+    const on = if (std.c.getenv("TF_DS_DRAFT_CAL")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    draft_cal_cached = on;
+    return on;
+}
+
+/// Causal per-position survival calibration update (TF_DS_DRAFT_CAL=1, 0-bit exact Target).
+fn observeLaneCal(l: *Lane, tried_held: usize, accepted: usize) void {
+    const alpha: f64 = 0.25;
+    const n = @min(tried_held, l.cal_seen.len);
+    var observed: usize = 0;
+    for (0..n) |j| {
+        if (accepted < j) break;
+        const obs: f64 = if (accepted > j) 1.0 else 0.0;
+        const pred: f64 = std.math.clamp(l.cal_pred[j], 0.05, 0.995);
+        if (l.cal_seen[j]) {
+            l.cal_obs_ema[j] += alpha * (obs - l.cal_obs_ema[j]);
+            l.cal_pred_ema[j] += alpha * (pred - l.cal_pred_ema[j]);
+        } else {
+            l.cal_obs_ema[j] = obs;
+            l.cal_pred_ema[j] = pred;
+            l.cal_seen[j] = true;
+        }
+        l.cal_age[j] = 0;
+        observed = j + 1;
+    }
+    for (observed..l.cal_age.len) |u| {
+        if (l.cal_seen[u] and l.cal_age[u] < 32) l.cal_age[u] += 1;
+    }
+}
+
+/// Calibrated prefix survivals with stale-age decay back to raw confidence (0-bit exact Target).
+fn survivalsCalibrated(conf: []const f32, l: *Lane, out: []f64) void {
+    var surv: f64 = 1.0;
+    for (out, conf[0..out.len], 0..) |*o, cf, j| {
+        const q_raw = 1.0 / (1.0 + exp(-@as(f64, cf)));
+        if (j < l.cal_pred.len) l.cal_pred[j] = q_raw;
+        var q = q_raw;
+        if (j < l.cal_seen.len and l.cal_seen[j]) {
+            const ratio = std.math.clamp(l.cal_obs_ema[j] / @max(l.cal_pred_ema[j], 0.05), 0.55, 1.35);
+            const w_fresh = std.math.pow(f64, 0.70, @as(f64, @floatFromInt(l.cal_age[j])));
+            const eff_ratio = 1.0 + w_fresh * (ratio - 1.0);
+            q = std.math.clamp(q_raw * eff_ratio, 0.01, 0.995);
+        }
+        surv *= q;
+        o.* = surv;
+    }
+}
+
 pub fn survivals(conf: []const f32, out: []f64) void {
     var surv: f64 = 1.0;
     for (out, conf[0..out.len]) |*o, cf| {
         surv *= 1.0 / (1.0 + exp(-@as(f64, cf)));
         o.* = surv;
     }
+}
+
+test "survivalsCalibrated adapts to overconfident prose and decays when stale" {
+    var l: Lane = .{ .slot = 0, .base = 0, .end = 0 };
+    const conf = [_]f32{ 1.5, 1.5, 1.5 }; // raw sigmoid ~= 0.818
+    var raw: [3]f64 = undefined;
+    var cal: [3]f64 = undefined;
+    survivals(&conf, &raw);
+    survivalsCalibrated(&conf, &l, &cal);
+    // Unseen lane matches raw survivals identically.
+    for (raw, cal) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-12);
+    // Feed 6 consecutive rejections at depth 0 -> down-calibrates position 0.
+    for (0..6) |_| {
+        survivalsCalibrated(&conf, &l, &cal);
+        observeLaneCal(&l, 3, 0);
+    }
+    survivalsCalibrated(&conf, &l, &cal);
+    try std.testing.expect(cal[0] < raw[0] * 0.70);
+    // Stale tail positions never observed remain unaffected until seen, and aged calibration fades toward raw.
+    l.cal_age[0] = 20;
+    var faded: [3]f64 = undefined;
+    survivalsCalibrated(&conf, &l, &faded);
+    try std.testing.expect(faded[0] > cal[0] and @abs(faded[0] - raw[0]) < 0.01);
 }
 
 /// TF_DS_TEST_FAULT (recovery tests only; unset: never): one injected image-path failure, the first time it is reached.
@@ -4679,6 +4801,12 @@ test "draftKey: a sampled stream that asks for it, at its temperature times the 
     const k = draftKey(.{ .seed = 5, .temperature = 0.8, .draft_temperature = 0.5 }, 1234);
     try std.testing.expectEqual(draft.SampleKey{ .seed = 5, .position = 1234, .inv_t = 2.5 }, k);
     try std.testing.expectEqual(@as(f32, 1.0), draftKey(.{ .seed = 9, .temperature = 1.0, .draft_temperature = 1.0 }, 7).inv_t);
+    // Regime-aware draftTemperatureWith: top_k scale override & low-T double-sharpening floor
+    try std.testing.expectApproxEqAbs(@as(f64, 0.88), draftTemperatureWith(1.0, 20, 0.70, 0.88, 0.70), 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.70), draftTemperatureWith(1.0, 0, 0.70, 0.88, 0.70), 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.70), draftTemperatureWith(0.7, 0, 0.70, 0.88, 0.70), 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.30), draftTemperatureWith(0.3, 0, 0.70, 0.88, 0.70), 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.70), draftTemperatureWith(1.0, 20, 0.70, 0.0, 0.0), 1e-12);
 }
 
 fn failedPairThenServe() noreturn {

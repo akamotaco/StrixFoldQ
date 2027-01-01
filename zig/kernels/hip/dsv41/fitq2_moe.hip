@@ -1696,8 +1696,34 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_fq2_moe_route_dec_fused(
         if (lane < slots) {
             tf_ds_gptr_t<int32_t> pk_r = tf_ds_gmut<int32_t>(rt.pick) + static_cast<int64_t>(r) * slots;
             tf_ds_gptr_t<float> wt_r = tf_ds_gmut<float>(rt.wts) + static_cast<int64_t>(r) * slots;
-            pk_r[lane] = (lane < topk) ? sh.rt.pick[lane] : rt.shared_id;
-            wt_r[lane] = (lane < topk) ? (sh.rt.wts[lane] / (tot + 1e-20f) * rt.scale) : 1.0f;
+            if (lane >= topk) {
+                pk_r[lane] = rt.shared_id;
+                wt_r[lane] = 1.0f;
+            } else if (rt.topp <= 0.0f || rt.topp >= 1.0f) {
+                pk_r[lane] = sh.rt.pick[lane];
+                wt_r[lane] = sh.rt.wts[lane] / (tot + 1e-20f) * rt.scale;
+            } else {
+                const float inv_tot = 1.0f / (tot + 1e-20f);
+                float f[6];
+                for (int j = 0; j < topk; ++j) f[j] = sh.rt.wts[j] * inv_tot;
+                float ks = 0.0f;
+                bool my_keep = false;
+                for (int k = 0; k < topk; ++k) {
+                    float excl = 0.0f;
+                    int rk = 0;
+                    for (int j = 0; j < topk; ++j) {
+                        if (f[j] > f[k] || (f[j] == f[k] && j < k)) {
+                            excl += f[j];
+                            rk += 1;
+                        }
+                    }
+                    const bool kp = (rk == 0) || (excl < rt.topp);
+                    if (kp) ks += sh.rt.wts[k];
+                    if (k == lane) my_keep = kp;
+                }
+                pk_r[lane] = my_keep ? sh.rt.pick[lane] : rt.shared_id;
+                wt_r[lane] = my_keep ? (sh.rt.wts[lane] / (ks + 1e-20f) * rt.scale) : 0.0f;
+            }
         }
     }
 

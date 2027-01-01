@@ -18,6 +18,45 @@ const Engine = prompt.Engine;
 /// `.draft` keeps Target outputs 0-bit identical (`KLD = 0`).
 pub const Scope3 = enum { off, draft, all };
 
+/// Router cumulative-weight top-p expert pruning (`TF_DS_EXPERT_TOPP=0|draft|draft:P|P|all:P`).
+/// `.draft` prunes only inside the 3-layer DSpark drafter (Target stays 100% 0-bit exact);
+/// `.all` also prunes Target decode routing (for opt-in Mia-style turbo mode).
+pub const ExpertTopP = struct {
+    scope: Scope3 = .off,
+    p: f32 = 0.0,
+
+    pub const default_p: f32 = 0.85;
+
+    pub fn activeFor(self: ExpertTopP, is_draft: bool) f32 {
+        return switch (self.scope) {
+            .off => 0.0,
+            .draft => if (is_draft) self.p else 0.0,
+            .all => self.p,
+        };
+    }
+};
+
+/// Parse `TF_DS_EXPERT_TOPP`: unset/`0`/`off` -> off; `draft` -> draft:0.85; `draft:P` -> draft:P;
+/// `P` or `all:P` -> all:P (requires `0 < P < 1`).
+pub fn parseExpertTopP(v: ?[]const u8) error{BadSetting}!ExpertTopP {
+    const s = v orelse return .{};
+    if (s.len == 0 or std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "off")) return .{};
+    if (std.mem.eql(u8, s, "draft")) return .{ .scope = .draft, .p = ExpertTopP.default_p };
+    if (std.mem.startsWith(u8, s, "draft:")) {
+        const p = parseTopPValue(s["draft:".len..]) orelse return error.BadSetting;
+        return .{ .scope = .draft, .p = p };
+    }
+    const raw = if (std.mem.startsWith(u8, s, "all:")) s["all:".len..] else s;
+    const p = parseTopPValue(raw) orelse return error.BadSetting;
+    return .{ .scope = .all, .p = p };
+}
+
+fn parseTopPValue(s: []const u8) ?f32 {
+    const f = std.fmt.parseFloat(f32, s) catch return null;
+    if (!std.math.isFinite(f) or !(f > 0.0 and f < 1.0)) return null;
+    return f;
+}
+
 /// Parse a `0` / `draft` / `1|all` environment variable (unset or empty -> `.off`).
 pub fn parseScope3(v: ?[]const u8) error{BadSetting}!Scope3 {
     const s = v orelse return .off;
@@ -98,7 +137,7 @@ pub fn buildFfnRot(fex_opt: ?weights.FitqExperts, fsc: fitq_experts.Scratch, d: 
 }
 
 /// Shared paced async L2 weight prefetcher (HIP-graph capturable) used by both `Round` and `Drafter`.
-/// Caches `TF_DS_L2_PREFETCH_MIB` once at `init` instead of calling `getenv`+`parseInt` in the hot loop.
+/// Caches global `TF_DS_L2_PREFETCH_MIB` and optional per-site budgets (`O`, `X`, `HEAD`, `DRAFT`) once at `enable()`.
 pub const Prefetcher = struct {
     pub const default_budget: u64 = 16 << 20;
 
@@ -107,10 +146,19 @@ pub const Prefetcher = struct {
     join: ?gpu.Event = null,
     out: bool = false,
     budget_bytes: u64 = default_budget,
+    o_bytes: u64 = default_budget,
+    x_bytes: u64 = default_budget,
+    head_bytes: u64 = default_budget,
+    draft_bytes: u64 = default_budget,
 
     pub fn readBudgetEnv() u64 {
-        const raw = envSlice("TF_DS_L2_PREFETCH_MIB") orelse return default_budget;
-        const mib = std.fmt.parseInt(u64, raw, 10) catch return default_budget;
+        return readMibEnv("TF_DS_L2_PREFETCH_MIB", default_budget);
+    }
+
+    pub fn readMibEnv(name: [*:0]const u8, fallback: u64) u64 {
+        const raw = envSlice(name) orelse return fallback;
+        if (raw.len == 0) return fallback;
+        const mib = std.fmt.parseInt(u64, raw, 10) catch return fallback;
         return mib << 20;
     }
 
@@ -125,7 +173,12 @@ pub const Prefetcher = struct {
         pf.join = join;
         pf.s = s;
         pf.out = false;
-        pf.budget_bytes = readBudgetEnv();
+        const base = readBudgetEnv();
+        pf.budget_bytes = base;
+        pf.o_bytes = readMibEnv("TF_DS_L2_PREFETCH_O_MIB", base);
+        pf.x_bytes = readMibEnv("TF_DS_L2_PREFETCH_X_MIB", base);
+        pf.head_bytes = readMibEnv("TF_DS_L2_PREFETCH_HEAD_MIB", base);
+        pf.draft_bytes = readMibEnv("TF_DS_L2_PREFETCH_DRAFT_MIB", base);
     }
 
     pub fn deinit(pf: *Prefetcher) void {
@@ -395,4 +448,38 @@ test "LruExecMap evicts least-recently-used exec strictly after stream sync and 
         m.deinit(gpa);
         try std.testing.expectEqual(@as(usize, 6), log.len);
     }
+}
+
+test "parseExpertTopP enforces scopes, 0-bit exact Target on draft, and valid bounds" {
+    const off = try parseExpertTopP(null);
+    try std.testing.expectEqual(Scope3.off, off.scope);
+    try std.testing.expectEqual(@as(f32, 0.0), off.activeFor(false));
+    try std.testing.expectEqual(@as(f32, 0.0), off.activeFor(true));
+
+    try std.testing.expectEqual(Scope3.off, (try parseExpertTopP("0")).scope);
+    try std.testing.expectEqual(Scope3.off, (try parseExpertTopP("off")).scope);
+
+    const dr = try parseExpertTopP("draft");
+    try std.testing.expectEqual(Scope3.draft, dr.scope);
+    try std.testing.expectEqual(@as(f32, 0.0), dr.activeFor(false)); // Target strictly 0-bit exact
+    try std.testing.expectApproxEqAbs(@as(f32, 0.85), dr.activeFor(true), 1e-6);
+
+    const dr80 = try parseExpertTopP("draft:0.80");
+    try std.testing.expectEqual(Scope3.draft, dr80.scope);
+    try std.testing.expectEqual(@as(f32, 0.0), dr80.activeFor(false));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.80), dr80.activeFor(true), 1e-6);
+
+    const all85 = try parseExpertTopP("0.85");
+    try std.testing.expectEqual(Scope3.all, all85.scope);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.85), all85.activeFor(false), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.85), all85.activeFor(true), 1e-6);
+
+    const all82 = try parseExpertTopP("all:0.82");
+    try std.testing.expectEqual(Scope3.all, all82.scope);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.82), all82.activeFor(false), 1e-6);
+
+    try std.testing.expectError(error.BadSetting, parseExpertTopP("1.0"));
+    try std.testing.expectError(error.BadSetting, parseExpertTopP("-0.5"));
+    try std.testing.expectError(error.BadSetting, parseExpertTopP("draft:1.2"));
+    try std.testing.expectError(error.BadSetting, parseExpertTopP("bogus"));
 }

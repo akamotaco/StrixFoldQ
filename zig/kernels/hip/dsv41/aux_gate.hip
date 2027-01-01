@@ -303,8 +303,34 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_route_parts_512(tf_d
         for (int k = 0; k < topk; ++k) tot += s_wts[k];
         TF_GLOBAL int32_t* pk_r = gp<int32_t>(a.pick) + (int64_t)r * slots;
         TF_GLOBAL float* wt_r = gp<float>(a.wts) + (int64_t)r * slots;
-        pk_r[tid] = (tid < topk) ? s_pick[tid] : a.shared_id;
-        wt_r[tid] = (tid < topk) ? (s_wts[tid] / (tot + 1e-20f) * a.scale) : 1.0f;
+        if (tid >= topk) {
+            pk_r[tid] = a.shared_id;
+            wt_r[tid] = 1.0f;
+        } else if (a.topp <= 0.0f || a.topp >= 1.0f) {
+            pk_r[tid] = s_pick[tid];
+            wt_r[tid] = s_wts[tid] / (tot + 1e-20f) * a.scale;
+        } else {
+            const float inv_tot = 1.0f / (tot + 1e-20f);
+            float f[16];
+            for (int j = 0; j < topk; ++j) f[j] = s_wts[j] * inv_tot;
+            float ks = 0.0f;
+            bool my_keep = false;
+            for (int k = 0; k < topk; ++k) {
+                float excl = 0.0f;
+                int rk = 0;
+                for (int j = 0; j < topk; ++j) {
+                    if (f[j] > f[k] || (f[j] == f[k] && j < k)) {
+                        excl += f[j];
+                        rk += 1;
+                    }
+                }
+                const bool kp = (rk == 0) || (excl < a.topp);
+                if (kp) ks += s_wts[k];
+                if (k == tid) my_keep = kp;
+            }
+            pk_r[tid] = my_keep ? s_pick[tid] : a.shared_id;
+            wt_r[tid] = my_keep ? (s_wts[tid] / (ks + 1e-20f) * a.scale) : 0.0f;
+        }
     }
 }
 
