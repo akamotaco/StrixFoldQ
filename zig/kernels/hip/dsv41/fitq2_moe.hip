@@ -1699,7 +1699,7 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_fq2_moe_route_dec_fused(
             if (lane >= topk) {
                 pk_r[lane] = rt.shared_id;
                 wt_r[lane] = 1.0f;
-            } else if (rt.topp <= 0.0f || rt.topp >= 1.0f) {
+            } else if (!(rt.topp > 0.0f && rt.topp < 1.0f)) {
                 pk_r[lane] = sh.rt.pick[lane];
                 wt_r[lane] = sh.rt.wts[lane] / (tot + 1e-20f) * rt.scale;
             } else {

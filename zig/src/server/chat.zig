@@ -229,10 +229,13 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
     const draft_field = f.get("draft");
     const drafts = srv.config.use_drafts and !(draft_field != null and draft_field.? == .bool and !draft_field.?.bool);
     const pred_ids: []const u32 = if (drafts) blk: {
-        const pred_text = try parsePredictionText(a, f.get("prediction"));
+        const sa = scratch.allocator();
+        const pred_text = try parsePredictionText(sa, f.get("prediction"));
         if (pred_text.len == 0) break :blk &.{};
-        const enc = srv.text.encode(a, pred_text, false) catch break :blk &.{};
-        break :blk enc[0..@min(enc.len, 65_536)];
+        const enc = srv.text.encode(sa, pred_text, false) catch break :blk &.{};
+        const cap = @min(enc.len, 65_536);
+        if (cap == 0) break :blk &.{};
+        break :blk try a.dupe(u32, enc[0..cap]);
     } else &.{};
     var request: api.Request = .{
         .prompt = rendered.ids,

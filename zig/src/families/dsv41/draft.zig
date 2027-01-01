@@ -725,7 +725,7 @@ pub const Drafter = struct {
             const sh_g = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w1) else [2]u64{ 0, 0 };
             const sh_u = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w3) else [2]u64{ 0, 0 };
             const sh_d = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w2) else [2]u64{ 0, 0 };
-            try dr.prefetch(e, &.{ .{ lay.hc_ffn[0], hc_fn_bytes }, .{ lay.gate_w, gate_bytes }, sh_g, sh_u, sh_d }, @min(@as(u64, 12 << 20), dr.pf.draft_bytes));
+            try dr.prefetch(e, &.{ .{ lay.hc_ffn[0], hc_fn_bytes }, .{ lay.gate_w, gate_bytes }, sh_g, sh_u, sh_d }, dr.pf.draft_ffn_bytes);
             if (attn_f16) {
                 try e.gatherF16(e.sendOf(dr.pa, dr.ga, R * d * 2), dr.ga, R * d, .at(.draft_attn, j));
             } else {
@@ -744,9 +744,9 @@ pub const Drafter = struct {
             // Prefetch next stage's attention linears (or draft LM head on final stage) during RDMA MoE AllGather.
             if (j + 1 < dr.ds.blocks.len) {
                 const nx = dr.ds.blocks[j + 1];
-                try dr.prefetch(e, &.{ .{ nx.hc_attn[0], hc_fn_bytes }, linearBytes(nx.wq_a), linearBytes(nx.wkv), linearBytes(nx.wq_b) }, @min(@as(u64, 16 << 20), dr.pf.draft_bytes));
+                try dr.prefetch(e, &.{ .{ nx.hc_attn[0], hc_fn_bytes }, linearBytes(nx.wq_a), linearBytes(nx.wkv), linearBytes(nx.wq_b) }, dr.pf.draft_bytes);
             } else {
-                try dr.prefetch(e, &.{linearBytes(head_w)}, @min(@as(u64, 16 << 20), dr.pf.draft_bytes));
+                try dr.prefetch(e, &.{linearBytes(head_w)}, dr.pf.draft_bytes);
             }
             if (moe_f16) {
                 try e.gatherF16(e.sendOf(dr.pm, dr.gm, R * d * 2), dr.gm, R * d, .at(.draft_moe, j));

@@ -40,7 +40,7 @@ pub const ExpertTopP = struct {
 /// `P` or `all:P` -> all:P (requires `0 < P < 1`).
 pub fn parseExpertTopP(v: ?[]const u8) error{BadSetting}!ExpertTopP {
     const s = v orelse return .{};
-    if (s.len == 0 or std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "off")) return .{};
+    if (s.len == 0 or std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "0.0") or std.mem.eql(u8, s, "off")) return .{};
     if (std.mem.eql(u8, s, "draft")) return .{ .scope = .draft, .p = ExpertTopP.default_p };
     if (std.mem.startsWith(u8, s, "draft:")) {
         const p = parseTopPValue(s["draft:".len..]) orelse return error.BadSetting;
@@ -150,6 +150,7 @@ pub const Prefetcher = struct {
     x_bytes: u64 = default_budget,
     head_bytes: u64 = default_budget,
     draft_bytes: u64 = default_budget,
+    draft_ffn_bytes: u64 = 12 << 20,
 
     pub fn readBudgetEnv() u64 {
         return readMibEnv("TF_DS_L2_PREFETCH_MIB", default_budget);
@@ -159,7 +160,8 @@ pub const Prefetcher = struct {
         const raw = envSlice(name) orelse return fallback;
         if (raw.len == 0) return fallback;
         const mib = std.fmt.parseInt(u64, raw, 10) catch return fallback;
-        return mib << 20;
+        const capped: u64 = @min(mib, @as(u64, 1024));
+        return capped << 20;
     }
 
     pub fn enable(pf: *Prefetcher, e: *const Engine) !void {
@@ -179,6 +181,7 @@ pub const Prefetcher = struct {
         pf.x_bytes = readMibEnv("TF_DS_L2_PREFETCH_X_MIB", base);
         pf.head_bytes = readMibEnv("TF_DS_L2_PREFETCH_HEAD_MIB", base);
         pf.draft_bytes = readMibEnv("TF_DS_L2_PREFETCH_DRAFT_MIB", base);
+        pf.draft_ffn_bytes = readMibEnv("TF_DS_L2_PREFETCH_DRAFT_MIB", @min(@as(u64, 12 << 20), base));
     }
 
     pub fn deinit(pf: *Prefetcher) void {
@@ -191,10 +194,10 @@ pub const Prefetcher = struct {
         pf.out = false;
     }
 
-    /// Issue one paced L2 prefetch launch capped at `min(cap_bytes, pf.budget_bytes)` (0 disables).
+    /// Issue one paced L2 prefetch launch capped at `cap_bytes` (0 disables; callers pass per-site or base budget).
     pub fn issue(pf: *Prefetcher, e: *const Engine, ranges: []const [2]u64, cap_bytes: u64) !void {
         const s = pf.s orelse return;
-        const budget = @min(cap_bytes, pf.budget_bytes);
+        const budget = cap_bytes;
         if (budget == 0) return;
         var a: ops_mod.Prefetch = .{};
         var left = budget;

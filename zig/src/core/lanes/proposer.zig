@@ -244,10 +244,13 @@ pub const SuffixLookup = struct {
         }
 
         // 1. Explicit OpenAI `prediction` seed (checked first; lower threshold n since user supplied it).
-        if (s.seed.items.len > n) {
+        const seed_min_rem: usize = if (max_draft >= 2) 2 else 1;
+        if (s.seed.items.len >= n + seed_min_rem) {
             const seed_min: i64 = @intCast(n);
             if (s.tryCursorLock(.seed, s.seed.items, context, seed_min)) |hit| {
-                return s.emitContinuation(.seed, s.seed.items, hit.end, context.len, hit.length, max_draft);
+                if (hit.end + seed_min_rem <= s.seed.items.len) {
+                    return s.emitContinuation(.seed, s.seed.items, hit.end, context.len, hit.length, max_draft);
+                }
             }
             try s.ensureSeedIndex();
             if (s.seed_index.get(s.keyAt(context, context.len))) |list| {
@@ -257,7 +260,7 @@ pub const SuffixLookup = struct {
                 while (i > 0) {
                     i -= 1;
                     const end = list.items[i] + 1;
-                    if (end >= s.seed.items.len) continue;
+                    if (end + seed_min_rem > s.seed.items.len) continue;
                     const length = s.matchLengthBuf(s.seed.items, end, context);
                     if (length > best_len) {
                         best_len = length;

@@ -428,7 +428,7 @@ pub const Model = struct {
         m.fan = try fan_mod.Fan.open(io, o.master, o.port, o.rank, o.world);
         errdefer m.fan.close();
         if (o.open_coll) |open_coll| {
-            var plan: [512]u8 = undefined;
+            var plan: [768]u8 = undefined;
             const id = try m.identity(o, &plan);
             m.plan_text = try a.dupe(u8, id.plan);
             m.coll = try open_coll(gpa, io, ctx, m.kit, &m.fan, &id);
@@ -1109,11 +1109,11 @@ pub const Model = struct {
         const img = if (p.image_rows != image_rows_default) try std.fmt.bufPrint(&ib, " image_tokens={d}", .{p.image_rows}) else "";
         var ab: [24]u8 = undefined;
         const apx = if (p.idx_approx != 0) try std.fmt.bufPrint(&ab, " idx_approx={d}", .{p.idx_approx}) else "";
-        var tb: [32]u8 = undefined;
+        var tb: [40]u8 = undefined;
         const topp = switch (p.expert_topp.scope) {
             .off => "",
-            .draft => try std.fmt.bufPrint(&tb, " expert_topp=draft:{d:.2}", .{p.expert_topp.p}),
-            .all => try std.fmt.bufPrint(&tb, " expert_topp={d:.2}", .{p.expert_topp.p}),
+            .draft => try std.fmt.bufPrint(&tb, " expert_topp=draft:{d:.6}", .{p.expert_topp.p}),
+            .all => try std.fmt.bufPrint(&tb, " expert_topp={d:.6}", .{p.expert_topp.p}),
         };
         return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,

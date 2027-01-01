@@ -306,7 +306,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_route_parts_512(tf_d
         if (tid >= topk) {
             pk_r[tid] = a.shared_id;
             wt_r[tid] = 1.0f;
-        } else if (a.topp <= 0.0f || a.topp >= 1.0f) {
+        } else if (!(a.topp > 0.0f && a.topp < 1.0f)) {
             pk_r[tid] = s_pick[tid];
             wt_r[tid] = s_wts[tid] / (tot + 1e-20f) * a.scale;
         } else {
