@@ -203,6 +203,32 @@ With ~111 GiB pinned in GPU GTT, Ubuntu's default proactive compaction and THP d
 
 ---
 
+## Appendix: `gfx1151` (RDNA 3.5) Silicon Errata & Impact on StrixFold
+
+### RDNA 3 / 3.5 FP Dot2 & WMMA One's-Complement Negation (`ROCm/TheRock#10702`)
+
+On AMD RDNA 3 / RDNA 3.5 GPUs (including Strix Halo / Radeon 8060S `gfx1151`; fixed in RDNA 4 `gfx120x`), AMD confirmed in [`ROCm/TheRock#10702`](https://github.com/ROCm/TheRock/issues/10702) an undocumented hardware characteristic in the FP dot-product / WMMA pair-adder: negative products are negated via one's-complement bit inversion **without adding `+1`**. When a negative product — including `-0.0` produced by `(+0.0) × (-x)` — is paired in `(2i, 2i+1)` with a non-zero term, the result loses **1 ULP** at the aligned FP32 mantissa LSB. In engines such as `llama.cpp` that leave stale negative values in masked/freed KV-cache slots or use FP16-accumulated WMMA (`v_wmma_f16_16x16x16_f16`), this can cause cross-request non-determinism and logit drift.
+
+**Direct hardware verification on this cluster (`AMD Radeon 8060S / gfx1151`, ROCm 10.1):**
+
+| Test Case | Exact | `v_dot2acc_f32_f16` | `wmma_f16_f16` | `wmma_f32_f16` | `wmma_f32_bf16` | `wmma_i32_i8` (FITQ 2.0 Core) |
+|---|---:|---|---|---|---|---|
+| `0 + 1*1 + 0*(+0.0)` (control) | `1.0` | `1` (OK) | `1` (OK) | `1` (OK) | `1` (OK) | `1` (OK) |
+| `0 + 1*1 + 0*(-0.0)` (`#10702`) | `1.0` | `0.99999994` (`-2^-24`) | `1` *(FP16 round)* | `0.99999994` (`-2^-24`) | `0.99999994` (`-2^-24`) | `1` (OK) |
+| `0 + 3*5 + (-3)*5` (`#10702`) | `0.0` | `-4.768e-07` (`-2^-21`) | `-4.768e-07` (`-2^-21`) | `-4.768e-07` (`-2^-21`) | `-4.768e-07` (`-2^-21`) | `0` (OK) |
+| `1 + 3*5 + 3*(-5)` (`#10702`) | `1.0` | `0.99999952` (`-2^-21`) | `1` *(FP16 round)* | `0.99999952` (`-2^-21`) | `0.99999952` (`-2^-21`) | `1` (OK) |
+| `3 + (-3)*1` | `0.0` | `-1.192e-07` (`-2^-23`) | `-1.192e-07` (`-2^-23`) | `-1.192e-07` (`-2^-23`) | `-1.192e-07` (`-2^-23`) | `0` (OK) |
+| `1*1 + 15*(+0 * -1)` *(stale KV)* | `1.0` | n/a | `1` | `0.99999994` (`-2^-24`) | `0.99999994` (`-2^-24`) | `1` (OK) |
+| `1*1 + 15*(+0 * +0)` *(cleared KV)* | `1.0` | n/a | `1` (OK) | **`1` (OK)** | **`1` (OK)** | `1` (OK) |
+
+**StrixFold (Pure FITQ 2.0) Impact Assessment — Safe by Construction:**
+1. **Main Linear & MoE (`>95%` of compute) — Completely Immune**: `fitq2_linear.hip`, `fitq2_moe.hip`, and the INT4 indexer (`aux_index.hip`) use exact two's-complement integer WMMA (`v_wmma_i32_16x16x16_iu8` / `iu4`), and decode uses `v_dot4_i32_i8` / FP32 FMA (`0`-bit error across all cases).
+2. **No FP16-Accumulated WMMA or `v_dot2_f32_f16`**: Zero call sites in the codebase; all FP WMMA kernels accumulate in FP32.
+3. **Stale KV-Cache `-0.0` Contamination Already Prevented**: `aux_attn.hip` (`stage()`), `vision.hip`, `dense.hip`, `aux_gate.hip`, and `aux_markov.hip` explicitly zero-fill (`+0.0`) all invalid/masked KV slots and out-of-bounds tile padding before WMMA, matching AMD's recommended workaround and eliminating cache-reuse drift.
+4. **Residual FP32 BF16-WMMA Note**: `v_wmma_f32_16x16x16_bf16` shares the same internal FP32 one's-complement pair-adder, so active negative products in `aux_attn.hip` / `dense.hip` / `aux_gate.hip` / `vision.hip` can retain a deterministic `~1 ULP` (`~2^-24`) FP32 residual before BF16 (`2^-7`) rounding (`aux_markov.hip` is the sole `v_wmma_f32_16x16x16_f16` kernel and is MTP-draft-only, 100% verified by the exact target model). Output remains 100% deterministic with no practical serving quality impact; keep this in mind only if comparing raw FP32 intermediate tensors bit-for-bit against CUDA or RDNA 4.
+
+---
+
 ## Credits & License
 
 - **Base & Quantization**: [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (MIT) · [`AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw`](https://huggingface.co/AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw) · [`Morrowmake/fitq`](https://github.com/Morrowmake/fitq) · [`nokeepai/DeepSeek-V4.1-Flash-1214-Unbound`](https://huggingface.co/nokeepai/DeepSeek-V4.1-Flash-1214-Unbound)

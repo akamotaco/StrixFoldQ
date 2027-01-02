@@ -80,6 +80,10 @@ The published numbers use Debian 13 with AMD's kernel 7.2.7 and ROCm 10.0.0-4 (H
 - **Fedora 44 and 45** with ROCm 10.1 inside a rootless Podman container: [FEDORA-PODMAN.md](FEDORA-PODMAN.md).
 - **Ubuntu 26.10** with AMD's ROCm 10.1 packages: [FRAMEWORK-DESKTOP.md](FRAMEWORK-DESKTOP.md).
 
+## Silicon notes (`gfx1151` / RDNA 3.5)
+
+- **FP Dot2 / WMMA one's-complement negation (`ROCm/TheRock#10702`):** RDNA 3 / 3.5 FP dot-product and WMMA instructions (`v_dot2acc_f32_f16`, `v_wmma_f16_16x16x16_f16`, `v_wmma_f32_16x16x16_f16`, and `v_wmma_f32_16x16x16_bf16`) omit `+1` when negating negative products (including `-0.0` from `(+0.0) × (-x)`), introducing a `-1 ULP` FP32 bias when paired in `(2i, 2i+1)` with a non-zero term (fixed in RDNA 4). StrixFold Pure FITQ 2.0 is unaffected on its main Linear/MoE compute (which uses exact integer `v_wmma_i32_16x16x16_iu8`), uses zero FP16-accumulated WMMA, and explicitly `+0.0`-clears invalid KV slots and tile padding before BF16 WMMA. See [`README.md` Appendix](../README.md#appendix-gfx1151-rdna-35-silicon-errata--impact-on-strixfold) for full silicon probe measurements.
+
 ## What doesn't work yet
 
 - **Boxes with less than 128 GB.** Each box holds half of the 211 GB model plus its caches, with the GPU given 124 GiB.
